@@ -4,7 +4,8 @@
   declare-packages SOURCE [MANIFEST [RECORD]]
 
 The base list (SOURCE/packages) and each module of SOURCE/link/modules.json
-grow with LOCachy's source (both as this machine's architecture has them).
+grow with LOCachy's source (both as this machine's architecture has them, with
+the kernel that rc.conf beside MANIFEST or its machine profile names).
 RECORD keeps what has been declared from them so far. Each run appends to
 MANIFEST, under a comment naming the base or the module, what the definitions
 have that RECORD does not and MANIFEST lacks, then records the definitions. A module counts only where it is declared:
@@ -19,7 +20,6 @@ stand for it, so a kernel the user swapped out is not declared again. Nothing is
 installed here: an update's host step installs what is declared."""
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 
@@ -27,25 +27,19 @@ import sys
 # else /usr/local/lib/locachy (also on every python3's path: locachy.pth).
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
+import locachy_config as cfg  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
+from locachy_upstream import module_definitions  # noqa: E402
 
 MANIFEST = "/etc/locachy/packages"
 RECORD = "/var/lib/locachy/declared-packages.json"
 BASELINE = "link/declared-packages-baseline.json"
 
 
-def config():
-    """locachy_config: the shared locked manifest editor."""
-    import locachy_config
-    return locachy_config
-
-
-def definitions(source, modules=None):
-    if modules is None:
-        from locachy_upstream import module_definitions
-        modules = module_definitions(source)
-    base = config().manifest_names((Path(source) / "packages").read_text(encoding="utf-8"))
-    return {"base": lsys.filter_base_packages(base),
+def definitions(source, modules=None, kernel=""):
+    modules = module_definitions(source) if modules is None else modules
+    base = cfg.manifest_names((Path(source) / "packages").read_text(encoding="utf-8"))
+    return {"base": lsys.filter_base_packages(base, kernel=kernel),
             "modules": {name: list(entry.get("packages", [])) for name, entry in modules.items()},
             "requires": {name: list(entry["requires"]) for name, entry in modules.items() if entry.get("requires")}}
 
@@ -59,10 +53,9 @@ def fontconfig_has(lang):
         return False
 
 
-def _declare_additions(text, current, known, langs, cfg, groups):
+def _declare_additions(text, current, known, langs, groups):
     """The manifest text with what the definitions add, None when nothing;
     run under packages.lock on the text as it is then."""
-    groups.clear()
     if text is None:
         return None
     declared = set(cfg.manifest_names(text))
@@ -101,18 +94,15 @@ def declare(source, manifest=MANIFEST, record=RECORD):
     manifest, record = Path(manifest), Path(record)
     if not manifest.exists():
         return []
-    if manifest.is_symlink() or not stat.S_ISREG(manifest.stat().st_mode):
-        raise ValueError("package manifest must be a regular file")
-    from locachy_upstream import module_definitions
     modules = module_definitions(source)
-    current, cfg = definitions(source, modules), config()
-    missing = object()
-    previous = cfg.read_json(record, missing)
-    known = cfg.read_json(Path(source) / BASELINE, cfg.RAISE_IF_MISSING) if previous is missing else previous
+    kernel = lsys.selected_kernel(rc=manifest.with_name("rc.conf"), mdir=Path(source) / "machines")
+    current = definitions(source, modules, kernel)
+    previous = cfg.read_json(record)
+    known = cfg.read_json(Path(source) / BASELINE, cfg.RAISE_IF_MISSING) if previous is None else previous
     langs = {name: entry["fontconfig_lang"] for name, entry in modules.items() if entry.get("fontconfig_lang")}
     groups = []
     cfg.update_package_manifest(manifest.absolute(),
-                                transform=lambda text: _declare_additions(text, current, known, langs, cfg, groups))
+                                transform=lambda text: _declare_additions(text, current, known, langs, groups))
     if previous != current:
         cfg.write_json_atomic(record, current, indent=1, locked=False)
     return groups

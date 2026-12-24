@@ -173,7 +173,7 @@ static void workspace_free(EdLspWorkspaceEdit *w) {
 }
 static void location_free(gpointer p) { g_free(((EdLspLocation *)p)->uri); g_free(p); }
 static void diagnostic_free(gpointer p) {
-    EdLspDiagnostic *d = p; g_free(d->message); g_free(d->code); g_free(d->payload_json); g_ptr_array_unref(d->related); g_free(d);
+    EdLspDiagnostic *d = p; g_free(d->message); g_free(d->payload_json); g_ptr_array_unref(d->related); g_free(d);
 }
 static void symbol_free(gpointer p) {
     EdLspSymbol *s = p; g_free(s->name); g_free(s->detail); g_free(s->uri); g_ptr_array_unref(s->children); g_free(s);
@@ -309,18 +309,16 @@ static EdLspSymbol *symbol(JsonNode *n, const char *uri, unsigned depth) {
 static GPtrArray *decode_diagnostics(JsonNode *a) {
     GPtrArray *out = g_ptr_array_new_with_free_func(diagnostic_free);
     for (guint i = 0; i < arr_len(a); i++) {
-        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *code = ed_lsp_json_member(n, "code"), *tags = ed_lsp_json_member(n, "tags"), *rel = ed_lsp_json_member(n, "relatedInformation");
+        JsonNode *n = json_array_get_element(json_node_get_array(a), i), *tags = ed_lsp_json_member(n, "tags"), *rel = ed_lsp_json_member(n, "relatedInformation");
         EdLspDiagnostic *d = g_new0(EdLspDiagnostic, 1); d->range = parse_range(ed_lsp_json_member(n, "range"));
         d->message = g_strdup(ed_lsp_json_string(ed_lsp_json_member(n, "message")));
         d->severity = (int)jint(ed_lsp_json_member(n, "severity"), 0, NULL);
-        gboolean code_int = FALSE; int64_t code_num = jint(code, 0, &code_int);
-        d->code = code_int ? g_strdup_printf("%" G_GINT64_FORMAT, code_num) : g_strdup(ed_lsp_json_string(code));
         d->payload_json = json_to_string(n, FALSE);
         for (guint j = 0; j < arr_len(tags); j++) d->unnecessary |= jint(json_array_get_element(json_node_get_array(tags), j), 0, NULL) == 1;
         d->related = g_ptr_array_new_with_free_func(location_free);
         for (guint j = 0; j < arr_len(rel); j++) {
             JsonNode *ri = json_array_get_element(json_node_get_array(rel), j), *ln = ed_lsp_json_member(ri, "location");
-            EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ln, "uri"))); l->range = l->selection_range = parse_range(ed_lsp_json_member(ln, "range"));
+            EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ln, "uri"))); l->selection_range = parse_range(ed_lsp_json_member(ln, "range"));
             g_ptr_array_add(d->related, l);
         }
         g_ptr_array_add(out, d);
@@ -417,9 +415,7 @@ static void result_event(EdLsp *c, Pending *p, EdLspStatus status, const char *m
             for (guint i = 0; i < cnt; i++) {
                 JsonNode *ln = one ? n : json_array_get_element(json_node_get_array(list), i); gboolean link = ed_lsp_json_member(ln, "targetUri") != NULL;
                 EdLspLocation *l = g_new0(EdLspLocation, 1); l->uri = g_strdup(ed_lsp_json_string(ed_lsp_json_member(ln, link ? "targetUri" : "uri")));
-                l->range = parse_range(ed_lsp_json_member(ln, link ? "targetRange" : "range"));
-                l->selection_range = link ? parse_range(ed_lsp_json_member(ln, "targetSelectionRange")) : l->range;
-                l->has_origin = ed_lsp_json_member(ln, "originSelectionRange") != NULL;
+                l->selection_range = parse_range(ed_lsp_json_member(ln, link ? "targetSelectionRange" : "range"));
                 g_ptr_array_add(r->items, l);
             } break;
         case RESULT_SYMBOL:
@@ -790,15 +786,10 @@ uint64_t ed_lsp_request(EdLsp *c, const EdLspRequest *r, GError **error) {
             for (guint i = 0; r->diagnostics && i < r->diagnostics->len; i++) {
                 EdLspDiagnostic *diag = g_ptr_array_index(r->diagnostics, i); JsonNode *v = diag->payload_json ? ed_lsp_json_parse(diag->payload_json, -1, NULL) : NULL; if (v) json_array_add_element(ja, v);
             }
-            JsonNode *ctx = jobj("ni", "diagnostics", a, "triggerKind", (int64_t)1);
-            if (r->only_kind) {
-                JsonNode *only = json_node_new(JSON_NODE_ARRAY); JsonArray *oa = json_array_new(); json_node_take_array(only, oa);
-                json_array_add_string_element(oa, r->only_kind); json_object_set_member(json_node_get_object(ctx), "only", only);
-            }
-            json_object_set_member(po, "context", ctx);
+            json_object_set_member(po, "context", jobj("ni", "diagnostics", a, "triggerKind", (int64_t)1));
         }
         if (m->result == RESULT_FORMAT) {
-            json_object_set_member(po, "options", jobj("ib", "tabSize", (int64_t)(r->tab_size ? r->tab_size : 4), "insertSpaces", r->insert_spaces));
+            json_object_set_member(po, "options", jobj("ib", "tabSize", (int64_t)4, "insertSpaces", r->insert_spaces));
             if (r->method == ED_LSP_ON_TYPE_FORMAT) json_object_set_string_member(po, "ch", r->text ? r->text : "");
         }
     }

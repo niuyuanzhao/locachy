@@ -442,12 +442,10 @@ int search_index_sweep_gen(struct search_index *idx, int64_t min_gen,
 {
     static const struct purge_spec old = { "", "gen < ?1", "gen < ?1" };
     int64_t counts[4] = { 0 };
-    if (deleted_files) *deleted_files = 0;
-    if (deleted_dirs) *deleted_dirs = 0;
     if (!idx || !idx->db || min_gen <= 0) return SEARCH_ERR_INVAL;
     int rc = purge(idx, &old, 1, min_gen, counts);
-    if (rc == SEARCH_OK && deleted_files) *deleted_files = counts[2];
-    if (rc == SEARCH_OK && deleted_dirs) *deleted_dirs = counts[3];
+    *deleted_files = rc == SEARCH_OK ? counts[2] : 0;
+    *deleted_dirs = rc == SEARCH_OK ? counts[3] : 0;
     return rc;
 }
 
@@ -626,25 +624,14 @@ static int collect_hits(struct search_index *idx, enum stmt_id id, const char *m
             while (start > 0 && ((unsigned char)col7[start] & 0xC0u) == 0x80u) start++;
             snprintf(raw, sizeof raw, "%s%s", start ? "..." : "", col7 + start);
         }
+        /* On one line: control characters become a space; no half character at the end. */
         const char *src = id == ST_QUERY_DOCS_UNI && col7 ? col7 : raw;
         size_t sw = 0;
-        int prev_sp = 1;
-        const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
-        while (p < end && sw + 1 < sizeof h->snippet) {
-            if (*p < 0x20u || *p == 0x7Fu) {
-                if (!prev_sp) h->snippet[sw++] = ' ';
-                prev_sp = 1;
-                p++;
-                continue;
-            }
-            const unsigned char *cstart = p;
-            (void)base_utf8_next(&p, end, BASE_UTF8_TOLERANT);
-            size_t clen = (size_t)(p - cstart);
-            if (sw + clen >= sizeof h->snippet) break;
-            memcpy(h->snippet + sw, cstart, clen);
-            prev_sp = (clen == 1 && *cstart == ' ');
-            sw += clen;
+        for (; *src && sw + 1 < sizeof h->snippet; src++) {
+            if ((unsigned char)*src >= 0x20u && *src != 0x7F) h->snippet[sw++] = *src;
+            else if (sw > 0 && h->snippet[sw - 1] != ' ') h->snippet[sw++] = ' ';
         }
+        for (; sw > 0 && ((unsigned char)*src & 0xC0u) == 0x80u; src--) sw--;
         while (sw > 0 && h->snippet[sw - 1] == ' ') sw--;
         h->snippet[sw] = '\0';
         if (docs) {

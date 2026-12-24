@@ -131,7 +131,7 @@ class AudioPackages(unittest.TestCase):
         target = self.root / "target"
         target.write_text("\n".join(sorted(migration.LEGACY_AUDIO)))
         self.manifest.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "regular file"):
+        with self.assertRaisesRegex(OSError, "not a regular file"):
             self.migrate()
         self.assertNotIn("sof-firmware", target.read_text())
         self.assertFalse(self.marker.exists())

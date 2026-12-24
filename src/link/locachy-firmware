@@ -64,7 +64,6 @@ NET_ACTIONS = ("refresh", "update", "install-release")
 FWUPD_JOB_ARGS = {"refresh": 0, "update": 0, "verify": 1, "unlock": 1, "local-install": 1, "install-release": 2}
 FETCH_MAX_BYTES = 256 << 20
 FETCH_MAX_REDIRS = 5
-FETCH_USER = lsys.NOBODY_ID
 DIGEST_KINDS = ((128, "sha512"), (96, "sha384"), (64, "sha256"), (40, "sha1"))
 AC_VERDICTS = {
     0: (True, "AC power online"),
@@ -142,11 +141,15 @@ def run_mutation(kind, args, body, *, copy_input=None):
         kind, args, apply, lock=os.path.abspath(FIRMWARE_LOCK_PATH)), None)
 
 
-def _tool_bin(name):
+def _tool_bin(name, *, required=False):
+    """NAME's path, "" when it is not installed; required: then the command ends with status 10,
+    at which the firmware program offers to install it."""
     override = FWUPD_BIN_PATH if name == "fwupdmgr" else FLASHROM_BIN_PATH
-    if override is not None:
-        return override if Path(override).is_file() else ""
-    return shutil.which(name) or ""
+    found = shutil.which(name) if override is None else override if Path(override).is_file() else ""
+    if required and not found:
+        print(f"{name} is not installed; install {'fwupd' if name == 'fwupdmgr' else name} first.", file=sys.stderr)
+        raise SystemExit(10)
+    return found or ""
 
 
 def run_json(cmd, empty_ok=False):
@@ -184,10 +187,7 @@ def cmp_ver(a: str, b: str) -> int:
 
 
 def cmd_fwupd_devices(_args):
-    exe = _tool_bin("fwupdmgr")
-    if not exe:
-        print("fwupdmgr is not installed", file=sys.stderr)
-        return 10
+    exe = _tool_bin("fwupdmgr", required=True)
     rows = []
     pending = list(reversed(run_json([exe, "get-devices", "--json"]).get("Devices") or []))
     while pending:
@@ -226,10 +226,7 @@ def cmd_fwupd_devices(_args):
 
 
 def cmd_fwupd_releases(args):
-    exe = _tool_bin("fwupdmgr")
-    if not exe:
-        print("fwupdmgr is not installed", file=sys.stderr)
-        return 10
+    exe = _tool_bin("fwupdmgr", required=True)
     cur_ver = args.current_version or ""
     for rel in run_json([exe, "get-releases", args.device_id, "--json"], empty_ok=True).get("Releases") or []:
         rver = lsys.clean_tsv(rel.get("Version") or "")
@@ -250,10 +247,10 @@ def _run_mutation_body(args):
             target = ad / args.name / "current_value"
             if target.is_file():
                 try:
-                    write_sysfs_attr(target, args.value + "\n")
+                    lsys.write_sysfs_attr(target, args.value + "\n")
                     save_f = ad / "save_settings"
                     if save_f.is_file() and lsys.read_text_or(save_f) == "bulk":
-                        write_sysfs_attr(save_f, "save\n")
+                        lsys.write_sysfs_attr(save_f, "save\n")
                     pend = lsys.read_text_or(ad / "pending_reboot")
                     print(f"{args.name} = {args.value}" + (" (takes effect on next reboot)" if pend == "1" else ""))
                     return 0
@@ -265,10 +262,7 @@ def _run_mutation_body(args):
             return subprocess.call([exe, "set-bios-setting", args.name, args.value, "--no-reboot-check"])
         print("No firmware-attributes driver or fwupdmgr available.", file=sys.stderr)
         return 1
-    exe = _tool_bin("fwupdmgr")
-    if not exe:
-        print("fwupdmgr is not installed; install the fwupd package first.", file=sys.stderr)
-        return 10
+    exe = _tool_bin("fwupdmgr", required=True)
     act = args.action
     if act in NET_ACTIONS:
         # fwupdmgr downloads itself: this client goes into locachy-net (a system job has lo alone);
@@ -337,16 +331,12 @@ def _run_mutation_body(args):
         kind = args.extra or "reinstall"
         sub = kind if kind in ("reinstall", "downgrade") else "update"
         return subprocess.call([exe, sub, args.target, "--assume-yes", "--no-reboot-check"])
-    simple = {
+    return subprocess.call({
         "update": [exe, "update", "--assume-yes", "--no-reboot-check"],
         "verify": [exe, "verify", args.target],
         "unlock": [exe, "unlock", args.target, "--assume-yes"],
         "local-install": [exe, "local-install", args.target, "--allow-reinstall", "--allow-older", "--assume-yes", "--no-reboot-check"],
-    }
-    if act in simple:
-        return subprocess.call(simple[act])
-    print(f"Unknown fwupd action: {act}", file=sys.stderr)
-    return 2
+    }[act])
 
 
 def cmd_fwupd_action(args):
@@ -369,9 +359,6 @@ def bios_attrs_dirs():
     except OSError as e:
         raise RuntimeError(f"cannot read {root}: {e}") from e
     return [drv / "attributes" for drv in drivers if (drv / "attributes").is_dir()]
-
-
-write_sysfs_attr = lsys.write_sysfs_attr
 
 
 def cmd_bios_list(_args):
@@ -515,19 +502,17 @@ def ac_power_ok():
 
 
 def backup_owner(path):
-    p = Path(os.path.abspath(path))
+    """The owner of path's nearest existing level, and the missing levels under it, outermost first."""
+    p, missing = Path(os.path.abspath(path)), []
     while not os.path.lexists(p) and p != p.parent:
+        missing.insert(0, p)
         p = p.parent
     st = os.stat(p)
-    return st.st_uid, st.st_gid
+    return st.st_uid, st.st_gid, missing
 
 
 def _cmd_spi(op, args):
-    exe = _tool_bin("flashrom")
-    if not exe:
-        print("flashrom is not installed" + ("; install flashrom first." if op == "backup" else ""), file=sys.stderr)
-        return 10
-    flash_cmd = [exe, "-p", args.programmer]
+    flash_cmd = [_tool_bin("flashrom"), "-p", args.programmer]
     if getattr(args, "chip", ""):
         flash_cmd += ["-c", args.chip]
     regs = [r.strip() for r in (getattr(args, "regions", "") or "").split(",") if r.strip() and r.strip() != "full"]
@@ -555,12 +540,8 @@ def _cmd_spi(op, args):
     if op == "backup":
         out_dir = Path(args.out_dir)
         try:
-            uid, gid = backup_owner(out_dir)
-            p, missing = Path(os.path.abspath(out_dir)), []
-            while not os.path.lexists(p) and p != p.parent:
-                missing.append(p)
-                p = p.parent
-            for d in reversed(missing):
+            uid, gid, missing = backup_owner(out_dir)
+            for d in missing:
                 os.mkdir(d, 0o755)
                 try:
                     os.chown(d, uid, gid, follow_symlinks=False)
@@ -653,9 +634,7 @@ def _cmd_spi(op, args):
 def _spi_dispatch(op, args):
     if op == "write" and getattr(args, "cmd", None) == "spi-verify":
         op = "verify"
-    if op == "write" and not _tool_bin("flashrom"):
-        print("flashrom is not installed", file=sys.stderr)
-        return 10
+    _tool_bin("flashrom", required=True)
     positional = [args.programmer] + ([args.out_dir] if op == "backup" else [args.image] if op in ("verify", "write") else [])
     copy = (args, "image", ".bin") if op in ("verify", "write") else None
     return run_mutation(f"spi-{op}", spi_job_args(args, positional),
@@ -798,23 +777,14 @@ def _device_state_dir(pkg: str, *, create=False) -> Path | None:
     state_root = Path(DEVICE_FW_STATE_DIR)
     pkg_dir = state_root / pkg
     for dpath in (state_root, pkg_dir):
-        if not os.path.lexists(dpath):
-            if not create:
-                return None
+        if create:
             if os.geteuid() not in DEVICE_FW_TRUST_OWNERS:
                 raise RuntimeError(f"cannot create firmware state directory {dpath} with untrusted uid {os.geteuid()}")
-        elif not create:
-            _check_trusted_path(dpath, want_dir=True, label=f"firmware state directory {dpath}")
-            continue
+            locachy_config.ensure_private_dir(dpath, err_cls=RuntimeError)
+        elif not os.path.lexists(dpath):
+            return None
         else:
-            info = lsys.check_trusted_path(dpath, want_dir=True, owners=DEVICE_FW_TRUST_OWNERS,
-                                           forbid_mode=0, err_cls=RuntimeError,
-                                           diagnostic=lambda st: f"unsafe firmware state directory: {dpath} (uid {st.st_uid})")
-            if info.st_uid != os.geteuid():
-                # A caller may explicitly trust an additional existing owner.
-                os.chmod(dpath, 0o700)
-                continue
-        locachy_config.ensure_private_dir(dpath, err_cls=RuntimeError)
+            _check_trusted_path(dpath, want_dir=True, label=f"firmware state directory {dpath}")
     return pkg_dir
 
 
@@ -852,38 +822,31 @@ def _probe_device_hw(meta: dict) -> tuple[int, str]:
 
 
 def _device_stock_state(meta: dict, *, snapshot: Path | None = None) -> tuple[str, str, dict | None]:
+    """The stored stock image's state (or snapshot's: a private copy to import), why, and the revision it is."""
     with ExitStack() as stack:
-        if snapshot is not None:
-            size = snapshot.stat().st_size
-        else:
-            try:
-                pkg_dir = _device_state_dir(meta["pkg"])
-            except ValueError as exc:
-                return "stock-mismatch", str(exc), None
-            if pkg_dir is None:
+        try:
+            if snapshot is None and (pkg_dir := _device_state_dir(meta["pkg"])) is None:
                 return "stock-missing", "", None
-            try:
-                fd = os.open(pkg_dir / "stock.bin", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError:
-                return "stock-missing", "", None
-            except OSError as exc:
-                return "stock-mismatch", str(exc), None
-            stack.callback(os.close, fd)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                return "stock-mismatch", "stock image is not a regular file", None
-            if info.st_uid not in DEVICE_FW_TRUST_OWNERS:
-                return "stock-mismatch", f"stock image owned by untrusted uid {info.st_uid}", None
-            if info.st_mode & 0o077:
-                return "stock-mismatch", f"stock image permissions too open ({stat.S_IMODE(info.st_mode):04o})", None
-            size = info.st_size
-            # Hash the checked inode rather than reopening stock.bin by name.
-            fh = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+            fd = os.open(snapshot or pkg_dir / "stock.bin", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return "stock-missing", "", None
+        except (OSError, ValueError) as exc:
+            return "stock-mismatch", str(exc), None
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "stock-mismatch", "stock image is not a regular file", None
+        if info.st_uid not in DEVICE_FW_TRUST_OWNERS:
+            return "stock-mismatch", f"stock image owned by untrusted uid {info.st_uid}", None
+        if info.st_mode & 0o077:
+            return "stock-mismatch", f"stock image permissions too open ({stat.S_IMODE(info.st_mode):04o})", None
+        size = info.st_size
+        # Hash the checked inode rather than reopening the image by name.
+        fh = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
         sizes = {stock["size"] for stock in meta["stocks"].values()}
         if None not in sizes and size not in sizes:
             return "stock-mismatch", f"image size {size} does not match expected {', '.join(map(str, sorted(sizes)))} bytes", None
-        digest = (locachy_config.sha256_file(snapshot) if snapshot is not None
-                  else hashlib.file_digest(fh, "sha256").hexdigest())
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
         matched = meta["stocks_by_sha"].get(digest)
         if matched is None:
             if len(meta["stocks"]) == 1:

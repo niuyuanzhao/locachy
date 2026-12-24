@@ -181,22 +181,23 @@ def end_vm(process, guest, error, *, completed=False):
 
 
 def boot_live(guest, firmware, kernel, initrd):
-    # The ISO's own boot menus (systemd-boot for UEFI, Syslinux for BIOS), not
-    # QEMU -kernel or a rebuilt test initramfs: serial logging added to them.
+    # The ISO's own boot menus (UEFI: the signed chain's GRUB, or systemd-boot on a medium without it; BIOS:
+    # Syslinux), not QEMU -kernel or a rebuilt test initramfs: serial logging added to them.
     if firmware == "uefi":
         # The menu writes to serial too, but its input focus can remain on
-        # the firmware console. Use the emulated keyboard, not COM1 input:
-        # e edits the entry's options (systemd-boot), Enter boots them.
-        guest.any(rb"Arch Linux|LOCachy")
+        # the firmware console. Use the emulated keyboard, not COM1 input.
+        grub = b"GRUB" in guest.any(rb"GRUB|Arch Linux|LOCachy").group(0)
         guest.pump(0.3)
-        guest.key("e")
+        guest.key("e")  # edits the entry: systemd-boot its options, GRUB its commands, the third line being linux
         guest.pump(0.3)
+        for _ in range(2 if grub else 0):
+            guest.key("down")
         guest.key("end")
         # printk.devkmsg=on, as LOCachy boots: the installer's lines in the
         # kernel log (what the test follows) are not dropped in a burst.
         guest.type(" console=ttyS0,115200 printk.devkmsg=on")
         guest.pending = b""
-        guest.key("ret")
+        guest.key(*(("ctrl", "x") if grub else ("ret",)))
     else:
         guest.any(rb"Arch Linux|LOCachy")
         guest.key("esc")

@@ -461,6 +461,30 @@ int main(int argc, char **argv)
     assert(count_of(calls, "device-flash") == 1);
     puts("PASS firmware: Machine Firmware cycles variants, shows full 64-char SHA-256 confirm, cancels cleanly and flashes on y");
 
+    /* A click on the left or right half of "< value >" is Left or Right on its row, on both pages that have one. */
+    for (int click = 0; click < 4; click++) {
+        int spi = click < 2, right = click % 2, r = 0;
+        page = spi ? PAGE_SPI : PAGE_MACHINE;
+        script = (const int[]){ CTRL_Q, 0 };
+        step = 0;
+        assert(firmware_main(1, fw_argv) == 0);
+        while (r < ROWS && !strstr(shown[r], spi ? "Target region" : "Peripheral Controller")) r++;
+        assert(r < ROWS);
+        const char *from = strstr(shown[r], "< "), *to = from ? strstr(from, " >") : NULL;
+        assert(to);
+        int region = cur_region_opt, variant = strcmp(mdev_var[0], "stock") == 0;
+        mouse = (struct pointer_event){ .col = (int)(right ? to + 1 - shown[r] : from - shown[r]), .row = r,
+                                        .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
+        script = (const int[]){ K_POINTER, CTRL_Q, 0 };
+        step = 0;
+        assert(firmware_main(1, fw_argv) == 0 && step == 2);
+        if (spi) {
+            assert(nregion_opts > 2 && sel[PAGE_SPI] == SPI_ROW_REGIONS);
+            assert(cur_region_opt == (region + (right ? 1 : nregion_opts - 1)) % nregion_opts);
+        } else assert((strcmp(mdev_var[0], "stock") == 0) == !variant);
+    }
+    puts("PASS firmware: a click on either half of < value > changes it, on SPI Flash and Machine Firmware");
+
     /* A helper that fails says why: fwupd's reason on the Devices page,
      * the BIOS page, SPI programmers, and Machine Firmware, never "nothing there". */
     hf = fopen(FW_HELPER, "w");

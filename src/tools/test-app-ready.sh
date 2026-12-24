@@ -12,7 +12,7 @@ sed -n -e '/^finish_launch() {/,/^}$/p' -e '/^read_nul_stream() {/,/^}$/p' \
     -e '/^cleanup_runtime_files() {/,/^}$/p' "$src/link/locachy-app" >"$out/launch.sh"
 source "$out/launch.sh"
 declare -F finish_launch read_nul_stream cleanup_runtime_files >/dev/null
-APP_RUNTIME=$out name=probe cg=$out caller_cg=$out/outer host=0 want_tor=0 _is_vm=0
+APP_RUNTIME=$out VM_STATE=$out/vms name=probe cg=$out caller_cg=$out/outer host=0 want_tor=0 _is_vm=0
 mkdir "$caller_cg" "$out/$name"
 touch "$caller_cg/cgroup.procs"
 conf_value() { :; }
@@ -70,3 +70,18 @@ done
 read_nul_stream snapshot 2 printf 'key\0\0'
 [[ ${#snapshot[@]} = 1 && ${snapshot[key]+set} = set && -z ${snapshot[key]} ]]
 echo 'PASS read_nul_stream: empty arguments and values survive; incomplete or failed pairs cannot replace the snapshot'
+
+# A VM app's QEMU runs as the user under real host root, also when the uid map cannot be judged.
+sed -n '/^vm_set_drop() {/,/^}$/p' "$src/link/locachy-app" >"$out/drop.sh"
+source "$out/drop.sh"
+APP_UID=1000
+id() { echo 0; }
+app_user() { gid=1000; }
+for judged in 0:0 1:1 127:1; do # AWK_STATUS:DROPPED (0: the map gives no real host root)
+    vm_drop=()
+    awk() { return "${judged%:*}"; }
+    vm_set_drop
+    [[ $((${#vm_drop[@]} > 0)) = "${judged#*:}" ]] || { printf 'FAIL VM privileges: awk status %s\n' "${judged%:*}"; exit 1; }
+done
+unset -f awk id
+echo 'PASS VM privileges: dropped under real host root and when the uid map cannot be read, kept in a user namespace'

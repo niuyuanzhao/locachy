@@ -8,9 +8,9 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-/* The boot target file: plain KEY=VALUE lines (conf_kv_read) release=, uki=,
- * kexec=, kexec_reason=, written by locachy_boot_target (link/locachy_rc.sh,
- * the same path there). */
+/* The boot target file: plain KEY=VALUE lines (conf_kv_read) release=,
+ * version= (not in an older file), uki=, cmdline=, kexec=, kexec_reason=,
+ * written by locachy_boot_target (link/locachy_rc.sh, the same path there). */
 #ifndef LOCACHY_BOOT_TARGET
 #define LOCACHY_BOOT_TARGET "/var/lib/locachy/boot-target"
 #endif
@@ -78,11 +78,14 @@ int base_proc_stat(int dir, const char *path, struct base_proc_stat *out);
 /* Last release= (0 when nonempty and it fits), or -1 with its file error, ENODATA or ERANGE. */
 int base_target_release(const char *path, char *release, size_t size);
 
-/* The kernel that boots next (the last release= in target_file,
- * LOCACHY_BOOT_TARGET) against the running one (uname). Returns 1 when they
- * differ, 0 when they are the same (installed is set in both cases), or -1
- * with errno and installed "": the file's own error, ENODATA when it has no
- * release, ERANGE when installed is too small. */
+/* The kernel that boots next (the last release= and version= in target_file,
+ * LOCACHY_BOOT_TARGET) against the running one (uname -r and -v). Returns 1
+ * when they differ, 0 when they are the same or only the releases are known
+ * (installed is the release in both cases), or -1 with errno and installed "":
+ * the file's own error, ENODATA when it has no release, ERANGE when installed
+ * is too small. Another build of the running release is named by the release
+ * and as much of the version as fits, '_' for spaces: never the release alone,
+ * so that a caller can tell a restart that did not reach it. */
 int stale_kernel(const char *target_file, char *installed, size_t size);
 
 #endif

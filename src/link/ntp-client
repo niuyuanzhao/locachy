@@ -5,10 +5,7 @@
 # the hardware clock once it is synchronized.
 set -eu
 
-SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
 # Wait briefly at boot for network-client to create locachy-net instead of
 # exiting immediately into process 1's 5 s restart backoff. Never on the

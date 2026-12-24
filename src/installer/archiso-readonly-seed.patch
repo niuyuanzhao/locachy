@@ -1,14 +1,63 @@
 --- a/mkarchiso
 +++ b/mkarchiso
-@@ -915,9 +915,18 @@
-
+@@ -493,6 +493,11 @@
+     local ucode_image
+     _msg_info "Preparing kernel and initramfs for the ISO 9660 file system..."
+     install -d -m 0755 -- "${isofs_dir}/${install_dir}/boot/${arch}"
++    # Optional: which kernel starts which board (medium-boards), for GRUB
++    if [[ -n "${LOCACHY_ISO_BOARDS:-}" ]]; then
++        python3 -I "${LOCACHY_ISO_BOARDS}" generic "${boot_dir}" "${pacstrap_dir}"
++        cp -r -- "${boot_dir}/dtb-"* "${isofs_dir}/${install_dir}/boot/${arch}/"
++    fi
+     install -m 0644 -- "${boot_dir}/initramfs-"*".img" "${isofs_dir}/${install_dir}/boot/${arch}/"
+     install -m 0644 -- "${boot_dir}/vmlinuz-"* "${isofs_dir}/${install_dir}/boot/${arch}/"
+ 
+@@ -685,6 +690,10 @@
+     echo "File '(${ARCHISO_HINT})/boot/grub/grub.cfg' not found!"
+ fi
+ EOF
++    # A medium that is an image file on another disk has to be found there.
++    if [[ -e "${profile}/grub-embed.cfg" ]]; then
++        grubembedcfg="$(<"${profile}/grub-embed.cfg")"
++    fi
+     grubembedcfg="${grubembedcfg//'%ARCHISO_SEARCH_FILENAME%'/"${search_filename}"}"
+     printf '%s\n' "$grubembedcfg" >"${work_dir}/grub-embed.cfg"
+ 
+@@ -731,7 +740,7 @@
+ 
+ # Prepare GRUB
+ _make_bootmode_uefi.grub() {
+-    local grub_target grubmodules=() files_to_copy=()
++    local grub_target grubmodules=() files_to_copy=() module
+ 
+     _msg_info "Setting up GRUB for UEFI booting..."
+ 
+@@ -746,11 +755,15 @@
+ 
+     # Create EFI binary
+     # Module list from https://bugs.archlinux.org/task/71382#comment202911
+-    grubmodules=(all_video at_keyboard boot btrfs cat chain configfile echo efifwsetup efinet exfat ext2 f2fs fat font \
++    grubmodules=(all_video at_keyboard boot btrfs cat chain configfile echo efifwsetup efinet exfat ext2 f2fs fat fdt font \
+                  gfxmenu gfxterm gzio halt hfsplus iso9660 jpeg keylayouts linux loadenv loopback lsefi lsefimmap \
+                  minicmd normal ntfs ntfscomp part_apple part_gpt part_msdos png read reboot regexp search \
+                  search_fs_file search_fs_uuid search_label serial sleep tpm udf usb usbserial_common usbserial_ftdi \
+                  usbserial_pl2303 usbserial_usbdebug video xfs zstd)
++    # Some of them exist for some architectures only.
++    for module in "${!grubmodules[@]}"; do
++        [[ -e "/usr/lib/grub/${grub_target}/${grubmodules[module]}.mod" ]] || unset "grubmodules[module]"
++    done
+ 
+     # Set up GRUB in ISO 9660. This allows creating a medium for the live environment by using
+     # manual partitioning and simply copying the ISO 9660 file system contents.
+@@ -916,9 +929,18 @@
+ 
      # Copy systemd-boot configuration files
      cp -r --remove-destination -- "${work_dir}/loader" "${isofs_dir}/"
 +    # This installation medium cannot save fresh entropy. An empty read-only
 +    # placeholder tells systemd-boot not to write it, even if USB optical
 +    # firmware reports a writable FAT volume. Never distribute a shared seed.
 +    install -m 0444 -- /dev/null "${isofs_dir}/loader/random-seed"
-
+ 
      # Copy EFI binaries and related files
      _make_common_bootmode_uefi.systemd-boot_copy_files "${uefi_arch[$arch]}"
 +    # Optional Secure Boot hook (iso-secureboot.sh): the distribution-signed
@@ -19,7 +68,7 @@
      # Set up mixed mode booting for x86_64 systems with IA32 UEFI
      if [[ "$arch" == 'x86_64' && -e "${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-bootia32.efi" ]]; then
          _msg_info "Setting up systemd-boot for mixed mode booting..."
-@@ -944,6 +953,7 @@
+@@ -945,6 +967,7 @@
          efiboot_rootdir_files+=("${isofs_dir}/shell"*'.efi')
      fi
      mcopy -s -i "${efibootimg}" "${efiboot_rootdir_files[@]}" '::/'
@@ -27,3 +76,12 @@
      if compgen -G "${isofs_dir}/boot/memtest86+/memtest"*'.efi' >/dev/null; then
          mmd -i "${efibootimg}" '::/boot' '::/boot/memtest86+'
          mcopy -i "${efibootimg}" \
+@@ -1751,6 +1774,8 @@
+     [[ -n "$iso_name" ]] || iso_name="${app_name}"
+     # Precalculate the ISO's modification date in UTC, i.e. its "UUID"
+     TZ=UTC printf -v iso_uuid '%(%F-%H-%M-%S-00)T' "$SOURCE_DATE_EPOCH"
++    # Images of the same second can lie side by side on one stick.
++    iso_uuid="${LOCACHY_MEDIUM_ID:-${iso_uuid}}"
+ }
+ 
+ _export_gpg_publickey() {

@@ -390,7 +390,6 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
     enum orient_transform next = orientation_calc(f->settled, v.x, v.y, v.z, scale);
     if (next == ORIENT_UNDEFINED || next == f->settled) {
         f->candidate = ORIENT_UNDEFINED;
-        f->candidate_since_ms = 0;
         return 0;
     }
     if (next != f->candidate) {
@@ -403,7 +402,6 @@ static int orient_filter_step(struct orient_filter *f, const struct accel_vec3 m
 
     f->settled = next;
     f->candidate = ORIENT_UNDEFINED;
-    f->candidate_since_ms = 0;
     return 1;
 }
 

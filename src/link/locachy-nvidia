@@ -316,10 +316,10 @@ def proprietary_gsp(branch):
                for g in detect_nvidia_gpus())
 
 
-def write_dropin(branch, gsp_policy=None):
-    gsp_policy = configured_gsp_policy() if gsp_policy is None else gsp_policy
+def write_dropin(branch):
     text = None
     if BRANCH_ID.fullmatch(branch):
+        gsp_policy = configured_gsp_policy()
         lines = [
             f"# Managed by locachy-nvidia (branch: {branch}, gsp: {gsp_policy})",
             "blacklist nouveau", "options nouveau modeset=0",
@@ -343,14 +343,12 @@ def package_needs_multilib(pkg_name):
 def mutate(args):
     converged = True
     if args.cmd == "gsp":
-        if args.mode not in GSP_MODES:
-            raise ValueError(f"unsupported GSP mode: {args.mode!r} (expected one of {', '.join(GSP_MODES)})")
         branch = detect_installed_branch(local_db_records(str(root_path() / "var/lib/pacman/local")))
         if args.mode != "auto" and not proprietary_gsp(branch):
             raise RuntimeError(f"GSP cannot be adjusted on the installed branch ({branch}); keep Auto")
         lsys.write_rc_key("nvidia_gsp", args.mode, root=root_path())
         if BRANCH_ID.fullmatch(branch):
-            write_dropin(branch, gsp_policy=args.mode)
+            write_dropin(branch)
         message = f"nvidia_gsp set to {args.mode} (active branch: {branch})"
     else:
         root = root_path()
@@ -364,17 +362,10 @@ def mutate(args):
         managed = sorted(n for n in manifest_names | installed.keys()
                          if DRIVER_PKG.fullmatch(n) or n == "nvidia-utils" or NUMBERED_UTILS.fullmatch(n))
         pkg = os.environ.get("LOCACHY_NVIDIA_PKG", "/usr/local/bin/locachy-pkg")
-        has_pkg = bool(pkg and os.path.exists(pkg))
 
         if requested == "off":
             if managed:
-                if has_pkg:
-                    lsys.run_domain_cmd([pkg, "remove", *managed])
-                else:
-                    inst_rem = [p for p in managed if p in installed]
-                    if inst_rem:
-                        lsys.run_domain_cmd(["pacman", "-Rns", "--noconfirm", *inst_rem])
-                    lsys.update_manifest(remove=managed, header=MANIFEST_HEADER, root=root)
+                lsys.run_domain_cmd([pkg, "remove", *managed])
                 if set(managed) & local_db_records(str(root / "var/lib/pacman/local")).keys():
                     raise RuntimeError("NVIDIA packages are still required by installed software; driver settings were not changed")
             branch = "off"
@@ -406,7 +397,7 @@ def mutate(args):
                 mismatch = published_mismatch("/var/lib/pacman/sync", "/etc/pacman.conf")
                 if mismatch:
                     raise RuntimeError(f"{mismatch}; apply the software updates before retrying")
-            header = (lsys.read_rc_layered("boot_kernel", root=root) or lsys.arch_info()["default_kernel"]) + "-headers"
+            header = lsys.selected_kernel(root) + "-headers"
             packages = [*target_pkgs, "dkms", header]
             # ALPM_QUESTION_CONFLICT_PKG (4): replace conflicts; IMPORT_KEY (64): refuse.
             options = ["--needed", "--noconfirm", "--ask", "68", *lsys.assume_installed_args()]
@@ -434,18 +425,17 @@ def mutate(args):
             if set(opposite_pkgs) & actual.keys():
                 raise RuntimeError("conflicting NVIDIA packages are still installed; no driver settings were changed")
             lsys.update_manifest(add=packages, remove=opposite_pkgs, header=MANIFEST_HEADER, root=root)
-            if has_pkg:
-                converged = lsys.run_domain_cmd([pkg, "sync"], check=False).returncode == 0
+            converged = lsys.run_domain_cmd([pkg, "sync"], check=False).returncode == 0
 
             detail = f"auto-selected branch={branch} for {summary['gpu_family']}" if requested == "auto" else f"installed branch={branch}"
             message = f"{detail} ({', '.join(target_pkgs)}) and rebuilt boot image"
-        if requested == "off":
+        if requested == "off":  # before it is recorded: interrupted here, nouveau is not left blacklisted under "off"
             write_dropin(branch)
         lsys.write_rc_key("nvidia_driver", requested, root=root)
-        if requested != "off":
-            if not locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("nvidia_gsp"):
-                lsys.write_rc_key("nvidia_gsp", "auto", root=root)
-            write_dropin(branch)
+        own_rc = locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None)
+        if requested != "off" and not own_rc.get("nvidia_gsp"):
+            lsys.write_rc_key("nvidia_gsp", "auto", root=root)
+        write_dropin(branch)
         power = os.environ.get("LOCACHY_NVIDIA_POWER", "/usr/local/bin/locachy-gpu-power")
         if power and os.path.exists(power) and lsys.read_rc_layered("nvidia_powerd", root=root).strip() == "1":
             lsys.run_domain_cmd([power, "nvidia-powerd", "on"])
@@ -504,7 +494,7 @@ def main(argv=None):
                          (rec if cfg == "auto" and rec and BRANCH_ID.fullmatch(rec) else "off"))
         pair = driver_packages({n: r["version"] for n, r in local_recs.items()}).get(inst, {})
         dkms_pkg, utils_pkg = pair.get("kernel", ""), pair.get("utils", "")
-        boot_k = lsys.read_rc_layered("boot_kernel", root=root) or lsys.arch_info()["default_kernel"]
+        boot_k = lsys.selected_kernel(root)
         mod_dir = lsys.env_path("LOCACHY_NVIDIA_SYS_MODULE", "/sys/module/nvidia")
         loaded_mod, loaded_ver = ("nvidia", lsys.read_text_or(mod_dir / "version")) if mod_dir.is_dir() else ("", "")
         loaded_mod = loaded_mod or next((g["driver"] for g in gpus if g.get("driver")), "")

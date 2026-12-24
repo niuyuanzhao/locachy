@@ -7,6 +7,7 @@ rime_deployer in a private sibling directory, swaps build/ atomically, and
 signals locachy-bar on the live host root.
 """
 import argparse
+import contextlib
 import errno
 import hashlib
 import os
@@ -135,19 +136,17 @@ def _missing_outputs(build_dir: Path, shared_dir: Path, active: list[tuple[str, 
         if not built_schema.is_file():
             missing.append(f"{sid}.schema.yaml")
             continue
-        in_tr, prism, dic = False, "", ""
+        in_tr, found = False, {}
         for line in built_schema.read_text(encoding="utf-8", errors="ignore").splitlines():
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
             if not line[0].isspace():
                 in_tr = s == "translator:"
-            elif in_tr:
-                if s.startswith("prism:"):
-                    prism = s.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
-                elif s.startswith("dictionary:"):
-                    dic = s.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
-        prism_name = prism or dic
+            elif in_tr and s.startswith(("prism:", "dictionary:")):
+                key, value = s.split(":", 1)
+                found[key] = value.split("#", 1)[0].strip().strip("'\"")
+        prism_name = found.get("prism") or found.get("dictionary")
         if not prism_name:
             continue
         has_prism = (build_dir / f"{prism_name}.prism.bin").is_file() or (
@@ -158,20 +157,20 @@ def _missing_outputs(build_dir: Path, shared_dir: Path, active: list[tuple[str, 
 
 
 def _signal_bar() -> None:
-    try:
-        here, pid1 = os.stat("/"), os.stat("/proc/1/root")
-    except OSError:
-        return
-    if (here.st_dev, here.st_ino) != (pid1.st_dev, pid1.st_ino):
+    if not lsys.is_host_init_root():
         return
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit() and lsys.read_text_or(entry / "comm") == "locachy-bar":
-            try:
-                p_root = os.stat(entry / "root")
-                if (p_root.st_dev, p_root.st_ino) == (here.st_dev, here.st_ino):
+            with contextlib.suppress(OSError):
+                if os.path.samestat(os.stat(entry / "root"), os.stat("/")):
                     os.kill(int(entry.name), signal.SIGHUP)
-            except OSError:
-                pass
+
+
+def _rime(deployer: Path, *arguments) -> None:
+    command = [str(deployer), *map(str, arguments)]
+    res = subprocess.run(command, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{' '.join(command)} failed (exit {res.returncode}):\n{lsys.command_detail(res)}")
 
 
 def deploy(args) -> int:
@@ -187,13 +186,11 @@ def deploy(args) -> int:
     deployer = Path(args.deployer)
     if not args.prepare_only and not (deployer.is_file() and os.access(deployer, os.X_OK)):
         if args.force:
-            print(f"locachy-ime-deploy: {deployer} is not installed", file=sys.stderr)
-            return 1
+            raise RuntimeError(f"{deployer} is not installed")
         return 0
     rime_src = Path(args.source) / "base/rime"
     if not (rime_src / "default.custom.yaml").is_file():
-        print(f"locachy-ime-deploy: missing Rime templates in {rime_src}", file=sys.stderr)
-        return 1
+        raise RuntimeError(f"missing Rime templates in {rime_src}")
     user_dir, shared_dir = Path(args.user_dir), Path(args.shared_dir)
     user_dir.mkdir(parents=True, exist_ok=True)
     deployed = False
@@ -217,26 +214,13 @@ def deploy(args) -> int:
                 for p in user_dir.glob("*.yaml"):
                     if p.is_file() and not p.is_symlink():
                         shutil.copy2(p, stage / p.name)
-                res = subprocess.run([str(deployer), "--build", str(stage), str(shared_dir)],
-                                     capture_output=True, text=True)
-                if res.returncode != 0:
-                    detail = (res.stderr or res.stdout or "").strip()
-                    print(f"locachy-ime-deploy: rime_deployer --build failed (exit {res.returncode})"
-                          + (f":\n{detail}" if detail else ""), file=sys.stderr)
-                    return 1
+                _rime(deployer, "--build", stage, shared_dir)
                 stage_build = stage / "build"
                 for sid, is_local, _ in active:
                     if is_local and not (stage_build / f"{sid}.prism.bin").is_file():
-                        cres = subprocess.run([str(deployer), "--compile", str(stage / f"{sid}.schema.yaml"),
-                                               str(stage), str(shared_dir)], capture_output=True, text=True)
-                        if cres.returncode != 0:
-                            detail = (cres.stderr or cres.stdout or "").strip()
-                            print(f"locachy-ime-deploy: rime_deployer --compile {sid} failed (exit {cres.returncode})"
-                                  + (f":\n{detail}" if detail else ""), file=sys.stderr)
-                            return 1
+                        _rime(deployer, "--compile", stage / f"{sid}.schema.yaml", stage, shared_dir)
                 if missing := _missing_outputs(stage_build, shared_dir, active):
-                    print("locachy-ime-deploy: incomplete build (missing: " + ", ".join(missing) + ")", file=sys.stderr)
-                    return 1
+                    raise RuntimeError("incomplete build (missing: " + ", ".join(missing) + ")")
                 (stage_build / ".shared-stamp").write_text(stamp + "\n", encoding="utf-8")
                 if ver:
                     (stage_build / ".librime-version").write_text(ver + "\n", encoding="utf-8")
@@ -272,10 +256,8 @@ def deploy(args) -> int:
 def main(argv=None) -> int:
     default_src = str(_HERE.parent) if (_HERE.parent / "base/rime/default.custom.yaml").is_file() else "/usr/local/src/locachy"
     p = argparse.ArgumentParser(prog="locachy-ime-deploy")
-    p.add_argument("--force", action="store_true")
-    p.add_argument("--hook", action="store_true")
-    p.add_argument("--prepare-only", action="store_true")
-    p.add_argument("--no-signal", action="store_true")
+    for flag in ("--force", "--hook", "--prepare-only", "--no-signal"):
+        p.add_argument(flag, action="store_true")
     p.add_argument("--source", default=default_src)
     p.add_argument("--user-dir", default="/var/lib/locachy/rime")
     p.add_argument("--shared-dir", default="/usr/share/rime-data")
@@ -284,7 +266,7 @@ def main(argv=None) -> int:
     p.add_argument("--librime", default="/usr/lib/librime.so")
     p.add_argument("--plugins-dir", default="/usr/lib/rime-plugins")
     p.add_argument("--rime-pc", default="/usr/lib/pkgconfig/rime.pc")
-    return deploy(p.parse_args(argv))
+    return lsys.run_cli("locachy-ime-deploy", deploy, p.parse_args(argv))
 
 
 if __name__ == "__main__":

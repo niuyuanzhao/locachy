@@ -140,8 +140,7 @@ struct app_entry {
 };
 
 struct search_result {
-    enum result_source source;
-    int  layer;                         /* 0 = app, 1 = names, 2 = content */
+    enum result_source source;          /* a file with hits of both layers: RES_CONTENT */
     int  layers_mask;                   /* bit 1 = layer 1 (names), bit 2 = layer 2 (content) */
     int  kind;                          /* enum search_kind for files/content */
     int  app_idx;                       /* index in app catalog if source == RES_APP */
@@ -178,11 +177,11 @@ struct search_state {
     /* Daemon results for the current query (deduplicated by path). */
     struct search_result *daemon_hits;
     size_t daemon_count;
-    size_t daemon_cap;
+    int daemon_cap;
 
     /* Merged + filtered view results currently displayed. */
     struct search_result *view;
-    size_t view_cap;
+    int view_cap;
 
     struct ui_list list;
 
@@ -219,10 +218,7 @@ struct search_state {
     int  launched; /* 1 when exiting after opening a result (status 2 for PID 1) */
 
     /* Last drawn floating card bounds (for click-outside dismiss on framebuffer). */
-    int  card_x;
-    int  card_y;
-    int  card_w;
-    int  card_h;
+    struct ui_rect card;
 
     /* Optional LOCACHY_REQUEST_FD from apps.c ("close\n" toggles floating overlay). */
     int  req_fd;
@@ -261,17 +257,13 @@ static void sanitize_display(const char *src, char *dst, size_t dst_size)
 static void compact_parent_path(const char *full_path, const char *home_dir,
                                 char *out, size_t out_size)
 {
-    if (!out || out_size == 0) return;
-    out[0] = '\0';
-    if (!full_path || !full_path[0]) return;
     char dir[SEARCH_PATH_MAX];
+    out[0] = '\0';
     if (base_path_parent(full_path, dir, sizeof dir) != 0) return;
-    if (home_dir && home_dir[0] && base_path_has_prefix(dir, home_dir)) {
-        size_t hlen = strlen(home_dir);
-        while (hlen > 1 && home_dir[hlen - 1] == '/') hlen--;
-        if (hlen > 1) { snprintf(out, out_size, "~%s", dir + hlen); return; }
-    }
-    base_copy_z(out, out_size, dir);
+    size_t hlen = strlen(home_dir);
+    while (hlen > 1 && home_dir[hlen - 1] == '/') hlen--;
+    if (hlen > 1 && base_path_has_prefix(dir, home_dir)) snprintf(out, out_size, "~%s", dir + hlen);
+    else base_copy_z(out, out_size, dir);
 }
 
 /* --- Query editor (UTF-8 safe) --- */
@@ -293,7 +285,6 @@ static int query_edit_key(struct ui_edit *q, int key, int mods, int act)
  * Returns formatted byte length (> 0) or -1 if query is empty or too long. */
 static int search_format_query(enum search_tab tab, const char *query, char *out, size_t out_size)
 {
-    if (!query || !out || out_size < 8) return -1;
     query += strspn(query, " \t");
     size_t qlen = strlen(query);
     while (qlen && (query[qlen - 1] == ' ' || query[qlen - 1] == '\t')) qlen--;
@@ -360,28 +351,25 @@ static enum proto_line_kind search_parse_line(const char *line,
     if (!t1 || t1 == p || !t2 || t2 == t1 + 1) return PROTO_IGNORE;
     const char *t3 = strchr(t2 + 1, '\t');
 
-    if (hit_out) {
-        *hit_out = (struct search_result){
-            .layer = (int)layer, .layers_mask = layer == 2 ? 2 : 1,
-            .source = layer == 2 ? RES_CONTENT : RES_FILE,
-            .kind = SEARCH_KIND_FILE, .app_idx = -1,
-        };
-        for (int i = SEARCH_KIND_FILE; i <= SEARCH_KIND_DIR; i++) {
-            const char *tok = search_kind_name(i);
-            if ((size_t)(t1 - p) == strlen(tok) && memcmp(p, tok, (size_t)(t1 - p)) == 0) {
-                hit_out->kind = i;
-                break;
-            }
+    *hit_out = (struct search_result){
+        .source = layer == 2 ? RES_CONTENT : RES_FILE, .layers_mask = (int)layer,
+        .kind = SEARCH_KIND_FILE, .app_idx = -1,
+    };
+    for (int i = SEARCH_KIND_FILE; i <= SEARCH_KIND_DIR; i++) {
+        const char *tok = search_kind_name(i);
+        if ((size_t)(t1 - p) == strlen(tok) && memcmp(p, tok, (size_t)(t1 - p)) == 0) {
+            hit_out->kind = i;
+            break;
         }
-        snprintf(hit_out->path, sizeof hit_out->path, "%.*s", (int)(t2 - (t1 + 1)), t1 + 1);
-        size_t nlen = t3 ? (size_t)(t3 - (t2 + 1)) : strlen(t2 + 1);
-        snprintf(hit_out->name, sizeof hit_out->name, "%.*s", (int)nlen, t2 + 1);
-        if (!hit_out->name[0]) {
-            const char *slash = strrchr(hit_out->path, '/');
-            base_copy_z(hit_out->name, sizeof hit_out->name, slash && slash[1] ? slash + 1 : hit_out->path);
-        }
-        if (t3 && t3[1]) sanitize_display(t3 + 1, hit_out->snippet, sizeof hit_out->snippet);
     }
+    snprintf(hit_out->path, sizeof hit_out->path, "%.*s", (int)(t2 - (t1 + 1)), t1 + 1);
+    size_t nlen = t3 ? (size_t)(t3 - (t2 + 1)) : strlen(t2 + 1);
+    snprintf(hit_out->name, sizeof hit_out->name, "%.*s", (int)nlen, t2 + 1);
+    if (!hit_out->name[0]) {
+        const char *slash = strrchr(hit_out->path, '/');
+        base_copy_z(hit_out->name, sizeof hit_out->name, slash && slash[1] ? slash + 1 : hit_out->path);
+    }
+    if (t3 && t3[1]) sanitize_display(t3 + 1, hit_out->snippet, sizeof hit_out->snippet);
     return PROTO_HIT;
 }
 
@@ -449,18 +437,11 @@ static int cmp_app_results(const void *a, const void *b)
 
 /* --- Daemon hit storage, deduplication, and view rebuilding --- */
 
-static int result_vec_push(struct search_result **vec, size_t *count, size_t *cap,
+static int result_vec_push(struct search_result **vec, size_t *count, int *cap,
                            size_t limit, const struct search_result *r)
 {
     if (*count >= limit) return 0;
-    if (*count == *cap) {
-        size_t ncap = *cap ? *cap * 2 : 64;
-        if (ncap > limit) ncap = limit;
-        struct search_result *n = realloc(*vec, ncap * sizeof *n);
-        if (!n) return -1;
-        *vec = n;
-        *cap = ncap;
-    }
+    if (!base_grow(vec, cap, *count + 1, sizeof **vec)) return -1;
     (*vec)[(*count)++] = *r;
     return 1;
 }
@@ -474,7 +455,7 @@ static int daemon_hits_add(struct search_state *st, const struct search_result *
         if (strcmp(cur->path, hit->path) != 0) continue;
         cur->layers_mask |= hit->layers_mask;
         if (hit->snippet[0] && !cur->snippet[0]) base_copy_z(cur->snippet, sizeof cur->snippet, hit->snippet);
-        if (hit->layer == 2 && cur->layer == 1) { cur->layer = 2; cur->source = RES_CONTENT; }
+        if (hit->source == RES_CONTENT) cur->source = RES_CONTENT;
         return 0;
     }
     return result_vec_push(&st->daemon_hits, &st->daemon_count, &st->daemon_cap, SEARCH_MAX_DAEMON_HITS, hit);
@@ -580,6 +561,20 @@ static int search_receive_line(const char *line, size_t len, void *arg)
     return 0;
 }
 
+/* What a nonblocking fd has now into lines: 1 when more may come, 0 at its
+ * end, -1 on an error or when a line's callback stops the reading. */
+static int feed_ready(int fd, struct base_lines *lines)
+{
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0 && base_lines_feed(lines, buf, (size_t)n) == 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+        return n == 0 ? 0 : -1;
+    }
+}
+
 /* Advance socket I/O with poll events, or cancel the connection on events == 0. */
 static void search_socket(struct search_state *st, short events)
 {
@@ -598,19 +593,11 @@ static void search_socket(struct search_state *st, short events)
     }
     if (!(events & (POLLIN | POLLHUP | POLLERR))) return;
     st->hits_changed = 0;
-    for (;;) {
-        char buf[4096];
-        ssize_t n = recv(st->sock_fd, buf, sizeof buf, 0);
-        if (n > 0 && base_lines_feed(&st->input, buf, (size_t)n) == 0) continue;
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        if (n != 0) st->daemon_down = st->dirty = 1;
-        else if (st->request == REQUEST_QUERY) st->dirty = 1;
-        events = 0;
-        break;
-    }
+    int more = feed_ready(st->sock_fd, &st->input);
+    if (more < 0) st->daemon_down = st->dirty = 1;
+    else if (!more && st->request == REQUEST_QUERY) st->dirty = 1;
     if (st->hits_changed) rebuild_view(st);
-    if (events) return;
+    if (more > 0) return;
 disconnect:
     if (st->sock_fd >= 0) { close(st->sock_fd); st->sock_fd = -1; }
     st->request = REQUEST_IDLE;
@@ -618,19 +605,28 @@ disconnect:
     base_lines_finish(&st->input);
 }
 
+/* The len bytes of outbuf to locachy-searchd, connected to first when there is
+ * no connection. 1 when an open connection failed: the caller may try again. */
+static int send_request(struct search_state *st, enum search_request request, size_t len)
+{
+    const char *env = getenv("LOCACHY_SEARCH_SOCK");
+    if (st->sock_fd < 0) st->sock_fd = base_unix_connect(env && env[0] ? env : SEARCH_SOCK_PATH, SOCK_STREAM | SOCK_NONBLOCK, NULL);
+    st->daemon_down = st->sock_fd < 0;
+    if (st->daemon_down) return 0;
+    st->out_off = 0;
+    st->out_len = len;
+    st->request = request;
+    search_socket(st, POLLOUT);
+    return st->sock_fd < 0;
+}
+
 enum query_event { QUERY_EDIT = 0, QUERY_NOW = 1, QUERY_DUE, QUERY_STATUS };
 
 static void schedule_query(struct search_state *st, enum query_event event)
 {
     if (event == QUERY_STATUS) {
-        const char *env = getenv("LOCACHY_SEARCH_SOCK");
-        if (st->sock_fd < 0) st->sock_fd = base_unix_connect(env && env[0] ? env : SEARCH_SOCK_PATH, SOCK_STREAM | SOCK_NONBLOCK, NULL);
-        st->daemon_down = st->sock_fd < 0;
-        if (st->daemon_down) return;
         memcpy(st->outbuf, "S\n", 2);
-        st->out_len = 2;
-        st->request = REQUEST_STATUS;
-        search_socket(st, POLLOUT);
+        send_request(st, REQUEST_STATUS, 2);
         if (st->out_len) search_socket(st, 0); /* The first query will reconnect. */
         return;
     }
@@ -648,19 +644,8 @@ static void schedule_query(struct search_state *st, enum query_event event)
     if (debounce || st->tab == TAB_APPS) return;
     int rlen = search_format_query(st->tab, st->q.text, st->outbuf, sizeof st->outbuf);
     if (rlen <= 0) return;
-    const char *env = getenv("LOCACHY_SEARCH_SOCK");
-    const char *spath = env && env[0] ? env : SEARCH_SOCK_PATH;
     /* Closing the socket resets its offsets, not the request bytes. */
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (st->sock_fd < 0) st->sock_fd = base_unix_connect(spath, SOCK_STREAM | SOCK_NONBLOCK, NULL);
-        st->daemon_down = st->sock_fd < 0;
-        if (st->daemon_down) return;
-        st->out_off = 0;
-        st->out_len = (size_t)rlen;
-        st->request = REQUEST_QUERY;
-        search_socket(st, POLLOUT);
-        if (st->sock_fd >= 0 || !st->daemon_down) break;
-    }
+    if (send_request(st, REQUEST_QUERY, (size_t)rlen)) send_request(st, REQUEST_QUERY, (size_t)rlen);
 }
 
 /* --- Drawing --- */
@@ -684,8 +669,8 @@ static void draw_result(int i, struct ui_rect row, int selected, void *arg)
 
     size_t kidx = (unsigned)it->kind < sizeof search_badges / sizeof search_badges[0]
                 ? (size_t)it->kind : SEARCH_KIND_FILE;
-    int prominent = it->layer == 2 || it->kind == SEARCH_KIND_DOC;
-    const char *badge = app ? _("[App]") : it->layer == 2 && it->kind != SEARCH_KIND_DOC && it->kind != SEARCH_KIND_TEXT
+    int content = it->source == RES_CONTENT, prominent = content || it->kind == SEARCH_KIND_DOC;
+    const char *badge = app ? _("[App]") : content && it->kind != SEARCH_KIND_DOC && it->kind != SEARCH_KIND_TEXT
                                       ? _("[Match]") : _(search_badges[kidx]);
     char badge_pad[24];
     screen_text(row.col + 1, row.row, ui_pad(badge_pad, sizeof badge_pad, badge, 8),
@@ -737,7 +722,7 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
         cy = 1 + (avail_h - ch) / 3;
         if (cy < 2) cy = 2;
     }
-    st->card_x = cx; st->card_y = cy; st->card_w = cw; st->card_h = ch;
+    st->card = (struct ui_rect){ cx, cy, cw, ch };
 
     int framed = cw >= 24 && ch >= 10, ix = cx + framed, iw = cw - 2 * framed;
     uint32_t backdrop = !wayland && (cx > 0 || cy > 1) ? theme_rgb(THEME_OUTPUT, 0x05080C) : BG;
@@ -958,9 +943,9 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
         }
         if (e->button != BTN_LEFT || (in->pointer_kind != UI_POINTER_PRESS &&
             in->pointer_kind != UI_POINTER_CLICK && in->pointer_kind != UI_POINTER_DOUBLE)) goto done;
-        if (st->card_w > 0 && st->card_h > 0 &&
-            (e->col < st->card_x || e->col >= st->card_x + st->card_w ||
-             e->row < st->card_y || e->row >= st->card_y + st->card_h)) st->quit = 1;
+        if (st->card.cols > 0 && st->card.rows > 0 &&
+            (e->col < st->card.col || e->col >= st->card.col + st->card.cols ||
+             e->row < st->card.row || e->row >= st->card.row + st->card.rows)) st->quit = 1;
         else if (hit == HIT_CLEAR) clear = 1;
         else if (hit >= HIT_TAB_BASE && hit < HIT_TAB_BASE + TAB_COUNT) tab = hit - HIT_TAB_BASE;
         else if (ui_list_step(&st->list, in)) {
@@ -1063,30 +1048,12 @@ static void search_state_init(struct search_state *st, const char *containers_di
     rebuild_view(st);
 }
 
-static void req_read_in(struct search_state *st)
-{
-    if (st->req_fd < 0) return;
-    char buf[128];
-    for (;;) {
-        ssize_t n = read(st->req_fd, buf, sizeof buf);
-        if (n > 0) { if (base_lines_feed(&st->requests, buf, (size_t)n) == 0) continue; return; }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        close(st->req_fd);
-        st->req_fd = -1;
-        return;
-    }
-}
-
 static void search_state_free(struct search_state *st)
 {
     search_socket(st, 0);
-    if (st->req_fd >= 0) { close(st->req_fd); st->req_fd = -1; }
+    base_close(st->req_fd);
     free(st->daemon_hits);
     free(st->view);
-    st->daemon_hits = st->view = NULL;
-    st->list.count = 0;
-    st->daemon_count = st->daemon_cap = st->view_cap = 0;
 }
 
 static int search_tick(struct ui_app *app, void *arg)
@@ -1114,7 +1081,10 @@ static int search_wake(struct ui_app *app, enum ui_wake_reason why, const struct
         short events = fds[i].revents;
         if (!events) continue;
         if (fds[i].fd == st->sock_fd) search_socket(st, events);
-        else if (fds[i].fd == st->req_fd && (events & (POLLIN | POLLHUP | POLLERR))) req_read_in(st);
+        else if (fds[i].fd == st->req_fd && feed_ready(st->req_fd, &st->requests) <= 0) {
+            close(st->req_fd);
+            st->req_fd = -1;
+        }
     }
     return st->quit ? UI_APP_EXIT : UI_APP_CONT;
 }
@@ -1155,8 +1125,7 @@ int main(int argc, char **argv)
                                 .on_frame = draw_search, .on_tick = search_tick,
                                 .on_wake = search_wake, .on_input = search_input });
 
-    int launched = st.launched;
     search_state_free(&st);
     ime_done();
-    return launched ? 2 : 0;
+    return st.launched ? 2 : 0;
 }

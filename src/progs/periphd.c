@@ -615,13 +615,12 @@ static int control_frame(struct peer *p, struct json_object *j)
         p->phase = REQUEST;
         if (!p->outgoing) return 0;
         if (p->kind == NONE) return queue(p, PERIPH_MSG_JSON, "{\"type\":\"list\"}", 15);
-        char req[192];
-        int rn = p->mode.width ? snprintf(req, sizeof req,
-                     "{\"type\":\"attach\",\"kind\":\"%s\",\"dev_id\":\"%s\",\"w\":%u,\"h\":%u,\"fps\":%u}",
-                     kind_names[p->kind], p->dev_id, p->mode.width, p->mode.height, p->mode.fps) :
-                 snprintf(req, sizeof req, "{\"type\":\"attach\",\"kind\":\"%s\",\"dev_id\":\"%s\"}",
-                     kind_names[p->kind], p->dev_id);
-        return rn <= 0 || (size_t)rn >= sizeof req || queue(p, PERIPH_MSG_JSON, req, (uint32_t)rn) ? -1 : 0;
+        struct json_object *req = json_object_new_object();
+        json_object_object_add(req, "type", json_object_new_string("attach"));
+        json_object_object_add(req, "kind", json_object_new_string(kind_names[p->kind]));
+        json_object_object_add(req, "dev_id", json_object_new_string(p->dev_id));
+        if (p->mode.width) put_mode(req, &p->mode);
+        return send_json(p, req);
     }
     if (!strcmp(type, "ping")) {
         int64_t send, received = realtime_ns();
@@ -858,9 +857,8 @@ fail:;
 
 static void tick(struct peer *p, const struct pollfd *adapter, int64_t now)
 {
-    int adapter_ready = p->phase == STREAM && adapter->fd >= 0 && adapter->fd == p->adapter_fd &&
-        adapter->revents && p->queued < HI_WATER;
-    if (adapter_ready) {
+    if (p->phase == STREAM && adapter->fd >= 0 && adapter->fd == p->adapter_fd && adapter->revents &&
+        p->queued < HI_WATER) {
         int rc = p->hid ? periph_hid_poll(p->hid) : periph_cam_export_poll(p->cam_export, p->clock_unc_us);
         if (rc < 0 || (adapter->revents & (POLLERR | POLLHUP | POLLNVAL))) { peer_close(p, "Local peripheral disconnected"); return; }
     }

@@ -937,7 +937,6 @@ pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
     int sv[2];
     if (!path || !control) { errno = EINVAL; return -1; }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return -1;
-    struct base_child child;
     const struct base_fd_map map = { sv[1], EXTDISPLAY_BROKER_FD };
     sigset_t none;
     sigemptyset(&none);
@@ -945,12 +944,7 @@ pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
     char *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
     const struct base_child_spec spec = { .path = path, .argv = argv, .envp = env, .map = &map, .nmaps = 1,
         .mask = &none, .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL };
-    pid_t pid = base_child_start(&child, &spec) == 0 ? child.pid : -1;
-    /* The control socket owns lifecycle/error reporting; transfer only the PID. */
-    if (pid > 0) {
-        struct pollfd fds[BASE_CHILD_POLL_MAX];
-        for (size_t i = base_child_pollfds(&child, fds, NULL); i > 0;) close(fds[--i].fd);
-    }
+    pid_t pid = base_child_start_pid(&spec);
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);

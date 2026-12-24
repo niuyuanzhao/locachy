@@ -1,7 +1,9 @@
 /* Text (base.h): UTF-8, natural order, case-insensitive search, URL schemes,
  * human-readable sizes and TSV splitting. */
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,6 +188,31 @@ size_t base_copy_z(char *dst, size_t size, const char *src)
     }
     dst[n] = '\0';
     return n;
+}
+
+void base_append(char *out, size_t size, const char *sep, const char *fmt, ...)
+{
+    size_t n = strlen(out);
+    if (n) n += base_copy_z(out + n, size - n, sep);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(out + n, size - n, fmt, ap);
+    va_end(ap);
+}
+
+/* The pointer is read and written through memcpy: it may be of any type. */
+int base_grow(void *array, int *cap, size_t need, size_t element)
+{
+    if (need <= (size_t)*cap) return 1;
+    if (need > INT_MAX) { errno = EOVERFLOW; return 0; }
+    size_t next = *cap ? (size_t)*cap * 2 : 4;
+    if (next < need || next > INT_MAX) next = need;
+    void *items;
+    memcpy(&items, array, sizeof items);
+    if (!(items = reallocarray(items, next, element))) return 0;
+    memcpy(array, &items, sizeof items);
+    *cap = (int)next;
+    return 1;
 }
 
 int base_clamp(int v, int lo, int hi)

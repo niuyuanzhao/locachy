@@ -228,8 +228,7 @@ static void out_puts(const char *s)
     out_append(s, strlen(s));
 }
 
-static void out_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void out_printf(const char *fmt, ...)
+__attribute__((format(printf, 1, 2))) static void out_printf(const char *fmt, ...)
 {
     char tmp[256];
     va_list ap;

@@ -1042,6 +1042,9 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual(self.source_commit.read_text(), c2 + "\n")
         self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
         self.assertEqual(pkg.read_plan(pkg.PLAN_FILE)[0], [])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pkg.cmd_apply([]), 0)  # once more
+        self.assertEqual((out.getvalue(), len(applied)), ("Everything is up to date.\n", 3))
 
     def test_github_source_and_recipe_update_and_trusted_signers(self):
         self.record()

@@ -46,6 +46,11 @@ def device_tree(*compatibles):
                  len(names), len(body)) + body + names
 
 
+def efi_program(text=b"fixture (linux@build) #1 SMP PREEMPT_DYNAMIC Tue, 16 Dec 2025 08:00:00 +0000\0"):
+    """An EFI program's DOS header and PE signature, then text, where a kernel has its version text."""
+    return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + bytes(60) + text
+
+
 class BootKernel(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="boot-kernel-", dir=SCRATCH)
@@ -62,9 +67,9 @@ class BootKernel(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.calls = self.root / "calls"
-        self.image = self.root / "7.3-lts/vmlinuz"
-        self.image.parent.mkdir()
-        self.image.write_text("kernel")
+        self.image = self.root / "usr/lib/modules/7.3-lts/vmlinuz"
+        self.image.parent.mkdir(parents=True)
+        self.image.write_bytes(efi_program())
         pacman = self.bin / "pacman"
         pacman.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$TEST_CALLS"\n'
                           'case "${TEST_MODE:-one}" in missing) exit 1;; '
@@ -79,6 +84,7 @@ class BootKernel(unittest.TestCase):
             '\nprintf "selected=%s version=%s\\n" "$kernel_package" "$version"\n'
         script = script.replace("lib=/usr/local/lib/locachy", "lib=" + str(self.lib))
         script = script.replace("rc=/etc/locachy/rc.conf", "rc=" + str(self.rc))
+        script = script.replace("/usr/lib/modules/", str(self.root) + "/usr/lib/modules/")
         self.script = self.root / "boot"
         shutil.copyfile(SOURCE / "link/locachy_rc.sh", self.root / "locachy_rc.sh")
         self.script.write_text(script)
@@ -150,7 +156,9 @@ class BootTransaction(unittest.TestCase):
         init.chmod(0o755)
         self.boot = init.parent / "boot"
         (self.fs / "etc/locachy/rc.conf").write_text("")
-        (self.fs / "usr/lib/modules/fixture/vmlinuz").write_text("kernel")
+        self.modules = self.fs / "usr/lib/modules/fixture"
+        for name, text in (("modules.dep", ""), ("modules.alias", ""), ("modules.builtin", self.BUILTIN)):
+            (self.modules / name).write_text(text)
         self.current = self.fs / "efi/EFI/locachy/locachy.efi"
         self.previous = self.current.with_name("locachy-prev.efi")
         self.fallback = self.fs / "efi/EFI/BOOT/BOOTX64.EFI"
@@ -169,8 +177,11 @@ class BootTransaction(unittest.TestCase):
         script = (SOURCE / "link/locachy-boot").read_text()
         # One pass, so the root inserted for one prefix is never rewritten for
         # another (a scratch directory under /var/ would be doubled).
+        # Neither this host's root, devices nor command line.
         prefixes = re.compile("|".join(map(re.escape, ("/usr/", "/etc/", "/var/", "/efi", "/boot/", "/run/lock",
-                                                              "/sys/firmware/devicetree/"))))
+                                                              "/sys/firmware/devicetree/", "/sys/devices",
+                                                              "/proc/1/root", "/proc/cmdline", "/proc/stat",
+                                                              "/sys/firmware/efi/efivars"))))
         script = prefixes.sub(lambda m: str(self.fs) + m.group(0), script)
         self.script = self.root / "boot.sh"
         self.script.write_text(script)
@@ -179,7 +190,10 @@ class BootTransaction(unittest.TestCase):
         (init.parent / "locachy_rc.sh").write_text(
             prefixes.sub(lambda m: str(self.fs) + m.group(0), (SOURCE / "link/locachy_rc.sh").read_text()))
         self.target = self.fs / "var/lib/locachy/boot-target"
-        self.kernel_package("/usr/lib/modules/fixture/vmlinuz")
+        self.running = self.fs / "proc/cmdline"
+        self.running.parent.mkdir()
+        self.running.write_text("quiet\n")
+        self.kernel_package("/usr/lib/modules/fixture/vmlinuz", self.ORDER)
         self.helper = self.root / "double.py"
         self.helper.write_text('''import fnmatch, gzip, os
 from pathlib import Path
@@ -245,7 +259,9 @@ elif tool == "ukify":
         sys.exit(1)
     src = next((a.split("=", 1)[1] for a in args if a.startswith("--initrd=")), "")
     dst = Path(next(a.split("=", 1)[1] for a in args if a.startswith("--output=")))
-    dst.write_bytes(Path(src).read_bytes() if src else b"no initrd")
+    line = next((a.split("=", 1)[1] for a in args if a.startswith("--cmdline=")), None)
+    head = b"" if line is None else b"MZ" + line.encode() + b"\\0"
+    dst.write_bytes(head + (Path(src).read_bytes() if src else b"no initrd"))
 elif tool == "findmnt":
     print(root / "root/efi")
 elif tool == "modprobe":  # -S RELEASE -D NAME, or -aD ALIAS...
@@ -253,10 +269,13 @@ elif tool == "modprobe":  # -S RELEASE -D NAME, or -aD ALIAS...
     needs = dict(line.split(":") for line in (base / "modules.dep").read_text().splitlines())
     files = {Path(path).stem.replace("-", "_"): path for path in needs}
     aliases = [line.split()[1:] for line in (base / "modules.alias").read_text().splitlines()]
+    found = False
     for want in args[3:]:
         for name in [want.replace("-", "_")] + [name for pattern, name in aliases if fnmatch.fnmatchcase(want, pattern)]:
             for path in (*needs[files[name]].split(), files[name]) if name in files else ():
+                found = True
                 print(f"insmod {base}/{path}")
+    sys.exit(not found)
 elif tool == "modinfo":  # -F firmware FILE: a fixture module is the names of its firmware
     sys.stdout.write(Path(args[2]).read_text())
 elif tool == "depmod":  # -b STAGE RELEASE
@@ -270,8 +289,13 @@ elif tool == "efi":
 else:
     raise RuntimeError(tool)
 ''')
-        for tool in ("pacman", "gen_init_cpio", "ukify", "findmnt", "sync", "efi"):
+        for tool in ("pacman", "gen_init_cpio", "ukify", "findmnt", "sync", "efi", "modprobe", "modinfo", "depmod"):
             self.write_double(tool)
+        for path, text in ((self.bin / "uname", '#!/bin/sh\necho "${TEST_MACHINE:-x86_64}"\n'),
+                           (self.fs / "usr/bin/kmod", "kmod")):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
         # sbverify is a plain shell double: it records its arguments and fails when TEST_FAILURE=sbverify.
         sbverify = self.bin / "sbverify"
         sbverify.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$TEST_ROOT/sbverify.log"\n'
@@ -289,13 +313,29 @@ else:
         path.write_text('#!/bin/sh\nexec "' + sys.executable + '" -B "' + str(self.helper) + '" ' + tool + ' "$@"\n')
         path.chmod(0o755)
 
-    def kernel_package(self, *files, absent=()):
+    def kernel_package(self, *files, absent=(), image=efi_program()):
         """The kernel package pacman lists: files, there but for those of absent."""
         for name in files:
             path = self.fs / name[1:]
+            if name in absent:
+                path.unlink(missing_ok=True)
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.unlink(missing_ok=True) if name in absent else path.write_text("kernel")
+            path.write_bytes(gzip.compress(image) if name.endswith(".gz") else image if "vmlinuz" in name or
+                             name.endswith("Image") else b"")
         (self.root / "kernel-files").write_text("".join(name + "\n" for name in files))
+
+    def start(self, image):
+        """The machine starts image: its command line becomes the running system's."""
+        self.running.write_bytes(image.read_bytes().partition(b"\0")[0][2:] + b"\n")
+
+    def assertNothingMade(self, result, reason):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertFalse((self.root / "ukify-called").exists())
+        for path, data in self.original.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(list(self.boot.glob(".work.*")), [])
 
     def allow_kexec(self):
         """A locachy-tpm whose disks have no binding to PCR 11."""
@@ -320,6 +360,8 @@ else:
             time.sleep(0.01)
 
     def decompress_initramfs(self, data):
+        if data.startswith(b"MZ"):
+            data = data.partition(b"\0")[2]
         if data.startswith(b"\x28\xb5\x2f\xfd"):
             return subprocess.run(["zstd", "-dc"], input=data, capture_output=True, check=True, timeout=LIMIT).stdout
         return gzip.decompress(data)
@@ -377,7 +419,7 @@ else:
             self.wait_for("B.producer")
             (self.root / "B.producer-resume").touch()
             self.wait_for("B.efi")
-            self.assertEqual(self.decompress_initramfs(self.previous.read_bytes()), b"A" * 65536)
+            self.assertEqual(self.previous.read_bytes(), self.original[self.previous])  # A's has not started
             (self.root / "B.efi-resume").touch()
             for process, (out, err) in zip(processes, output):
                 self.assertEqual(process.wait(timeout=LIMIT), 0, out.read_text() + err.read_text())
@@ -482,22 +524,90 @@ else:
         result = self.run_boot()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # The command line is exactly the one ukify put in the image (kexec -s needs it given).
-        cmdline = next(a for a in (self.root / "ukify-args").read_text().splitlines()
-                       if a.startswith("--cmdline="))[len("--cmdline="):]
+        [cmdline] = self.ukify_args("--cmdline=")
         self.assertIn("net.ifnames=0", cmdline)
+        build = "version=#1 SMP PREEMPT_DYNAMIC Tue, 16 Dec 2025 08:00:00 +0000"
         lines = self.target.read_text().splitlines()
-        self.assertEqual(lines[:4], ["release=fixture", f"uki={self.current}", f"cmdline={cmdline}", "kexec=0"])
-        self.assertTrue(lines[4].startswith("kexec_reason=the disks' TPM unlock could not be read"), lines)
-        self.assertEqual(len(lines), 5, lines)
+        self.assertEqual(lines[:5], ["release=fixture", build, f"uki={self.current}", f"cmdline={cmdline}", "kexec=0"])
+        self.assertTrue(lines[5].startswith("kexec_reason=the disks' TPM unlock could not be read"), lines)
+        self.assertEqual(len(lines), 6, lines)
         self.assertEqual(self.target.stat().st_mode & 0o777, 0o644)
         # A root whose disks have no binding to PCR 11 may swap kernels by kexec.
         self.allow_kexec()
         (self.fs / "etc/locachy/rc.conf").write_text('boot_cmdline="i915.enable_psr=0"\n')
         result = self.run_boot()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(cmdline.endswith("intel_iommu=on"), cmdline)
-        self.assertEqual(self.target.read_text(),
-                         f"release=fixture\nuki={self.current}\ncmdline={cmdline} i915.enable_psr=0\nkexec=1\nkexec_reason=\n")
+        # Each image has a name of its own behind the settings' words.
+        (words, name), (more, other) = (line.rsplit(" ", 1) for line in (cmdline, *self.ukify_args("--cmdline=")))
+        self.assertTrue(words.endswith("intel_iommu=on"), cmdline)
+        self.assertEqual(more, words + " i915.enable_psr=0")
+        for word in (name, other):
+            self.assertRegex(word, r"^locachy\.image=[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        self.assertNotEqual(name, other)
+        self.assertEqual(self.target.read_text(), f"release=fixture\n{build}\nuki={self.current}\n"
+                                                  f"cmdline={more} {other}\nkexec=1\nkexec_reason=\n")
+
+    def test_previous_is_the_last_image_that_started(self):
+        """The image on the ESP becomes the previous one only if this system was started from it, by the
+        firmware or by kexec: so not one made since the start, not one a person went back from, and none
+        in a chroot, where another system runs."""
+        def make(case, previous):
+            result = self.run_boot()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.previous.read_bytes() if self.previous.exists() else None, previous, case)
+            return self.current.read_bytes()
+
+        make("the first image with a name", self.original[self.previous])
+        self.start(self.current)
+        started = self.current.read_bytes()
+        for case in ("an update's first run", "its second run", "another update without a restart"):
+            newest = make(case, started)
+        self.start(self.current)
+        make("an update after a restart", newest)
+        self.start(self.previous)
+        for case in ("an image made on the previous one", "and another"):
+            newest = make(case, self.previous.read_bytes())
+        # kexec boots the image with the command line of the boot target file.
+        self.running.write_text(dict(line.split("=", 1) for line in self.target.read_text().splitlines())["cmdline"] + "\n")
+        make("an update after a kexec", newest)
+        self.running.write_text("archisobasedir=arch quiet\n")
+        make("a rescue system's chroot", newest)
+        self.previous.unlink()
+        newest = make("an ESP without a previous image, nothing started", None)
+        self.start(self.current)
+        make("an ESP without a previous image", newest)
+
+    def test_the_last_releases_running_image_is_kept_too(self):
+        """An image without a name is the running one, and becomes the previous one, if it is older than this
+        start and the firmware started it by LOCachy's entry or as the fallback."""
+        entry, fallback, previous = r"\EFI\locachy\locachy.efi", r"\EFI\BOOT\BOOTX64.EFI", r"\EFI\locachy\locachy-prev.efi"
+        variable = self.fs / "sys/firmware/efi/efivars/LoaderImageIdentifier-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+        variable.parent.mkdir(parents=True)
+        (self.fs / "proc/stat").write_text("cpu  1 2 3\nbtime 2000\nprocesses 1\n")
+        root = self.fs / "proc/1/root"
+        root.parent.mkdir()
+        old, kept = self.original[self.current], self.original[self.previous]
+        for case, loader, written, image, host, wanted in (
+                ("the formal entry", entry, 1000, old, True, old),
+                ("the fallback", fallback, 1000, old, True, old),
+                ("started from Previous", previous, 1000, old, True, kept),
+                ("made since the start", entry, 3000, old, True, kept),
+                ("another start's name in it", entry, 1000, b"MZ locachy.image=0-0", True, kept),
+                ("the firmware does not say", None, 1000, old, True, kept),
+                ("a rescue system's chroot", entry, 1000, old, False, kept)):
+            with self.subTest(case):
+                root.unlink(missing_ok=True)
+                root.symlink_to("/" if host else self.fs)
+                variable.unlink(missing_ok=True)
+                if loader:
+                    variable.write_bytes(b"\6\0\0\0" + (loader + "\0").encode("utf-16-le"))
+                self.previous.write_bytes(kept)
+                self.current.write_bytes(image)
+                os.utime(self.current, (written, written))
+                for run in ("first", "second"):
+                    result = self.run_boot()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.previous.read_bytes(), wanted, run)
 
     def test_image_and_command_line_are_the_architectures(self):
         for arch, fallback, iommu in (("x86_64", "BOOTX64.EFI", True), ("aarch64", "BOOTAA64.EFI", False)):
@@ -511,12 +621,16 @@ else:
                 self.assertEqual("intel_iommu=on" in self.ukify_args("--cmdline=")[0].split(), iommu)
 
     ORDER = "/usr/lib/modules/fixture/modules.order"
+    BUILTIN = "kernel/drivers/input/evdev.ko\nkernel/fs/ext4/ext4.ko\n"
 
     def test_a_kernel_image_in_boot_is_taken_with_its_modules_release(self):
-        """vmlinuz beside the modules first; else the package's image in /boot (never
-        Image.gz, which the stub cannot start), with the release of its modules directory. No DeviceTree in the package: none given."""
+        """vmlinuz beside the modules first; else the package's image in /boot, a compressed one last, with the
+        release of its modules directory. No DeviceTree in the package: none given."""
         beside = "/usr/lib/modules/fixture/vmlinuz"
         for image, files in ((beside, (beside, self.ORDER, "/boot/Image")),
+                             (beside, (beside, self.ORDER, "/boot/vmlinuz")),
+                             ("/boot/vmlinuz", (self.ORDER, "/boot/vmlinuz")),
+                             ("/boot/Image.gz", (self.ORDER, "/boot/Image.gz")),
                              ("/boot/Image", (self.ORDER, "/boot/Image", "/boot/Image.gz", "/boot/vmlinuz-fixture")),
                              ("/boot/vmlinuz-fixture", (self.ORDER, "/boot/Image.gz", "/boot/vmlinuz-fixture"))):
             with self.subTest(files=files):
@@ -530,20 +644,101 @@ else:
     def test_an_ambiguous_or_incomplete_kernel_package_builds_nothing(self):
         for label, files, absent in (
                 ("two images", (self.ORDER, "/boot/vmlinuz-a", "/boot/vmlinuz-b"), ()),
-                ("compressed only", (self.ORDER, "/boot/Image.gz"), ()),
+                ("no modules, the image in /boot", ("/boot/vmlinuz",), ()),
+                ("a release that is not there", ("/usr/lib/modules/gone/modules.order", "/boot/Image"),
+                 ("/usr/lib/modules/gone/modules.order",)),
                 ("two releases", (self.ORDER, "/usr/lib/modules/other/modules.order", "/boot/Image"), ()),
                 ("no modules", ("/boot/Image",), ()),
                 ("no image", (self.ORDER,), ()),
                 ("an image that is not there", (self.ORDER, "/boot/Image"), ("/boot/Image",))):
             with self.subTest(label):
                 self.kernel_package(*files, absent=absent)
+                self.assertNothingMade(self.run_boot(),
+                                       "linux-cachyos-bore must provide one installed kernel image and its modules")
+
+    def test_no_image_is_made_without_the_program_that_loads_its_modules(self):
+        (self.fs / "usr/bin/kmod").unlink()
+        self.assertNothingMade(self.run_boot(), "an image without modules is not made")
+
+    # The two version texts of a real arm64 kernel (linux-nura-mediatek-mt81 7.3.7): the first is what the
+    # build has before the date is known, the second is what the kernel says.
+    ARM64 = (b"fixture (pmos@build) (Alpine clang version 23.1.7, LLD 23.1.7) #1-nura-mediatek-mt81 SMP PREEMPT \n\0",
+             b"fixture (pmos@build) (Alpine clang version 23.1.7, LLD 23.1.7) #1-nura-mediatek-mt81 SMP PREEMPT "
+             b"Wed Dec  9 17:02:49 UTC 2026\n\0")
+
+    def test_an_image_is_taken_only_when_the_stub_can_start_it_and_its_build_is_recorded(self):
+        """An EFI program, also one packed by gzip, which ukify unpacks; not another program or a damaged file."""
+        vmlinuz = "/usr/lib/modules/fixture/vmlinuz"
+        date = "#1-nura-mediatek-mt81 SMP PREEMPT Wed Dec  9 17:02:49 UTC 2026"
+        for label, image, build in (
+                ("an ELF program", b"\x7fELF" + bytes(200), None),
+                ("an ELF program, packed", gzip.compress(b"\x7fELF" + bytes(200)), None),
+                ("a DOS program", b"MZ" + bytes(200), None),
+                ("a damaged file", gzip.compress(efi_program(os.urandom(5000)))[:-2000], None),
+                ("packed", gzip.compress(efi_program(b"".join(self.ARM64))), date),
+                ("not packed", efi_program(b"".join(reversed(self.ARM64))), date),
+                ("one that does not tell its build", efi_program(b""), "")):
+            with self.subTest(label):
+                self.kernel_package(vmlinuz, self.ORDER, image=image)
                 result = self.run_boot()
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("linux-cachyos-bore must provide one installed kernel image and its modules", result.stderr)
-                self.assertFalse((self.root / "ukify-called").exists())
-                for path, data in self.original.items():
-                    self.assertEqual(path.read_bytes(), data)
-                self.assertEqual(list(self.boot.glob(".work.*")), [])
+                if build is None:
+                    self.assertNothingMade(result, "vmlinuz cannot be started by the boot image")
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.ukify_args("--linux="), [str(self.fs) + vmlinuz])
+                self.assertEqual(self.target.read_text().splitlines()[1], "version=" + build)
+
+    def test_the_build_recorded_for_this_machines_own_kernel_is_unames(self):
+        kernel = os.uname()
+        for image in (Path("/usr/lib/modules") / kernel.release / "vmlinuz", Path("/boot/Image"),
+                      Path("/boot") / ("vmlinuz-" + kernel.release)):
+            data = image.read_bytes() if os.access(image, os.R_OK) else b""
+            text = gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data
+            if kernel.release.encode() + b" (" in text:
+                break
+        else:
+            self.skipTest("the running kernel's image is not readable here")
+        tree = f"/usr/lib/modules/{kernel.release}"
+        shutil.copytree(self.modules, self.fs / tree[1:])
+        self.kernel_package(tree + "/vmlinuz", tree + "/modules.order", image=data)
+        result = self.run_boot()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.target.read_text().splitlines()[:2],
+                         ["release=" + kernel.release, "version=" + kernel.version])
+
+    def test_what_process_1_needs_before_the_root_is_in_the_image_or_in_its_kernel(self):
+        """The one list: printed for an installer, with nothing else run, and required of each image. FAT, for
+        the log of a start without a root, goes in too, and is not required."""
+        bash, script = shutil.which("bash"), str(SOURCE / "link/locachy-boot")
+        paths = {"evdev": "kernel/drivers/input/evdev.ko", "ext4": "kernel/fs/ext4/ext4.ko",
+                 "dm_crypt": "kernel/drivers/md/dm-crypt.ko", "efivarfs": "kernel/fs/efivarfs/efivarfs.ko"}
+        cryptsetup = self.fs / "usr/bin/cryptsetup"
+        cryptsetup.write_text("cryptsetup")
+        cryptsetup.chmod(0o755)
+        for args, names in (([], ["evdev", "ext4"]), (["--luks"], list(paths))):
+            shown = subprocess.run([bash, script, "--required-modules", *args], env={"PATH": "/nonexistent"},
+                                   capture_output=True, text=True, timeout=LIMIT)
+            self.assertEqual((shown.returncode, shown.stdout.split(), shown.stderr), (0, names, ""))
+            for missing in names:
+                with self.subTest(args=args, missing=missing):
+                    (self.modules / "modules.builtin").write_text(
+                        "".join(path + "\n" for name, path in paths.items() if name != missing))
+                    self.assertNothingMade(self.run_boot(*args),
+                                           f"required module {missing} is neither loadable nor built into")
+        paths["vfat"] = "kernel/fs/fat/vfat.ko"
+        for path in paths.values():
+            (self.modules / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.modules / path).write_text("")
+        (self.modules / "modules.dep").write_text("".join(path + ":\n" for path in paths.values()))
+        (self.modules / "modules.builtin").write_text("")
+        for args, packed in (([], ["evdev", "ext4", "vfat"]), (["--luks"], ["dm-crypt", "efivarfs", "evdev", "ext4", "vfat"])):
+            result = self.run_boot(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((self.root / "packed").read_text().split(), packed)
+        for args in (["--tpm"], [""], ["--luks", "--luks"]):
+            wrong = subprocess.run([bash, script, "--required-modules", *args], env={"PATH": "/nonexistent"},
+                                   capture_output=True, text=True, timeout=LIMIT)
+            self.assertEqual((wrong.returncode, wrong.stdout), (2, ""), args)
 
     def test_the_boards_and_the_profiles_devicetrees_go_in_the_image(self):
         """Of the package's DeviceTrees, ukify gets those with the board in them (the first compatible of the
@@ -586,7 +781,8 @@ else:
         """The passphrase and "no root" pages need a DRM device. With none built into the kernel for the
         firmware's framebuffer, the initramfs gets the display drivers of this machine's devices and of the
         image's DeviceTrees, with what they need, and no other driver of either; one that names firmware
-        stays on the root. With one built in, and on x86-64, no display driver goes in."""
+        stays on the root. With one built in, and on x86-64, no display driver goes in. A watchdog's driver,
+        which a system on chip's firmware may have left running, always goes in there."""
         board = "/boot/dtbs/acme/board.dtb"
         self.kernel_package(self.ORDER, "/boot/Image", board)
         (self.fs / board[1:]).write_bytes(device_tree("acme,board", "acme,display", "acme,pwm", "acme,gpu", "acme,net"))
@@ -596,10 +792,11 @@ else:
         device = self.fs / "sys/devices/virtual-gpu"
         device.mkdir(parents=True)
         (device / "uevent").write_text("DRIVER=virtual_gpu\nMODALIAS=virtio:d00000010v00001AF4\n")
-        modules = self.fs / "usr/lib/modules/fixture"
+        modules = self.modules
         dep, alias = "", ""
         for path, needs, pattern, firmware in (
                 ("ata/disk", "", "platform:disk", ""), ("net/acme-net", "", "of:N*T*Cacme,net", ""),
+                ("watchdog/acme-wdt", "", "of:N*T*Cacme,wdt", ""),
                 ("gpu/drm/drm-helper", "", "", ""), ("pwm/acme-pwm", "", "of:N*T*Cacme,pwm", ""),
                 ("gpu/drm/acme/acme-drm", "gpu/drm/drm-helper", "of:N*T*Cacme,display", ""),
                 ("gpu/drm/acme/acme-gpu", "", "of:N*T*Cacme,gpu", "acme/gpu.bin\n"),
@@ -612,59 +809,19 @@ else:
             alias += f"alias {pattern} {file.stem.replace('-', '_')}\n" if pattern else ""
         (modules / "modules.dep").write_text(dep)
         (modules / "modules.alias").write_text(alias)
-        for tool in ("modprobe", "modinfo", "depmod"):
-            self.write_double(tool)
-        for path, text in ((self.bin / "uname", '#!/bin/sh\necho "$TEST_MACHINE"\n'), (self.fs / "usr/bin/kmod", "kmod")):
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(text)
-            path.chmod(0o755)
-        # Neither this host's devices nor the drivers of its own root.
-        self.script.write_text(self.script.read_text().replace("/sys/devices", str(self.fs / "sys/devices"))
-                               .replace("/proc/1/root", str(self.fs / "proc/1/root")))
         helper, builtin = "kernel/drivers/gpu/drm/drm.ko\n", "kernel/drivers/gpu/drm/sysfb/simpledrm.ko\n"
         for arch, built_in, profile, wanted in (
-                ("aarch64", helper, "acme", ["acme-drm", "acme-pwm", "disk", "drm-helper", "virtual-gpu"]),
-                ("aarch64", helper, "", ["disk", "virtual-gpu"]),
-                ("aarch64", helper + builtin, "acme", ["disk"]),
+                ("aarch64", helper, "acme", ["acme-drm", "acme-pwm", "acme-wdt", "disk", "drm-helper", "virtual-gpu"]),
+                ("aarch64", helper, "", ["acme-wdt", "disk", "virtual-gpu"]),
+                ("aarch64", helper + builtin, "acme", ["acme-wdt", "disk"]),
                 ("x86_64", helper, "acme", ["disk"])):
             with self.subTest(arch=arch, built_in=built_in, profile=profile):
                 machine_facts(self.lib, arch)
-                (modules / "modules.builtin").write_text(built_in)
+                (modules / "modules.builtin").write_text(self.BUILTIN + built_in)
                 (self.fs / "etc/locachy/rc.conf").write_text(f'machine="{profile}"\n')
                 result = self.run_boot(TEST_MACHINE=arch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((self.root / "packed").read_text().split(), wanted)
-
-    def test_a_mediums_kernel_has_every_profiles_devicetrees_and_changes_no_boot_file(self):
-        """--medium OUTPUT: the stub, the kernel and the DeviceTrees any profile names, whichever rc.conf
-        selects; no initramfs, command line or os-release, which are the medium's boot loader's. Neither
-        process 1's program nor the job queue is needed, and the boot files and the ESP stay as they are."""
-        rev1, rev2, phone, other = (f"/boot/dtbs/acme/{name}.dtb"
-                                    for name in ("tablet-rev1", "tablet-rev2", "phone", "other"))
-        self.kernel_package(self.ORDER, "/boot/Image", rev1, rev2, phone, other)
-        machines = self.fs / "usr/local/share/locachy/machines"
-        machines.mkdir(parents=True)
-        for name, text in (("tablet", 'boot_devicetree="tablet-*.dtb"\n'), ("phone", 'boot_devicetree="phone.dtb"\n'),
-                           ("laptop", 'brand="Acme"\n')):
-            (machines / (name + ".conf")).write_text(text)
-        (self.fs / "etc/locachy/rc.conf").write_text('machine="laptop"\n')
-        (self.lib / "init").unlink()
-        output = self.root / "vmlinuz-linux"
-        result = self.run_boot("--medium", str(output))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root / "ukify-args").read_text().splitlines(), [
-            "build", f"--linux={self.fs / 'boot/Image'}",
-            *(f"--devicetree-auto={self.fs}{name}" for name in (phone, rev1, rev2)),
-            "--os-release=", "--uname=fixture", f"--output={output}"])
-        self.assertEqual(output.read_bytes(), b"no initrd")
-        self.assertNotIn("offline transaction fixture", result.stderr)
-        self.assertIn("DeviceTree: phone.dtb tablet-rev1.dtb tablet-rev2.dtb", result.stdout)
-        for path, data in self.original.items():
-            self.assertEqual(path.read_bytes(), data)
-        self.assertFalse(self.target.exists())
-        self.assertEqual(list(self.boot.glob(".work.*")), [])
-        self.assertEqual(self.run_boot("--medium").returncode, 2)
-        self.assertNotEqual(self.run_boot("--medium", str(output), TEST_FAILURE="ukify").returncode, 0)
 
     def test_boot_target_is_not_written_without_a_published_image(self):
         for failure in ("ukify", "sbverify"):

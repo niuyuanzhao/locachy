@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config as cfg  # noqa: E402
+import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 RC_CONF = Path("/etc/locachy/rc.conf")
@@ -34,26 +35,14 @@ _WAY_RE = re.compile(
 )
 
 # One table for the lock, PAM and policy CLI.
-for _candidate in (AUTH_HEADER, INSTALLED_AUTH_HEADER):
-    if not _candidate.is_file():
-        continue
-    _text = _candidate.read_text(encoding="utf-8")
-    _start = _text.find("#define AUTH_BIOMETRIC_WAYS(X)")
-    if _start >= 0:
-        _block = []
-        for _line in _text[_start:].splitlines():
-            _block.append(_line)
-            if not _line.rstrip().endswith("\\"):
-                break
-        BIOMETRIC_WAYS = tuple(m.group(1, 2, 3, 5) for m in _WAY_RE.finditer("\n".join(_block)))
-        if BIOMETRIC_WAYS:
-            break
-    raise RuntimeError(f"biometric table AUTH_BIOMETRIC_WAYS missing in {_candidate}")
-else:
+_header = next((path for path in (AUTH_HEADER, INSTALLED_AUTH_HEADER) if path.is_file()), None)
+if _header is None:
     raise RuntimeError("biometric table auth.h is not installed")
-del _candidate, _text, _start, _block, _line
-BIOMETRIC_KINDS = tuple(kind for kind, _, _, _ in BIOMETRIC_WAYS)
-BIOMETRIC_RC = {kind: rc for kind, rc, _, _ in BIOMETRIC_WAYS}
+_table = re.search(r"#define AUTH_BIOMETRIC_WAYS\(X\)(?:.*\\[ \t]*\n)*.*", _header.read_text(encoding="utf-8"))
+BIOMETRIC_WAYS = tuple(m.group(1, 2, 3) for m in _WAY_RE.finditer(_table[0] if _table else ""))
+if not BIOMETRIC_WAYS:
+    raise RuntimeError(f"biometric table AUTH_BIOMETRIC_WAYS missing in {_header}")
+BIOMETRIC_RC = {kind: rc for kind, rc, _ in BIOMETRIC_WAYS}
 
 helper = partial(lsys.load_helper, script_file=__file__)
 
@@ -100,15 +89,21 @@ def _pam_transform(original, insert):
 def apply_policy(kind, value):
     with cfg.file_lock(LOCK):
         values = read_values()
-        missing = object()
-        old = cfg.read_json_record(MARKER, default=missing,
+        rc_changes = {
+            "login-skip": {"login_skip": "1" if value == "on" else None},
+            "auto-lock": {"auto_lock": "1" if value == "on" else "0"},
+            "lock-mode": {"lock_mode": value},
+            "duress": {"duress_enabled": "1" if value == "on" else None},
+            "remove-duress": {"duress_enabled": None},
+            "refresh": {},
+            **{k: {rc_k: "1" if value == "on" else None} for k, rc_k in BIOMETRIC_RC.items()},
+        }
+        old = cfg.read_json_record(MARKER, default=None, expect_dict=True,
                                    policy=cfg.RecordPolicy(1 << 20, frozenset({os.geteuid()}), 0o077))
-        if old is not missing and (not isinstance(old, dict) or old.get("schema") != 1
-                or old.get("kind") not in ("login-skip", "auto-lock", "lock-mode", "duress", *BIOMETRIC_KINDS,
-                                          "remove-duress", "refresh")
-                or old.get("value") not in ("on", "off", "high", "low")):
+        if old is not None and (old.get("schema") != 1 or old.get("kind") not in list(rc_changes)
+                                or old.get("value") not in ("on", "off", "high", "low")):
             raise RuntimeError("invalid security policy journal; left untouched")
-        if old is not missing and (old["kind"], old["value"]) != (kind, value):
+        if old is not None and (old["kind"], old["value"]) != (kind, value):
             raise RuntimeError("another security transition is incomplete; retry its target first")
         tool = helper("locachy-tpm")
         targets = tool.find_luks_targets()
@@ -131,61 +126,41 @@ def apply_policy(kind, value):
                 raise RuntimeError("the high threat level keeps the lock at boot: turn the boot lock on first")
             if values.get("auto_lock") == "0":
                 raise RuntimeError("the high threat level keeps automatic locking: turn auto-lock on first")
-        rc_table = {
-            "login-skip": {"login_skip": "1" if value == "on" else None},
-            "auto-lock": {"auto_lock": "1" if value == "on" else "0"},
-            "lock-mode": {"lock_mode": value},
-            "duress": {"duress_enabled": "1" if value == "on" else None},
-            "remove-duress": {"duress_enabled": None},
-            "refresh": {},
-            **{k: {rc_k: "1" if value == "on" else None} for k, rc_k in BIOMETRIC_RC.items()},
-        }
-        if kind not in rc_table:
-            raise RuntimeError("unknown security policy")
-        changes = rc_table[kind]
         MARKER.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        journal = {"schema": 1, "kind": kind, "value": value, "phase": "prepared"}
-        cfg.write_json_record(MARKER, journal, indent=None)
+        cfg.write_json_record(MARKER, {"schema": 1, "kind": kind, "value": value}, indent=None)
         if kind == "lock-mode" and value == "high":
             for device in targets:
                 tool.clear_device_tpm(device)
             tool.drop_pending()
             if any(tool.device_tpm_tokens(d) for d in targets) or tool.pending_request() is not None:
                 raise RuntimeError("TPM auto-unlock keys remain; threat level was not applied")
-        journal["phase"] = "tokens-checked"
-        cfg.write_json_record(MARKER, journal, indent=None)
-        cfg.update(RC_CONF, changes)
+        cfg.update(RC_CONF, rc_changes[kind])
         values = read_values()
-        journal["phase"] = "config-published"
-        cfg.write_json_record(MARKER, journal, indent=None)
         insert = []
         if values.get("lock_mode") != "high":
-            methods = [service for _, rc, service, _ in BIOMETRIC_WAYS if values.get(rc) == "1"]
+            methods = [service for _, rc, service in BIOMETRIC_WAYS if values.get(rc) == "1"]
             if methods:
                 insert.append("auth\t\tsufficient\tpam_locachy_any.so " + " ".join(methods) + "\n")
         if values.get("duress_enabled") == "1":
             insert.append("auth\t\toptional\tpam_locachy_duress.so\n")
         cfg.transaction(SUDO_PAM, partial(_pam_transform, insert=insert))
-        journal["phase"] = "pam-published"
-        cfg.write_json_record(MARKER, journal, indent=None)
         if kind == "remove-duress":
             subprocess.run([str(DURESS), "clear"], check=True)
-        if kind not in ("login-skip", "auto-lock", *BIOMETRIC_KINDS):
+        if kind not in ("login-skip", "auto-lock", *BIOMETRIC_RC):
             if not BOOT.is_file():
                 raise RuntimeError("boot image builder is not installed")
             subprocess.run([str(BOOT)], check=True)
-        journal["phase"] = "boot-published"
-        cfg.write_json_record(MARKER, journal, indent=None)
-        if helper("locachy_jobs").execution_mode() != "offline":
+        if locachy_jobs.execution_mode() != "offline":
             os.kill(1, signal.SIGHUP)
         cfg.remove(MARKER)
         print("Security policy applied")
+        return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     lsys.add_subcommands(parser.add_subparsers(dest="action", required=True), {
-        "set": {"args": (("kind", {"choices": ("login-skip", "auto-lock", "lock-mode", "duress", *BIOMETRIC_KINDS)}),
+        "set": {"args": (("kind", {"choices": ("login-skip", "auto-lock", "lock-mode", "duress", *BIOMETRIC_RC)}),
                          ("value", {"choices": ("on", "off", "low", "high")}))},
         **{action: {"defaults": {"kind": action, "value": "off"}} for action in ("remove-duress", "refresh")},
     })
@@ -194,16 +169,9 @@ def main(argv=None):
         parser.error("invalid value for this policy")
     if os.geteuid() != 0:
         parser.error("root is required")
-    try:
-        jobs = helper("locachy_jobs")
-        if jobs.execution_mode() == "queue":
-            command = [args.action, args.kind, args.value] if args.action == "set" else [args.action]
-            return jobs.submit("security-policy", command)
-        apply_policy(args.kind, args.value)
-        return 0
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"locachy-security: {exc}", file=sys.stderr)
-        return 1
+    command = [args.action, args.kind, args.value] if args.action == "set" else [args.action]
+    return lsys.run_cli("locachy-security", locachy_jobs.run_job, "security-policy", command,
+                        lambda _mode: apply_policy(args.kind, args.value))
 
 
 if __name__ == "__main__":

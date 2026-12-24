@@ -21,16 +21,9 @@ trap shutdown_steam TERM INT
 steam_pid=$!
 
 status=0
-while :; do
-    if wait "$steam_pid"; then
-        status=0
-        break
-    else
-        status=$?
-        if [ "$stopping" = 1 ] && kill -0 "$steam_pid" 2>/dev/null; then
-            continue
-        fi
-        break
-    fi
+until wait "$steam_pid"; do
+    status=$?
+    [ "$stopping" = 1 ] && kill -0 "$steam_pid" 2>/dev/null || break
+    status=0
 done
 exit "$status"

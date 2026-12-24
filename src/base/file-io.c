@@ -543,7 +543,8 @@ static void copy_tok(const char *tok, size_t len, char *dst, size_t dsize)
 
 struct base_mounts {
     struct base_mount_entry *entries;
-    size_t count, cap;
+    size_t count;
+    int cap;
 };
 
 struct base_mounts *base_mount_load(const char *path)
@@ -573,14 +574,7 @@ struct base_mounts *base_mount_load(const char *path)
         copy_tok(tok[0], len[0], e.fstype, sizeof e.fstype);
         mount_unescape(tok[1], len[1], e.source, sizeof e.source);
         if (next_tok(p, &tok[2], &len[2])) copy_tok(tok[2], len[2], e.super_opts, sizeof e.super_opts);
-        if (m->count == m->cap) {
-            if (m->cap > SIZE_MAX / 2 / sizeof *m->entries) { errno = ENOMEM; goto done; }
-            size_t next = m->cap ? m->cap * 2 : 32;
-            void *more = realloc(m->entries, next * sizeof *m->entries);
-            if (!more) goto done;
-            m->entries = more;
-            m->cap = next;
-        }
+        if (!base_grow(&m->entries, &m->cap, m->count + 1, sizeof *m->entries)) goto done;
         m->entries[m->count++] = e;
     }
     ok = feof(f) && !ferror(f);

@@ -119,9 +119,10 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
 APP_INIT="${LOCACHY_APP_INIT:-/usr/local/lib/locachy/app-init}"
 CLIPBOARD="${LOCACHY_CLIPBOARD_TOOL:-/usr/local/lib/locachy/clipboard}"
 TOR_ENFORCE="${LOCACHY_TOR_ENFORCE:-/usr/local/lib/locachy/tor-enforce}"
-_rc_sh=$(dirname "$(readlink -f "$0")")/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh"
+# The shared libraries: beside this script in a source checkout, else as installed.
+LIB=$(dirname "$(readlink -f "$0")")
+[ -r "$LIB/locachy_rc.sh" ] || LIB=/usr/local/lib/locachy
+. "$LIB/locachy_rc.sh"
 die() { locachy_die locachy-app "$*"; }
 RC_CONF="${LOCACHY_RC_CONF:-/etc/locachy/rc.conf}"
 # rc.conf is read layered over its machine profile (locachy_config.read_rc).
@@ -163,22 +164,14 @@ esac
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 umask 077
 
-# The value of KEY in NAME's configuration, "" if it has none.
 declare -A APP_CONF=()
 
 app_flag() { # NAME KEY
     [ "$(conf_value "$1" "$2")" = 1 ]
 }
 
-# Locate a sibling Python helper module (beside this script in a source checkout,
-# or in /usr/local/lib/locachy when installed).
-py_helper() { # MODULE.py
-    local base
-    for base in "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" "$(dirname "$(readlink -f "$0")")" /usr/local/lib/locachy; do
-        [ -f "$base/$1" ] && { printf '%s\n' "$base/$1"; return 0; }
-    done
-    die "$1 is not installed"
-}
+# rc.conf's service line KEY has a command: the service is on.
+service_on() { [[ "${RC_CONF_MAP[$1]:-}" == *[![:space:]]* ]]; }
 
 # Publish only a complete, successful NUL stream. A pair has a nonempty
 # key; its value, like an argv entry, can be empty.
@@ -205,10 +198,9 @@ read_nul_stream() { # RESULT STRIDE CMD...
 }
 
 app_python() { # MODULE ARGS...
-    local helper
-    helper=$(py_helper "locachy_$1.py") || return
+    local module=$1
     shift
-    python3 -I "$helper" "$@"
+    python3 -I "$LIB/locachy_$module.py" "$@"
 }
 
 VM_STATE="${LOCACHY_VM_STATE:-/var/lib/locachy/vms}"
@@ -225,25 +217,27 @@ vm_command() { # NAME QMP_SOCK WANT_NET STATE_DIR [COMMAND...]
     vm_need_tpm=${record[0]} vm_need_vfs=${record[1]} vm_vfs_dir=${record[2]} vm_cmd=("${record[@]:3}")
 }
 
+# The user the apps run as: user, uid, gid and uhome.
+app_user() {
+    IFS=: read -r user _ uid gid _ uhome _ < <(getent passwd "$APP_UID") ||
+        die "there is no user with uid $APP_UID: create it with locachy-setup"
+}
+
 # The launch prefix of a VM's helpers and QEMU: uid 1000 with the kvm group and
 # no_new_privs when running as real host root; nothing in unprivileged namespaces.
 vm_set_drop() {
-    local gid kvm_gid a b c mapped=0
+    local kvm_gid
     [ "$(id -u)" = 0 ] || return 0
-    if [ -r /proc/self/uid_map ]; then
-        while read -r a b c; do
-            if [ "$a" = 0 ] && [ "$b" = 0 ] && [ "$c" -gt "$APP_UID" ]; then mapped=1; break; fi
-        done </proc/self/uid_map
-        [ "$mapped" = 1 ] || return 0
-    fi
-    gid=$(getent passwd "$APP_UID" | cut -d: -f4)
-    [ -n "$gid" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
+    # Not dropped only when awk has read the whole map and it says so: an awk that fails drops.
+    [ ! -r /proc/self/uid_map ] ||
+        ! awk -v app="$APP_UID" '$1 == 0 && $2 == 0 && $3 > app { real = 1 } END { exit real }' /proc/self/uid_map ||
+        return 0
+    app_user
     kvm_gid=$(getent group kvm | cut -d: -f3 || true)
     [ -n "$kvm_gid" ] && vm_drop=(setpriv --reuid="$APP_UID" --regid="$gid" --groups="$kvm_gid" --no-new-privs --) ||
         vm_drop=(setpriv --reuid="$APP_UID" --regid="$gid" --clear-groups --no-new-privs --)
 }
 
-# Check the launch user/home, permissions, and shared runtime helpers in locachy-app.
 # A VM's disk hook from its configuration (vm_attach / vm_detach:
 # "PROGRAM SUBCOMMAND"), run as root around the VM, into vm_hook_cmd.
 vm_hook() { # NAME KEY
@@ -297,7 +291,8 @@ vm_start_helper() { # NAME SOCK ERR_MSG ARGV_SUBCMD...
         die "$name: ${err#locachy_vm: }"
 }
 
-conf_value() {
+# The value of KEY in NAME's configuration, "" if it has none.
+conf_value() { # NAME KEY
     [ "${APP_CONFIG_NAME:-}" = "$1" ] || load_config_snapshot "$1"
     [ -z "${APP_CONF[$2]:-}" ] || printf '%s\n' "${APP_CONF[$2]}"
 }
@@ -309,27 +304,21 @@ load_config_snapshot() {
     # No configuration: as before, every key is empty. One that is there is
     # read whole under the shared configuration lock (same TARGET.lock as
     # locachy_config.py / base/rc.c) and parsed once into APP_CONF.
-    local _parent
     if [ ! -e "$CONT_CONF/$1.conf" ] && [ ! -L "$CONT_CONF/$1.conf" ]; then
         APP_CONF=()
         APP_CONFIG_NAME=$1
         return 0
     fi
-    if [ -L "$CONT_CONF" ]; then
-        _parent=$(cd -P -- "$CONT_CONF" 2>/dev/null && pwd) || die "$1: cannot read its configuration"
-    else
-        _parent=$CONT_CONF
-    fi
-    read_nul_stream APP_CONF 2 app_python config parse "$_parent/$1.conf" || die "$1: cannot read its configuration"
+    read_nul_stream APP_CONF 2 app_python config parse "$CONT_CONF/$1.conf" || die "$1: cannot read its configuration"
     APP_CONFIG_NAME=$1
 }
 
 # KEY="VALUE" in NAME's configuration, in place of its line (VALUE: no quote,
 # no newline).
-conf_set() {
+conf_set() { # NAME KEY=VALUE...
     local name="$1"; shift
     mkdir -p "$CONT_CONF"
-    app_python config --path "$CONT_CONF/$name.conf" set -- "$@" || return
+    app_python config change "$CONT_CONF/$name.conf" "$@" || return
     [ "${APP_CONFIG_NAME:-}" != "$name" ] || load_config_snapshot "$name"
 }
 
@@ -395,11 +384,6 @@ cg_event() { # CGROUP KEY EXPECTED
 is_running() { cg_event "$(cg_path "$1")" populated 1; }
 is_frozen() { cg_event "$(cg_path "$1")" frozen 1; }
 
-# Build/rollback publication. upper, work and built cannot be renamed as one
-# unit, so a durable generation.state is written before the first visible
-# rename. Recovery is idempotent: build rolls forward from complete *.new
-# stages; rollback compares recorded inodes, so a crash between an exchange
-# and the next state write is never guessed. Start refuses pending state.
 # cgroup.events accounts for the entire subtree, even with no direct procs.
 # Sixty 50ms polls bound each kernel transition to approximately three seconds;
 # an optional fourth argument sets a custom poll count (e.g. 160 = ~8 s).
@@ -511,40 +495,31 @@ do_freeze() {
     fi
 }
 
-request_term() {
-    local name="$1" pid= ticks= stat_line fields cg
-    cg=$(cg_path "$name")
-    if [ -r "$APP_RUNTIME/$name/reaper.pid" ]; then
-        read -r pid ticks <"$APP_RUNTIME/$name/reaper.pid" || true
-    fi
-    # Verify cgroup and start time rather than trusting a reusable host PID.
-    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ "$ticks" =~ ^[0-9]+$ ]] &&
-       { { [ "$CGROUP_BASE" = /sys/fs/cgroup ] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null; } ||
-         { [ "$CGROUP_BASE" != /sys/fs/cgroup ] && grep -qxF "$pid" "$cg/cgroup.procs" 2>/dev/null; }; } &&
-       { read -r stat_line <"/proc/$pid/stat"; } 2>/dev/null; then
-        fields=${stat_line##*) }
-        read -r -a fields <<<"$fields"
-        if [ "${fields[19]:-}" = "$ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-        fi
+# The host PID of NAME's reaper into reaper: the one recorded, while it is in
+# app_NAME and has its start time (a PID is used again). Status 1: none.
+find_reaper() { # NAME
+    local ticks= stat_line fields
+    read -r reaper ticks 2>/dev/null <"$APP_RUNTIME/$1/reaper.pid" && [[ "$reaper" =~ ^[1-9][0-9]*$ ]] &&
+        grep -sqxF -- "$reaper" "$(cg_path "$1")/cgroup.procs" &&
+        read -r stat_line 2>/dev/null <"/proc/$reaper/stat" || return 1
+    read -r -a fields <<<"${stat_line##*) }"
+    [ "${fields[19]:-}" = "$ticks" ]
+}
+
+request_term() { # NAME
+    if find_reaper "$1"; then
+        kill -TERM "$reaper" 2>/dev/null || true
     fi
 }
 
-# Clear only the launch records that the caller owns at this transition.
-cleanup_runtime_files() { # NAME [reaper.pid|tor-mode|.ready|vm]...
-    local run="$APP_RUNTIME/$1" record paths=()
-    for record in "${@:2}"; do
-        case $record in
-        .ready) paths+=("$run$record") ;;
-        vm) paths+=("$run/vm-paused" "$VM_STATE/$1/"{qmp,swtpm,vfs-home}.sock) ;;
-        *) paths+=("$run/$record") ;;
-        esac
-    done
-    rm -f "${paths[@]}"
+# The records of a launch of NAME: gone before one, and once it is over.
+cleanup_runtime_files() { # NAME
+    rm -f "$APP_RUNTIME/$1/"{reaper.pid,tor-mode,vm-paused} "$APP_RUNTIME/$1.ready" \
+        "$VM_STATE/$1/"{qmp,swtpm,vfs-home}.sock
 }
 
 do_stop() {
-    local name="$1" cg qmp_sock="$VM_STATE/$1/qmp.sock" vm=0
+    local name="$1" cg qmp_sock="$VM_STATE/$1/qmp.sock" vm=0 polls=60
     cg=$(cg_path "$name")
     if is_running "$name"; then
         [ -w "$cg/cgroup.kill" ] || die "cgroup.kill is required to stop $name safely"
@@ -572,13 +547,8 @@ do_stop() {
         fi
         if is_running "$name"; then
             request_term "$name"
-            if [ "$vm" = 1 ]; then
-                wait_event "$cg" populated 0 50 || true
-            elif [ "$(conf_value "$name" seat_stop)" = 1 ]; then
-                wait_event "$cg" populated 0 100 || true
-            else
-                wait_event "$cg" populated 0 || true
-            fi
+            ! app_flag "$name" seat_stop || polls=100
+            wait_event "$cg" populated 0 "$polls" || true
             # Apps always reap the whole subtree; let a VM that shut down
             # during TERM finish its own detach rather than running it twice.
             if [ "$vm" = 0 ] || is_running "$name"; then
@@ -594,7 +564,7 @@ do_stop() {
     else
         stop_reclaim "$name"
     fi
-    cleanup_runtime_files "$name" reaper.pid tor-mode .ready vm
+    cleanup_runtime_files "$name"
     tor_firewall_cleanup "$name" 1
     # No host mounts to unmount: the private mount namespace dies with the
     # subtree. Leave upper, work and data untouched.
@@ -612,13 +582,8 @@ tor_firewall_cleanup() { # NAME [strict]
     fi
 }
 
-read_caller_cg() {
-    local _line
-    caller_cg_rel= caller_cg=$CGROUP_BASE
-    while IFS= read -r _line; do
-        case $_line in 0::*) caller_cg_rel=${_line#0::}; caller_cg="$CGROUP_BASE$caller_cg_rel"; break ;; esac
-    done </proc/self/cgroup 2>/dev/null || true
-}
+# The cgroup this command is in, from the root of the cgroup file system.
+own_cg() { sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true; }
 
 prepare_launch_cg() { # NAME
     cg=$(cg_path "$1")
@@ -629,7 +594,7 @@ prepare_launch_cg() { # NAME
 
 setup_launch_net() { # NAME ALLOW_CLASH_PROXY(0|1)
     if [ "$want_net" = 1 ] && [ -f "$CONT_CONF/$1.conf" ]; then
-        conf_set "$1" network 1
+        conf_set "$1" network=1
     elif [ "$(conf_value "$1" network)" = 1 ]; then
         want_net=1
     fi
@@ -638,55 +603,39 @@ setup_launch_net() { # NAME ALLOW_CLASH_PROXY(0|1)
         net_prefix=(nsenter "--net=/run/netns/$LOCACHY_NETNS_DEFAULT")
         net_args=()
     fi
-    local _v=${RC_CONF_MAP[service_clash]:-}
-    if [ "$want_net" = 1 ] && [ "$2" = 1 ] && [ -n "${_v//[[:space:]]/}" ] && [ "${RC_CONF_MAP[clash_mode]:-}" = proxy ]; then
+    if [ "$want_net" = 1 ] && [ "$2" = 1 ] && service_on service_clash && [ "${RC_CONF_MAP[clash_mode]:-}" = proxy ]; then
         export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
             all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
         export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy NO_PROXY=$no_proxy
     fi
 }
 
-# Ensure DIRS exist and are owned by UID:GID (optional MODE for first dir).
+# Ensure DIRS exist and are owned by UID:GID (optional MODE for first dir). Those
+# that are already so keep their mode: one stat tells ("UID:GID directory PATH MODE").
 ensure_owned_dirs() { # UID GID FIRST_MODE DIRS...
-    local _uid=$1 _gid=$2 _mode=$3 _d _idx _ug _m _need_first=0 _need=() _check=() _stats=()
+    local _uid=$1 _gid=$2 _mode=$3 _have _d _need=()
     shift 3
-    for _d in "$@"; do
-        if [ -d "$_d" ] && [ ! -L "$_d" ]; then _check+=("$_d")
-        elif [ -n "$_mode" ] && [ "$_d" = "$1" ]; then _need_first=1
-        else _need+=("$_d"); fi
-    done
-    if [ "${#_check[@]}" -gt 0 ]; then
-        mapfile -t _stats < <(stat -c '%u:%g %a' "${_check[@]}" 2>/dev/null || true)
-        if [ "${#_stats[@]}" -ne "${#_check[@]}" ]; then
-            [ -z "$_mode" ] || _need_first=1
-            _need+=("${_check[@]}")
-        else
-            for _idx in "${!_check[@]}"; do
-                read -r _ug _m <<<"${_stats[$_idx]}"
-                if [ -n "$_mode" ] && [ "${_check[$_idx]}" = "$1" ]; then
-                    [ "$_ug" = "$_uid:$_gid" ] && [ "$_m" = "$_mode" ] || _need_first=1
-                elif [ "$_ug" != "$_uid:$_gid" ]; then
-                    _need+=("${_check[$_idx]}")
-                fi
-            done
-        fi
+    _have=$'\n'$(LC_ALL=C stat -c '%u:%g %F %n %a' -- "$@" 2>/dev/null || true)$'\n'
+    if [ -n "$_mode" ]; then
+        [[ "$_have" == *$'\n'"$_uid:$_gid directory $1 $_mode"$'\n'* ]] ||
+            install -d -o "$_uid" -g "$_gid" -m "$_mode" "$1"
+        shift
     fi
-    [ "$_need_first" = 0 ] || install -d -o "$_uid" -g "$_gid" -m "$_mode" "$1"
+    for _d in "$@"; do
+        [[ "$_have" == *$'\n'"$_uid:$_gid directory $_d "* ]] || _need+=("$_d")
+    done
     [ "${#_need[@]}" -eq 0 ] || install -d -o "$_uid" -g "$_gid" "${_need[@]}"
 }
 
 # Record host PID and start ticks before mounting namespace /proc.
 record_reaper_id() { # STATE_DIR [CG_PROCS]
-    local host_pid= start_ticks= key value rest stat_line stat_fields
-    while read -r key value rest; do [ "$key" = Pid: ] && { host_pid=$value; break; }; done </proc/self/status
+    local stat_line fields
     read -r stat_line </proc/self/stat
-    stat_fields=${stat_line##*) }
-    read -r -a stat_fields <<<"$stat_fields"
-    start_ticks=${stat_fields[19]}
-    [ -n "$host_pid" ] && [ -n "$start_ticks" ] || { printf "locachy-app: cannot read reaper identity\n" >&2; exit 125; }
-    printf "%s %s\n" "$host_pid" "$start_ticks" >"$1/reaper.pid"
+    read -r -a fields <<<"${stat_line##*) }"
+    [ -n "${fields[19]:-}" ] || { printf "locachy-app: cannot read reaper identity\n" >&2; exit 125; }
+    printf "%s %s\n" "${stat_line%% *}" "${fields[19]}" >"$1/reaper.pid"
     if [ -n "${2:-}" ]; then
-        printf "%s\n" "$host_pid" >>"$2" || { printf "locachy-app: failed to add the VM reaper to its cgroup; not started\n" >&2; exit 125; }
+        printf "%s\n" "${stat_line%% *}" >>"$2" || { printf "locachy-app: failed to add the VM reaper to its cgroup; not started\n" >&2; exit 125; }
     fi
 }
 
@@ -695,25 +644,20 @@ record_reaper_id() { # STATE_DIR [CG_PROCS]
 # its cgroup (so freezing and stopping include it). In the background: a
 # program that is not single-instance keeps its window.
 do_open_running() { # NAME TARGET COMMAND...
-    local name=$1 target=$2 pid= ticks= kv uid= gid= home=/ nnp= _v
+    local name=$1 target=$2 kv uid= gid= home=/ nnp=
     shift 2
-    _v=${RC_CONF_MAP[service_tor]:-}; _v=${_v#"${_v%%[![:space:]]*}"}
     if [ "$(conf_value "$name" network)" = 1 ] && [ "$(conf_value "$name" tor)" = 1 ]; then
         local tor_mode=system
         [ ! -r "$APP_RUNTIME/$name/tor-mode" ] || IFS= read -r tor_mode <"$APP_RUNTIME/$name/tor-mode" || tor_mode=system
         if [ "$tor_mode" = own ]; then
-            [ -z "$_v" ] && ! "$TOR_ENFORCE" loaded ||
+            ! service_on service_tor && ! "$TOR_ENFORCE" loaded ||
                 die "$name is running with its own Tor while full-system Tor is on: stop $name first"
         else
-            [ -n "$_v" ] || die "$name requires full-system Tor: turn Tor on in settings first"
+            service_on service_tor || die "$name requires full-system Tor: turn Tor on in settings first"
             "$TOR_ENFORCE" loaded || die "$name requires full-system Tor and its firewall is not loaded"
         fi
     fi
-    if [ -r "$APP_RUNTIME/$name/reaper.pid" ]; then
-        read -r pid ticks <"$APP_RUNTIME/$name/reaper.pid" || true
-    fi
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null ||
-        die "the reaper of $name is not running"
+    find_reaper "$name" || die "the reaper of $name is not running"
     local env=() gids=
     while IFS= read -r -d '' kv; do
         case "$kv" in
@@ -725,7 +669,7 @@ do_open_running() { # NAME TARGET COMMAND...
         LOCACHY_*) ;;
         *) env+=("$kv") ;;
         esac
-    done <"/proc/$pid/environ"
+    done <"/proc/$reaper/environ"
     [ -n "$uid" ] && [ -n "$gid" ] || die "cannot tell the user of $name"
     local grp_opt=--clear-groups
     [ -z "$gids" ] || grp_opt="--groups=$gids"
@@ -737,7 +681,7 @@ do_open_running() { # NAME TARGET COMMAND...
     (
         exec {APP_LOCK_FD}>&- # the program may outlive this command: not the lock
         printf '%s\n' "$BASHPID" >"$(cg_path "$name")/cgroup.procs"
-        exec nsenter --target "$pid" --mount --pid --net --root --wd -- \
+        exec nsenter --target "$reaper" --mount --pid --net --root --wd -- \
             setpriv --reuid="$uid" --regid="$gid" "$grp_opt" $nnp -- \
             env -i -C "$home" "${env[@]}" "$@" ${target:+"$target"}
     ) </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 &
@@ -755,7 +699,6 @@ do_open_running() { # NAME TARGET COMMAND...
 do_build() {
     local name="$1" attempt cbase="$CONT_BASE/$1" pkg_cache=/var/cache/locachy-pkgs
     local packages repo_pkgs=() aur_pkgs=() p missing command
-    app_flag "$name" vm && die "$name is a VM app: it has no container package build"
     read -r -a packages <<<"$(conf_value "$name" package) $(conf_value "$name" extras)" || true
     if app_flag "$name" host; then
         # The same store build action installs a recipe with real-system
@@ -882,14 +825,13 @@ do_build() {
     app_python apps generation build "$cbase" || die "$name: cannot publish its new build"
     command=$(conf_value "$name" command)
     if [ -z "$command" ] || { [ ! -x "$cbase/upper$command" ] && [ ! -x "$command" ]; }; then
-        local first_line found_cmd found_args
-        first_line=$(/usr/local/bin/locachy-pkg commands "$name" 2>/dev/null | head -n 1 || true)
-        IFS=$'\t' read -r found_cmd found_args _ <<<"$first_line" || true
+        local found_cmd found_args
+        IFS=$'\t' read -r found_cmd found_args _ < <(/usr/local/bin/locachy-pkg commands "$name" 2>/dev/null) || true
         if [ -n "${found_cmd:-}" ]; then
             if [ -z "$(conf_value "$name" arguments)" ] && [ -n "${found_args:-}" ]; then
-                conf_set "$name" command "$found_cmd" arguments "$found_args"
+                conf_set "$name" "command=$found_cmd" "arguments=$found_args"
             else
-                conf_set "$name" command "$found_cmd"
+                conf_set "$name" "command=$found_cmd"
             fi
             printf 'locachy-app: %s: command set to %s from its package\n' "$name" "$found_cmd"
         fi
@@ -899,7 +841,7 @@ do_build() {
 
 # The container gone: its configuration, its builds; its home only if asked.
 do_remove() {
-    local name="$1" cbase="$CONT_BASE/$1" was_vm=0
+    local name="$1" cbase="$CONT_BASE/$1" was_vm=0 kept="; its home is kept in $CONT_BASE/$1/data"
     app_flag "$name" vm && was_vm=1
     tor_firewall_cleanup "$name" 1
     [ ! -e "$CONT_CONF/$name.conf" ] && [ ! -L "$CONT_CONF/$name.conf" ] ||
@@ -910,31 +852,23 @@ do_remove() {
         # runtime bookkeeping; never touch user-supplied vm_base/vm_disk images
         # or Maintenance Windows partitions.
         rm -rf "$APP_RUNTIME/$name" "$APP_RUNTIME/$name.ready" "$APP_RUNTIME/$name.log" "$VM_STATE/$name"
-        rmdir "$(cg_path "$name")" 2>/dev/null || true
-        printf 'locachy-app: %s removed (user disk images and Maintenance Windows partitions are kept)\n' "$name"
-        return 0
-    fi
-    if [ "${2:-}" = --data ]; then
+        kept=" (user disk images and Maintenance Windows partitions are kept)"
+    elif [ "${2:-}" = --data ]; then
         rm -rf "$cbase"
+        kept=", its home too"
     elif [ -d "$cbase" ]; then
         find "$cbase" -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf {} +
     fi
     rmdir "$(cg_path "$name")" 2>/dev/null || true
-    printf 'locachy-app: %s removed%s\n' "$name" "$([ "${2:-}" = --data ] && echo ", its home too" || echo "; its home is kept in $cbase/data")"
+    printf 'locachy-app: %s removed%s\n' "$name" "$kept"
 }
 
 do_list() {
     local machine="${1:-}" d name cg state mark ram swap
     local names=()
-    for d in "$CONT_CONF"/*.conf; do
-        [ -f "$d" ] || continue
-        name=${d##*/}
-        name=${name%.conf}
-        valid_name "$name" && names+=("$name")
-    done
-    for d in "$CGROUP_BASE"/app_*; do
-        [ -d "$d" ] || continue
-        name=${d##*/app_}
+    for d in "$CONT_CONF"/*.conf "$CGROUP_BASE"/app_*; do
+        [ -e "$d" ] || continue
+        case $d in "$CGROUP_BASE"/*) name=${d##*/app_} ;; *) name=${d##*/} name=${name%.conf} ;; esac
         valid_name "$name" && names+=("$name")
     done
     [ "${#names[@]}" -gt 0 ] || return 0
@@ -964,8 +898,7 @@ do_list() {
 # preserves partial input across timeouts; after exit, read the tail once.
 # The control lock stays held until ready or failed launch cleanup is done.
 finish_launch() { # PID
-    local launcher=$1 status=0 ready=0 ended=0 line= part attempt err_line= why= cleanup=(tor-mode)
-    [ "$_is_vm" = 0 ] || cleanup=(reaper.pid vm)
+    local launcher=$1 status=0 ready=0 ended=0 line= part attempt err_line= why=
     for ((attempt = 0; attempt < 120 || ended; ++attempt)); do
         part=
         if IFS= read -r -t 0.05 -u 8 part; then
@@ -985,9 +918,6 @@ finish_launch() { # PID
         kill -0 "$launcher" 2>/dev/null || ended=1
     done
     exec 8>&-
-    if [ "$ready" = 0 ]; then
-        printf 'locachy-app: %s %s\n' "$name" "${why:-failed to initialize within six seconds}" >&2
-    fi
     if [ "$ready" = 1 ]; then
         # Screen sharing for containers that may capture.
         if [ "$_is_vm" = 0 ] &&
@@ -1002,14 +932,12 @@ finish_launch() { # PID
         fi
         unlock_app
         wait "$launcher" || status=$?
-        if [ "$_is_vm" = 1 ] && [ "$status" != 0 ] && [ -r "$APP_RUNTIME/$name.log" ]; then
-            while IFS= read -r line; do
-                line=${line%$'\r'}
-                [ -z "$line" ] || err_line=$line
-            done <"$APP_RUNTIME/$name.log"
+        if [ "$_is_vm" = 1 ] && [ "$status" != 0 ]; then
+            # Its last line that is not empty.
+            err_line=$(sed -n 's/\r$//; /./h; ${x;p;}' "$APP_RUNTIME/$name.log" 2>/dev/null || true)
         fi
-    fi
-    if [ "$ready" = 0 ]; then
+    else
+        printf 'locachy-app: %s %s\n' "$name" "${why:-failed to initialize within six seconds}" >&2
         [ "$_is_vm" = 0 ] || cleanup_vm "$name" --helpers-only
         [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
         printf '1\n' >"$cg/cgroup.kill"
@@ -1025,8 +953,7 @@ finish_launch() { # PID
         *) printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2 ;;
         esac
     fi
-    if [ "$ready" = 1 ]; then cleanup+=(.ready reaper.pid); fi
-    cleanup_runtime_files "$name" "${cleanup[@]}"
+    cleanup_runtime_files "$name"
     [ "$ready" != 1 ] || [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
     [ "$_is_vm" = 1 ] || [ "$want_tor" != 1 ] || is_running "$name" || tor_firewall_cleanup "$name"
     exit "$status"
@@ -1034,10 +961,8 @@ finish_launch() { # PID
 
 enter_launch_cg() {
     locachy_idle_fd "$APP_RUNTIME/$name/.start" 8 || die "$name: cannot open readiness FIFO"
-    local extra=()
-    [ "$_is_vm" = 0 ] || extra=(vm)
-    cleanup_runtime_files "$name" reaper.pid tor-mode .ready "${extra[@]}"
-    read_caller_cg
+    cleanup_runtime_files "$name"
+    caller_cg=$CGROUP_BASE$(own_cg)
     printf '0\n' >"$cg/cgroup.freeze"
     printf '%s\n' "$$" >"$cg/cgroup.procs"
 }
@@ -1088,25 +1013,17 @@ gamepad_nodes() {
 # with KEY="1", removing stale nodes matching CLEAN_GLOBS.
 sync_container_devices() { # KEY LIST_FN CLEAN_GLOBS
     local key=$1 list_fn=$2 clean_globs=$3
-    local conf name pid ticks node major minor nodes=() uid gid listed
-    IFS=: read -r _ _ uid gid _ <<<"$(getent passwd "$APP_UID" || true)"
-    [ -n "${uid:-}" ] || return 0
-    listed=$("$list_fn")
-    if [ -n "$listed" ]; then
-        while read -r node major minor; do
-            nodes+=("$node" "$major" "$minor")
-        done <<<"$listed"
-    fi
+    local conf name nodes
+    read -r -d '' -a nodes < <("$list_fn") || true
     for conf in "$CONT_CONF"/*.conf; do
         [ -f "$conf" ] && [ ! -L "$conf" ] || continue
         name=$(basename "$conf" .conf)
         valid_name "$name" || continue
         load_config_snapshot "$name"
         [ "$(conf_value "$name" "$key")" = 1 ] && ! app_flag "$name" host && ! app_flag "$name" vm && is_running "$name" || continue
-        pid=
-        read -r pid ticks <"$APP_RUNTIME/$name/reaper.pid" 2>/dev/null || continue
-        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qxF "0::/app_$name" "/proc/$pid/cgroup" 2>/dev/null || continue
-        nsenter --target "$pid" --mount --root -- /bin/bash -c '
+        find_reaper "$name" || continue
+        app_user
+        nsenter --target "$reaper" --mount --root -- /bin/bash -c '
             uid=$1; gid=$2; globs=$3; eval "$4"; shift 4
             declare -A want=()
             while [ $# -ge 3 ]; do
@@ -1199,35 +1116,25 @@ bind_app_resolver() { # WANT_NET [ROOT_PREFIX]
     fi
 }
 
-# VMs use their direct socket paths (pulse_srv and pw_sock); containers keep
-# the standard client paths, linked to the restricted sockets under locachy-sound.
-bind_app_audio() { # RUN UID GID PIPEWIRE_DIR PULSE_DIR [container]
-    local run=$1 uid=$2 gid=$3 dir=$1 mode=${6:-vm} spec service source
-    local perms=(-o "$uid" -g "$gid" -m 0700) sockets=("pulse:$5" "pipewire:$4")
-    if [ "$mode" = container ]; then
-        [ -d "$4" ] || [ -d "$5" ] || return 0
-        dir=$run/locachy-sound
-        install -d "${perms[@]}" "$dir"
-        perms=(-m 0755) sockets=("pipewire:$4" "pulse:$5")
+# The restricted sockets' directories in RUN, a runtime directory of the user's:
+# under locachy-sound, linked at the standard client paths.
+bind_app_audio() { # RUN UID GID PIPEWIRE_DIR PULSE_DIR
+    local run=$1 owner=$2:$3 own=(-o "$2" -g "$3" -m 0700)
+    [ -d "$4" ] || [ -d "$5" ] || return 0
+    install -d "${own[@]}" "$run/locachy-sound"
+    if [ -d "$4" ]; then
+        install -d -m 0755 "$run/locachy-sound/pipewire"
+        mount --bind -o ro "$4" "$run/locachy-sound/pipewire"
+        ln -s locachy-sound/pipewire/pipewire-0 "$run/pipewire-0"
+        chown -h "$owner" "$run/pipewire-0"
     fi
-    for spec in "${sockets[@]}"; do
-        service=${spec%%:*} source=${spec#*:}
-        [ -d "$source" ] || continue
-        install -d "${perms[@]}" "$dir/$service"
-        mount --bind -o ro "$source" "$dir/$service"
-        case "$mode:$service" in
-        vm:pulse) pulse_srv="unix:$dir/pulse/native" ;;
-        vm:pipewire) pw_sock="$dir/pipewire/pipewire-0" ;;
-        container:pipewire)
-            ln -s locachy-sound/pipewire/pipewire-0 "$run/pipewire-0"
-            chown -h "$uid:$gid" "$run/pipewire-0" ;;
-        container:pulse)
-            install -d -o "$uid" -g "$gid" -m 0700 "$run/pulse"
-            ln -s ../locachy-sound/pulse/native "$run/pulse/native"
-            chown -h "$uid:$gid" "$run/pulse/native" ;;
-        esac
-    done
-    [ "$mode" != container ] || [ ! -d "$5" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+    if [ -d "$5" ]; then
+        install -d -m 0755 "$run/locachy-sound/pulse"
+        mount --bind -o ro "$5" "$run/locachy-sound/pulse"
+        install -d "${own[@]}" "$run/pulse"
+        ln -s ../locachy-sound/pulse/native "$run/pulse/native"
+        chown -h "$owner" "$run/pulse/native"
+    fi
 }
 
 operation=start
@@ -1235,36 +1142,21 @@ operation=start
 # XDG five when unset, empty or not valid; open.c reads the same key).
 declare -A RC_CONF_MAP=()
 read_nul_stream RC_CONF_MAP 2 app_python config read-rc "$RC_CONF" "$MACHINES_DIR" || die "cannot read $RC_CONF"
-_user_dirs_value=${RC_CONF_MAP[user_dirs]:-}
-if [ -n "$_user_dirs_value" ]; then
-    _user_dirs_tokens=()
-    read -r -a _user_dirs_tokens <<<"$_user_dirs_value" || true
-    _user_dirs_ok=0
-    [ "${#_user_dirs_tokens[@]}" -gt 0 ] && _user_dirs_ok=1
-    for _d in "${_user_dirs_tokens[@]}"; do
-        [[ "$_d" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && "$_d" != *..* ]] || _user_dirs_ok=0
-    done
-    if [ "$_user_dirs_ok" = 1 ]; then
-        USER_DIRS="${_user_dirs_tokens[*]}"
-    else
-        printf 'locachy-app: rc.conf user_dirs "%s" is not a list of plain directory names: the default is used\n' "$_user_dirs_value" >&2
-    fi
+user_dirs=${RC_CONF_MAP[user_dirs]:-}
+if [[ "$user_dirs" =~ ^[[:blank:]]*([A-Za-z0-9_][A-Za-z0-9._-]*[[:blank:]]*)+$ && "$user_dirs" != *..* ]]; then
+    USER_DIRS=$user_dirs
+elif [ -n "$user_dirs" ]; then
+    printf 'locachy-app: rc.conf user_dirs "%s" is not a list of plain directory names: the default is used\n' "$user_dirs" >&2
 fi
-unset _user_dirs_value _user_dirs_tokens _user_dirs_ok _d
 want_net=0
 case "${1:-}" in
 run|start) shift ;;
 resume|freeze|stop|kill|install|-S|build|rollback|remove|open|again|new) operation=$1; shift ;;
-cameras)
-    [ $# -eq 1 ] || die 'usage: locachy-app cameras'
-    sync_container_devices camera camera_nodes "/dev/video* /dev/media*" ||
-        die "cameras: the cameras cannot be told; the running containers keep theirs"
-    exit 0
-    ;;
-gamepads)
-    [ $# -eq 1 ] || die 'usage: locachy-app gamepads'
-    sync_container_devices gamepad gamepad_nodes "/dev/uinput /dev/input/event* /dev/input/js* /dev/hidraw*" ||
-        die "gamepads: the gamepads cannot be told; the running containers keep theirs"
+cameras|gamepads)
+    [ $# -eq 1 ] || die "usage: locachy-app $1"
+    globs="/dev/video* /dev/media*"
+    [ "$1" = cameras ] || globs="/dev/uinput /dev/input/event* /dev/input/js* /dev/hidraw*"
+    sync_container_devices "${1%s}" "${1%s}_nodes" "$globs"
     exit 0
     ;;
 list|status)
@@ -1344,7 +1236,7 @@ install|-S)
     is_running "$name" && die "stop $name before installing packages"
     [ $# -gt 0 ] || { echo "usage: locachy-app install NAME PKG..." >&2; exit 2; }
     extras=$(printf '%s\n' $(conf_value "$name" extras) "$@" | sort -u | tr '\n' ' ')
-    conf_set "$name" extras "${extras% }"
+    conf_set "$name" "extras=${extras% }"
     do_build "$name"
     exit 0
     ;;
@@ -1411,6 +1303,7 @@ if [ "$_is_vm" = 1 ]; then
     setup_launch_net "$name" 1
     vm_kind=$(conf_value "$name" vm_kind)
     vm_run_as_user=0
+    user= uid=0 gid=0 uhome=/root
     vm_set_drop
     [ "${#vm_drop[@]}" -gt 0 ] && vm_run_as_user=1
     vm_hook "$name" vm_attach; vm_attach_cmd=("${vm_hook_cmd[@]}")
@@ -1422,15 +1315,10 @@ if [ "$_is_vm" = 1 ]; then
     vm_command "$name" "$qmp_sock" "$want_net" "$vm_sdir" "$@"
     set -- "${vm_cmd[@]}"
     prepare_launch_cg "$name"
-    vm_uid=0 vm_gid=0 vm_uhome=/root
-    if [ "$vm_run_as_user" = 1 ]; then
-        IFS=: read -r _ _ vm_uid vm_gid _ vm_uhome _ <<<"$(getent passwd "$APP_UID" || true)"
-        [ -n "$vm_uid" ] && [ -n "$vm_gid" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
-    fi
     if [ "$vm_kind" = compute ] && [ "$vm_run_as_user" = 1 ]; then
         compute_vname=$(conf_value "$name" vm_name); [ -n "$compute_vname" ] || compute_vname=$name
         install -d -m 0711 /run/locachy/compute
-        install -d -o "$vm_uid" -g "$vm_gid" -m 0700 "/run/locachy/compute/vm-$compute_vname"
+        install -d -o "$uid" -g "$gid" -m 0700 "/run/locachy/compute/vm-$compute_vname"
     fi
     vm_audio_pw= vm_audio_pulse=
     if [ -S "$PULSE_SOCKETS/native" ]; then vm_audio_pulse="unix:$PULSE_SOCKETS/native"
@@ -1447,7 +1335,7 @@ if [ "$_is_vm" = 1 ]; then
     fi
     if [ "$vm_need_tpm" = 1 ]; then
         tpm_state="$vm_sdir/swtpm"
-        if [ "$vm_run_as_user" = 1 ]; then install -d -o "$vm_uid" -g "$vm_gid" -m 0700 "$tpm_state"; else mkdir -p -m 0700 "$tpm_state"; fi
+        if [ "$vm_run_as_user" = 1 ]; then install -d -o "$uid" -g "$gid" -m 0700 "$tpm_state"; else mkdir -p -m 0700 "$tpm_state"; fi
         vm_start_helper "$name" "$vm_sdir/swtpm.sock" "cannot build the swtpm command" \
             swtpm-argv --state-dir "$tpm_state" --sock "$vm_sdir/swtpm.sock"
     fi
@@ -1459,7 +1347,8 @@ if [ "$_is_vm" = 1 ]; then
         display=$1; init=$2; ready_fd=$3; host_runtime=$4; state_dir=$5; qmp_sock=$6
         pulse_srv=$7; pw_sock=$8; cg_procs=$9; want_net=${10}
         run_user=${11}; uid=${12}; gid=${13}; uhome=${14}; vm_sdir=${15}
-        pw_sockets=${16}; pulse_sockets=${17}; sys_lang=${18}; helper_fns=${19}; LOCACHY_NETNS_DEFAULT=${20}; shift 20
+        pw_sockets=${16}; pulse_sockets=${17}; sys_lang=${18}; helper_fns=${19}; LOCACHY_NETNS_DEFAULT=${20}; user=${21}
+        shift 21
         eval "$helper_fns"
         record_reaper_id "$state_dir" "$cg_procs"
         mount --make-private /proc 2>/dev/null || true
@@ -1478,10 +1367,10 @@ if [ "$_is_vm" = 1 ]; then
             chmod 0666 "$host_runtime/$display" || { printf "locachy-app: the display socket is not readable by the VM user; not started\n" >&2; exit 125; }
             locachy_bind_file "$host_runtime/$display" "$vm_run/$display"
             bind_app_audio "$vm_run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
-            uname=$(getent passwd "$uid" | cut -d: -f1 || true)
-            export XDG_RUNTIME_DIR="$vm_run" HOME="$uhome" GSETTINGS_BACKEND="keyfile" \
+            [ ! -d "$pulse_sockets" ] || pulse_srv="unix:$vm_run/pulse/native"
+            [ ! -d "$pw_sockets" ] || pw_sock="$vm_run/pipewire-0"
+            export XDG_RUNTIME_DIR="$vm_run" USER="$user" LOGNAME="$user" HOME="$uhome" GSETTINGS_BACKEND="keyfile" \
                 XDG_CONFIG_HOME="$uhome/.config" XDG_CACHE_HOME="$uhome/.cache"
-            [ -z "$uname" ] || export USER="$uname" LOGNAME="$uname"
         else
             export XDG_RUNTIME_DIR="$host_runtime"
         fi
@@ -1494,9 +1383,9 @@ if [ "$_is_vm" = 1 ]; then
         exec "$init" "$@"
     ' bash "$shared_wayland" "$APP_INIT" 8 "$RUNTIME_DIR" "$APP_RUNTIME/$name" "$qmp_sock" \
         "$vm_audio_pulse" "$vm_audio_pw" "$([ "$CGROUP_BASE" != /sys/fs/cgroup ] && printf '%s/cgroup.procs' "$cg" || true)" \
-        "$want_net" "$vm_run_as_user" "$vm_uid" "$vm_gid" "$vm_uhome" "$vm_sdir" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" \
+        "$want_net" "$vm_run_as_user" "$uid" "$gid" "$uhome" "$vm_sdir" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" \
         "${RC_CONF_MAP[language]:-}" "$(declare -f record_reaper_id bind_app_resolver bind_app_audio locachy_bind_file)" \
-        "$LOCACHY_NETNS_DEFAULT" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
+        "$LOCACHY_NETNS_DEFAULT" "$user" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
     finish_launch "$!"
 fi
 # The shared Xwayland display (x11="1"): never inherited or guessed as :0.
@@ -1511,26 +1400,20 @@ fi
 # Tor container (tor="1" on the network).
 want_tor=0 tor_mode=
 if { [ "$want_net" = 1 ] || [ "$(conf_value "$name" network)" = 1 ]; } && [ "$(conf_value "$name" tor)" = 1 ]; then
-    _tor_rc=${RC_CONF_MAP[service_tor]:-}
-    if [ -n "${_tor_rc//[[:space:]]/}" ]; then
+    if service_on service_tor; then
         [ "$want_own_tor" != 1 ] || die "$name: full-system Tor is on; do not pass --own-tor (Tor over Tor); not started"
         "$TOR_ENFORCE" loaded || die "$name requires full-system Tor and its firewall is not loaded; not started"
         want_tor=1 tor_mode=system
     elif "$TOR_ENFORCE" loaded; then
         die "$name: full-system Tor firewall is still loaded while service_tor is off; not started"
     elif [ "$want_own_tor" = 1 ]; then
-        own_tor_supported "$name" ||
-            die "$name has no supported bundled Tor: its configuration grants none (own_tor=\"1\" with a valid own_tor_port); not started"
         tor_mode=own
     elif own_tor_supported "$name"; then
         die "$name: full-system Tor is off; turn Tor on in settings, or pass --own-tor to run its own user-space Tor without the host Tor firewall; not started"
     else
         die "$name requires full-system Tor: turn Tor on in settings first; not started"
     fi
-elif [ "$want_own_tor" = 1 ]; then
-    die "$name does not use Tor (tor=\"1\" with network=\"1\"): --own-tor does not apply"
 fi
-command -v chroot >/dev/null 2>&1 || die "chroot is required"
 cbase="$CONT_BASE/$name"
 host=0
 app_flag "$name" host && host=1
@@ -1545,9 +1428,7 @@ fi
 prepare_launch_cg "$name"
 [ -d /sys/module/overlay ] || grep -qw overlay /proc/filesystems 2>/dev/null || modprobe overlay 2>/dev/null || true
 
-passwd_entry=$(getent passwd "$APP_UID" || true)
-IFS=: read -r user _ uid gid _ uhome _ <<<"$passwd_entry"
-[ -n "${uid:-}" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
+app_user
 case "$uhome" in /home/?*) ;; *) die "the home of $user is $uhome, not under /home: fix it (usermod -d /home/$user -m $user)" ;; esac
 _udirs=("$uhome")
 for d in $USER_DIRS; do _udirs+=("$uhome/$d"); done
@@ -1604,14 +1485,8 @@ if [ "$host" = 1 ]; then
         extra_gids=$(getent group gamepad | cut -d: -f3 || true)
     fi
 else
-    if [ "$(conf_value "$name" camera)" = 1 ]; then
-        _cam=$(camera_nodes) || _cam=
-        [ -z "$_cam" ] || extra_devs="$_cam"
-    fi
-    if [ "$(conf_value "$name" gamepad)" = 1 ]; then
-        _pad=$(gamepad_nodes) || _pad=
-        [ -z "$_pad" ] || extra_devs="${extra_devs:+$extra_devs$'\n'}$_pad"
-    fi
+    app_flag "$name" camera && extra_devs=$(camera_nodes)
+    app_flag "$name" gamepad && extra_devs+=$'\n'$(gamepad_nodes)
 fi
 ulimit -Hn 524288 2>/dev/null || true
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true
@@ -1619,13 +1494,10 @@ docs_select "$name"
 
 enter_launch_cg
 if [ "$want_tor" = 1 ]; then
-    _outer_cg=$caller_cg
-    read_caller_cg
-    "$TOR_ENFORCE" app-load "$name" "$caller_cg_rel" || die "$name: cannot load its Tor-only firewall; not started"
+    "$TOR_ENFORCE" app-load "$name" "$(own_cg)" || die "$name: cannot load its Tor-only firewall; not started"
     : >"$APP_RUNTIME/$name/tor-firewall"
-    caller_cg=$_outer_cg
-elif [ -e "$APP_RUNTIME/$name/tor-firewall" ] && [ -x "$TOR_ENFORCE" ]; then
-    "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall" || true
+else
+    tor_firewall_cleanup "$name"
 fi
 if [ -n "$tor_mode" ]; then
     printf '%s\n' "$tor_mode" >"$APP_RUNTIME/$name/tor-mode"
@@ -1654,7 +1526,8 @@ fi
         export XDG_DATA_DIRS="/usr/local/share/locachy/container-data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
         locachy_bind_file "$host_runtime/$display" "$run/$display"
         unset DBUS_SESSION_BUS_ADDRESS
-        bind_app_audio "$run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets" container
+        bind_app_audio "$run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
+        [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         if [ -n "$docs_name" ]; then
             DOCS_DIR=$docs_dir DOCS_VIEWS=$docs_dir/views
             docs_bind "$docs_name" "$run" "$uid" "$gid" || printf "locachy-app: %s: no document view\n" "$docs_name" >&2
@@ -1684,17 +1557,9 @@ fi
         chmod 0755 "$cbase" "$cbase/upper" "$cbase/merged"
         mkdir -p "$cbase/merged"/{dev,proc,sys,tmp,run,etc}
         set_entry() { # FILE ID LINE
-            local f=$1 id=$2 line=$3 name=${3%%:*} cur found=0 conflict=0 f1 f3 rest
-            if [ -f "$f" ]; then
-                while IFS= read -r cur || [ -n "$cur" ]; do
-                    if [ "$cur" = "$line" ]; then found=1
-                    else
-                        f1=${cur%%:*}; rest=${cur#*:}; rest=${rest#*:}; f3=${rest%%:*}
-                        if [ "$f1" = "$name" ] || [ "$f3" = "$id" ]; then conflict=1; break; fi
-                    fi
-                done <"$f"
-                [ "$found" = 1 ] && [ "$conflict" = 0 ] && return 0
-            fi
+            local f=$1 id=$2 line=$3 name=${3%%:*}
+            # Left as it is when LINE is all it has of that name or id.
+            [ "$(awk -F: -v id="$id" -v n="$name" "\$3 == id || \$1 == n" "$f" 2>/dev/null)" != "$line" ] || return 0
             { [ ! -f "$f" ] || awk -F: -v id="$id" -v n="$name" "\$3 != id && \$1 != n" "$f"
               printf "%s\n" "$line"; } >"$f.new"
             mv "$f.new" "$f"

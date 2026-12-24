@@ -227,15 +227,15 @@ print("{{}}")
         link = self.root / "link"
         link.symlink_to(target)
         with self.assertRaises(OSError):
-            fw.write_sysfs_attr(link, "changed\n")
+            fw.lsys.write_sysfs_attr(link, "changed\n")
         self.assertEqual(target.read_text(), "kept\n")
         missing = self.root / "absent/current_value"
         with self.assertRaises(FileNotFoundError):
-            fw.write_sysfs_attr(missing, "Active\n")
+            fw.lsys.write_sysfs_attr(missing, "Active\n")
         self.assertFalse(missing.parent.exists())
         attr = self.root / "current_value"
         attr.write_text("Active\n")
-        fw.write_sysfs_attr(attr, "Inactive\n")
+        fw.lsys.write_sysfs_attr(attr, "Inactive\n")
         self.assertEqual(attr.read_bytes(), b"Inactive\n")
 
     def test_spi_programmers_probe_3x_backup_and_write_guards(self):
@@ -460,8 +460,9 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
                 raise fchown_error
 
         err = io.StringIO()
+        missing = fw.backup_owner(out_dir)[2]
         with mock.patch.object(fw, "FLASHROM_BIN_PATH", str(mock_fr)), mock.patch.object(fw, "ITCO_GUARD", False), \
-                mock.patch.object(fw, "backup_owner", return_value=owner), \
+                mock.patch.object(fw, "backup_owner", return_value=(*owner, missing)), \
                 mock.patch.object(fw.os, "chown", chown), mock.patch.object(fw.os, "fchown", fchown), \
                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
             rc = fw.cmd_spi_backup(type("A", (), {"programmer": "ch341a_spi", "out_dir": str(out_dir),
@@ -500,8 +501,8 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
         home = self.root / "someone"
         home.mkdir()
         st = home.stat()
-        self.assertEqual(fw.backup_owner(home / "Firmware" / "a" / "b"), (st.st_uid, st.st_gid))
-        self.assertEqual(fw.backup_owner(home), (st.st_uid, st.st_gid))
+        self.assertEqual(fw.backup_owner(home / "Firmware" / "a"), (st.st_uid, st.st_gid, [home / "Firmware", home / "Firmware" / "a"]))
+        self.assertEqual(fw.backup_owner(home), (st.st_uid, st.st_gid, []))
 
     def test_spi_backup_that_cannot_be_given_fails_visibly(self):
         home = self.root / "home"
@@ -596,18 +597,18 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
 
     def release_fixture(self, payload, checksum=None, size=None, uri="https://fwupd.example/r/029.cab"):
         """fwupdmgr and curl doubles: the release fwupd lists at uri; (calls, curl argv log).
-        As root the helper runs curl as nobody (FETCH_USER): the fake is reachable and readable
+        As root the helper runs curl as nobody (NOBODY_ID): the fake is reachable and readable
         by every user, as /usr/bin/curl is, and keeps its record where any user may write."""
         if os.geteuid() == 0:
             closed = [str(d) for d in self.root.parents if not d.stat().st_mode & stat.S_IXOTH]
             if closed:
-                self.fail(f"{', '.join(closed)}: not searchable by other users, so uid {fw.FETCH_USER} cannot "
+                self.fail(f"{', '.join(closed)}: not searchable by other users, so uid {fw.lsys.NOBODY_ID} cannot "
                           "reach the fake curl; give the scratch parent o+x")
             self.root.chmod(0o711)  # searched, not listed
         record = self.root / "curl-record"  # the fake's record: written by the uid curl runs as
         record.mkdir(exist_ok=True)
         if os.geteuid() == 0:
-            os.chown(record, fw.FETCH_USER, fw.FETCH_USER)
+            os.chown(record, fw.lsys.NOBODY_ID, fw.lsys.NOBODY_ID)
         record.chmod(0o700)
         calls, curl_log = self.root / "fw-calls", record / "argv"
         for f in (calls, curl_log):
@@ -657,7 +658,7 @@ sys.stdout.buffer.write(open({str(payload_file)!r}, "rb").read())
         self.assertRegex(line, r"^local-install \S+/firmware\.cab dev-sys-01 --allow-reinstall --allow-older")
         argv = curl_log.read_text()
         # Fetched as the uid the download runs as: nobody under root (setpriv), this user otherwise.
-        uid, gid = (fw.FETCH_USER, fw.FETCH_USER) if os.geteuid() == 0 else (os.getuid(), os.getgid())
+        uid, gid = (fw.lsys.NOBODY_ID, fw.lsys.NOBODY_ID) if os.geteuid() == 0 else (os.getuid(), os.getgid())
         self.assertIn(f"as {uid}:{gid} groups", argv)
         for option in ("--proto =https", "--proto-redir =https", f"--max-redirs {fw.FETCH_MAX_REDIRS}",
                        f"--max-filesize {len(payload)}", "--tlsv1.2", "-- https://fwupd.example/r/029.cab"):

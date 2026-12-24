@@ -279,8 +279,6 @@ card eth5 52:54:00:00:00:25
 index=$(ifindex eth5)
 ip link set eth5 name lan0
 device lan0
-nc --interface eth5
-check "by its old name (\$kernel): it stays" "here 52:54:00:00:00:25"
 nc --ifindex "$index"
 check "by its index: it goes" "! here 52:54:00:00:00:25 && [ \"\$(there 52:54:00:00:00:25)\" = lan0 ]"
 

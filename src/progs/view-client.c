@@ -50,19 +50,11 @@ pid_t view_spawn(int *sock)
     const struct base_child_spec spec = { .path = RENDER_PATH, .argv = argv, .envp = env,
         .map = map, .nmaps = sizeof map / sizeof *map, .mask = &none, .sandbox = &sandbox,
         .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL };
-    struct base_child process;
-    if (base_child_start(&process, &spec) < 0) {
-        int error = errno;
-        close(sv[1]);
-        close(sv[0]);
-        errno = error;
-        return -1;
-    }
-    struct pollfd fds[BASE_CHILD_POLL_MAX];
-    for (size_t n = base_child_pollfds(&process, fds, NULL); n;) close(fds[--n].fd);
-    close(sv[1]);
+    pid_t pid = base_child_start_pid(&spec);
+    base_close(sv[1]);
+    if (pid < 0) { base_close(sv[0]); return -1; }
     *sock = sv[0];
-    return process.pid;
+    return pid;
 }
 
 int view_send(int sock, struct view_request *r)

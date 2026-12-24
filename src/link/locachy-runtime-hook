@@ -9,20 +9,18 @@
 # chroots/containers or when booted under systemd (its own hooks apply).
 set -eu
 
-# Test-only path overrides: ignored in production unless LOCACHY_RUNTIME_HOOK_TEST=1.
-if [ "${LOCACHY_RUNTIME_HOOK_TEST:-0}" = 1 ]; then
-    UDEV_SOCKET=${LOCACHY_TEST_UDEV_SOCKET:-/run/udev/control}
-    UDEV_NO_TRIGGER=${LOCACHY_TEST_UDEV_NO_TRIGGER:-/etc/systemd/do-not-udevadm-trigger-on-update}
-    DBUS_SOCKET=${LOCACHY_TEST_DBUS_SOCKET:-/run/dbus/system_bus_socket}
-else
-    UDEV_SOCKET=/run/udev/control
-    UDEV_NO_TRIGGER=/etc/systemd/do-not-udevadm-trigger-on-update
-    DBUS_SOCKET=/run/dbus/system_bus_socket
-fi
+UDEV_SOCKET=/run/udev/control
+UDEV_NO_TRIGGER=/etc/systemd/do-not-udevadm-trigger-on-update
+DBUS_SOCKET=/run/dbus/system_bus_socket
 
 # Skip offline roots/chroots (matching upstream systemd-hook) and systems
 # booted under systemd (where upstream systemd-hook already reloads these).
-if [ "${LOCACHY_RUNTIME_HOOK_TEST:-0}" != 1 ] && [ ! -r /proc/1/comm ]; then
+# Test-only path overrides: ignored in production unless LOCACHY_RUNTIME_HOOK_TEST=1.
+if [ "${LOCACHY_RUNTIME_HOOK_TEST:-0}" = 1 ]; then
+    UDEV_SOCKET=${LOCACHY_TEST_UDEV_SOCKET:-$UDEV_SOCKET}
+    UDEV_NO_TRIGGER=${LOCACHY_TEST_UDEV_NO_TRIGGER:-$UDEV_NO_TRIGGER}
+    DBUS_SOCKET=${LOCACHY_TEST_DBUS_SOCKET:-$DBUS_SOCKET}
+elif [ ! -r /proc/1/comm ]; then
     exit 0
 fi
 if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroot >/dev/null 2>&1; then
@@ -49,11 +47,7 @@ done
 run_warn() {
     label=$1
     shift
-    rc=0
-    "$@" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        printf 'locachy-runtime-hook: warning: %s failed (status %d)\n' "$label" "$rc" >&2
-    fi
+    "$@" || printf 'locachy-runtime-hook: warning: %s failed (status %d)\n' "$label" "$?" >&2
 }
 
 if [ "$do_udev" -eq 1 ] && [ -S "$UDEV_SOCKET" ] && command -v udevadm >/dev/null 2>&1; then
@@ -68,5 +62,3 @@ if [ "$do_dbus" -eq 1 ] && [ -S "$DBUS_SOCKET" ] && command -v dbus-send >/dev/n
     run_warn "dbus-send ReloadConfig" dbus-send --system --print-reply --reply-timeout=2000 \
         --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig >/dev/null
 fi
-
-exit 0

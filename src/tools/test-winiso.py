@@ -927,17 +927,13 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
           as_nobody_block is not None and curl_dl_block is not None
           and "if real_root():" in as_nobody_block.group(0)
           and "locachy_sys.nobody_argv(cmd)" in as_nobody_block.group(0)
-          and "return in_net(cmd)" in as_nobody_block.group(0)
+          and "return locachy_sys.in_net(cmd)" in as_nobody_block.group(0)
           and "as_nobody(cmd)" in curl_dl_block.group(0),
           "as_nobody/curl_download privilege-drop structure mismatch")
     # Also verify argument ordering with mocked real_root() + netns check.
-    orig_rr, orig_in_net = mod.real_root, mod.in_net
-    try:
-        mod.real_root = lambda: True
-        mod.in_net = lambda c: ["ip", "netns", "exec", "locachy-net", *c]
+    with mock.patch.object(mod, "real_root", return_value=True), \
+         mock.patch.object(mod.locachy_sys, "in_net", side_effect=lambda c: ["ip", "netns", "exec", "locachy-net", *c]):
         built = mod.as_nobody(["curl", "--output", "/x"])
-    finally:
-        mod.real_root, mod.in_net = orig_rr, orig_in_net
     check("as_nobody ordering: ip netns exec locachy-net outermost, then setpriv nobody, then curl",
           built == ["ip", "netns", "exec", "locachy-net", "setpriv", "--reuid=65534", "--regid=65534",
                     "--clear-groups", "--no-new-privs", "--", "curl", "--output", "/x"], repr(built))

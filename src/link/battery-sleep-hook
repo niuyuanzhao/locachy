@@ -18,6 +18,11 @@ dir=${LOCACHY_BATTERY_HISTORY_DIR:-/var/lib/locachy/battery}
 limit=${LOCACHY_BATTERY_ACK_TIMEOUT_DS:-80} # tenths of a second
 ack=$dir/suspend-ack
 
+fail() {
+    echo "$name sleep hook: $*" >&2
+    exit 1
+}
+
 case "${1:-}" in
 post) exit 0 ;;
 pre) ;;
@@ -34,8 +39,7 @@ case "$pid" in
     # No pid recorded: running only if it still holds its writer lock.
     if command -v flock >/dev/null 2>&1 && [ -e "$dir/.charge.lock" ] &&
         ! flock -n "$dir/.charge.lock" true 2>/dev/null; then
-        echo "$name sleep hook: $name is running but recorded no pid in $dir/service.pid; $what without its acknowledgement" >&2
-        exit 1
+        fail "$name is running but recorded no pid in $dir/service.pid; $what without its acknowledgement"
     fi
     echo "$name sleep hook: $name is not running; nothing to release before $what"
     exit 0
@@ -47,14 +51,8 @@ if [ "$comm" != "$name" ]; then
     exit 0
 fi
 
-if ! rm -f "$ack"; then
-    echo "$name sleep hook: cannot remove $ack; $what without its acknowledgement" >&2
-    exit 1
-fi
-if ! kill -USR1 "$pid"; then
-    echo "$name sleep hook: cannot signal $name ($pid); $what without its acknowledgement" >&2
-    exit 1
-fi
+rm -f "$ack" || fail "cannot remove $ack; $what without its acknowledgement"
+kill -USR1 "$pid" || fail "cannot signal $name ($pid); $what without its acknowledgement"
 
 i=0
 while [ "$i" -lt "$limit" ]; do
@@ -64,15 +62,11 @@ while [ "$i" -lt "$limit" ]; do
         if [ "$apid" = "$pid" ]; then
             case "$status" in
             ok) exit 0 ;;
-            error)
-                echo "$name sleep hook: $name could not release inhibit-charge (reason in its log, request $seq); charging may stay inhibited during $what" >&2
-                exit 1
-                ;;
+            error) fail "$name could not release inhibit-charge (reason in its log, request $seq); charging may stay inhibited during $what" ;;
             esac
         fi
     fi
     sleep 0.1
     i=$((i + 1))
 done
-echo "$name sleep hook: no acknowledgement from $name ($pid) within $((limit / 10)).$((limit % 10)) s; $what without it" >&2
-exit 1
+fail "no acknowledgement from $name ($pid) within $((limit / 10)).$((limit % 10)) s; $what without it"

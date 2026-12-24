@@ -290,6 +290,12 @@ looks for what still runs from files the update replaced, and acts on it:
 
 Nothing is stopped or killed to make an update take effect.
 
+A system that was started from another boot image than the installed one, for
+example from `LOCachy (Previous)` in the firmware's menu ([EFI.md](EFI.md)), stays
+on it: it takes over neither the new kernel nor the new process 1 by itself, and
+says so where an update's state is shown. The next update takes effect again as
+above, and a restart starts the installed image.
+
 Two settings, in Settings → Software & Updates → Software Update, are
 written in rc.conf with their defaults:
 
@@ -360,6 +366,23 @@ Arch's (`locachy-repos` writes the order). On ARM64 the stack is Arch Linux ARM'
 repositories alone ([ARCHITECTURES.md](ARCHITECTURES.md)). Of a package, the
 newest version wins, whichever layer carries it. Only an exact version tie goes
 to the higher layer.
+
+A board's own kernel, `linux-board`, has a repository of its own on this machine
+([ARCHITECTURES.md](ARCHITECTURES.md), A board's own kernel). Check looks for a
+new version where the kernel comes from and makes the package here; Apply then
+installs it with everything else. When the server does not answer, or its key is
+not trusted, Check says so, the installed kernel stays, and all other updates go
+on. If a new one does not start this machine, choose `LOCachy (Previous)` in the
+firmware's boot menu ([EFI.md](EFI.md)). The package before is kept as well, in
+`/var/cache/locachy-pkgs/board`. To install it by hand, with the kernel's
+release for RELEASE (`ls /usr/lib/modules`), whose modules may still be there:
+
+```sh
+sudo pacman -U --overwrite 'usr/lib/modules/RELEASE/*' /var/cache/locachy-pkgs/board/FILE
+```
+
+The next update brings the newer one again.
+
 A rebuild of the same release carries a higher `pkgrel` suffix (`3.6.5-1.1` is
 newer than `3.6.5-1`), so a layer that has rebuilt a release wins over the old
 build below it.

@@ -103,6 +103,19 @@ keyring_close() {
     fi
 }
 
+# --trust-key's question for $key, already shown.
+ask_trust() {
+    printf '%s [y/N] ' "$1"
+    answer=
+    read -r answer || true
+    case $answer in
+    y|Y|yes) ;;
+    *) echo "$key: not trusted"; status=1; return 1 ;;
+    esac
+}
+# $key is trusted: no longer one a build stopped for.
+trusted_now() { [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"; }
+
 ring_has_fingerprint() {
     full_fingerprint "$1" || return 1
     gpg --homedir "$keyring" --batch --with-colons --fingerprint "$1" 2>/dev/null |
@@ -354,10 +367,14 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             echo "== locachy-build: upgrading keyring packages first: ${keyring_pkgs[*]}"
             pacman -S --needed --noconfirm "${assume[@]}" "${keyring_pkgs[@]}"
         fi
-        pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${assume[@]}"
+        # This root has the host's kept module trees too, as when its kernel comes back to one of them.
+        kept_modules=() kept=$(tx_run kept-modules) || die "cannot read which kernel modules are kept"
+        [ -z "$kept" ] || mapfile -t kept_modules <<<"$kept"
+        pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${kept_modules[@]}" "${assume[@]}"
         # Declared packages the host lacks: the host's transaction installs
         # them with the candidates, so every build and contract root has them.
-        [ "${#declared[@]}" -eq 0 ] || pacman -S --needed --noscriptlet --noconfirm "${assume[@]}" "${declared[@]}"
+        [ "${#declared[@]}" -eq 0 ] ||
+            pacman -S --needed --noscriptlet --noconfirm "${kept_modules[@]}" "${assume[@]}" "${declared[@]}"
         if [ "${#keep_roots[@]}" -gt 0 ]; then
             prune_unmanaged / "${LOCACHY_BUILD_PRUNED_MANIFEST:-$handover/pruned-unmanaged.txt}" "" "$keep_extra"
         fi
@@ -774,7 +791,6 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                 receipt=$run/gate/$name
                 mkdir -p "$receipt"
                 if [ "$kind" = local ]; then
-                    elf_check=check-pkg-elfs
                     gate_started=$SECONDS
                     echo "== locachy-build: $name: running $gate_label against all installed candidates"
                     if timeout --kill-after=5 "$gate_timeout" bash -x "$gate" "$name" "$root" "$test_source" "$receipt" "${gate_mode[@]}" \
@@ -786,11 +802,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
                         exit 1
                     fi
                 else
-                    elf_check=check-aur-elfs
                     chroot "$root" pacman -Qi "$name" >"$receipt/runner.log" 2>&1 ||
                         die "$name: prepared AUR package is not installed in target root"
                 fi
-                tx_run "$elf_check" "$root" "$name" "$run/sealed/builds.json" >>"$receipt/runner.log" 2>&1 || {
+                tx_run check-pkg-elfs "$root" "$name" "$run/sealed/builds.json" >>"$receipt/runner.log" 2>&1 || {
                     tail -n 50 "$receipt/runner.log" >&2
                     die "$name: prepared $kind package has unresolved ELF shared libraries in target root"
                 }
@@ -922,6 +937,18 @@ if [ "${1:-}" = --trust-key ]; then
     status=0
     for key in "$@"; do
         key=${key^^}
+        if [ ${#key} = 64 ]; then # the board's kernel's, which is not an OpenPGP key?
+            shown=0
+            tx_run board-key "$key" || shown=$?
+            if [ "$shown" != 2 ]; then
+                [ "$shown" = 0 ] || { status=1; continue; }
+                ask_trust "Trust this key for this board's kernel?" || continue
+                tx_run board-key --accept "$key" || { status=1; continue; }
+                echo "$key: trusted"
+                trusted_now
+                continue
+            fi
+        fi
         known=
         ! as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1 || known=1
         from= skipped_nouid=
@@ -968,13 +995,7 @@ if [ "${1:-}" = --trust-key ]; then
             if [ -z "$known" ]; then
                 echo "$key, from $from:"
                 gpg --homedir "$keyring" --batch --list-options show-unusable-subkeys --fingerprint "$key"
-                printf 'Trust this key to sign the sources LOCachy builds? [y/N] '
-                answer=
-                read -r answer || true
-                case $answer in
-                y|Y|yes) ;;
-                *) echo "$key: not trusted"; status=1; continue ;;
-                esac
+                ask_trust 'Trust this key to sign the sources LOCachy builds?' || continue
             fi
             gpg --homedir "$keyring" --batch --export "$key" | as_builder gpg --batch --quiet --import
             if [ -n "$known" ]; then
@@ -984,8 +1005,7 @@ if [ "${1:-}" = --trust-key ]; then
                 echo "$key: trusted"
             fi
         fi
-        # Trusted: no longer one a build stopped for.
-        [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"
+        trusted_now
     done
     exit "$status"
 fi
@@ -994,9 +1014,8 @@ inst=0
 usage="usage: locachy-build [-i] [-r] [--local] PKG... | --files ROOT PKG... | --run COMMAND... | --check-keys PKG... | --trust-key FINGERPRINT... | --providers | --set-provider CAPABILITY PACKAGE | --clear-provider CAPABILITY"
 case $request in
 batch)
-    [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || die "--prepare-batch needs a pinned update directory and SHA256"
-    prepare=$2 pin=$3
-    locachy_canonical_dir "$prepare" || die "prepare directory must be an absolute canonical pinned directory" ;;
+    [ $# -eq 3 ] && [ -n "$2" ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || die "--prepare-batch needs a pinned update directory and SHA256"
+    prepare=$2 pin=$3 ;;
 run) [ -z "$prepare" ] || die "--prepare needs --local or --aur without -i" ;;
 *)
     request=
@@ -1032,11 +1051,7 @@ run) [ -z "$prepare" ] || die "--prepare needs --local or --aur without -i" ;;
         shift
     done
     [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
-    if [ -n "$prepare" ]; then
-        [ -n "$request" ] && [ "$inst" = 0 ] || die "--prepare needs --local or --aur without -i"
-        [[ "$prepare" = /* ]] && [ -d "$prepare" ] && [ ! -L "$prepare" ] || die "prepare directory must be an absolute pinned directory"
-        prepare=$(realpath -e -- "$prepare")
-    fi
+    [ -z "$prepare" ] || { [ -n "$request" ] && [ "$inst" = 0 ]; } || die "--prepare needs --local or --aur without -i"
     case $request in
     local|aur)
         [ "$request" != aur ] || [ -n "$prepare" ] || die "--aur needs --prepare without --local or -i"
@@ -1049,6 +1064,8 @@ run) [ -z "$prepare" ] || die "--prepare needs --local or --aur without -i" ;;
     '') request=aur ;;
     esac ;;
 esac
+# A directory typed by hand may end in a slash.
+[ -z "$prepare" ] || { prepare=${prepare%/} && locachy_canonical_dir "$prepare"; } || die "prepare directory must be an absolute canonical pinned directory"
 export LOCACHY_BUILD_PREPARE=$prepare
 
 need_builder
@@ -1056,8 +1073,7 @@ install -d -m 0755 -o root -g root "$out"
 if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
     # A pinned stage (--prepare above takes only --local, --aur, the
     # contracts or the base, never with -i), not the batch or regressions.
-    case $request in batch|regress|run) die "invalid batch worker action" ;; esac
-    [ -n "$prepare" ] || die "invalid batch worker action"
+    case $request:$prepare in batch:*|regress:*|run:*|*:) die "invalid batch worker action" ;; esac
     if [ -n "$build_base" ]; then
         # The run of this batch's base stage: beside this stage's own, with
         # its sealed manifests and its read-only view mounted.

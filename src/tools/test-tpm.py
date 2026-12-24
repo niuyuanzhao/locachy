@@ -76,7 +76,6 @@ class Tpm(unittest.TestCase):
                             ("LOCACHY_BOOT", root / "no-locachy-boot"), ("SECURITYFS", root / "no-securityfs")):
             self.patch(name, value)
         self.patch("efi_variable", lambda name, guid: self.vars.get(name))
-        self.patch("secure_boot", lambda: self.vars.get("SecureBoot") == b"\x01")
         self.patch("find_luks_targets", lambda: list(DISKS))
         self.patch("device_tpm_tokens", lambda dev: list(enumerate(self.tokens.get(dev, []))))
         p = mock.patch.object(tpm.subprocess, "run", self.run_command)

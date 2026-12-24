@@ -64,9 +64,8 @@ class CloudTests(unittest.TestCase):
                                   ("Failed to open file named invalid_token.txt", "attention")):
             self.assertEqual(cloud.error_kind(message), category)
         self.service.failed(self.remote, 'oauth2: {"error":"invalid_grant","secret":"TOP-SECRET"}')
-        row = cloud.public_row(self.remote)
-        self.assertEqual(row["reason"], "authentication")
-        self.assertNotIn("TOP-SECRET", json.dumps(row))
+        self.assertEqual(self.remote.reason, "authentication")
+        self.assertNotIn("TOP-SECRET", str(vars(self.remote)))
 
     def test_unsafe_remote_names_are_skipped_not_fatal(self):
         self.service.config.parent.mkdir(parents=True)
@@ -120,7 +119,7 @@ class CloudTests(unittest.TestCase):
         calls = self.service.notify.call_count
         self.service.read_log(self.remote)
         self.assertEqual(self.service.notify.call_count, calls)
-        self.assertNotIn("SECRET", json.dumps(cloud.public_row(self.remote)))
+        self.assertNotIn("SECRET", str(vars(self.remote)))
 
     def test_ordinary_log_errors_do_not_mark_failure(self):
         self.remote.log, self.remote.log_offset = tempfile.TemporaryFile("w+b"), 0
@@ -263,7 +262,7 @@ class CloudTests(unittest.TestCase):
         os.set_blocking(r, False)
         try:
             os.write(w, b"\0" * 4096)
-            self.service._drain_fd(r)
+            cloud.locachy_network.drain_fd(r)
             with self.assertRaises(BlockingIOError):
                 os.read(r, 1)
         finally:
@@ -271,7 +270,7 @@ class CloudTests(unittest.TestCase):
             os.close(w)
         # A closed descriptor is a bug to report, not a wakeup to ignore.
         with self.assertRaises(OSError) as bad:
-            self.service._drain_fd(r)
+            cloud.locachy_network.drain_fd(r)
         self.assertEqual(bad.exception.errno, errno.EBADF)
 
     def test_reconnect_runs_in_locachy_net_and_never_on_the_host(self):

@@ -78,7 +78,8 @@ mkdir -p /sys/firmware/efi/efivars
 mount -t efivarfs efivarfs /sys/firmware/efi/efivars
 mount /dev/vda1 /efi
 mkdir -p /efi/EFI/locachy /efi/EFI/BOOT
-printf 'MZ test image\n' >/efi/EFI/locachy/locachy.efi
+# This machine was started from it: its name is on the kernel's command line (below).
+printf 'MZ locachy.image=00000000-0000-4000-8000-000000000000\n' >/efi/EFI/locachy/locachy.efi
 cp /efi/EFI/locachy/locachy.efi "/efi/EFI/BOOT/$(python3 -I /source/link/locachy_sys.py arch efi_fallback)"
 install -m755 /source/link/locachy-efi /usr/local/bin/locachy-efi
 install -m755 /source/link/locachy-boot /usr/local/bin/locachy-boot
@@ -98,7 +99,7 @@ def run(*args):
         print(subprocess.run(['efibootmgr','-v'],text=True,capture_output=True).stdout,flush=True)
         raise RuntimeError(f'{args}: status {p.returncode}')
     return p.stdout
-def state(): return efi.entries(run('efibootmgr','-v'))
+def state(): return efi.parse_entries(run('efibootmgr','-v'))[::2]
 def ours():
     _,part,guid=efi.esp_target('/efi')
     return [r for r in state()[1] if r['guid']==guid and r['part']==part and r['loader']==efi.LOADER.lower()]
@@ -148,7 +149,7 @@ spec=importlib.util.spec_from_loader(loader.name,loader)
 efi=importlib.util.module_from_spec(spec);loader.exec_module(efi)
 text=subprocess.run(['efibootmgr','-v'],check=True,text=True,capture_output=True).stdout
 Path('/results/nvram-after.txt').write_text(text)
-order,entries=efi.entries(text)
+order,_,entries=efi.parse_entries(text)
 before_order=json.loads(Path('/results/order-before.json').read_text())
 before_entries=json.loads(Path('/results/entry-before.json').read_text())
 cur=before_entries[0]['number']
@@ -159,18 +160,19 @@ assert order==before_order[:idx]+prev+before_order[idx:], (order, before_order, 
 a=Path('/efi/EFI/locachy/locachy.efi').read_bytes()
 b=Path('/efi/EFI/BOOT',locachy_sys.arch_info()['efi_fallback']).read_bytes()
 p=Path('/efi/EFI/locachy/locachy-prev.efi').read_bytes()
-assert len(a)>1024*1024 and a==b and p==b'MZ test image\n'
+assert len(a)>1024*1024 and a==b and p==b'MZ locachy.image=00000000-0000-4000-8000-000000000000\n'
 assert 'LOCachy (Previous)' in Path('/results/image-update.log').read_text()
 print('PASS actual boot image rebuild updates ESP, keeps locachy-prev.efi entry and preserves chosen BootOrder',flush=True)
 # Process 1's boot target names the image now on the ESP, its kernel and the
-# command line ukify put in it (no locachy-tpm here: kexec ruled out, saying why).
+# command line ukify put in it; kexec only where locachy-tpm says it may, else why not.
 lines=Path('/var/lib/locachy/boot-target').read_text().splitlines()
 keys=[l.split('=',1)[0] for l in lines]
 values=dict(l.split('=',1) for l in lines)
-assert keys==['release','uki','cmdline','kexec','kexec_reason'], lines
+assert keys==['release','version','uki','cmdline','kexec','kexec_reason'], lines
 assert values['uki']=='/efi/EFI/locachy/locachy.efi' and Path('/usr/lib/modules',values['release'],'modules.order').is_file(), lines
-assert 'net.ifnames=0' in values['cmdline'] and values['kexec']=='0' and values['kexec_reason'], lines
-print('PASS boot target: release, uki and cmdline of the published image',flush=True)
+assert 'net.ifnames=0' in values['cmdline'], lines
+assert values['kexec']==str(int(Path('/usr/local/bin/locachy-tpm').exists())) and bool(values['kexec_reason'])==(values['kexec']=='0'), lines
+print('PASS boot target: release, version, uki and cmdline of the published image',flush=True)
 PY
 printf 'PASS EFI VM complete\n'
 CHECKS
@@ -197,7 +199,7 @@ timeout -k 10 360 "$qemu" -accel kvm -machine "$machine" -cpu host -smp 2 -m 204
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$code" \
     -drive "if=pflash,format=raw,unit=1,file=$out/vars.fd" \
     -kernel "$kernel" -initrd "$out/initramfs.cpio.gz" \
-    -append "console=$tty rdinit=/init panic=1 loglevel=4" \
+    -append "console=$tty rdinit=/init panic=1 loglevel=4 locachy.image=00000000-0000-4000-8000-000000000000" \
     -drive "if=virtio,format=raw,file=$out/esp.img" \
     -virtfs "local,path=$runtime,mount_tag=runtime,security_model=none,readonly=on" \
     -virtfs "local,path=$src,mount_tag=source,security_model=none,readonly=on" \

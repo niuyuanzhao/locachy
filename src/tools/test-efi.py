@@ -151,10 +151,13 @@ class Registration(unittest.TestCase):
         self.records += [row(n, active=False, guid=P4, loader=efi.WINMAINT_LOADER, part=4,
                              label=efi.WINMAINT_LABEL) for n in ("000A", "000B")]
         self.order.append("000B")
-        self.assertEqual(efi.set_bootnext_entry(self.disk, 4, P4), "000A")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(efi.set_windows_first(self.disk, 4, P4, esp=self.esp, bootnext=True,
+                                                   label=efi.WINMAINT_LABEL), "000A")
         self.assertEqual(self.bootnext, "000A")
-        self.assertEqual(self.order, ["0001", "0002", "0008", "000B"])
-        self.assertEqual(self.mutations(), [["efibootmgr", "--bootnum", "000A", "--active"],
+        self.assertEqual(self.order, ["0008", "0001", "0002"])  # LOCachy first, no Windows entry in BootOrder
+        self.assertEqual(self.mutations(), [["efibootmgr", "--bootorder", "0008,0001,0002"],
+                                            ["efibootmgr", "--bootnum", "000A", "--active"],
                                             ["efibootmgr", "--bootnext", "000A"]])
 
     def test_same_label_elsewhere_is_not_deleted_or_hijacked(self):
@@ -171,7 +174,7 @@ class Registration(unittest.TestCase):
         prev.write_bytes(b"MZ\x00prev")
         self.assertEqual(self.register(True), 0)
         self.assertEqual(self.order, ["0003", "0004", "0001", "0002"])
-        _, found = efi.entries(self.text())
+        _, _, found = efi.parse_entries(self.text())
         self.assertEqual([(i["label"], i["loader"]) for i in found],
                          [(efi.LABEL, efi.LOADER.lower()), (efi.PREV_LABEL, efi.PREV_LOADER.lower())])
         self.calls.clear()
@@ -293,7 +296,7 @@ class Registration(unittest.TestCase):
     def test_parse_case_and_full_device_path(self):
         text = "BootOrder: 000a,000B\n" + row("000a", guid=GUID.upper(), loader=efi.LOADER.upper()).replace(
             "HD(", "PciRoot(0x0)/Pci(0x1,0)/HD(")
-        order, records = efi.entries(text)
+        order, _, records = efi.parse_entries(text)
         self.assertEqual(order, ["000A", "000B"])
         self.assertEqual(records[0]["guid"], GUID)
         self.assertEqual(records[0]["loader"], efi.LOADER.lower())
@@ -304,7 +307,7 @@ class Registration(unittest.TestCase):
                      "SD(0x1)/"):
             for separator in ("\t", "  "):
                 with self.subTest(node=node, separator=separator):
-                    _, records = efi.entries(row().replace("\tHD(", separator + node + "HD("))
+                    _, _, records = efi.parse_entries(row().replace("\tHD(", separator + node + "HD("))
                     self.assertEqual([(r["part"], r["guid"], r["loader"]) for r in records],
                                      [(1, GUID, efi.LOADER.lower())])
 
@@ -321,9 +324,10 @@ class Registration(unittest.TestCase):
 
     def test_efivar_bare_file_path_is_recognised(self):
         text = row().replace("File(" + efi.LOADER + ")", efi.LOADER)
-        _, records = efi.entries(text)
+        _, _, records = efi.parse_entries(text)
         self.assertEqual(records[0]["loader"], efi.LOADER.lower())
-        self.assertEqual(efi.entries(text.replace(" LOCachy\t", " LOCachy Backup\t"))[1], [])
+        _, _, records = efi.parse_entries(text.replace(" LOCachy\t", " LOCachy Backup\t"))
+        self.assertEqual([r["label"] for r in records], ["LOCachy Backup"])  # not LOCachy's own
 
     def test_normal_update_refuses_a_stale_unmounted_efi_directory(self):
         boot = (SOURCE / "link/locachy-boot").read_text()

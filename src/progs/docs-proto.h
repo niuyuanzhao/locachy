@@ -35,8 +35,6 @@
 #define DOCS_FDS_MAX 16
 #define DOCS_MSG_MAX 16384
 #define DOCS_KEY_PREFIX "LOCACHYDOC"
-#define DOCS_MIME_TRANSFER "application/vnd.portal.filetransfer"
-#define DOCS_MIME_FILES "application/vnd.portal.files" /* GTK 4.6 and older */
 #define DOCS_APP_PREFIX "org.locachy.app."
 
 /* Container NAME's app id at the document portal: DOCS_APP_PREFIX and NAME

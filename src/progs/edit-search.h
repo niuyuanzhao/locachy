@@ -22,7 +22,7 @@ struct search {
 };
 
 /* Kate's isPatternValid: not empty, without spaces around it in whole words
- * mode, and a regular expression that compiles. */
+ * mode (whether a regular expression compiles, search_compile says). */
 int search_valid(const char *pattern, int mode);
 /* pattern in mode: 0, or -1 with the reason in s->error. */
 int search_compile(struct search *s, const char *pattern, int mode, int match_case);

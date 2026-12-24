@@ -52,8 +52,8 @@ class HostBuild(unittest.TestCase):
             (self.root / helper).symlink_to(SOURCE / "link" / helper)
         self.script.write_text(
             'set -euo pipefail\ndie() { printf "locachy-app: %s\\n" "$*" >&2; exit 1; }\n'
-            + 'declare -A APP_CONF=()\n'
-            + '\n'.join(function(n) for n in ("py_helper", "app_python", "read_nul_stream", "load_config_snapshot", "conf_value",
+            + 'declare -A APP_CONF=()\nLIB=${0%/*}\n'
+            + '\n'.join(function(n) for n in ("app_python", "read_nul_stream", "load_config_snapshot", "conf_value",
                                               "app_flag", "do_build"))
             + '\nCONT_CONF=$1\nCONT_BASE=$2\ndo_build example\n')
 

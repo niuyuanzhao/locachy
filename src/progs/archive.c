@@ -86,7 +86,7 @@ static struct node *nodes; /* nodes[0]: the archive's top */
 static int nnodes, node_cap;
 static int *hash;           /* open addressing: key -> node + 1 */
 static size_t hash_cap;
-static int *rows, *depth, nrows, row_cap;
+static int *rows, nrows, row_cap;
 static struct ui_app main_app;
 
 static struct {
@@ -121,13 +121,7 @@ static int find_node(const char *key)
 
 static int new_node(const char *key, int parent)
 {
-    if (nnodes == node_cap) {
-        int cap = node_cap ? node_cap * 2 : 1024;
-        struct node *n = realloc(nodes, (size_t)cap * sizeof *n);
-        if (!n) return -1;
-        nodes = n;
-        node_cap = cap;
-    }
+    if (!base_grow(&nodes, &node_cap, (size_t)nnodes + 1, sizeof *nodes)) return -1;
     struct node *n = &nodes[nnodes];
     char name[NAME_MAX * 4 + 1];
     memset(n, 0, sizeof *n);
@@ -195,20 +189,13 @@ static int by_kind_name(const void *a, const void *b)
     return c ? c : strcmp(x->name, y->name);
 }
 
-static void add_rows(int parent, int d)
+static void add_rows(int parent)
 {
     for (int c = nodes[parent].first; c >= 0; c = nodes[c].next) {
         if (filter[0] && !nodes[c].match) continue;
-        if (nrows == row_cap) {
-            int cap = row_cap ? row_cap * 2 : 1024;
-            int *r = realloc(rows, (size_t)cap * sizeof *r);
-            int *dp = r ? realloc(depth, (size_t)cap * sizeof *dp) : NULL;
-            if (!dp) { if (r) rows = r; return; }
-            rows = r; depth = dp; row_cap = cap;
-        }
-        rows[nrows] = c;
-        depth[nrows++] = d;
-        if (nodes[c].type == 'd' && (nodes[c].open || filter[0])) add_rows(c, d + 1);
+        if (!base_grow(&rows, &row_cap, (size_t)nrows + 1, sizeof *rows)) return;
+        rows[nrows++] = c;
+        if (nodes[c].type == 'd' && (nodes[c].open || filter[0])) add_rows(c);
     }
 }
 
@@ -227,7 +214,7 @@ static void build_rows(int keep)
         }
     }
     nrows = 0;
-    add_rows(0, 0);
+    add_rows(0);
     main_app.list_sel = 0;
     for (int i = 0; i < nrows; i++) if (rows[i] == was) main_app.list_sel = i;
 }
@@ -348,9 +335,8 @@ static int take_message(const char *line, size_t len, void *arg)
                 archive_decode(f[1], p, sizeof p, 1);
                 archive_decode(f[2], why, sizeof why, 1);
                 char *warning = j->warnings[j->nwarnings++];
-                size_t cap = sizeof j->warnings[0], used = base_copy_z(warning, cap, p);
-                if (used) used += base_copy_z(warning + used, cap - used, ": ");
-                base_copy_z(warning + used, cap - used, why);
+                base_copy_z(warning, sizeof j->warnings[0], p);
+                base_append(warning, sizeof j->warnings[0], ": ", "%s", why);
             } else j->more_warnings++;
         }
         break;
@@ -598,17 +584,17 @@ static int finish_job(const struct job *j, const char *warn_title, const char *f
 
 /* ---- The archive ---- */
 
-/* The archive at path, read again: its tree, what it is. 0, or -1 (said). */
-static int load_archive(const char *where)
+/* The archive at path (arc.path itself too), read again: its tree, what it is. 0, or -1 (said). */
+static int load_archive(const char *path)
 {
     struct job j = { .load_entries = 1 };
-    char title[PATH_MAX + 32], keep[PATH_MAX] = "", path[PATH_MAX];
+    char title[PATH_MAX + 32], keep[PATH_MAX] = "";
     char **was_open = NULL;
     int nopen = 0;
-    snprintf(path, sizeof path, "%s", where);
     if (strcmp(path, arc.path) != 0) {
         explicit_bzero(arc.password, sizeof arc.password);
         arc.have_password = 0;
+        base_copy_z(arc.path, sizeof arc.path, path);
     } else {
         /* The same archive again (after adding or removing): as it was shown. */
         if (main_app.list_sel < nrows) snprintf(keep, sizeof keep, "%s", nodes[rows[main_app.list_sel]].key);
@@ -616,7 +602,6 @@ static int load_archive(const char *where)
         for (int i = 1; was_open && i < nnodes; i++)
             if (nodes[i].open) was_open[nopen++] = strdup(nodes[i].key);
     }
-    snprintf(arc.path, sizeof arc.path, "%s", path);
     arc.files = arc.dirs = arc.encrypted = 0;
     arc.bytes = 0;
     arc.format[0] = '\0';
@@ -751,7 +736,9 @@ static void draw_row(int i, struct ui_rect area, int selected, int focused, void
     uint32_t bg = selected ? ACCENT : e->marked ? MARK : BG;
     uint32_t fg = selected ? ON_ACCENT : e->implicit ? DIM : FG;
     screen_fill(area.col, r, area.cols, 1, bg);
-    snprintf(text, sizeof text, "%*s%s%s%s", depth[i] * 2, "",
+    int depth = 0;
+    for (int p = e->parent; p > 0; p = nodes[p].parent) depth++;
+    snprintf(text, sizeof text, "%*s%s%s%s", depth * 2, "",
              e->type == 'd' ? (e->open || filter[0] ? "- " : "+ ") : "  ", e->name, e->enc ? " *" : "");
     ui_draw_fit(1, r, text, wn - 1, 1, fg, bg);
     int c = 1 + wn;
@@ -838,21 +825,22 @@ static void sync_app(struct ui_app *app, void *arg)
 
 /* ---- Preview and open ---- */
 
-/* Preview (the framebuffer program for its type, as Ark's internal
- * viewer), open (its application), or open with (home asks). */
-enum { OPEN_PREVIEW, OPEN_APP, OPEN_ASK };
+/* The folder of this run's preview number seq: 0, or -1 when its path is too long. */
+static int preview_dir(char *out, size_t size, int seq)
+{
+    return snprintf(out, size, "%s/%s/%d-%d", user_home, ARCHIVE_PREVIEW_DIR, (int)getpid(), seq) < (int)size ? 0 : -1;
+}
 
-static void open_entry(int how)
+/* ARC_PREVIEW (the framebuffer program for its type, as Ark's internal
+ * viewer), ARC_EXTERNAL (its application), or ARC_OPEN_WITH (home asks). */
+static void open_entry(int command)
 {
     char path[PATH_MAX], dir[PATH_MAX], key[PATH_MAX], title[PATH_MAX + 32], type[OPEN_TYPE], names[8][OPEN_NAME];
-    const char *with = how == OPEN_ASK ? "ask" : NULL;
+    const char *with = command == ARC_OPEN_WITH ? "ask" : NULL;
     if (main_app.list_sel >= nrows) return;
     struct node *e = &nodes[rows[main_app.list_sel]];
     if (e->type == 'd') { e->open = !e->open; build_rows(rows[main_app.list_sel]); return; }
-    char tail[sizeof ARCHIVE_PREVIEW_DIR + 32];
-    int tlen = snprintf(tail, sizeof tail, "/%s/%d-%d", ARCHIVE_PREVIEW_DIR, (int)getpid(), ++preview_seq);
-    size_t used = base_copy_z(dir, PATH_MAX, user_home);
-    if (base_copy_z(dir + used, PATH_MAX - used, tail) != (size_t)tlen) return;
+    if (preview_dir(dir, sizeof dir, ++preview_seq) < 0) return;
     snprintf(key, sizeof key, "%s", e->key);
     snprintf(title, sizeof title, _("Extracting %s..."), e->name);
     struct job j = { .total = e->size };
@@ -862,7 +850,7 @@ static void open_entry(int how)
     archive_decode(key, key, strlen(key) + 1, 0);
     int len = snprintf(path, sizeof path, "%s/%s", dir, base_path_name(key));
     if (len < 0 || len >= (int)sizeof path) return;
-    if (how == OPEN_PREVIEW) {
+    if (command == ARC_PREVIEW) {
         base_fsuid(1, user_uid, user_gid);
         int typed = open_type(path, type, sizeof type) == 0;
         base_fsuid(0, user_uid, user_gid);
@@ -1082,11 +1070,6 @@ static int archive_dialog(struct dialog_ctx *ctx, const char *title)
     return r == 1;
 }
 
-static int extraction_dialog(struct extraction *x, int can_select)
-{
-    return archive_dialog(&(struct dialog_ctx){ .x = x, .can_select = can_select }, _("Extract"));
-}
-
 /* The defaults as Ark's: here (the archive's folder), into a subfolder
  * named as the archive when it holds more than one thing. */
 static void extraction_defaults(struct extraction *x, int selected)
@@ -1143,10 +1126,9 @@ static int extract_with(const struct extraction *x, int batch_direct)
     int nw = finish_job(&j, _("Extracted with warnings."), !batch_direct && j.status == WORKER_NO_PASSWORD
                         ? _("No password: nothing extracted.") : _("Extraction failed."));
     if (batch_direct) return j.status;
-    if (j.status == WORKER_DONE) {
-        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Extracted to %s (%d warning).", "Extracted to %s (%d warnings).", nw), j.done, nw);
-        else ui_notice_set(&notice, THEME_ACCENT_TEXT, _("Extracted to %s."), j.done);
-    } else ui_notice_set(&notice, THEME_ERROR, "%s", j.status == WORKER_CANCELLED ? _("Extraction cancelled.") : _("Extraction failed."));
+    if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Extracted to %s (%d warning).", "Extracted to %s (%d warnings).", nw), j.done, nw);
+    else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("Extracted to %s."), j.done);
+    else ui_notice_set(&notice, THEME_ERROR, "%s", j.status == WORKER_CANCELLED ? _("Extraction cancelled.") : _("Extraction failed."));
     return j.status;
 }
 
@@ -1283,9 +1265,7 @@ static int invoke_command(int id, void *arg)
         explicit_bzero(c.password, sizeof c.password);
         break;
     }
-    case ARC_PREVIEW: open_entry(OPEN_PREVIEW); break;
-    case ARC_EXTERNAL: open_entry(OPEN_APP); break;
-    case ARC_OPEN_WITH: open_entry(OPEN_ASK); break;
+    case ARC_PREVIEW: case ARC_EXTERNAL: case ARC_OPEN_WITH: open_entry(id); break;
     case ARC_EXTRACT: case ARC_EXTRACT_ALL: {
         /* The selection, as Ark's, is what is marked; with nothing marked,
          * "Selected files only" is the entry at the cursor. */
@@ -1294,7 +1274,8 @@ static int invoke_command(int id, void *arg)
         if (!arc.path[0]) break;
         for (int i = 1; i < nnodes; i++) marked |= nodes[i].marked;
         extraction_defaults(&x, id != ARC_EXTRACT_ALL && marked);
-        if (extraction_dialog(&x, nrows > 0) && extract_with(&x, 0) == WORKER_DONE && x.close_after) quit = 1;
+        if (archive_dialog(&(struct dialog_ctx){ .x = &x, .can_select = nrows > 0 }, _("Extract")) &&
+            extract_with(&x, 0) == WORKER_DONE && x.close_after) quit = 1;
         break;
     }
     case ARC_ADD: {
@@ -1310,14 +1291,10 @@ static int invoke_command(int id, void *arg)
         args[n] = name;
         snprintf(title, sizeof title, _("Adding %s..."), name);
         run_worker(&j, title, args, NULL);
-        if (j.status == WORKER_DONE) {
-            load_archive(arc.path);
-            int nw = finish_job(&j, _("Added with warnings."), NULL);
-            if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("%s added (%d warning).", "%s added (%d warnings).", nw), name, nw);
-            else ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s added."), name);
-        } else {
-            finish_job(&j, NULL, _("Nothing was added."));
-        }
+        if (j.status == WORKER_DONE) load_archive(arc.path);
+        int nw = finish_job(&j, _("Added with warnings."), _("Nothing was added."));
+        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("%s added (%d warning).", "%s added (%d warnings).", nw), name, nw);
+        else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s added."), name);
         break;
     }
     case ARC_REMOVE: {
@@ -1332,12 +1309,10 @@ static int invoke_command(int id, void *arg)
         if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = question, .on_help = help_screen, .quit_flag = &quit }) != 1) break;
         j.total = arc.bytes > selected_bytes ? arc.bytes - selected_bytes : 0;
         run_worker(&j, _("Removing..."), args, NULL);
-        if (j.status == WORKER_DONE) {
-            load_archive(arc.path);
-            int nw = finish_job(&j, _("Removed with warnings."), NULL);
-            if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Removed with %d warning.", "Removed with %d warnings.", nw), nw);
-            else ui_notice_set(&notice, THEME_ACCENT_TEXT, P_("%d entry removed.", "%d entries removed.", n), n);
-        } else finish_job(&j, NULL, _("Nothing was removed."));
+        if (j.status == WORKER_DONE) load_archive(arc.path);
+        int nw = finish_job(&j, _("Removed with warnings."), _("Nothing was removed."));
+        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Removed with %d warning.", "Removed with %d warnings.", nw), nw);
+        else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, P_("%d entry removed.", "%d entries removed.", n), n);
         break;
     }
     case ARC_TEST: {
@@ -1346,11 +1321,11 @@ static int invoke_command(int id, void *arg)
         run_worker(&j, _("Testing the archive..."), (char *[]){ "test", arc.path, NULL }, NULL);
         int nw = finish_job(&j, _("The archive passed the integrity test with warnings."),
                             _("The archive failed the integrity test."));
-        if (j.status == WORKER_DONE) {
-            if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Integrity test finished with %d warning.",
-                                     "Integrity test finished with %d warnings.", nw), nw);
-            else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("The archive passed the integrity test."));
-        } else if (j.status != WORKER_CANCELLED)
+        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Integrity test finished with %d warning.",
+                                  "Integrity test finished with %d warnings.", nw), nw);
+        else if (j.status == WORKER_DONE)
+            ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("The archive passed the integrity test."));
+        else if (j.status != WORKER_CANCELLED)
             ui_notice_set(&notice, THEME_ERROR, "%s", _("The archive failed the integrity test."));
         break;
     }
@@ -1465,6 +1440,15 @@ static int app_event(struct ui_app *app, enum ui_app_event ev, int index, int ke
 
 /* ---- What the file manager asks for ---- */
 
+/* A batch that ends here: why, shown until a key. Its exit status. */
+static int batch_failed(const char *title, const char *why)
+{
+    struct job j = { 0 };
+    base_copy_z(j.error, sizeof j.error, why);
+    show_details(title, NULL, 0, &j);
+    return 1;
+}
+
 /* Ark's batch extraction: each archive into its folder (autodestination) or
  * destination, a subfolder as "Extract here" decides (autosubfolder); with
  * dialog, the extraction dialog first. */
@@ -1475,12 +1459,7 @@ static int batch_extract(char **files, int n, int dialog, int autosub, const cha
         struct extraction x = { .preserve = 1, .auto_sub = autosub };
         absolute(files[i], path, sizeof path);
         if (dialog) {
-            if (load_archive(path) < 0) {
-                struct job j = { 0 };
-                base_copy_z(j.error, sizeof j.error, msg);
-                show_details(_("The archive could not be opened."), NULL, 0, &j);
-                return 1;
-            }
+            if (load_archive(path) < 0) return batch_failed(_("The archive could not be opened."), msg);
             extraction_defaults(&x, 0);
         } else {
             base_copy_z(arc.path, sizeof arc.path, path);
@@ -1488,7 +1467,7 @@ static int batch_extract(char **files, int n, int dialog, int autosub, const cha
             archive_dir_of(path, x.dest, sizeof x.dest);
         }
         if (destination) base_copy_z(x.dest, sizeof x.dest, destination);
-        if (dialog && !extraction_dialog(&x, 0)) return 2;
+        if (dialog && !archive_dialog(&(struct dialog_ctx){ .x = &x }, _("Extract"))) return 2;
         int status = extract_with(&x, !dialog);
         if (status != WORKER_DONE) return status == WORKER_CANCELLED ? 2 : 1;
     }
@@ -1508,12 +1487,8 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
     for (int i = 0; i < n; i++) {
         absolute(files[i], path, sizeof path);
         archive_dir_of(path, i ? other : dir, PATH_MAX);
-        if (i && strcmp(other, dir) != 0) {
-            struct job j = { .error = "" };
-            base_copy_z(j.error, sizeof j.error, _("The files to compress are to be in one folder."));
-            show_details(_("Nothing was compressed."), NULL, 0, &j);
-            return 1;
-        }
+        if (i && strcmp(other, dir) != 0)
+            return batch_failed(_("Nothing was compressed."), _("The files to compress are to be in one folder."));
         base_copy_z(name_of[i], sizeof name_of[i], base_path_name(path));
         names[i] = name_of[i];
     }
@@ -1544,12 +1519,10 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
             if (add_to ? archive_ends_with(c.name, type->suffix) : !strcmp(type->suffix + 1, suffix)) break;
         }
         if (!type->suffix) {
-            if (add_to) {
-                struct job j = { 0 };
-                snprintf(j.error, sizeof j.error, _("%s: not a kind of archive that can be written."), c.name);
-                show_details(_("Nothing was compressed."), NULL, 0, &j);
-            }
-            return 1;
+            char why[512];
+            if (!add_to) return 1;
+            snprintf(why, sizeof why, _("%s: not a kind of archive that can be written."), c.name);
+            return batch_failed(_("Nothing was compressed."), why);
         }
         c.type = (int)(type - archive_types);
         c.level = type->ldef;
@@ -1574,11 +1547,8 @@ static void remove_previews(void)
 {
     for (int i = 1; i <= preview_seq; i++) {
         struct job j = { .quiet = 1 };
-        char dir[PATH_MAX], tail[sizeof ARCHIVE_PREVIEW_DIR + 32];
-        int len = snprintf(tail, sizeof tail, "/%s/%d-%d", ARCHIVE_PREVIEW_DIR, (int)getpid(), i);
-        size_t used = base_copy_z(dir, PATH_MAX, user_home);
-        if (base_copy_z(dir + used, PATH_MAX - used, tail) == (size_t)len)
-            run_worker(&j, "", (char *[]){ "remove", dir, NULL }, NULL);
+        char dir[PATH_MAX];
+        if (preview_dir(dir, sizeof dir, i) == 0) run_worker(&j, "", (char *[]){ "remove", dir, NULL }, NULL);
     }
 }
 

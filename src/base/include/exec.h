@@ -125,6 +125,9 @@ struct base_child {
 /* The spec's input and sink buffers and callback state must outlive the child;
  * the other pointed-to launch configuration is consumed at start. */
 int base_child_start(struct base_child *c, const struct base_child_spec *s);
+/* The same for a child that a socket of its own controls: only its PID is
+ * kept, for the caller to reap; its exec failure is not reported. */
+pid_t base_child_start_pid(const struct base_child_spec *s);
 /* Fill up to BASE_CHILD_POLL_MAX slots, return count and next timeout in ms.
  * Call step again after poll even if no descriptor is ready. */
 size_t base_child_pollfds(const struct base_child *c, struct pollfd fds[BASE_CHILD_POLL_MAX], int *timeout_ms);

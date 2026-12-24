@@ -687,14 +687,27 @@ int main(int argc, char **argv)
     copy_log(1);
     assert(strstr(copied[0], "beta log line 01") && strstr(copied[0], "beta log line 25"));
     /* Tab switches to the system log (LOCachy lines kept, unrelated driver noise skipped). */
-    log_system = 1; log_from = 0;
+    home_on_event(&home_app, UI_APP_EV_KEY, 0, '\t', 0, NULL, NULL);
     draw(0);
-    assert(canvas_has("Log: system log") && canvas_has("Tab: container log") &&
+    assert(log_system && log_from == 0 && canvas_has("Log: system log") && canvas_has("Tab: container log") &&
            canvas_has("init: ending locachy-seat") && canvas_has("extdisplay: link down") &&
            !canvas_has("usb 1-1: noise"));
     copied[0][0] = '\0';
     copy_log(1);
-    assert(strstr(copied[0], "seat: released in 52 ms") && !strstr(copied[0], "usb 1-1: noise"));
+    assert(strstr(copied[0], "seat: released in 52 ms") && !strstr(copied[0], "usb 1-1: noise") &&
+           !strstr(copied[0], "beta log line"));
+    /* Tab again, and L twice (closed, opened): the container's own lines only. */
+    static const int again[] = { '\t', 'l', 'l' };
+    for (size_t i = 0; i < sizeof again / sizeof *again; i++) {
+        home_on_event(&home_app, UI_APP_EV_KEY, 0, again[i], 0, NULL, NULL);
+        assert(page == (i == 1 ? HOME_GRID : HOME_LOGS) && !log_system);
+        if (page == HOME_GRID) continue;
+        draw(0);
+        assert(canvas_has("beta log line 25") && !canvas_has("init: ending locachy-seat"));
+        copied[0][0] = '\0';
+        copy_log(1);
+        assert(strstr(copied[0], "beta log line 01") && !strstr(copied[0], "seat: released in 52 ms"));
+    }
     open_logs();
     assert(page == HOME_GRID);
     unlink(beta_log);

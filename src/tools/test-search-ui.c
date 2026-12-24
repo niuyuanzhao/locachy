@@ -242,7 +242,6 @@ static void test_protocol(void)
     enum proto_line_kind pk = search_parse_line(
         "R 1 doc\t/home/u/Documents/report.pdf\treport.pdf\t", &hit, &stats);
     CHECK(pk == PROTO_HIT);
-    CHECK(hit.layer == 1);
     CHECK(hit.source == RES_FILE);
     CHECK(hit.kind == SEARCH_KIND_DOC);
     CHECK(strcmp(hit.path, "/home/u/Documents/report.pdf") == 0);
@@ -253,7 +252,6 @@ static void test_protocol(void)
     pk = search_parse_line(
         "R 2 text\t/home/u/notes.md\tnotes.md\t...quarterly budget summary...", &hit, &stats);
     CHECK(pk == PROTO_HIT);
-    CHECK(hit.layer == 2);
     CHECK(hit.source == RES_CONTENT);
     CHECK(hit.kind == SEARCH_KIND_TEXT);
     CHECK(strcmp(hit.snippet, "...quarterly budget summary...") == 0);
@@ -438,7 +436,7 @@ static void test_deduplication(void)
     CHECK(daemon_hits_add(&st, &l2_dup) == 0);
     CHECK(st.daemon_count == 1);
     CHECK(strcmp(st.daemon_hits[0].snippet, "Total budget is $500") == 0);
-    CHECK(st.daemon_hits[0].layer == 2);
+    CHECK(st.daemon_hits[0].source == RES_CONTENT);
 
     /* Distinct Layer 2 path is appended. */
     CHECK(daemon_hits_add(&st, &l2_only) == 1);
@@ -800,12 +798,12 @@ static void test_interaction_and_keys(void)
     st.q.text[0] = '\0';
     rebuild_view(&st);
     ui_app_draw(&app);
-    CHECK(st.card_x > 0 && st.card_y > 1 && st.card_w == 86);
+    CHECK(st.card.col > 0 && st.card.row > 1 && st.card.cols == 86);
 
-    /* Click on [Apps] tab inside the centered card (tab_row = card_y + 2, after "[All] "). */
+    /* Click on [Apps] tab inside the centered card (tab_row = card.row + 2, after "[All] "). */
     memset(&g_ptr, 0, sizeof g_ptr);
-    g_ptr.row = st.card_y + 2;
-    g_ptr.col = st.card_x + 8;
+    g_ptr.row = st.card.row + 2;
+    g_ptr.col = st.card.col + 8;
     g_ptr.button = BTN_LEFT;
     g_ptr.pressed = 1;
     g_ptr.clicks = 1;
@@ -836,7 +834,7 @@ static void test_interaction_and_keys(void)
     /* Click outside the centered card on framebuffer dismisses search. */
     st.quit = 0;
     memset(&g_ptr, 0, sizeof g_ptr);
-    g_ptr.row = st.card_y;
+    g_ptr.row = st.card.row;
     g_ptr.col = 0;
     g_ptr.button = BTN_LEFT;
     g_ptr.pressed = 1;
@@ -848,7 +846,7 @@ static void test_interaction_and_keys(void)
     setenv("LOCACHY_BACKEND", "wayland", 1);
     st.quit = 0;
     ui_app_draw(&app);
-    CHECK(st.card_x == 0 && st.card_y == 1 && st.card_w == g_cols && st.card_h == g_rows - 1);
+    CHECK(st.card.col == 0 && st.card.row == 1 && st.card.cols == g_cols && st.card.rows == g_rows - 1);
     unsetenv("LOCACHY_BACKEND");
 
     /* LOCACHY_REQUEST_FD "close\n" toggles floating search closed cleanly. */
@@ -858,11 +856,9 @@ static void test_interaction_and_keys(void)
     st.quit = 0;
     CHECK(base_lines_feed(&st.input, "close\n", 6) == 0 && !st.quit);
     CHECK(write(rpipe[1], "disclose\nclo", 12) == 12);
-    req_read_in(&st);
-    CHECK(!st.quit);
+    CHECK(feed_ready(st.req_fd, &st.requests) == 1 && !st.quit);
     CHECK(write(rpipe[1], "se\n", 3) == 3);
-    req_read_in(&st);
-    CHECK(st.quit == 1);
+    CHECK(feed_ready(st.req_fd, &st.requests) < 0 && st.quit == 1);
     close(rpipe[1]);
 
     search_state_free(&st);

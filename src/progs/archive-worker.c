@@ -319,9 +319,7 @@ static int sz_errors(const char *line, size_t len, void *arg)
         }
     }
     if (o->block <= 0 || !text[0]) return 0;
-    char *w = o->warning[o->block - 1];
-    size_t n = strlen(w);
-    snprintf(w + n, sizeof o->warning[0] - n, "%s%s", n ? "; " : "", text);
+    base_append(o->warning[o->block - 1], sizeof o->warning[0], "; ", "%s", text);
     return 0;
 }
 
@@ -538,8 +536,7 @@ static void scan(struct scan *s, int show, const char *verb)
     snprintf(s->format_name, sizeof s->format_name, "%s", archive_format_name(a) ? archive_format_name(a) : "");
     for (int i = 0; i < archive_filter_count(a); i++) {
         if (archive_filter_code(a, i) == ARCHIVE_FILTER_NONE) continue;
-        size_t n = strlen(s->filters);
-        snprintf(s->filters + n, sizeof s->filters - n, "%s%s", n ? "," : "", archive_filter_name(a, i));
+        base_append(s->filters, sizeof s->filters, ",", "%s", archive_filter_name(a, i));
     }
     const char *why = r == ARCHIVE_FATAL ? archive_error_string(a) : NULL;
     char msg[512];
@@ -1056,7 +1053,6 @@ static void op_write(int argc, char **argv)
                 fail("%s", archive_error_string(w));
         }
         if (add && chdir(dir) != 0) fail("%s: %s", dir, strerror(errno));
-        int before = warning_count;
         void *written = NULL;
         if (create || add) {
             struct archive *d = archive_read_disk_new();
@@ -1106,7 +1102,7 @@ static void op_write(int argc, char **argv)
         }
         if (create && warning_count > 0) fail("%d of the files could not be added: no archive was made", warning_count);
         if (r) {
-            int add_failed = warning_count - before;
+            int add_failed = warning_count; /* nothing but adding has warned yet */
             for (; st == ARCHIVE_OK; st = next_entry(r, &e)) {
                 char path[PATH_MAX];
                 if (stop) finish(WORKER_CANCELLED);
@@ -1236,7 +1232,6 @@ int main(int argc, char **argv)
             }
             emit("D", archive_path, NULL);
         } else {
-            static const char hex[] = "0123456789abcdef";
             const EVP_MD *md[3] = { EVP_md5(), EVP_sha1(), EVP_sha256() };
             EVP_MD_CTX *ctx[3];
             char text[3][EVP_MAX_MD_SIZE * 2 + 1];
@@ -1256,8 +1251,7 @@ int main(int argc, char **argv)
                 unsigned len = 0;
                 EVP_DigestFinal_ex(ctx[i], sum, &len);
                 EVP_MD_CTX_free(ctx[i]);
-                for (unsigned k = 0; k < len; k++) { text[i][2 * k] = hex[sum[k] >> 4]; text[i][2 * k + 1] = hex[sum[k] & 15]; }
-                text[i][2 * len] = '\0';
+                base_hex_encode(sum, len, text[i]);
             }
             emit("H", text[0], text[1], text[2], NULL);
         }

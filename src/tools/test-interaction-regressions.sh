@@ -458,6 +458,8 @@ build init-screen "$src/tools/test-init-screen.c"
 run init-screen bash -c 'cd "$1" && ./init-screen init-fixtures' init-screen "$out"
 build init-power "$src/tools/test-init-power.c"
 run init-power bash -c 'mkdir -p "$2" && exec "$1" "$2"' init-power "$out/init-power" "$out/init-power-fixtures"
+build init-boot-failed "$src/tools/test-init-boot-failed.c"
+run init-boot-failed "$out/init-boot-failed" "$out/init-boot-failed-fixtures"
 build init-lock "$src/tools/test-init-lock.c"
 # Process 1's lock screen: start()'s cgroups on a tmpfs over /sys/fs/cgroup, in user and mount namespaces.
 run init-lock bash -c 'cd "$1" && unshare --user --map-root-user --mount --propagation private \
@@ -518,12 +520,12 @@ run drives-state "$out/drives-state" "$out/drives-fixtures"
 build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
 run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera kernel-choice \
-            boot-kernel update-boot root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper libva-intel-driver gamescope rclone \
+            boot-kernel update-boot root-boot-unit install installer-profile installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper libva-intel-driver gamescope rclone \
             local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors vm target-root build-matrix; do
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
-for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session runtime-hook ime-deploy; do # no scratch directory
+for test in last-release xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session runtime-hook ime-deploy board-kernel medium-boards; do # no scratch directory
     # prepared-builder: locachy-build refuses regression inputs below a group- or world-writable
     # directory (/tmp among them), so without XDG_RUNTIME_DIR its scratch (TMPDIR) is under OUT.
     base=

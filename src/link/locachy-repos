@@ -2,7 +2,7 @@
 """locachy-repos: LOCachy's stacked pacman repositories, mirror ranking, and keyring repair.
 
 Commands:
-  config [--level L] [--cpu C] [--mirrors DIR] [--rc FILE]  print generated pacman.conf
+  config [--level L] [--cpu C] [--mirrors DIR] [--rc FILE] [--root DIR]  print generated pacman.conf
   apply [--set SECTION=on|off]...                           write /etc/pacman.conf if leaves stay resolvable
   rank [--country CC] [--dir DIR] [--cachyos-levels v3,v4] [--due]
   rank-timer                                                periodic ranking daemon (service_repos_rank)
@@ -139,7 +139,28 @@ def cachyos_mirror_levels(level, cpu):
                    if re.fullmatch(r"cachyos-v\d-mirrorlist", f)})
 
 
-def config(level, cpu, mirrors, rc):
+def board_section(root="/"):
+    """The [board] section, of the board's own kernel (locachy_board.py), while root has its database; else ""."""
+    name = os.path.basename(lsys.BOARD_LAYER)
+    if not os.path.isfile(os.path.join(root, lsys.BOARD_LAYER.lstrip("/"), name + ".db")):
+        return ""
+    return f"\n[{name}]\nSigLevel = Never\nServer = file://{lsys.BOARD_LAYER}\n"  # made here, from checked files
+
+
+def without_board(text):
+    """A pacman.conf without its [board] section."""
+    return locachy_stack.rewrite_pacman_conf_sections(text, drop=[os.path.basename(lsys.BOARD_LAYER)]).rstrip("\n") + "\n"
+
+
+def update_board_section():
+    """Put the [board] section in pacman.conf, or take it out, as its database is there or not."""
+    def edit(old):
+        new = (without_board((old or b"").decode()) + board_section()).encode()
+        return locachy_config.UNCHANGED if old in (None, new) else new
+    locachy_config.transaction(PACMAN_CONF, edit)
+
+
+def config(level, cpu, mirrors, rc, root="/"):
     optional = " and ".join("repo_" + s for s in _level_arch(level)["repo_sections"][1:])
     lines = [
         "# Written by locachy-repos (settings: Software Sources); rc.conf's",
@@ -154,7 +175,7 @@ def config(level, cpu, mirrors, rc):
     ]
     for name, mirrorlist in stack(level, cpu, sections(rc, level)):
         lines += ["", f"[{name}]", f"Include = {mirrors}/{mirrorlist}"]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + board_section(root)
 
 
 def system(level=None, cpu=None):
@@ -203,10 +224,10 @@ def cmd_apply(args):
     with open(PACMAN_CONF, encoding="utf-8") as f:
         old = f.read()
     if new != old:
-        leaves = declared()
+        leaves = declared() if without_board(new) != without_board(old) else []  # the board's layer takes nothing away
         with tempfile.TemporaryDirectory(prefix="locachy-repos-") as d:
-            before = resolvable(old, leaves, os.path.join(d, "old"))
-            after = resolvable(new, leaves, os.path.join(d, "new"))
+            before = resolvable(old, leaves, os.path.join(d, "old")) if leaves else set()
+            after = resolvable(new, leaves, os.path.join(d, "new")) if leaves else set()
         if lost := sorted(before - after):
             print("locachy-repos: not changed: these declared packages need what would be turned off "
                   "(remove them first): " + " ".join(lost), file=sys.stderr)
@@ -463,15 +484,7 @@ def ranked_time(d):
     the epoch); None when there was none, or it cannot be read."""
     r = read_record(d) or {}
     lists = ("arch", "cachyos", "alhp") if lsys.arch_info()["has_cachyos"] else ("arch",)
-    if not all(r.get(k) is True for k in lists):  # "kept" is not a fresh ranking
-        return None
-    when = r.get("time")
-    if when is None:  # a record from before "time" was written
-        try:
-            when = time.mktime(time.strptime(r.get("at", ""), "%Y-%m-%d %H:%M"))
-        except ValueError:
-            return None
-    return when
+    return r.get("time") if all(r.get(k) is True for k in lists) else None  # "kept" is not a fresh ranking
 
 
 RANK_DAYS = 1  # repos_rank_days when rc.conf has none: ranked again once a day
@@ -650,12 +663,12 @@ def cmd_keyring(args):
     kr_pkgs = stack.keyring_packages(args.dbpath, args.keyrings)
     damaged = set(stack.damaged_keyring_packages(kr_pkgs, args.dbpath, args.keyrings))
     upgraded_pkgs = []
+    fetch = partial(stack.fetch_merged, gpgdir=gpgdir, net=in_net, timeout=300, disable_sandbox_filesystem=True)
     with tempfile.TemporaryDirectory(prefix="locachy-keyring-") as work:
         work_raw, work_merged = os.path.join(work, "raw"), os.path.join(work, "merged")
         upgrade_dir, upgrade_conf = work_merged, args.config
         try:
-            stack.fetch_merged(args.config, work_merged, raw_dir=work_raw, gpgdir=gpgdir,
-                               net=in_net, timeout=300, disable_sandbox_filesystem=True)
+            fetch(args.config, work_merged, raw_dir=work_raw)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-repos: initial full repository refresh failed: {e}", file=sys.stderr, flush=True)
             upgrade_dir = None
@@ -672,8 +685,7 @@ def cmd_keyring(args):
                         conf_text, drop={None, *repos} - {repo_name}))
                     one_raw = os.path.join(work, f"single-{idx}", "raw")
                     try:
-                        stack.fetch_merged(single_conf, os.path.join(work, f"single-{idx}", "merged"), raw_dir=one_raw,
-                                           gpgdir=gpgdir, net=in_net, timeout=300, disable_sandbox_filesystem=True, repos=[repo_name])
+                        fetch(single_conf, os.path.join(work, f"single-{idx}", "merged"), raw_dir=one_raw, repos=[repo_name])
                     except (OSError, RuntimeError, subprocess.SubprocessError) as err:
                         print(f"locachy-repos: keyring bootstrap: {repo_name} failed verification ({err})", file=sys.stderr, flush=True)
                         continue
@@ -728,10 +740,8 @@ def cmd_keyring(args):
     try:
         with (contextlib.nullcontext(args.check_db) if use_check_db else
               tempfile.TemporaryDirectory(prefix="locachy-keyring-verify-")) as top:
-            stack.fetch_merged(args.config, os.path.join(top, "merged"),
-                               raw_dir=top if use_check_db else os.path.join(top, "raw"),
-                               local_db=local_db if use_check_db else None, gpgdir=gpgdir,
-                               net=in_net, timeout=300, disable_sandbox_filesystem=True)
+            fetch(args.config, os.path.join(top, "merged"), raw_dir=top if use_check_db else os.path.join(top, "raw"),
+                  local_db=local_db if use_check_db else None)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         print(f"locachy-repos: keyring verification failed: {e}", file=sys.stderr)
@@ -769,7 +779,6 @@ def cmd_status(args):
     return 0
 
 
-PKG_LOCK_FD = -1
 # The host package domain (locachy_transaction.DOMAIN_LOCK): fixed, as in
 # locachy-pkg; a test harness may assign another path to this name.
 DOMAIN_LOCK_PATH = "/run/locachy/pkg.lock"
@@ -779,7 +788,7 @@ jobs_helper = partial(lsys.load_helper, "locachy_jobs", __file__)
 
 
 def job_route(args):
-    global PKG_LOCK_FD
+    """The exit status of the job args became, or None to run them here, the package domain then held."""
     import locachy_transaction as tx
     request = None
     if args.command == "apply":
@@ -794,10 +803,7 @@ def job_route(args):
         custom = any(getattr(args, name) != path for name, path in KEYRING_PATHS.items())
         if not custom and not args.no_wkd and not args.no_refresh:
             request = "repos-keyring", []
-    jobs = jobs_helper()
-    mode = jobs.execution_mode()
-    status, PKG_LOCK_FD = tx.route_domain(jobs, request, path=DOMAIN_LOCK_PATH, lock=not custom, mode=mode)
-    return status, mode
+    return tx.route_domain(jobs_helper(), request, path=DOMAIN_LOCK_PATH, lock=not custom)[0]
 
 
 def main():
@@ -805,7 +811,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     lsys.add_subcommands(sub, {
         "config": dict(args=(("--level",), ("--cpu",),
-                             ("--mirrors", dict(default=MIRRORS)), ("--rc", dict(default=RC_CONF)))),
+                             ("--mirrors", dict(default=MIRRORS)), ("--rc", dict(default=RC_CONF)),
+                             ("--root", dict(default="/", help="the system it is for, which has the board's layer or not")))),
         "apply": dict(args=(("--set", dict(action="append", default=[], metavar="SECTION=on|off")),)),
         "rank": dict(args=(("--country",), ("--dir", dict(default=MIRRORS)),
                            ("--cachyos-levels",), ("--due", dict(action="store_true")))),
@@ -831,10 +838,10 @@ def main():
                 failed_at, wake = rank_timer_step(jobs, MIRRORS, failed_at)
                 sleep_until(wake, watch)
         if args.command == "config":
-            sys.stdout.write(config(*system(args.level, args.cpu), args.mirrors, read_conf(args.rc)))
+            sys.stdout.write(config(*system(args.level, args.cpu), args.mirrors, read_conf(args.rc), args.root))
             return 0
         if args.command in ("apply", "rank", "keyring"):
-            routed, _ = job_route(args)
+            routed = job_route(args)
             if routed is not None:
                 return routed
             fix_modes(getattr(args, "dir", MIRRORS))

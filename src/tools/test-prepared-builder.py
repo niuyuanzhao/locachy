@@ -701,6 +701,25 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn("--prepare-base needs the batch's own mount namespace", result.stderr)
         self.assertNotIn(overlay('/', base, 'ro,'), calls)
 
+    def test_the_pinned_directory_may_end_in_a_slash_and_is_never_empty(self):
+        """A person types it (--regress-prepared), completed by the shell."""
+        plan, _data, _tx = self.sealed_validation_fixture()
+        run = self.run_validation('--regress-prepared', f'{plan}/')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(len(list(plan.glob('regression.*'))), 1)
+        link = plan.with_name('link')
+        link.symlink_to(plan)
+        for args, reason in ((('--prepare-batch', '', self.plan_sha), 'needs a pinned update directory'),
+                             (('--regress-prepared', '/', self.plan_sha), 'absolute canonical pinned directory'),
+                             (('--prepare', str(link), '--aur', self.name), 'absolute canonical pinned directory')):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                refused = subprocess.run(['bash', str(self.script), *args], env=self.env,
+                                         capture_output=True, text=True, timeout=LIMIT)
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(reason, refused.stderr)
+                self.assertFalse(self.log.exists())
+
     def test_developer_regression_keeps_separate_logs_and_never_publishes_update_proof(self):
         plan, data, tx = self.sealed_validation_fixture()
         notice = self.bdir / 'untrusted-keys'
@@ -913,6 +932,7 @@ class PreparedBuilder(m.LocalBuild):
         calls = self.log.read_text()
         self.assertIn('pacman -Rdd --noscriptlet --noconfirm example python-dlib', calls)
         self.assertIn('--ignore example,python-dlib', calls)
+        self.assertRegex(result.stdout, r'(?s)python-dlib: aur build start \d+\.\d+\n.*python-dlib: aur build end \d+\.\d+\n')
         self.assertIn('--assume-installed python-dlib=20.1-1', calls)
         self.assertIn('--assume-installed dlib=20.1-1', calls)
         self.assertIn(f'pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps {local_art}', calls)
@@ -1026,7 +1046,8 @@ class PreparedBuilder(m.LocalBuild):
     def test_prepare_base_prunes_unmanaged_packages_and_records_manifest(self):
         """With keep_roots in plan.json, prepare_base records live deps of
         temporarily removed local packages, prunes unmanaged drift packages
-        after pacman -Su, and writes pruned-unmanaged.txt before target-base-packages.txt."""
+        after pacman -Su, and writes pruned-unmanaged.txt before target-base-packages.txt.
+        A kernel may come back over its module tree kept on the host, which this root has too."""
         plan = self.root / 'plan'
         plan.mkdir()
         (plan / 'plan.json').write_text(json.dumps({
@@ -1044,6 +1065,13 @@ class PreparedBuilder(m.LocalBuild):
             (d / 'desc').write_text(body)
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.env['TEST_FAKE_ROOT'] = str(fake_root)
+        kept = fake_root / 'usr/lib/modules/7.4.0-1-x/.locachy-preserved'
+        kept.parent.mkdir(parents=True)
+        kept.touch()
+        helper = self.script.with_name('locachy_transaction.py')
+        text = helper.read_text()
+        self.assertIn('MODULES = "/usr/lib/modules"\n', text)
+        helper.write_text(text.replace('MODULES = "/usr/lib/modules"\n', f'MODULES = "{fake_root}/usr/lib/modules"\n'))
         # Rewrite the hardcoded / paths in the chroot prepare_base calls to fake_root and scratch keep_extra.
         text = self.script.read_text()
         text = text.replace('keep_extra=/run/locachy-keep-extra', f'keep_extra={self.root / "keep-extra"}')
@@ -1064,6 +1092,8 @@ class PreparedBuilder(m.LocalBuild):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.log.read_text().splitlines()
         self.assertIn('pacman -Rdd --noscriptlet --noconfirm example', calls)
+        [upgrade] = [call for call in calls if call.startswith('pacman -Su ')]
+        self.assertIn(' --overwrite usr/lib/modules/7.4.0-1-x/* ', upgrade + ' ')
         self.assertIn('pacman -Rdd --noscriptlet --noconfirm stale-compat', calls)
         self.assertLess(calls.index('pacman -Rdd --noscriptlet --noconfirm stale-compat'),
                         calls.index('pacman -Q'))

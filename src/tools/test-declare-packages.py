@@ -22,7 +22,7 @@ loader = importlib.machinery.SourceFileLoader("declare_packages", str(SOURCE / "
 spec = importlib.util.spec_from_loader(loader.name, loader)
 declare = importlib.util.module_from_spec(spec)
 loader.exec_module(declare)
-manifest_names = declare.config().manifest_names
+manifest_names = declare.cfg.manifest_names
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
@@ -109,8 +109,9 @@ class DeclarePackages(unittest.TestCase):
         other = self.root / "other"
         other.write_text("base\n")
         self.manifest.symlink_to(other)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(OSError, "not a regular file"):
             self.run_declare()
+        self.assertFalse(self.record.exists())
         self.assertEqual(other.read_text(), "base\n")
 
     def test_shipped_definitions_declare_what_came_after_08d2a66(self):

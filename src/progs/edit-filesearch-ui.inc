@@ -1,10 +1,7 @@
 /* Find in Files adapter. Include after edit-session-ui.inc, before actions.
  * Hooks: filesearch_menu(); filesearch_tick() once per step; while
  * filesearch_active() clamp event timeout to 50ms; filesearch_done() on exit. */
-#ifndef EDIT_FILESEARCH_UI_INCLUDED
-#define EDIT_FILESEARCH_UI_INCLUDED
 #include "edit-filesearch.h"
-#include <glib.h>
 
 /* Kate keeps the fields as edited even when the search form closes. Scope
  * 0 is Folder, 1 Current Project, 2 Open Documents (the default). */
@@ -32,17 +29,19 @@ static int filesearch_active(void)
 {
     return filesearch_ui.search && !filesearch_ui.search->done;
 }
-static void filesearch_tick(void)
+/* 1 when results or the search's state moved. */
+static int filesearch_tick(void)
 {
-    if (!filesearch_active()) return;
+    if (!filesearch_active()) return 0;
     struct edit_filesearch *search = filesearch_ui.search;
     int rc = edit_filesearch_read(search);
-    if (!search->done) return;
+    if (!search->done) return rc != 0;
     char text[128];
     if (rc < 0) snprintf(text, sizeof text, _("Find in Files: %.*s"), (int)ui_cut(search->error, INT_MAX, 48), search->error);
     else snprintf(text, sizeof text, P_("Find in Files: %zu match (Search menu: results)",
                                         "Find in Files: %zu matches (Search menu: results)", search->count), search->count);
     say_toast(text);
+    return 1;
 }
 
 static int edit_modal_wait(void *arg)
@@ -140,8 +139,7 @@ static void filesearch_replace_checked(void)
         P_("Replace %zu checked match?\nOpen documents become unsaved undoable edits. Other files are saved atomically, preserving encoding and line endings. Changed snapshots are refused.",
            "Replace %zu checked matches?\nOpen documents become unsaved undoable edits. Other files are saved atomically, preserving encoding and line endings. Changed snapshots are refused.",
            checked), checked);
-    const char *const buttons[] = {_("&Replace Checked"), _("&Cancel")};
-    if (ask(_("Replace in Files"), question, buttons, 2, 1, 1) != 0) return;
+    if (!confirm(_("Replace in Files"), question, _("&Replace Checked"), 1)) return;
     GHashTable *visited = g_hash_table_new(g_str_hash, g_str_equal);
     size_t changed = 0;
     for (size_t i = 0; i < count; i++) {
@@ -377,4 +375,3 @@ static void filesearch_done(void)
     memset(&filesearch_ui, 0, sizeof filesearch_ui);
     filesearch_fields = (struct filesearch_fields){ .scope = 2, .recursive = 1, .include = "*" };
 }
-#endif

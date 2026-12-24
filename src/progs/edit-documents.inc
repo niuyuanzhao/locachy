@@ -35,10 +35,8 @@ struct docrow {
 };
 static struct docrow docs_rows[DOCS_MAX_ROWS];
 static int ndocs_rows;
-static struct {
-    unsigned long names;
-    int valid, list_mode, sort;
-} docs_rows_key;
+static int docs_rows_valid;  /* 0: made again at the next draw (documents, folders, mode or sorting changed) */
+static unsigned long docs_rows_names; /* the docs_name_gen they were made with */
 
 static struct {
     int valid;
@@ -65,7 +63,7 @@ static int docs_expanded_op(const char *path, int on)
         if (!docs_open_dirs) docs_open_dirs = g_hash_table_new_full(g_str_hash, g_str_equal, free, NULL);
         g_hash_table_add(docs_open_dirs, copy);
     }
-    docs_rows_key.valid = 0;
+    docs_rows_valid = 0;
     return on != 0;
 }
 
@@ -136,7 +134,7 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
 static void docs_build(int all, struct doc *reveal)
 {
     for (int i = 0; i < ndocs_rows; i++) free(docs_rows[i].path);
-    docs_rows_key.valid = 0;
+    docs_rows_valid = 0;
     int n = 0, nroots = 0, nt = 0;
     struct docchild *top = calloc((size_t)ndocs + 1, sizeof *top);
     char **roots = docs_list_mode ? NULL : calloc((size_t)(ndocs ? ndocs : 1), sizeof *roots);
@@ -212,19 +210,14 @@ static void docs_prepare(void)
     struct tab *cur = cur_tab();
     struct doc *a = cur ? cur->doc : NULL;
     int height = screen_rows() - 4;
-    if (!docs_rows_key.valid || docs_rows_key.names != docs_name_gen || a != docs_shown_active ||
-        docs_rows_key.list_mode != docs_list_mode || docs_rows_key.sort != docs_sort) {
+    if (!docs_rows_valid || docs_rows_names != docs_name_gen || a != docs_shown_active) {
         docs_build(0, a != docs_shown_active ? a : NULL);
         if (a != docs_shown_active) {
             docs_shown_active = a;
-            for (int i = 0; i < ndocs_rows; i++) {
-                if (docs_rows[i].doc && docs_rows[i].doc == a) {
-                    if (i < docs_top) docs_top = i; /* scrollTo */
-                    if (height > 0 && i >= docs_top + height) docs_top = i - height + 1;
-                }
-            }
+            for (int i = 0; a && i < ndocs_rows; i++) /* scrollTo */
+                if (docs_rows[i].doc == a) ui_scroll_to_entry(i, ndocs_rows, height, &docs_top, NULL, NULL);
         }
-        docs_rows_key = (typeof(docs_rows_key)){ docs_name_gen, 1, docs_list_mode, docs_sort };
+        docs_rows_valid = 1; docs_rows_names = docs_name_gen;
     }
     int x = 1;
     for (size_t i = 0; i < G_N_ELEMENTS(docs_toolbar); i++) {
@@ -278,9 +271,7 @@ static void docs_prepare(void)
             double t = hc ? (double)(hc - view + 1) / hc : 1;
             u->shade = theme_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
         }
-        docs_shade_cache.valid = 1;
-        docs_shade_cache.viewed = use_clock; docs_shade_cache.edited = edit_clock;
-        docs_shade_cache.base = base; docs_shade_cache.focus = focus;
+        docs_shade_cache = (typeof(docs_shade_cache)){ 1, use_clock, edit_clock, base, focus };
     }
     sidebar_rows = (struct ui_list){ .area = { 0, 4, SIDE_W, height }, .count = ndocs_rows, .top = docs_top,
         .selected = -1, .wheel_rows = WHEEL_LINES, .flags = UI_LIST_WHEEL_SCROLL, .hit_base = HIT_DOCROW,
@@ -290,7 +281,7 @@ static void docs_prepare(void)
 static void docs_forget(struct doc *d)
 {
     if (docs_shown_active == d) docs_shown_active = NULL;
-    docs_rows_key.valid = docs_shade_cache.valid = 0;
+    docs_rows_valid = docs_shade_cache.valid = 0;
 }
 
 static void docs_activate(struct doc *d)
@@ -324,8 +315,11 @@ static int docs_command(int id, void *arg)
 {
     int row = *(const int *)arg;
     struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
-    if (id >= DOCS_BY_NAME) { docs_sort = id - DOCS_BY_NAME; return 1; }
-    if (id >= DOCS_TREE) { docs_list_mode = id - DOCS_TREE; return 1; }
+    if (id >= DOCS_TREE) {
+        if (id >= DOCS_BY_NAME) docs_sort = id - DOCS_BY_NAME; else docs_list_mode = id - DOCS_TREE;
+        docs_rows_valid = 0;
+        return 1;
+    }
     if (id == DOCS_RELOAD || id == DOCS_CLOSE || id == DOCS_CLOSE_OTHER) {
         const struct docrow *parent = r;
         if (id == DOCS_CLOSE_OTHER) {

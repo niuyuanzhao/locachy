@@ -15,6 +15,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "file-io.h"
+
 static const int watched[] = {
     SIGCHLD, SIGALRM, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2,
     SIGWINCH, SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU
@@ -47,7 +49,7 @@ int main(int argc, char **argv)
     sigset_t signals;
     struct sigaction action = {0};
     pid_t child;
-    int result = 125, main_exited = 0, cleaning = 0, ready_fd = -1;
+    int result = 125, main_exited = 0, ready_fd = -1;
 
     const char *ready = getenv("LOCACHY_APP_READY_FD");
     if (ready) {
@@ -100,8 +102,7 @@ int main(int argc, char **argv)
     }
     if (child == 0) {
         close(exec_status[0]);
-        if (ready_fd >= 0)
-            close(ready_fd);
+        base_close(ready_fd);
         sigset_t empty;
         struct sigaction reset = {0};
         reset.sa_handler = SIG_DFL;
@@ -122,27 +123,19 @@ int main(int argc, char **argv)
             gid_t gid = gid_str && *gid_str ? (gid_t)strtoul(gid_str, NULL, 10) : (gid_t)uid;
             gid_t supp[16];
             size_t nsupp = 0;
-            if (gids_str && *gids_str) {
-                const char *p = gids_str;
-                while (*p) {
-                    char *end = NULL;
-                    errno = 0;
-                    unsigned long v = strtoul(p, &end, 10);
-                    if (errno || end == p || (*end && *end != ',') || nsupp >= sizeof supp / sizeof *supp) {
-                        int error = EINVAL;
-                        (void)write(exec_status[1], &error, sizeof error);
-                        fprintf(stderr, "locachy-app-init: invalid supplementary groups\n");
-                        _exit(126);
-                    }
-                    supp[nsupp++] = (gid_t)v;
-                    p = *end ? end + 1 : end;
-                    if (*end && !*p) {
-                        int error = EINVAL;
-                        (void)write(exec_status[1], &error, sizeof error);
-                        fprintf(stderr, "locachy-app-init: invalid supplementary groups\n");
-                        _exit(126);
-                    }
+            for (const char *p = gids_str ? gids_str : ""; *p;) {
+                char *end = NULL;
+                errno = 0;
+                unsigned long v = strtoul(p, &end, 10);
+                /* Another number follows every comma. */
+                if (errno || end == p || (*end && (*end != ',' || !end[1])) || nsupp >= sizeof supp / sizeof *supp) {
+                    int error = EINVAL;
+                    (void)write(exec_status[1], &error, sizeof error);
+                    fprintf(stderr, "locachy-app-init: invalid supplementary groups\n");
+                    _exit(126);
                 }
+                supp[nsupp++] = (gid_t)v;
+                p = *end ? end + 1 : end;
             }
             unsetenv("LOCACHY_APP_UID");
             unsetenv("LOCACHY_APP_GID");
@@ -177,29 +170,20 @@ int main(int argc, char **argv)
 
     close(exec_status[1]);
     int exec_error = 0;
-    ssize_t exec_result;
-    do {
-        exec_result = read(exec_status[0], &exec_error, sizeof exec_error);
-    } while (exec_result < 0 && errno == EINTR);
+    ssize_t exec_result = base_read_bytes_fd(exec_status[0], &exec_error, sizeof exec_error);
     close(exec_status[0]);
     if (exec_result != 0) {
-        int status;
-        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
         }
-        if (ready_fd >= 0) {
-            close(ready_fd);
-        }
+        base_close(ready_fd);
         return exec_result > 0 && exec_error == ENOENT ? 127 : 126;
     }
 
     /* Release the launch lock only after the application has passed exec. */
     if (ready_fd >= 0) {
-        ssize_t written;
-        do {
-            written = write(ready_fd, "ready\n", 6);
-        } while (written < 0 && errno == EINTR);
-        close(ready_fd);
-        if (written != 6) {
+        int sent = base_write_all(ready_fd, "ready\n", 6, 0);
+        base_close(ready_fd);
+        if (sent < 0) {
             perror("locachy-app-init: signal readiness");
             forward(SIGKILL);
             return 125;
@@ -213,7 +197,6 @@ int main(int argc, char **argv)
             if (pid == child) {
                 result = exit_code(status);
                 main_exited = 1;
-                cleaning = 1;
                 forward(SIGTERM);
                 /* Do not let a surviving helper keep the container alive
                  * after its main application has exited. */
@@ -240,7 +223,7 @@ int main(int argc, char **argv)
         if (sig == SIGCHLD)
             continue;
         if (sig == SIGALRM) {
-            if (cleaning)
+            if (main_exited)
                 forward(SIGKILL);
             continue;
         }
@@ -259,5 +242,5 @@ int main(int argc, char **argv)
         }
     }
     alarm(0);
-    return main_exited ? result : 125;
+    return result;
 }

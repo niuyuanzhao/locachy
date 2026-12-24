@@ -67,7 +67,7 @@ def set_provider(capability, package, path=None):
         raise ValueError(f"invalid AUR capability name: {capability!r}")
     if package is not None and (not isinstance(package, str) or not upstream.NAME_RE.fullmatch(package)):
         raise ValueError(f"invalid AUR package name: {package!r}")
-    locachy_config.set_kv_file(path or locachy_config.AUR_PROVIDERS, {capability: package})
+    locachy_config.update(path or locachy_config.AUR_PROVIDERS, {capability: package}, plain=True)
 
 
 def format_provider_choices(ambiguous):
@@ -265,6 +265,20 @@ def pacman_found(action, dep, view=()):
                           stderr=subprocess.DEVNULL).returncode == 0
 
 
+def in_repositories(names, view):
+    """Those of names that pacman could install from view's repositories, asked for all at once."""
+    left = sorted(names)
+    while left:
+        said = lsys.run_english(["pacman", "--config", view[0], "--dbpath", view[1], "-Sp", "--noconfirm", "--", *left])
+        if said.returncode == 0:
+            return set(left)
+        unknown = set(re.findall(r"^error: target not found: (\S+)$", said.stderr, re.M)) & set(left)
+        if not unknown:  # something else is wrong with some of them
+            return {name for name in left if pacman_found("-Sp", name, view)}
+        left = [name for name in left if name not in unknown]
+    return set()
+
+
 def resolve_deps(names, *, providers=None, view=(), include_roots=False, net=None, get=None):
     """Resolve transitive AUR dependencies of names in topological dependency-first order."""
     choices = read_providers() if providers is None else dict(providers)
@@ -343,6 +357,7 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
         roots = {}
         recipes = upstream.recipe_inventory(source / "pkgbuilds")
         aliases = upstream.recipe_aliases(recipes)
+        found = in_repositories({name for name in names if aliases.get(name, name) not in recipes}, view)
         for name in names:
             recipe_name = aliases.get(name, name)
             path = Path(recipes[recipe_name]) if recipe_name in recipes else None
@@ -351,9 +366,8 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
                     continue
                 package = json.loads((path / "upstream.json").read_text())["package"]
                 # Raw extra preserves the stable authority even if optimized wins.
-                details = subprocess.run(["pacman", "--config", config, "--dbpath", str(Path(db).parent / "raw"),
-                                   "-Si", "extra/" + package], check=True, capture_output=True, text=True,
-                                  env=dict(os.environ, LC_ALL="C")).stdout
+                details = lsys.run_english(["pacman", "--config", config, "--dbpath", str(Path(db).parent / "raw"),
+                                            "-Si", "extra/" + package], check=True).stdout
                 version = re.search(r"^Version\s*:\s*(\S+)", details, re.M)
                 if not version:
                     raise RuntimeError("no stable metadata for tracked package: " + recipe_name)
@@ -364,16 +378,18 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
                 # Local recipe tracked from git (provider "git") or plain PKGBUILD:
                 # built locally from pkgbuilds/, not an AUR package.
                 continue
-            elif not pacman_found("-Sp", name, view):
+            elif name not in found:
                 roots.setdefault(name, set()).add(name)
                 exact.add(name)
+        wanted = {}
         for name, fields in sorted(local.items()):
             show_keys(name, [name], fields, fields)
             for kind in DEP_FIELDS:
                 for dep in fields.get(kind, []) + fields.get(f"{kind}_{os.uname().machine}", []):
-                    dep_bare = dependency_name(dep)
-                    if dep_bare not in recipes and dep_bare not in aliases and not pacman_found("-Sp", dep, view):
-                        roots.setdefault(dep, set()).add(name)
+                    if dependency_name(dep) not in recipes and dependency_name(dep) not in aliases:
+                        wanted.setdefault(dep, set()).add(name)
+        found = in_repositories(wanted, view)
+        roots.update((dep, needed | roots.get(dep, set())) for dep, needed in wanted.items() if dep not in found)
     else:
         roots = {name: {name} for name in names}
         exact = set(names)

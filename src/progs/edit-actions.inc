@@ -250,10 +250,10 @@ static const struct ui_command_set *editor_menu_set(int menu)
             size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), idx;
             int found = anchors_get(a, start, &idx) != 0;
             size_t next = idx + found;
-            const size_t neighbours[] = { idx ? a->at[idx - 1] : SIZE_MAX, next < a->n ? a->at[next] : SIZE_MAX };
+            const size_t neighbours[] = { idx ? a->v[idx - 1].at : SIZE_MAX, next < a->n ? a->v[next].at : SIZE_MAX };
             size_t count = 2 + (a->n < BOOKMARK_MENU_LIMIT ? a->n : BOOKMARK_MENU_LIMIT);
             for (size_t k = 0; k < count; k++) {
-                size_t pos = k < 2 ? neighbours[k] : a->at[k - 2];
+                size_t pos = k < 2 ? neighbours[k] : a->v[k - 2].at;
                 if (pos == SIZE_MAX) continue;
                 size_t line = line_of(t->doc, pos), at = line_start(t->doc, line);
                 size_t len = MIN(line_end(t->doc, line) - at, (size_t)(k < 2 ? 24 : 40));
@@ -313,10 +313,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_RELOAD: if (t && t->doc->path[0] && (!doc_modified(t->doc) || query_close(t->doc))) reload(t->doc); break;
     case EA_CLOSE: if (t) close_tab(space, spaces[space].cur); break;
     case EA_CLOSE_ALL:
-        if (query_close(NULL)) {
-            for (int s = 0; s < nspaces; s++) while (spaces[s].ntabs) drop_tab(s, 0);
-            while (ndocs) free_doc(docs[0]);
-        }
+        if (query_close(NULL)) while (ndocs) free_doc(docs[0]);
         break;
     case EA_QUIT: quit_requested = 1; handle_quit_request(); break;
     case EA_UNDO: case EA_REDO: if (t) undo_redo(space, t, action == EA_REDO); break;
@@ -419,9 +416,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
                 }
             }
             free(original);
-            if (!m->n) { m->n = 1; m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 }; }
             for (size_t i = 0; i < m->n; i++) if (line_of(t->doc, m->carets[i].cursor) == primary_line) { mc_promote(t, m, i); break; }
-            mc_promote(t, m, 0);
             mc_normalize(t);
             doc_safe_point(t->doc); show_cursor(space, t, 0);
         }
@@ -504,7 +499,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
             for (size_t tried = 0; tried < a->n; tried++) {
                 if (dir < 0) { if (!i && !bookmark) break; i = i ? i - 1 : a->n - 1; }
                 else if (i == a->n) { if (!bookmark) break; i = 0; }
-                if (a->flag[i] & flags) { move_to(active, t, a->at[i], 0, 0); break; }
+                if (a->v[i].flag & flags) { move_to(active, t, a->v[i].at, 0, 0); break; }
                 if (dir > 0) i++;
             }
         }
@@ -518,7 +513,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
             if (!t) return 0;
             language_request_action(action - EA_LSP_METHOD);
         } else if (t && action >= EA_BOOKMARK && (size_t)(action - EA_BOOKMARK) < ui_of(t->doc)->bookmarks.n) {
-            move_to(space, t, ui_of(t->doc)->bookmarks.at[action - EA_BOOKMARK], 0, 0);
+            move_to(space, t, ui_of(t->doc)->bookmarks.v[action - EA_BOOKMARK].at, 0, 0);
         } else return 0;
     }
     return 1;

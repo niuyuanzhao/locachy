@@ -179,6 +179,23 @@ class Files(unittest.TestCase):
         self.assertNotIn("repo_multilib", self.rc.read_text())
         self.assertNotIn("[multilib-x86-64-v2]", (self.d / "pacman.conf.locachy-old").read_text())
 
+    def test_the_boards_layer_is_listed_while_it_is_there_and_costs_no_download(self):
+        layer = self.d / "target/var/board"
+        section = "\n[board]\nSigLevel = Never\nServer = file:///var/board\n"
+        args = "x86-64-v2", "ivybridge", "/etc/pacman.d", r.read_conf(str(self.rc)), str(self.d / "target")
+        with mock.patch.object(r.lsys, "BOARD_LAYER", "/var/board"):
+            without = r.config(*args)
+            layer.mkdir(parents=True)
+            (layer / "board.db").write_bytes(b"")
+            self.assertEqual(r.config(*args), without + section)
+            self.assertEqual(r.config(*args[:4]), without)  # this system has none
+        never = mock.Mock(side_effect=AssertionError("the repositories were fetched"))
+        for before, after in ((without, without + section), (without + section, without)):
+            self.conf.write_text(before)
+            with mock.patch.object(r, "config", lambda *_: after), mock.patch.object(r, "resolvable", never), mock.patch("sys.stdout"):
+                self.assertEqual(r.cmd_apply(mock.Mock(set=[])), 0)
+            self.assertEqual(self.conf.read_text(), after)
+
     def test_turning_off_what_declared_packages_need_is_refused(self):
         self.rc.write_text('# keep\nhostname="x"\n')
         self.conf.write_text(r.config("x86-64-v2", "ivybridge", "/etc/pacman.d", r.read_conf(str(self.rc))))
@@ -638,7 +655,7 @@ class RankTimer(unittest.TestCase):
         with mock.patch.object(r, "jobs_helper", lambda: jobs):
             for due in (True, False):
                 args = type("Args", (), {"command": "rank", "country": None, "cachyos_levels": None, "due": due})()
-                self.assertEqual(r.job_route(args), (0, "queue"))
+                self.assertEqual(r.job_route(args), 0)
         self.assertEqual(asked, ["repos-rank-due", "repos-rank"])
 
     @unittest.skipUnless(hasattr(os, "timerfd_create"), "timerfd: Linux, Python 3.13+")
@@ -807,7 +824,7 @@ class Keyring(unittest.TestCase):
                       keyrings="/usr/share/pacman/keyrings", dbpath="/var/lib/pacman",
                       check_db="/var/lib/locachy/checkupdates", no_wkd=False, no_refresh=False)
         with mock.patch.object(r, "jobs_helper", lambda: jobs):
-            self.assertEqual(r.job_route(type("Args", (), system)()), (0, "queue"))
+            self.assertEqual(r.job_route(type("Args", (), system)()), 0)
             for name in ("config", "dir", "keyrings", "dbpath", "check_db"):
                 with self.subTest(name=name), self.assertRaises(RuntimeError):  # no fixed job form
                     r.job_route(type("Args", (), dict(system, **{name: str(self.d / name)}))())
@@ -825,8 +842,6 @@ class Keyring(unittest.TestCase):
         def fake_fetch_merged(config, dbpath, **kwargs):
             fetched_calls.append((config, dbpath, kwargs))
             os.makedirs(os.path.join(dbpath, "sync"), exist_ok=True)
-            if kwargs.get("merge_view"):
-                kwargs["merge_view"]()
             return {}
 
         fake_stack = types.SimpleNamespace(
@@ -911,8 +926,6 @@ class Keyring(unittest.TestCase):
                 raise RuntimeError("error: cachyos: signature from rotated key is unknown trust")
             if not state["upgraded"]:
                 raise RuntimeError("error: cachyos: signature from rotated key is unknown trust")
-            if kwargs.get("merge_view"):
-                kwargs["merge_view"]()
             return {}
 
         def fake_place(src, dst):

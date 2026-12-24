@@ -292,8 +292,7 @@ struct ui_pick_state {
     struct ui_rect box;
     int bare;
     struct ui_pick_row *items;
-    size_t capacity;
-    int initialized;
+    int capacity, initialized;
     char filter[128];
 };
 
@@ -337,14 +336,8 @@ static int ui_pick_draw(const struct ui_pick *p, struct ui_pick_state *s)
 {
     int total = p->count_fn ? p->count_fn(p->arg) : p->count;
     if (total < 0) total = 0;
-    if (total > INT_MAX / 2 || (total > 0 && !p->label && !s->strings)) return 0;
-    size_t capacity = (size_t)total * 2;
-    if (capacity > s->capacity) {
-        struct ui_pick_row *items = reallocarray(s->items, capacity, sizeof *items);
-        if (!items) return 0;
-        s->items = items;
-        s->capacity = capacity;
-    }
+    if ((total > 0 && !p->label && !s->strings) ||
+        !base_grow(&s->items, &s->capacity, (size_t)total * 2, sizeof *s->items)) return 0;
     const char *filter = p->query ? p->query->text : s->filter, *previous = NULL;
     int filtered = p->filterable || p->query, n = 0, ordinal = 0, old = 0;
     if (s->initialized && !p->id && s->list.selected > 0)

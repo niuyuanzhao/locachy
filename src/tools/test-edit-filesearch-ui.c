@@ -5,7 +5,6 @@
 /* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_FILESEARCH_HARNESS
-#include "../progs/edit-filesearch-ui.inc"
 
 static void filesearch_test_wait(void)
 {

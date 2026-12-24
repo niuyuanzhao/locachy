@@ -317,21 +317,23 @@ locachy_wait_dbus_name() { # BUS NAME TRIES SLEEP [PID]
 }
 
 # The boot target file, process 1's: base/stale.c compares the running
-# kernel's release with its release=, and a kernel swap boots its uki= by
-# kexec unless kexec=0 (kexec_reason= says why). locachy_boot_target is its one
-# writer; the disks' TPM bindings come from locachy-tpm status.
+# kernel's release and build with its release= and version=, and a kernel swap
+# boots its uki= by kexec unless kexec=0 (kexec_reason= says why).
+# locachy_boot_target is its one writer; the disks' TPM bindings come from
+# locachy-tpm status.
 LOCACHY_BOOT_TARGET="/var/lib/locachy/boot-target"
 LOCACHY_TPM_TOOL="/usr/local/bin/locachy-tpm"
 
-# locachy_boot_target [RELEASE UKI CMDLINE]: write the boot target file in one
-# locked transaction (locachy_config.transaction: a temporary renamed over it
-# under its .lock; a new file 0644), its lines in this order: release, uki,
-# cmdline, kexec, kexec_reason. locachy-boot gives RELEASE, the uname -r of the
-# kernel in the image it has just put on the ESP, UKI, that image's path under
-# /efi, and CMDLINE, the command line it gave ukify for it (kexec -s takes the
-# image's kernel and initrd, not its .cmdline). locachy-tpm gives none, after
-# an enrollment change: release=, uki= and cmdline= stay as they are, and
-# without a file nothing is written (locachy-boot writes it with its next
+# locachy_boot_target [RELEASE VERSION UKI CMDLINE]: write the boot target file
+# in one locked transaction (locachy_config.transaction: a temporary renamed
+# over it under its .lock; a new file 0644), its lines in this order: release,
+# version, uki, cmdline, kexec, kexec_reason. locachy-boot gives RELEASE and
+# VERSION, the uname -r and uname -v of the kernel in the image it has just put
+# on the ESP (VERSION empty when the image does not tell it), UKI, that image's
+# path under /efi, and CMDLINE, the command line it gave ukify for it (kexec -s
+# takes the image's kernel and initrd, not its .cmdline). locachy-tpm gives
+# none, after an enrollment change: the lines before kexec= stay as they are,
+# and without a file nothing is written (locachy-boot writes it with its next
 # image). kexec=0 when a disk's TPM unlock is sealed to PCR 11, directly or by
 # a signed policy: kexec leaves the TPM's PCRs as they are, so the new kernel
 # could not unlock the disk by itself. Also kexec=0, with the reason, when the
@@ -349,14 +351,16 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import locachy_config  # noqa: E402
 
-NAMES = ("release", "uki", "cmdline", "kexec", "kexec_reason")
+NAMES = ("release", "version", "uki", "cmdline", "kexec", "kexec_reason")
 DEVICETREE = ("this boot image carries a DeviceTree, which kexec does not replace; "
               "a firmware restart loads the updated DeviceTree")
 target, tool, given = sys.argv[2], sys.argv[3], sys.argv[4:]
-if given and (len(given) != 3 or not given[0] or any(c.isspace() for c in given[0])
-              or not os.path.isabs(given[1]) or any(c in value for value in given for c in "\r\n")):
-    sys.exit("locachy_boot_target: give RELEASE (a kernel release), UKI (an absolute path) "
-             "and CMDLINE (one line), or none")
+if len(given) == 3:  # the last release's tools, until the rebuild: no VERSION
+    given.insert(1, "")
+if given and (len(given) != 4 or not given[0] or any(c.isspace() for c in given[0])
+              or not os.path.isabs(given[2]) or any(c in value for value in given for c in "\r\n")):
+    sys.exit("locachy_boot_target: give RELEASE (a kernel release), VERSION (its build, or empty), "
+             "UKI (an absolute path) and CMDLINE (one line), or none")
 if not given and not os.path.exists(target):
     print(f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image")
     sys.exit(0)
@@ -392,8 +396,8 @@ why = " ".join(why.split())
 
 
 def publish(original):
-    """The whole file in its order (locachy-tpm's call keeps the first three
-    lines as they are); nothing when locachy-tpm finds no file."""
+    """The whole file in its order (locachy-tpm's call keeps the lines before
+    kexec= as they are); nothing when locachy-tpm finds no file."""
     if original is None and not given:
         return locachy_config.UNCHANGED
     values = {} if given else locachy_config.read_kv_file(target)

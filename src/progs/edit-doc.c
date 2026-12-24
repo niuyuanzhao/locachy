@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base.h"
 #include "edit-doc.h"
 
 /* The kinds of item, for merging (Kate's editInsertText, editRemoveText,
@@ -126,12 +127,7 @@ static int add_item(struct undo_group *g, struct undo_item *it)
             }
         }
     }
-    if (g->n == g->size) {
-        size_t size = g->size ? g->size * 2 : 4;
-        struct undo_item *items = realloc(g->items, size * sizeof *items);
-        if (!items) { free_item(it); return -1; }
-        g->items = items; g->size = size;
-    }
+    if (!base_grow(&g->items, &g->size, g->n + 1, sizeof *g->items)) { free_item(it); return -1; }
     g->items[g->n++] = *it;
     return 0;
 }
@@ -153,12 +149,7 @@ void doc_end(struct doc *d, size_t cursor, size_t anchor)
         last->cursor_after = cursor; last->anchor_after = anchor; last->safe |= g->safe;
         free(g); return;
     }
-    if (d->count == d->size) {
-        size_t size = d->size ? d->size * 2 : 64;
-        struct undo_group *groups = realloc(d->groups, size * sizeof *groups);
-        if (!groups) { free_group(g); free(g); return; }
-        d->groups = groups; d->size = size;
-    }
+    if (!base_grow(&d->groups, &d->size, d->count + 1, sizeof *d->groups)) { free_group(g); free(g); return; }
     d->groups[d->count++] = *g; d->done = d->count; free(g);
 }
 

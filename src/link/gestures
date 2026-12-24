@@ -81,14 +81,11 @@ class Gestures:
                   if d.device_node and d.device_node.startswith(prefix)]
         touchpads = tuple(sorted((d.sys_path, node, stamp) for d, node, stamp in events
                                  if d.get("ID_INPUT_TOUCHPAD") == "1"))
-        if touchpads != self.touchpads:
-            if self.touchpad is not None:
-                stop_child(self.touchpad)
-                self.touchpad = None
-            self.touchpads = touchpads
-        if self.touchpad_tool and touchpads and (self.touchpad is None or self.touchpad.poll() is not None):
-            if self.touchpad is not None:
-                self.touchpad.wait()
+        if self.touchpad is not None and (touchpads != self.touchpads or self.touchpad.poll() is not None):
+            stop_child(self.touchpad)
+            self.touchpad = None
+        self.touchpads = touchpads
+        if self.touchpad_tool and touchpads and self.touchpad is None:
             self.touchpad = self.popen([self.touchpad_tool, "--device", "all", "-c", CONFIG], stdin=subprocess.DEVNULL)
         if not self.touchscreen_tool:
             return

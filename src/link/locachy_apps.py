@@ -46,7 +46,8 @@ _ = gettext.gettext
 
 APPS_DIR = "/var/lib/locachy/apps"
 SOURCE_COMMIT_FILE = "/usr/local/lib/locachy/source-commit"
-FORMATS = ("1", "2", "3", "4") # format 2 adds host; format 3 adds tor, own_tor, own_tor_port; format 4 adds optional
+FORMATS = ("1", "2", "3", "4")
+KEY_FORMATS = {"host": "2", "wrapper": "2", "tor": "3", "own_tor": "3", "own_tor_port": "3", "optional": "4"} # else 1
 MAX_BYTES = 16 * 1024
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -115,12 +116,8 @@ def preset_values(name, data, fmt="4"):
         if not match:
             raise CatalogError(f'{where}: not KEY="VALUE"')
         key, value = match.groups()
-        if key in ("host", "wrapper") and fmt == "1":
-            raise CatalogError(f"{where}: {key} requires format 2")
-        if key in ("tor", "own_tor", "own_tor_port") and fmt in ("1", "2"):
-            raise CatalogError(f"{where}: {key} requires format 3")
-        if key == "optional" and fmt in ("1", "2", "3"):
-            raise CatalogError(f"{where}: {key} requires format 4")
+        if fmt < (needed := KEY_FORMATS.get(key, "1")):
+            raise CatalogError(f"{where}: {key} requires format {needed}")
         if key not in CHECKS:
             raise CatalogError(f"{where}: unknown key {key}")
         if key in values:
@@ -240,21 +237,13 @@ def new_meta(fmt, origin, repo="", branch="", commit="", **more):
                 installed=time.strftime("%Y-%m-%d %H:%M"), **more)
 
 
-_exchange = cfg.exchange_paths
-
-
 def _directory(path):
     """Ensure path exists with mode 0755 on newly created directories regardless of umask."""
-    missing, cur = [], os.path.abspath(path)
-    while cur and not os.path.lexists(cur):
-        missing.append(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    os.makedirs(path, mode=0o755, exist_ok=True)
-    for d in reversed(missing):
-        os.chmod(d, 0o755)
+    path = Path(path).absolute()
+    for directory in (*reversed(path.parents), path):
+        if not os.path.lexists(directory):
+            directory.mkdir(0o755, exist_ok=True)
+            directory.chmod(0o755)
 
 
 def switch(catalog, presets, meta):
@@ -264,7 +253,7 @@ def switch(catalog, presets, meta):
     lsys.remove_path(staging)
     write_catalog(presets, staging, meta)
     if os.path.lexists(catalog):
-        _exchange(staging, catalog)
+        cfg.exchange_paths(staging, catalog)
         lsys.remove_path(staging)  # the previous catalog
     else:
         os.rename(staging, catalog)
@@ -337,9 +326,6 @@ def _prepare_commit(apps_dir, commit, conf_dir, tmp_prefix):
     return fmt, old, new, todo
 
 
-conf_values = cfg.parse_conf_text
-
-
 def packages(values):
     return " ".join(((values.get("package") or "") + " " + (values.get("extras") or "")).split())
 
@@ -355,7 +341,7 @@ def _preset_base(path, old):
         data = _read(path)
     except (CatalogError, OSError):
         return old
-    return old if old is not None and old[0] == data else (data, conf_values(data.decode("utf-8", "replace")))
+    return old if old is not None and old[0] == data else (data, cfg.parse_conf_text(data.decode("utf-8", "replace")))
 
 
 def compare(apps_dir, commit, conf_dir, signers):
@@ -374,7 +360,7 @@ def compare(apps_dir, commit, conf_dir, signers):
         if base is None:
             continue
         try:
-            current = conf_values(Path(path).read_bytes().decode("utf-8"))
+            current = cfg.parse_conf_text(Path(path).read_bytes().decode("utf-8"))
         except (OSError, UnicodeDecodeError):
             continue
         values = new[name][1]
@@ -431,7 +417,7 @@ def apply(apps_dir, commit, conf_dir, signers, repo, branch):
                 nonlocal read_current
                 if original is not None:
                     try:
-                        current = conf_values(original.decode("utf-8"))
+                        current = cfg.parse_conf_text(original.decode("utf-8"))
                     except UnicodeDecodeError:
                         return cfg.UNCHANGED
                     read_current = True
@@ -457,7 +443,7 @@ def bootstrap(legacy_dir, apps_dir=APPS_DIR, source_commit_file=SOURCE_COMMIT_FI
     for path in sorted(glob.glob(os.path.join(glob.escape(legacy_dir), "*.conf"))):
         data = _read(path)
         name = os.path.basename(path)[:-5]
-        if conf_values(data.decode("utf-8", "replace")).get("host") == "1":
+        if cfg.parse_conf_text(data.decode("utf-8", "replace")).get("host") == "1":
             continue
         if not NAME.fullmatch(name):
             raise CatalogError(f"{name}.conf: not a preset's name")
@@ -475,7 +461,13 @@ def bootstrap(legacy_dir, apps_dir=APPS_DIR, source_commit_file=SOURCE_COMMIT_FI
 
 
 def generation(operation, cbase):
-    """Publish or recover a generation while the caller holds the app lock."""
+    """Publish or recover a generation while the caller holds the app lock.
+
+    upper, work and built cannot be renamed as one unit, so a durable
+    generation.state is written before the first visible rename. Recovery is
+    idempotent: build rolls forward from complete *.new stages; rollback
+    compares recorded inodes, so a crash between an exchange and the next
+    state write is never guessed. locachy-app starts nothing with a pending state."""
     import ctypes
     if operation not in ("build", "rollback", "recover"):
         raise ValueError(_("unknown generation operation"))

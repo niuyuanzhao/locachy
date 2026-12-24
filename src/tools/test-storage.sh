@@ -390,7 +390,7 @@ def partition(disk, label, *_plan):
 with patch.object(st, "_ensure_safe_target_disks") as safe, \
      patch.object(st, "_partition_single_gpt", side_effect=partition) as gpt, \
      patch.object(st, "_run") as cmd, patch.object(st, "_format_luks_member", return_value="") as luks, \
-     patch.object(st, "_blkid_value", return_value=fs_id), patch.object(st, "_chown_fresh_filesystem") as chown, \
+     patch.object(st, "_probe_output", return_value=fs_id + "\n") as probe, patch.object(st, "_chown_fresh_filesystem") as chown, \
      patch.object(st, "_close_luks_member") as close, patch.object(st, "save_config", wraps=st.save_config) as save:
     opts = dict(blockdevices=[], root=fixture_root, role="shared", no_mount=True)
     safe.return_value = ([first], [])
@@ -403,6 +403,9 @@ with patch.object(st, "_ensure_safe_target_disks") as safe, \
           single["encrypt"] == "luks" and gpt.call_args.args[1] == "locachy-single-fixture"
           and luks.call_args.kwargs["label"] == "locachy-vol-single-fixture"
           and cmd.call_args.args[0][0] == "mkfs.ext4" and save.call_count == 2)
+    check("a formatted volume records the UUID that blkid reads from it",
+          single["fs_uuid"] == fs_id and probe.call_args.args[0] ==
+          ["blkid", "-o", "value", "-s", "UUID", "/dev/mapper/locachy-vol-single-fixture-0"], str(probe.call_args))
     safe.return_value = ([first, second], [])
     array = st.create_volume(name="array-fixture", mode="array", devs=[first["path"], second["path"]],
                              encrypt="luks", **opts)
@@ -754,8 +757,7 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     podman_mi.write_text(storage_mi(podman_root.parent, volume_opts, tags="shared:17"), encoding="utf-8")
     expect_error("Podman mount: refuses a shared parent outside the storage root",
                  lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "suid submount that would propagate")
-    check("Podman mount: unmount skips a directory that is not a mountpoint",
-          st.unmount_podman_suid_mount(podman_dir) is False)
+    check("Podman mount: a store directory that is not a mountpoint is not taken for one", not st.is_mountpoint(podman_dir))
 
     podman_mi.write_text(podman_parent_mi + podman_bind_mi, encoding="utf-8")
     privileged_file = podman_dir / "vfs/entry"
@@ -978,6 +980,12 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
               and active_check.call_count == 1 and volume_ops.mock_calls == unmount_calls)
     check("Volume unmount: both locks can be acquired after unmount completes",
           shared_lock_available(volume_lock) and shared_lock_available(migration_lock))
+    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+    volume_ops.reset_mock()
+    st.umount_volume("pool")
+    check("Volume unmount: a store directory that is not a mountpoint is skipped",
+          volume_ops.mock_calls == [call.unproject("pool"), volume_unmount], str(volume_ops.mock_calls))
+    podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
     volume_ops.reset_mock()
 
     def busy_podman(*args):
@@ -1106,9 +1114,11 @@ def live_probe(argv, **kwargs):
 with patch.object(st.lsys, "capture_command", side_effect=live_probe):
     check("live medium: protect every underlying disk", st.live_medium_disks() == {"/dev/sda", "/dev/sdb"})
 
-# archiso started from an optical drive keeps /dev/srN mounted: lsblk names a rom, no disk.
+# archiso started from an optical drive keeps /dev/srN mounted: lsblk names a rom, no disk. Mounted from a
+# directory, its SOURCE is DEVICE[/SUBDIRECTORY] unless findmnt is asked for the device alone.
 def live_rom(argv, **kwargs):
-    return subprocess.CompletedProcess(argv, 0, "/dev/sr0\n" if argv[0] == "findmnt" else "/dev/sr0 rom\n", "")
+    device = "/dev/sr0\n" if "--nofsroot" in argv or argv[0] == "lsblk" and argv[-1] == "/dev/sr0" else "/dev/sr0[/medium]\n"
+    return subprocess.CompletedProcess(argv, 0, device if argv[0] == "findmnt" else device.strip() + " rom\n", "")
 
 with patch.object(st.lsys, "capture_command", side_effect=live_rom):
     check("live medium: an optical disc is its own whole device", st.live_medium_disks() == {"/dev/sr0"})
@@ -1203,6 +1213,22 @@ expect_error("in use: attach refuses a mounted partition",
 nodes, _ = st._ensure_safe_target_disks(["/dev/sde1"], mode="attach", cfg={"schema": 1, "volumes": []},
                                         blockdevices=busy_tree)
 check("in use: an idle partition can still be attached", [n["path"] for n in nodes] == ["/dev/sde1"])
+# A mounted Btrfs on /dev/sdb1 and /dev/sde1: lsblk shows its mount point at the first alone, the kernel lists both.
+for member in ("sdb1", "sde1"):
+    (OUT / "sys-btrfs/e6637f8e-8e41-40ef-b658-3b5acb94f808/devices" / member).mkdir(parents=True)
+(OUT / "sys-btrfs/features").mkdir()
+with patch.object(st, "SYS_BTRFS_DIR", str(OUT / "sys-btrfs")):
+    se = {d["path"]: d for d in st.list_disks(root=OUT / "busy-root", blockdevices=busy_tree)}["/dev/sde"]
+    check("in use: a disk with another device of a mounted Btrfs is never available for format",
+          not se["available_for_format"] and "held by btrfs /dev/sde1" in se["in_use_reason"]
+          and not se["partitions"][0]["attachable"], json.dumps(se)[:400])
+    for mode, device in (("format", "/dev/sde"), ("attach", "/dev/sde1")):
+        expect_error(f"in use: {mode} refuses {device} (held by btrfs)",
+                     lambda mode=mode, device=device: st._ensure_safe_target_disks(
+                         [device], mode=mode, cfg={"schema": 1, "volumes": []}, blockdevices=busy_tree), "held by btrfs")
+    check("mounted devices: findmnt's SOURCE of a subvolume names every device of its Btrfs",
+          st.mounted_devices("/dev/sde1[/@]") == ["/dev/sdb1", "/dev/sde1"]
+          and st.mounted_devices("/dev/sdc1[/arm/root]") == st.mounted_devices("/dev/sdc1") == ["/dev/sdc1"])
 
 def no_disk_writes(*a, **k):
     raise AssertionError("reached partitioning")
@@ -1295,17 +1321,14 @@ preudev_tree = [
         ],
     }
 ]
-orig_blkid = st._probe_blkid_export
-orig_sfdisk = st._probe_sfdisk_parts
-try:
-    st._probe_blkid_export = lambda p: (
+with patch.object(st, "_run", side_effect=st.StorageError("required tool not found: blkid")):
+    check("pre-udev: a probe that cannot run finds nothing", st._probe_quiet(["blkid", "/dev/nvme1n1p1"]) == "")
+with patch.object(st.lsys, "probe_blkid", side_effect=lambda p, **_kw: (
         {"UUID": "4f55d91e-27a0-4cd7-9a30-7d4582c9d26d", "TYPE": "crypto_LUKS"}
-        if p == "/dev/nvme1n1p1" else {}
-    )
-    st._probe_sfdisk_parts = lambda d: (
+        if p == "/dev/nvme1n1p1" else {})), \
+     patch.object(st.lsys, "probe_sfdisk_parts", side_effect=lambda d, **_kw: (
         {"/dev/nvme1n1p1": {"partuuid": "65c9f417-e3a3-401e-9365-f1cd7026059d", "partlabel": "locachy-data"}}
-        if d == "/dev/nvme1n1" else {}
-    )
+        if d == "/dev/nvme1n1" else {})):
     with patch.object(st.lsys, "lsblk_devices", return_value=preudev_tree), \
          patch.dict(os.environ, {"LOCACHY_STORAGE_ENRICH_FIXTURE": "1"}):
         enriched = st.probe_lsblk("pre-udev fixture")
@@ -1329,9 +1352,6 @@ try:
           and res_pre[0]["present"] is True
           and res_pre[0]["device_path"] == "/dev/nvme1n1p1",
           f"pnode={pnode} res={res_pre}")
-finally:
-    st._probe_blkid_export = orig_blkid
-    st._probe_sfdisk_parts = orig_sfdisk
 
 # Sysfs dm/name discovery for pre-udev mapper nodes
 fake_sys_block = OUT / "fake-sys-block"
@@ -1411,73 +1431,35 @@ finally:
     ):
         os.environ.pop(k, None)
 
-# 5.8 Btrfs device stats parsers & status_report health semantics
-btrfs_json_zero = json.dumps({
-    "__header": {"version": "1"},
-    "device-stats": [
-        {
-            "device": "/dev/mapper/locachy-vol-pool-0",
-            "devid": 1,
-            "write_io_errs": "0",
-            "read_io_errs": "0",
-            "flush_io_errs": "0",
-            "corruption_errs": "0",
-            "generation_errs": "0",
-        },
-        {
-            "device": "/dev/mapper/locachy-vol-pool-1",
-            "devid": 2,
-            "write_io_errs": 0,
-            "read_io_errs": 0,
-            "flush_io_errs": 0,
-            "corruption_errs": 0,
-            "generation_errs": 0,
-        },
-    ],
-})
-btrfs_json_err = json.dumps({
-    "__header": {"version": "1"},
-    "device-stats": [
-        {
-            "device": "/dev/mapper/locachy-vol-pool-0",
-            "devid": 1,
-            "write_io_errs": "2",
-            "read_io_errs": "0",
-            "flush_io_errs": "0",
-            "corruption_errs": "1",
-            "generation_errs": "0",
-        },
-    ],
-})
-p_j0 = st._parse_btrfs_stats_json(btrfs_json_zero)
-p_jerr = st._parse_btrfs_stats_json(btrfs_json_err)
-check("btrfs-stats: _parse_btrfs_stats_json parses zero and nonzero error samples",
-      p_j0 is not None and p_j0["total_errors"] == 0
-      and set(p_j0["devices"].keys()) == {"/dev/mapper/locachy-vol-pool-0", "/dev/mapper/locachy-vol-pool-1"}
-      and p_jerr is not None and p_jerr["total_errors"] == 3
-      and p_jerr["devices"]["/dev/mapper/locachy-vol-pool-0"]["corruption_errs"] == 1,
-      f"zero={p_j0} err={p_jerr}")
-check("btrfs-stats: _parse_btrfs_stats_json returns None on garbage or empty stats",
-      st._parse_btrfs_stats_json("not json") is None
-      and st._parse_btrfs_stats_json("{}") is None
-      and st._parse_btrfs_stats_json('{"device-stats": []}') is None
-      and st._parse_btrfs_stats_json('{"device-stats": [{"device": "/dev/x"}]}') is None)
+# 5.8 Btrfs device stats parser & status_report health semantics
+btrfs_counters = ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs")
 
-btrfs_text_sample = (
-    "[/dev/mapper/locachy-vol-pool-0].write_io_errs    0\n"
-    "[/dev/mapper/locachy-vol-pool-0].read_io_errs     2\n"
-    "[/dev/mapper/locachy-vol-pool-0].flush_io_errs    0\n"
-    "[/dev/mapper/locachy-vol-pool-0].corruption_errs  1\n"
-    "[/dev/mapper/locachy-vol-pool-0].generation_errs  0\n"
-)
-p_txt = st._parse_btrfs_stats_text(btrfs_text_sample)
-check("btrfs-stats: _parse_btrfs_stats_text parses legacy text sample and rejects garbage",
-      p_txt is not None and p_txt["total_errors"] == 3
-      and p_txt["devices"]["/dev/mapper/locachy-vol-pool-0"]["read_io_errs"] == 2
-      and p_txt["devices"]["/dev/mapper/locachy-vol-pool-0"]["corruption_errs"] == 1
-      and st._parse_btrfs_stats_text("ERROR: not a btrfs filesystem\n") is None
-      and st._parse_btrfs_stats_text("") is None,
-      f"parsed={p_txt}")
+
+def btrfs_stats(**devices):
+    """_btrfs_device_stats of what `btrfs device stats` prints for {device: its five counters}."""
+    text = "".join(f"[/dev/mapper/{dev.replace('_', '-')}].{name:<16s} {n}\n"
+                   for dev, numbers in devices.items() for name, n in zip(btrfs_counters, numbers))
+    with patch.object(st, "_probe_output", return_value=text) as probe:
+        parsed = st._btrfs_device_stats(Path("/srv/storage/pool"))
+    check("btrfs-stats: asks btrfs for the mounted volume's counters",
+          probe.call_args.args[0] == ["btrfs", "device", "stats", "/srv/storage/pool"], str(probe.call_args))
+    return parsed
+
+
+p_zero = btrfs_stats(locachy_vol_pool_0=(0, 0, 0, 0, 0), locachy_vol_pool_1=(0, 0, 0, 0, 0))
+p_err = btrfs_stats(locachy_vol_pool_0=(2, 0, 0, 1, 0))
+check("btrfs-stats: zero and nonzero counters of every device",
+      p_zero == {"devices": {f"/dev/mapper/locachy-vol-pool-{i}": dict.fromkeys(btrfs_counters, 0) for i in (0, 1)},
+                 "total_errors": 0}
+      and p_err is not None and p_err["total_errors"] == 3
+      and p_err["devices"]["/dev/mapper/locachy-vol-pool-0"]["write_io_errs"] == 2
+      and p_err["devices"]["/dev/mapper/locachy-vol-pool-0"]["corruption_errs"] == 1,
+      f"zero={p_zero} err={p_err}")
+for garbage in ("", "ERROR: not a btrfs filesystem\n", "[/dev/x].write_io_errs    many\n"):
+    with patch.object(st, "_probe_output", return_value=garbage):
+        check(f"btrfs-stats: None on {garbage.strip() or 'no output'!r}", st._btrfs_device_stats(Path("/srv/storage/pool")) is None)
+with patch.object(st, "_run", side_effect=st.StorageError("required tool not found: btrfs")):
+    check("btrfs-stats: None when btrfs cannot run", st._btrfs_device_stats(Path("/srv/storage/pool")) is None)
 
 # status_report health on a mounted btrfs volume across probe failure / zero errors / nonzero errors
 btrfs_vfile = OUT / "btrfs-health-volumes.json"

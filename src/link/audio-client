@@ -3,9 +3,7 @@
 # a service manager. See 50-locachy-sockets.conf and 50-locachy-pulse.conf
 # for host versus container socket permissions.
 set -eu
-_rc_sh=$(dirname "$0")/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}"
 

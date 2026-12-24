@@ -374,14 +374,7 @@ void base_window_owner_invalidate(void)
 static int cache_container(const char *name, const char *path, void *arg)
 {
     (void)path;
-    int *cap = arg, n = open_cache.ncontainers;
-    if (n == *cap) {
-        int next = *cap ? *cap * 2 : 16;
-        char (*more)[OPEN_NAME] = realloc(open_cache.containers, (size_t)next * sizeof *more);
-        if (!more) return -1;
-        open_cache.containers = more;
-        *cap = next;
-    }
+    if (!base_grow(&open_cache.containers, arg, (size_t)open_cache.ncontainers + 1, sizeof *open_cache.containers)) return -1;
     snprintf(open_cache.containers[open_cache.ncontainers++], OPEN_NAME, "%s", name);
     return 0;
 }

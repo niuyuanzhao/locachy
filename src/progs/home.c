@@ -128,8 +128,8 @@ static enum home_page page;
 static int njobs, job_selected, cached_job_id = -1;
 static struct ui_log cached_job_tail;
 
-static int log_system, log_from, log_all_selected, log_cached_system = -1;
-static char log_name[OPEN_NAME], log_cached_name[OPEN_NAME], log_path[384];
+static int log_system, log_from, log_all_selected;
+static char log_name[OPEN_NAME], log_path[384];
 static struct ui_log app_log;
 
 static int home_output, output_scroll[HOME_OUTPUTS];
@@ -220,12 +220,9 @@ static void refresh_log(void)
             free(raw);
         }
     } else {
-        if (log_cached_system != log_system || strcmp(log_cached_name, log_name)) ui_log_reset(&app_log);
         const char *path = base_valid_app_name(log_name, 1) ? log_path : NULL;
         if (ui_log_tail_path(&app_log, path) < 0 && errno != EAGAIN) ui_log_reset(&app_log);
     }
-    log_cached_system = log_system;
-    base_copy_z(log_cached_name, sizeof log_cached_name, log_name);
 }
 
 static int refresh(void)
@@ -342,12 +339,6 @@ after_apps:
     return changed;
 }
 
-static struct ui_kv_row home_pane_line(int index, char *buf, size_t size, void *arg)
-{
-    (void)buf; (void)size;
-    return (struct ui_kv_row){ .value = ui_log_line(arg, (size_t)index, NULL), .indent = 1, .right_pad = 1 };
-}
-
 /* Grid geometry across three titled sections. */
 struct grid { int columns, start[SECTIONS], count[SECTIONS], title[SECTIONS], first_row[SECTIONS], rows, lines; };
 
@@ -427,19 +418,17 @@ static void move_selection(int key)
 
 static void open_logs(void)
 {
-    int already_open = page == HOME_LOGS;
     textsel_clear();
-    page = already_open ? HOME_GRID : HOME_LOGS;
-    if (already_open) return;
+    page = page == HOME_LOGS ? HOME_GRID : HOME_LOGS;
+    if (page == HOME_GRID) return;
     log_from = 0;
-    const char *host_name = selected >= napps && selected < napps + nentries &&
-                            !entries[selected - napps].builtin &&
-                            strcmp(entries[selected - napps].name, "gaming") == 0
-                            ? "gaming" : NULL;
-    const char *want = selected < napps ? apps[selected].name : host_name ? host_name :
+    int host = selected - napps;
+    const char *want = host < 0 ? apps[selected].name :
+                       host < nentries && !strcmp(entries[host].name, "gaming") ? entries[host].name :
                        first_failure >= 0 ? apps[first_failure].name : NULL;
     log_system = !base_valid_app_name(want, 1);
     base_copy_z(log_name, sizeof log_name, log_system ? "" : want);
+    ui_log_reset(&app_log); /* the lines of another log */
     refresh_log();
 }
 
@@ -548,8 +537,7 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
             if (cached_job_id == j->id) { log = &cached_job_tail; log_row = top + 1; log_rows = rows; }
         }
     } else if (page == HOME_LOGS) {
-        if (!app_log.lines || log_cached_system != log_system || (!log_system && strcmp(log_cached_name, log_name)))
-            refresh_log();
+        if (!app_log.lines) refresh_log();
         log = &app_log; log_row = area.row + 1; log_rows = area.rows > 1 ? area.rows - 1 : 1;
     } else {
         struct grid g = grid_layout();
@@ -617,7 +605,7 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
         struct ui_pane pane = {
             .area = { 1, log_row, cols > 2 ? cols - 2 : 0, log_rows }, .hit = is_app ? HIT_LOG : -1,
             .nlines = n, .top = n, /* Job output follows the bottom. */
-            .fg = FG, .bg = BG, .line = home_pane_line, .arg = log, .put = is_app ? textsel_put : NULL,
+            .fg = FG, .bg = BG, .line = ui_app_log_pane_line, .arg = log, .put = is_app ? textsel_put : NULL,
         };
         if (is_app) {
             int tail = base_clamp(n - log_rows, 0, n);
@@ -1065,7 +1053,9 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     } else if (page != HOME_GRID && ka == ACT_CANCEL) page = HOME_GRID;
     else if (page == HOME_LOGS) {
         if (key == '\t' || ka == ACT_NEXT_TAB || ka == ACT_PREV_TAB || key == 't' || key == 'T') {
-            log_system = !log_system || !log_name[0]; log_from = 0; refresh_log();
+            log_system = !log_system || !log_name[0]; log_from = 0;
+            ui_log_reset(&app_log);
+            refresh_log();
         } else move_selection(key);
     } else if (page == HOME_JOBS) {
         if (cancel_job) confirm_job();

@@ -50,11 +50,11 @@
  * 430 MiB), so 8 MiB of it can take half a GiB. Kate has no such limit: its
  * highlighting goes line by line, as far as is shown. */
 #define SYNTAX_LIMIT (8u << 20)
+#define QUERY_PATH 512 /* a query file's path */
 
 struct lang {
     const char *name;      /* Kate's name for it */
-    const char *grammar;   /* libtree-sitter-GRAMMAR.so, tree_sitter_GRAMMAR() */
-    const char *queries;   /* the folder of its highlights.scm ("; inherits:" lines read first) */
+    const char *grammar;   /* libtree-sitter-GRAMMAR.so, tree_sitter_GRAMMAR(), and the folder of its queries */
     const char *exts;      /* name patterns, space separated: *.c, PKGBUILD */
     const char *programs;  /* interpreters of #! lines */
     const char *vim;       /* vim's filetype names */
@@ -67,45 +67,45 @@ struct lang {
 };
 
 static const struct lang langs[] = {
-    { "Bash", "bash", "bash",
+    { "Bash", "bash",
       "*.sh *.bash *.ebuild *.eclass *.exlib *.exheres-0 .bashrc .bash_profile .bash_login .profile .envrc PKGBUILD APKBUILD",
       "sh bash dash ksh", "sh bash", "#", 1, NULL, NULL,
       "function_definition if_statement for_statement while_statement case_statement case_item "
       "compound_statement subshell do_group heredoc_body array comment" },
-    { "C", "c", "c", "*.c *.h", "", "c", "//", 1, "/*", "*/",
+    { "C", "c", "*.c *.h", "", "c", "//", 1, "/*", "*/",
       "compound_statement field_declaration_list enumerator_list initializer_list "
       "preproc_if preproc_ifdef comment argument_list parameter_list" },
-    { "C++", "cpp", "cpp",
+    { "C++", "cpp",
       "*.c++ *.cxx *.cpp *.cc *.C *.cu *.hh *.H *.h++ *.hxx *.hpp *.hcc *.cuh *.inl *.ino *.pde *.moc *.mpp *.ixx *.cppm *.cxxm *.c++m *.ccm",
       "", "cpp", "//", 1, "/*", "*/",
       "compound_statement field_declaration_list enumerator_list initializer_list declaration_list "
       "preproc_if preproc_ifdef comment argument_list parameter_list template_parameter_list "
       "raw_string_literal requires_expression" },
-    { "JavaScript", "javascript", "javascript", "*.js *.mjs *.cjs *.kwinscript *.julius", "node nodejs gjs",
+    { "JavaScript", "javascript", "*.js *.mjs *.cjs *.kwinscript *.julius", "node nodejs gjs",
       "javascript javascriptreact", "//", 1, "/*", "*/",
       "statement_block class_body switch_body object object_pattern array array_pattern "
       "arguments formal_parameters template_string comment" },
-    { "Lua", "lua", "lua", "*.lua *.rockspec", "lua luajit", "lua", "--", 0, "--[[", "]]",
+    { "Lua", "lua", "*.lua *.rockspec", "lua luajit", "lua", "--", 0, "--[[", "]]",
       "function_declaration function_definition if_statement elseif_statement else_statement "
       "for_statement while_statement repeat_statement do_statement table_constructor comment string" },
-    { "Markdown", "markdown", "markdown", "*.md *.mmd *.markdown *.md.html", "", "markdown", NULL, 0, "<!--", "-->",
+    { "Markdown", "markdown", "*.md *.mmd *.markdown *.md.html", "", "markdown", NULL, 0, "<!--", "-->",
       "section list_item fenced_code_block indented_code_block block_quote html_block" },
-    { "Python", "python", "python", "*.py *.pyw *.pyi SConstruct SConscript *.FCMacro *.sage", "python python2 python3",
+    { "Python", "python", "*.py *.pyw *.pyi SConstruct SConscript *.FCMacro *.sage", "python python2 python3",
       "python", "#", 1, NULL, NULL,
       "function_definition class_definition if_statement elif_clause else_clause for_statement "
       "while_statement try_statement except_clause finally_clause with_statement match_statement "
       "case_clause list list_comprehension dictionary dictionary_comprehension set set_comprehension "
       "tuple argument_list parameters parenthesized_expression string" },
-    { "Tree-sitter Query", "query", "query", "*.scm", "", "query", ";", 0, NULL, NULL,
+    { "Tree-sitter Query", "query", "*.scm", "", "query", ";", 0, NULL, NULL,
       "named_node predicate grouping list" },
-    { "Rust", "rust", "rust", "*.rs", "", "rust", "//", 1, "/*", "*/",
+    { "Rust", "rust", "*.rs", "", "rust", "//", 1, "/*", "*/",
       "block declaration_list field_declaration_list enum_variant_list match_block "
       "use_list token_tree struct_expression array_expression tuple_expression arguments "
       "parameters type_arguments type_parameters block_comment raw_string_literal" },
-    { "Vim", "vim", "vim", "*.vim .vimrc .gvimrc _vimrc .exrc", "", "vim", "\"", 0, NULL, NULL,
+    { "Vim", "vim", "*.vim .vimrc .gvimrc _vimrc .exrc", "", "vim", "\"", 0, NULL, NULL,
       "function_definition if_statement for_statement while_statement try_statement "
       "augroup_statement lua_statement python_statement ruby_statement" },
-    { "Vim Help", "vimdoc", "vimdoc", "", "", "help vimdoc", NULL, 0, NULL, NULL,
+    { "Vim Help", "vimdoc", "", "", "help vimdoc", NULL, 0, NULL, NULL,
       "section block codeblock column_heading" },
 };
 #define NLANGS ((int)(sizeof langs / sizeof langs[0]))
@@ -203,7 +203,6 @@ struct pattern {
 /* A grammar and its query, loaded once for all documents. */
 struct loaded {
     int tried;
-    void *dl;
     const TSLanguage *language;
     TSQuery *query;
     int *style;                /* the theme's index for each capture, or -1 */
@@ -279,8 +278,7 @@ static size_t range_text(const struct buffer *b, size_t start, size_t end, char 
 
 int syntax_detect(const char *path, const struct buffer *b)
 {
-    const char *base = path ? strrchr(path, '/') : NULL;
-    base = base ? base + 1 : path;
+    const char *base = path ? base_path_name(path) : NULL;
     /* Kate reads modelines in the first and last 10 lines:
      * Kate's "kate: hl NAME;" or vim's "vim: ... ft=NAME". */
     for (size_t i = 0; i < b->lines; i++) {
@@ -350,29 +348,26 @@ int syntax_detect(const char *path, const struct buffer *b)
  * highlights.scm and folds.scm follow "; inherits: parent" lines. An
  * unavailable optional parent is skipped; a bounded recursion also prevents
  * a malformed package's inheritance cycle from hanging edit. */
-static char *read_inherited_query(const char *folder, const char *name, size_t *len,
-                                  char *from, size_t from_size, unsigned depth)
+static char *read_inherited_query(const char *folder, const char *name, size_t *len, char from[QUERY_PATH],
+                                  unsigned depth)
 {
     if (depth > 8) return NULL;
-    char local_from[512];
-    char *dst = from ? from : local_from;
-    size_t dsz = from ? from_size : sizeof local_from;
     char *source = NULL;
-    snprintf(dst, dsz, "%s/%s/%s", PACKAGED_QUERIES, folder, name);
-    if (!g_file_get_contents(dst, &source, len, NULL)) {
-        snprintf(dst, dsz, "%s/%s/%s", EDIT_QUERIES, folder, name);
-        g_file_get_contents(dst, &source, len, NULL);
+    snprintf(from, QUERY_PATH, "%s/%s/%s", PACKAGED_QUERIES, folder, name);
+    if (!g_file_get_contents(from, &source, len, NULL)) {
+        snprintf(from, QUERY_PATH, "%s/%s/%s", EDIT_QUERIES, folder, name);
+        g_file_get_contents(from, &source, len, NULL);
     }
     if (!source) return NULL;
     const char *header = strstr(source, "; inherits:");
     if (header) {
         header += strlen("; inherits:");
         size_t n = strcspn(header, "\n\r");
-        char parents[256];
+        char parents[256], parent_from[QUERY_PATH];
         snprintf(parents, sizeof parents, "%.*s", (int)(n < 255 ? n : 255), header);
         for (char *save, *p = strtok_r(parents, ", ()\t", &save); p; p = strtok_r(NULL, ", ()\t", &save)) {
             size_t pn = 0;
-            char *parent = read_inherited_query(p, name, &pn, NULL, 0, depth + 1);
+            char *parent = read_inherited_query(p, name, &pn, parent_from, depth + 1);
             char *both = parent ? g_try_malloc(pn + *len + 2) : NULL;
             if (both) {
                 memcpy(both, parent, pn);
@@ -392,9 +387,9 @@ static char *read_inherited_query(const char *folder, const char *name, size_t *
  * its predicates prepared: 0, else -1 with l->why saying why. */
 static int load_query(struct loaded *l, const TSLanguage *language, const char *folder, const char *name)
 {
-    char from[512];
+    char from[QUERY_PATH];
     size_t len = 0;
-    char *source = read_inherited_query(folder, name, &len, from, sizeof from, 0);
+    char *source = read_inherited_query(folder, name, &len, from, 0);
     if (!source) { snprintf(l->why, sizeof l->why, "no %s for %s", name, folder); return -1; }
     uint32_t offset;
     TSQueryError error;
@@ -496,11 +491,11 @@ static const struct loaded *load(int lang)
     snprintf(path, sizeof path, "%s/libtree-sitter-%s.so", EDIT_GRAMMARS, grammar);
     snprintf(symbol, sizeof symbol, "tree_sitter_%s", grammar);
     for (char *p = symbol; *p; p++) if (*p == '-') *p = '_';
-    l->dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    const TSLanguage *(*fn)(void) = l->dl ? (const TSLanguage *(*)(void))dlsym(l->dl, symbol) : NULL;
+    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    const TSLanguage *(*fn)(void) = dl ? (const TSLanguage *(*)(void))dlsym(dl, symbol) : NULL;
     if (!fn) { snprintf(l->why, sizeof l->why, "no grammar %.500s", path); return NULL; }
     l->language = fn();
-    const char *folder = lang == MARKDOWN_INLINE ? "markdown_inline" : langs[lang].queries;
+    const char *folder = lang == MARKDOWN_INLINE ? "markdown_inline" : grammar;
     if (load_query(l, l->language, folder, "highlights.scm") < 0) return NULL;
     uint32_t captures = ts_query_capture_count(l->query);
     l->style = calloc(captures ? captures : 1, sizeof *l->style);
@@ -683,19 +678,14 @@ static int holds(const struct loaded *l, const struct buffer *b, const TSQueryMa
     return 1;
 }
 
-struct folding { struct syntax_fold *v; size_t n, cap; int failed; };
+struct folding { struct syntax_fold *v; size_t n; int cap, failed; };
 
 static void add_fold(struct folding *f, struct buffer *b, size_t start, size_t end)
 {
     if (f->failed || start >= end || end > buffer_length(b)) return;
     size_t first = buffer_line_of(b, start), last = buffer_line_of(b, end - 1);
     if (first >= last) return;
-    if (f->n == f->cap) {
-        size_t cap = f->cap ? f->cap * 2 : 64;
-        struct syntax_fold *v = realloc(f->v, cap * sizeof *v);
-        if (!v) { f->failed = 1; return; }
-        f->v = v; f->cap = cap;
-    }
+    if (!base_grow(&f->v, &f->cap, f->n + 1, sizeof *f->v)) { f->failed = 1; return; }
     f->v[f->n++] = (struct syntax_fold){ start, end, first, last, SIZE_MAX, 0 };
 }
 
@@ -805,13 +795,10 @@ static void paint_tree(const struct loaded *l, const TSTree *tree, const struct 
                        uint8_t *styles, const char **names)
 {
     TSQueryCursor *cur = ts_query_cursor_new();
-    size_t n = 0, size = 256;
-    struct span *spans = malloc(size * sizeof *spans);
-    if (!cur || !spans) {
-        if (cur) ts_query_cursor_delete(cur);
-        free(spans);
-        return;
-    }
+    if (!cur) return;
+    struct span *spans = NULL;
+    size_t n = 0;
+    int size = 0;
     ts_query_cursor_set_byte_range(cur, (uint32_t)from, (uint32_t)to);
     ts_query_cursor_exec(cur, l->query, ts_tree_root_node(tree));
     TSQueryMatch m;
@@ -830,16 +817,11 @@ static void paint_tree(const struct loaded *l, const TSTree *tree, const struct 
             spans[n - 1] = sp;
             continue;
         }
-        if (n == size) {
-            size *= 2;
-            struct span *more = realloc(spans, size * sizeof *more);
-            if (!more) break;
-            spans = more;
-        }
+        if (!base_grow(&spans, &size, n + 1, sizeof *spans)) break;
         spans[n++] = sp;
     }
     ts_query_cursor_delete(cur);
-    qsort(spans, n, sizeof *spans, by_place);
+    if (n) qsort(spans, n, sizeof *spans, by_place);
     int light = colour && theme_is_light();
     uint32_t normal = light ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
     for (size_t i = 0; i < n; i++) {

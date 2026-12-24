@@ -10,10 +10,8 @@
 set -eu
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
 # shellcheck source=locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$SELF_DIR/locachy_rc.sh" || exit 1
 
 NS=${LOCACHY_NETWORK_NETNS:-$LOCACHY_NETNS_DEFAULT}
 export LOCACHY_NETWORK_NETNS=$NS
@@ -31,8 +29,6 @@ locachy_rc_values service_link debug_link_mac extdisplay_tb_shared compute_bind_
 # systemd.link's PermanentMACAddress= and NetworkManager's mac-address name
 # a card; never a kernel name, which the kernel gives to whichever card it
 # finds first.
-link_on=
-[ -z "$rc_service_link" ] || link_on=1
 debug_mac=${rc_debug_link_mac,,}
 
 # The permanent address of interface $1, the one NetworkManager matches a
@@ -53,10 +49,15 @@ tb_compute_enabled() {
     [ -n "$rc_service_compute" ] && [ "$rc_compute_bind_tb" = 1 ]
 }
 
-tcp_port() {
-    [[ "$1" =~ ^0*([1-9][0-9]{0,4})$ ]] || return 1
-    local port=${BASH_REMATCH[1]}
-    [ "$port" -le 65535 ] && printf '%s\n' "$port"
+# VALUE when it is a port; else DEFAULT, when given: what SERVICE listens on then (said).
+tcp_port() { # VALUE [KEY DEFAULT SERVICE]
+    if [[ "$1" =~ ^0*([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[1]}" -le 65535 ]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return
+    fi
+    [ $# -eq 4 ] || return 1
+    locachy_kmsg network-client 4 "$2 is not a port (${1:-unset}): the default $3 is opened on Thunderbolt, as $4 listens on it"
+    printf '%s\n' "$3"
 }
 
 EXTDISPLAY_BROKER=${LOCACHY_EXTDISPLAY_BROKER:-/usr/local/lib/locachy/extdisplay-broker}
@@ -76,17 +77,10 @@ sync_tb_filter() {
         fi
     fi
     if tb_compute_enabled; then
-        raw=${override_port:-$rc_compute_port}
-        if ! comp_port=$(tcp_port "$raw"); then
-            locachy_kmsg network-client 4 "compute_port is not a port (${raw:-unset}): the default $LOCACHY_COMPUTE_DEFAULT_PORT is opened on Thunderbolt, as locachy-compute listens on it"
-            comp_port=$LOCACHY_COMPUTE_DEFAULT_PORT
-        fi
+        comp_port=$(tcp_port "${override_port:-$rc_compute_port}" compute_port "$LOCACHY_COMPUTE_DEFAULT_PORT" locachy-compute)
     fi
     if [ -n "$rc_service_periph" ]; then
-        if ! periph_port=$(tcp_port "$rc_periph_port"); then
-            locachy_kmsg network-client 4 "periph_port is not a port (${rc_periph_port:-unset}): the default $LOCACHY_PERIPH_DEFAULT_PORT is opened on Thunderbolt, as periphd listens on it"
-            periph_port=$LOCACHY_PERIPH_DEFAULT_PORT
-        fi
+        periph_port=$(tcp_port "$rc_periph_port" periph_port "$LOCACHY_PERIPH_DEFAULT_PORT" periphd)
     fi
     locachy_netns_run "$NS" bash -euc '
         eval "$1"; shift
@@ -110,7 +104,7 @@ sync_tb_filter() {
             sysctl_ok=1
             if [ -n "${tcp_ports[0]:-}" ]; then
                 for key in accept_ra autoconf forwarding accept_redirects; do
-                    [[ "$dev" == *.* ]] && sysctl_key="net/ipv6/conf/$dev/$key" || sysctl_key="net.ipv6.conf.$dev.$key"
+                    sysctl_key="net/ipv6/conf/$dev/$key" # with slashes: a name may have dots
                     if ! sysctl -q -w "$sysctl_key=0"; then
                         locachy_kmsg --stderr network-client 4 "warning: cannot set $sysctl_key=0"
                         [ "$key" = accept_redirects ] || { sysctl_ok=0; status=1; }
@@ -143,7 +137,7 @@ move_interface() {
         err=$(iw phy "${phy##*/}" set netns name "$NS" 2>&1) || :
     else
         case $(readlink -f "$path") in /sys/devices/virtual/*) return 0 ;; esac
-        if [ -n "$link_on" ]; then
+        if [ -n "$rc_service_link" ]; then
             if [ -z "$debug_mac" ]; then
                 locachy_kmsg network-client 4 "the debug link has no port (no debug_link_mac: turn it off and on again); $dev goes to $NS"
             elif debug_port "$dev"; then
@@ -206,8 +200,7 @@ PIDFILE=${LOCACHY_NETWORK_PIDFILE:-/run/locachy/network-client.pid}
 NET_RULES="75-net-description 80-net-setup-link 81-net-bridge 81-net-dhcp 82-net-auto-link-local
     84-nm-drivers 85-nm-unmanaged 99-systemd"
 RULE_DIRS="/etc/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d"
-NET_UDEV=${LOCACHY_NET_UDEV:-$SELF_DIR/locachy-net-udev}
-[ -x "$NET_UDEV" ] || NET_UDEV=/usr/local/lib/locachy/locachy-net-udev
+NET_UDEV=${LOCACHY_NET_UDEV:-/usr/local/lib/locachy/locachy-net-udev}
 
 case "${1:-}" in
 --ifindex) # an interface that appeared (90-locachy-network.rules), by index
@@ -215,12 +208,6 @@ case "${1:-}" in
     dev=$(ip -o link show 2>/dev/null | sed -n "s/^$2: \([^:@]*\)[:@].*/\1/p")
     if [ -n "$dev" ] && on_host; then
         move_interface "$dev" || :
-    fi
-    exit 0
-    ;;
---interface) # one, by name
-    if on_host; then
-        move_interface "$2" || :
     fi
     exit 0
     ;;
@@ -355,7 +342,6 @@ case "${1:-}" in
     locachy_bind_devices /run/udev/dev kmsg
     mount --move /run/udev/dev /dev
     rmdir /run/udev/dev
-    [ -x "$NET_UDEV" ] || locachy_die network-client "missing helper $NET_UDEV"
     exec "$NET_UDEV" --exec-net-udevd /usr/lib/systemd/systemd-udevd
     ;;
 esac

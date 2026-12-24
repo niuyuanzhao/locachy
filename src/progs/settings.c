@@ -53,7 +53,6 @@
 #include "ui-app.h"
 #include "wayland-backend.h"
 
-static int power_thresh_count(void);
 static int rc_bat_adaptive;
 static int64_t rc_bat_full_until;
 extern int rc_bat_start, rc_bat_end;
@@ -117,8 +116,7 @@ static char languages[MAX_LANGUAGES][16]; /* [0] "": English */
 static int nlanguages;
 
 #define MAX_MACHINES 512
-static char machine_profiles[MAX_MACHINES][64]; /* [0] "": generic PC */
-static char machine_brands[MAX_MACHINES][64], machine_labels[MAX_MACHINES][128];
+static struct machine_entry { char profile[64], brand[64], label[128]; } machines[MAX_MACHINES]; /* [0] profile "": generic PC */
 static int nmachines;
 static char active_machine[64];
 
@@ -149,8 +147,10 @@ static char boot_kernel[64] = DEFAULT_BOOT_KERNEL;
 #define KERNEL_MANIFEST "/etc/locachy/packages"
 #endif
 static int kernel_headers_declared, kernel_headers_installed;
-static char kernel_choices[64][64];
+static struct kernel_option { char name[64], source[32]; int headers; } kernel_choices[64]; /* name first: base_text_index */
 static int nkernel_choices, kernel_choice;
+static char kernel_key[65]; /* the signing key the last choice stopped for */
+static char board_kernel_repo[256]; /* where a board's own kernel comes from (locachy_board.py) */
 
 /* Shared two-press repeat-confirmation state (replaces 15+ ad-hoc *_asked latches). */
 enum {
@@ -160,10 +160,6 @@ enum {
     REP_STORAGE_REMOVE, REP_BAT_MODEL_REMOVE, REP_VM_REMOVE,
 };
 static struct ui_repeat settings_repeat;
-
-static int repeat_confirm(int action, const char *id, const char *snap, const char *ask_msg);
-
-struct machine_entry { char profile[64], brand[64], label[128]; };
 
 static int compare_machine(const void *a, const void *b)
 {
@@ -181,7 +177,8 @@ static int arch_ours(const char *arch)
 
 static void find_machines(void)
 {
-    struct machine_entry machines[MAX_MACHINES] = { { .brand = "Generic" } };
+    memset(machines, 0, sizeof machines);
+    base_copy_z(machines[0].brand, sizeof machines[0].brand, "Generic");
     base_copy_z(machines[0].label, sizeof machines[0].label, _("generic PC"));
     nmachines = 1;
     DIR *d = opendir(MACHINES_DIR);
@@ -203,11 +200,6 @@ static void find_machines(void)
     }
     if (d) closedir(d);
     qsort(machines + 1, (size_t)(nmachines - 1), sizeof machines[0], compare_machine);
-    for (int i = 0; i < nmachines; i++) {
-        memcpy(machine_profiles[i], machines[i].profile, sizeof machines[i].profile);
-        memcpy(machine_brands[i], machines[i].brand, sizeof machines[i].brand);
-        memcpy(machine_labels[i], machines[i].label, sizeof machines[i].label);
-    }
 }
 
 static int step_wrap(int index, int n, int dir)
@@ -560,8 +552,7 @@ static char notice[512] = N_("Up/Down: choose   Enter: change or open   Left/Tab
 
 static void set_notice(const char *msg) { base_copy_z(notice, sizeof notice, msg); }
 
-static void noticef(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void noticef(const char *fmt, ...)
+__attribute__((format(printf, 1, 2))) static void noticef(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -1267,7 +1258,7 @@ static const struct rc_binding rc_bindings[] = {
     { .key = "trackpoint_speed", .type = RC_INT, .target = &tp_speed, .flags = RC_MACHINE | RC_SAVE | RC_TRACKPOINT, .def = TP_SPEED_DEFAULT },
     { .key = "trackpoint_press_to_select", .type = RC_INT, .target = &tp_pts, .flags = RC_MACHINE | RC_SAVE | RC_TRACKPOINT | RC_LOGICAL },
     { .key = "machine", .type = RC_STRING, .target = active_machine, .size = sizeof active_machine }, { .key = "update_repo", .type = RC_STRING, .target = update_repo, .size = sizeof update_repo }, { .key = "update_branch", .type = RC_STRING, .target = update_branch, .size = sizeof update_branch },
-    { .key = "apps_repo", .type = RC_STRING, .target = apps_repo, .size = sizeof apps_repo }, { .key = "apps_branch", .type = RC_STRING, .target = apps_branch, .size = sizeof apps_branch }, { .key = "boot_cmdline", .type = RC_STRING, .target = boot_cmdline, .size = sizeof boot_cmdline, .flags = RC_MACHINE }, { .key = "boot_kernel", .type = RC_STRING, .target = boot_kernel, .size = sizeof boot_kernel },
+    { .key = "apps_repo", .type = RC_STRING, .target = apps_repo, .size = sizeof apps_repo }, { .key = "apps_branch", .type = RC_STRING, .target = apps_branch, .size = sizeof apps_branch }, { .key = "boot_cmdline", .type = RC_STRING, .target = boot_cmdline, .size = sizeof boot_cmdline, .flags = RC_MACHINE }, { .key = "boot_kernel", .type = RC_STRING, .target = boot_kernel, .size = sizeof boot_kernel, .empty = DEFAULT_BOOT_KERNEL, .flags = RC_MACHINE }, { .key = "board_kernel_repo", .type = RC_STRING, .target = board_kernel_repo, .size = sizeof board_kernel_repo },
     { .key = "tor_front", .type = RC_STRING, .target = tor_front, .size = sizeof tor_front, .flags = RC_NETWORK }, { .key = "debug_link_interface", .type = RC_STRING, .target = link_dev, .size = sizeof link_dev }, { .key = "wallpaper", .type = RC_STRING, .target = wallpaper_path, .size = sizeof wallpaper_path },
     { .key = "control_center_items", .type = RC_STRING, .target = cc_items_cfg, .size = sizeof cc_items_cfg },
     { .key = "key_terminal", .type = RC_STRING, .target = terminal_key, .size = sizeof terminal_key }, { .key = "key_lock", .type = RC_STRING, .target = lock_key, .size = sizeof lock_key }, { .key = "key_home", .type = RC_STRING, .target = home_key, .size = sizeof home_key }, { .key = "key_search", .type = RC_STRING, .target = search_key, .size = sizeof search_key },
@@ -1417,7 +1408,8 @@ static void read_rc_policy(int mask, enum rc_policy_source source)
 #endif
 struct pkg_list {
     char **v;
-    size_t n, cap;
+    size_t n;
+    int cap;
 };
 static struct pkg_list pkg_db_names, pkg_db_provided;
 static int pkg_db_read; /* 0 nothing, 1 the names, 2 also what they provide */
@@ -1462,15 +1454,8 @@ static void pkg_db_load(int want)
             struct pkg_list *l = lists[k];
             for (const char *item = start[k]; item && *item && *item != '\n';) {
                 size_t len = k ? strcspn(item, "=<>\n") : (size_t)(ver - item);
-                if (l->n == l->cap) {
-                    size_t cap = l->cap ? l->cap * 2 : 256;
-                    char **v = realloc(l->v, cap * sizeof *v);
-                    if (v) { l->v = v; l->cap = cap; }
-                }
-                if (l->n < l->cap) {
-                    char *copy = strndup(item, len);
-                    if (copy) l->v[l->n++] = copy;
-                }
+                char *copy = base_grow(&l->v, &l->cap, l->n + 1, sizeof *l->v) ? strndup(item, len) : NULL;
+                if (copy) l->v[l->n++] = copy;
                 const char *end = k ? strchr(item + len, '\n') : NULL;
                 item = end ? end + 1 : NULL;
             }
@@ -1700,9 +1685,7 @@ static int tor_choice(void)
 enum settings_run_mode { RUN_STDOUT, RUN_MERGED, RUN_MERGED_TRIM, RUN_SPLIT_TRIM, RUN_ERROR_FALLBACK, RUN_MERGED_TAIL };
 static int settings_run(char *const argv[], const char *input, char *out, size_t size,
                         char *err, size_t err_size, int timeout, enum settings_run_mode mode);
-static void poll_settings_jobs(const int *only);
 static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject, const char *queued);
-static const char *job_wait_text(const int *slot);
 static int job_waiting(const int *slot);
 
 static struct json_object *status_json(const char *path, char *buf, size_t size, int require_success_ms)
@@ -1899,27 +1882,18 @@ static int nface_cams;
 /* Capability enumeration only: painting settings never starts streaming. */
 static int face_cameras(struct face_cam *out, int max)
 {
-    char buf[8192], *save;
+    char buf[8192], *cur = buf, *f[4]; /* path, "1" for an infrared candidate, name, stable link */
     char *const argv[] = { FACE_CAMERA_TOOL, "list", NULL };
     (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     int n = 0;
-    for (char *line = strtok_r(buf, "\n", &save); line && n < max; line = strtok_r(NULL, "\n", &save)) {
-        char *candidate = strchr(line, '\t');
-        if (!candidate) continue;
-        *candidate++ = '\0';
-        char *name = strchr(candidate, '\t');
-        if (!name) continue;
-        *name++ = '\0';
-        char *stable = strchr(name, '\t');
-        if (stable) *stable++ = '\0';
-        if (strncmp(line, "/dev/video", 10) || !line[10] ||
-            strspn(line + 10, "0123456789") != strlen(line + 10) || strlen(line) >= sizeof out[n].path) continue;
-        if (!stable || strncmp(stable, "/dev/v4l/", 9) != 0 || strlen(stable) >= sizeof out[n].stable)
-            stable = line;
-        snprintf(out[n].path, sizeof out[n].path, "%s", line);
-        snprintf(out[n].name, sizeof out[n].name, "%.95s", name);
-        snprintf(out[n].stable, sizeof out[n].stable, "%s", stable);
-        out[n++].ir = strcmp(candidate, "1") == 0;
+    for (int fields; n < max && (fields = base_tsv_next(&cur, f, 4)) > 0;) {
+        if (fields < 3 || strncmp(f[0], "/dev/video", 10) || !f[0][10] ||
+            strspn(f[0] + 10, "0123456789") != strlen(f[0] + 10) || strlen(f[0]) >= sizeof out[n].path) continue;
+        int linked = fields > 3 && strncmp(f[3], "/dev/v4l/", 9) == 0 && strlen(f[3]) < sizeof out[n].stable;
+        base_copy_z(out[n].path, sizeof out[n].path, f[0]);
+        base_copy_z(out[n].name, sizeof out[n].name, f[2]);
+        base_copy_z(out[n].stable, sizeof out[n].stable, f[linked ? 3 : 0]);
+        out[n++].ir = strcmp(f[1], "1") == 0;
     }
     return n;
 }
@@ -2097,17 +2071,38 @@ static void load_kernel_state(void)
     kernel_headers_installed = pkg_installed(header);
 }
 
+/* locachy-pkg kernel list: NAME, its repository and whether it has headers (1 or 0), tabs between. */
 static void load_kernel_choices(void)
 {
-    char buf[8192], *save;
+    char buf[8192] = "", *text = buf, *f[4];
     char *const argv[] = { "/usr/local/bin/locachy-pkg", "kernel", "list", NULL };
     (void)settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
     nkernel_choices = 1; kernel_choice = 0;
-    base_copy_z(kernel_choices[0], sizeof kernel_choices[0], boot_kernel);
-    for (char *s = strtok_r(buf, "\n", &save); s && nkernel_choices < 64; s = strtok_r(NULL, "\n", &save))
-        if (strlen(s) < sizeof kernel_choices[0] && !strncmp(s, "linux", 5) &&
-            strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789+._-") == strlen(s) && strcmp(s, boot_kernel))
-            base_copy_z(kernel_choices[nkernel_choices++], sizeof kernel_choices[0], s);
+    kernel_choices[0] = (struct kernel_option){ .headers = 1 };
+    base_copy_z(kernel_choices[0].name, sizeof kernel_choices[0].name, boot_kernel);
+    for (int n; (n = base_tsv_next(&text, f, 4)) > 0;) {
+        if (strlen(f[0]) >= sizeof kernel_choices[0].name || strncmp(f[0], "linux", 5) ||
+            strspn(f[0], "abcdefghijklmnopqrstuvwxyz0123456789+._-") != strlen(f[0])) continue;
+        int i = strcmp(f[0], boot_kernel) ? nkernel_choices : 0;
+        if (i == (int)(sizeof kernel_choices / sizeof *kernel_choices)) break;
+        base_copy_z(kernel_choices[i].name, sizeof kernel_choices[i].name, f[0]);
+        base_copy_z(kernel_choices[i].source, sizeof kernel_choices[i].source, n > 1 ? f[1] : "");
+        kernel_choices[i].headers = n < 3 || strcmp(f[2], "0");
+        nkernel_choices += i > 0;
+    }
+}
+
+/* A kernel choice stopped for its signing key (in LOG): the choice stays, its Enter asks about the key. */
+static void kernel_waits_for_key(const char *log)
+{
+    struct aur_key *keys = NULL;
+    int n = 0, cap = 0, i = base_text_index(kernel_choices, sizeof *kernel_choices, nkernel_choices, pkg_name + strlen("select "));
+    char line[512];
+    FILE *f = fopen(log, "r");
+    while (f && fgets(line, sizeof line, f)) aur_key_feed(&keys, &n, &cap, line);
+    if (f) fclose(f);
+    if (n && i >= 0) { base_copy_z(kernel_key, sizeof kernel_key, keys[n - 1].fpr); kernel_choice = i; }
+    free(keys);
 }
 
 static const char *pkg_title(void)
@@ -2310,10 +2305,12 @@ static void pkg_done(const struct jobs_row *r, const char *log, int st)
     int kernel = !strcmp(pkg_action, "kernel"), rebuild = !strcmp(pkg_action, "rebuild");
     int plan = !strcmp(pkg_action, "plan"), update = plan || !strcmp(pkg_action, "apply") || !strcmp(pkg_action, "sync");
     if (kernel || rebuild || update) {
-        if (kernel) base_copy_z(boot_kernel, sizeof boot_kernel, DEFAULT_BOOT_KERNEL);
+        if (kernel) { base_copy_z(boot_kernel, sizeof boot_kernel, DEFAULT_BOOT_KERNEL); kernel_key[0] = '\0'; }
         if (!rebuild) { rc_read(on_rc, NULL); if (update) load_repos(); load_kernel_state(); load_kernel_choices(); }
         if (update) { load_fingers(); load_faces(); load_tpm_status(); load_duress_status(); }
-        if (!plan) noticef(ok ? kernel ? _("Kernel package choice applied.") : rebuild ?
+        if (kernel && !strcmp(r->state, "keys")) kernel_waits_for_key(log);
+        if (kernel && kernel_key[0]) set_notice(_("This kernel's signing key is not trusted yet: Enter on Boot kernel shows it and asks."));
+        else if (!plan) noticef(ok ? kernel ? _("Kernel package choice applied.") : rebuild ?
             _("LOCachy rebuilt with the selected CPU optimization.") : _("Package update finished.") :
             kernel ? _("Kernel package choice did not finish; see %s.") : rebuild ?
             _("LOCachy rebuild did not finish; see %s.") : _("Package update did not finish; see %s."), log);
@@ -2783,7 +2780,7 @@ enum setting_id {
     SR_FC_CAMERA, SR_FC_ADD, SR_FC_IR, SR_RCLONE, SR_RCLONE_ENABLE, SR_RCLONE_CONFIG,
     SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_IME_EN, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
     SR_BRI, SR_MACH, SR_UPD, SR_UPD_BRANCH, SR_APPS_SOURCE, SR_APPS_BRANCH, SR_APPS_CATALOG,
-    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_KEYRING, SR_AUR_PROVIDER,
+    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_KEYRING, SR_KERNEL_REPO, SR_AUR_PROVIDER,
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_MID_SCROLL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
     SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
@@ -2815,7 +2812,7 @@ static int rclone_status_summary(char *out, size_t size, char *relogin, size_t r
                             !strcmp(field[2], "unmounted") ? _("unmounted") :
                             !strcmp(field[2], "refreshing") ? _("refreshing") : _("needs attention");
         if (auth && relogin && !relogin[0]) base_copy_z(relogin, rsize, field[0]);
-        if (out && n < 3) { size_t cur = strlen(names); snprintf(names + cur, sizeof names - cur, "%s%.20s: %s", n ? ", " : "", field[0], state); }
+        if (out && n < 3) base_append(names, sizeof names, ", ", "%.20s: %s", field[0], state);
         n++;
     }
     if (f) fclose(f);
@@ -3639,20 +3636,15 @@ static int nentries;
 struct setting_span { int start, width, split; };
 static struct setting_span setting_render(int idx, char *line, size_t size);
 
-static void *settings_grow_rows(void *rows, int *cap, size_t elem_size, const char *what)
+static void grow_rows(void *rows, int *cap, int n, size_t size, const char *what)
 {
-    int n = *cap ? *cap * 2 : 128;
-    rows = realloc(rows, (size_t)n * elem_size);
-    if (!rows) { perror(what); exit(EXIT_FAILURE); }
-    *cap = n;
-    return rows;
+    if (!base_grow(rows, cap, (size_t)n + 1, size)) { perror(what); exit(EXIT_FAILURE); }
 }
 
 static void add_entry(int idx, const char *text)
 {
     if (idx == E_TITLE && nentries > 0) add_entry(E_GAP, NULL);
-    if (nentries == entry_capacity)
-        entries = settings_grow_rows(entries, &entry_capacity, sizeof *entries, "settings entries");
+    grow_rows(&entries, &entry_capacity, nentries, sizeof *entries, "settings entries");
     struct entry *e = &entries[nentries++];
     e->idx = idx;
     base_copy_z(e->text, sizeof e->text, text ? text : "");
@@ -3663,7 +3655,6 @@ static void add_entry(int idx, const char *text)
 #include "settings-theme.inc"
 
 static void build_entries(void);
-static int setting_category(int idx);
 static void picker_cancel(void);
 
 static void settings_focus_to(enum settings_focus next, int accept_preview)
@@ -3780,21 +3771,14 @@ static void current_hostname(char *out, size_t size)
 {
     char line[128];
     FILE *f = fopen("/etc/hostname", "re");
-    if (f) {
-        while (fgets(line, sizeof line, f)) {
-            char *h = strchr(line, '#');
-            if (h) *h = '\0';
-            char *s = line + strspn(line, " \t\r\n");
-            size_t len = strcspn(s, " \t\r\n");
-            if (len > 0) {
-                snprintf(out, size, "%.*s", (int)len, s);
-                fclose(f);
-                return;
-            }
-        }
-        fclose(f);
+    out[0] = '\0';
+    while (f && !out[0] && fgets(line, sizeof line, f)) {
+        char *s = line + strspn(line, " \t\r\n");
+        s[strcspn(s, "# \t\r\n")] = '\0';
+        base_copy_z(out, size, s);
     }
-    if (gethostname(out, size) < 0 || !out[0]) base_copy_z(out, size, "locachy");
+    if (f) fclose(f);
+    if (!out[0] && (gethostname(out, size) < 0 || !out[0])) base_copy_z(out, size, "locachy");
     out[size - 1] = '\0';
 }
 
@@ -3849,6 +3833,13 @@ static const struct source_setting update_source = {
     { "update_repo", DEFAULT_UPDATE_REPO, NULL, N_("Update repository (git URL, or off): "), N_("Update repository unchanged."),
       N_("Not an https://, ssh:// or git@ URL (or off)."), valid_update_repo },
     N_("Source updates off."), N_("Source updates from %.120s: c in packages checks it."), update_repo, sizeof update_repo, update_repo,
+};
+static int valid_kernel_repo(const char *s) { return !strncmp(s, "https://", 8) && valid_update_repo(s); }
+
+static const struct source_setting board_kernel_source = {
+    { "board_kernel_repo", "", NULL, N_("Repository of this board's kernel (https): "), N_("Kernel repository unchanged."),
+      N_("Not an https:// address."), valid_kernel_repo },
+    NULL, N_("This board's kernel from %.120s: c in packages checks it."), board_kernel_repo, sizeof board_kernel_repo, board_kernel_repo,
 };
 static const struct source_setting update_source_branch = {
     { "update_branch", "main", "main", N_("Branch to follow: "), N_("Update branch unchanged."),
@@ -4034,7 +4025,6 @@ static int periph_manage_event(struct ui_app *app, enum ui_app_event event, int 
 }
 
 /* The SSH row: 0 off, 1 Tailscale only, 2 Tailscale and the LAN. */
-/* The SSH row: off, Tailscale only, or LAN & Tailscale. */
 static int ssh_mode_value(void)
 {
     return ssh_service_on ? 1 + !!ssh_listen_lan : 0;
@@ -4665,8 +4655,6 @@ static void load_storage_status(void)
     json_object_put(root);
 }
 
-static void load_compute_status(void);
-
 static void winmaint_disk_text(char *out, size_t size)
 {
     if (winmaint_created) { base_copy_z(out, size, winmaint_resolved[0] ? winmaint_resolved : _("the system disk")); return; }
@@ -4956,12 +4944,15 @@ static int valid_boot_cmdline(const char *s)
 
 static void choose_machine(int i)
 {
-    const char *value = machine_profiles[i][0] ? machine_profiles[i] : NULL;
+    if (job_waiting(&pkg_job)) return; /* the new profile may need packages, or another kernel */
+    const char *value = machines[i].profile[0] ? machines[i].profile : NULL;
     char old_cmdline[sizeof boot_cmdline], old_dtb[256], dtb[256], old_drivers[256], drivers[256];
+    char old_kernel[sizeof boot_kernel], choice[sizeof boot_kernel + 8];
     struct module_packages old_mod_pkgs[MAX_MOD_PKGS];
     int nold_mod_pkgs = nmachine_mod_pkgs;
     memcpy(old_mod_pkgs, machine_mod_pkgs, sizeof old_mod_pkgs);
     base_copy_z(old_cmdline, sizeof old_cmdline, boot_cmdline);
+    base_copy_z(old_kernel, sizeof old_kernel, boot_kernel);
     rc_get("boot_devicetree", old_dtb, sizeof old_dtb);
     rc_get("driver_packages", old_drivers, sizeof old_drivers);
     if (rc_save_notice("machine", value) < 0) return;
@@ -4977,9 +4968,11 @@ static void choose_machine(int i)
     kill(1, SIGHUP);
     int queued_gpu = (gpu_power_method[0] || had_gpu_power) && !gpu_power_job &&
                      submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL, NULL) == 0;
-    int queued_boot = (strcmp(old_cmdline, boot_cmdline) || strcmp(old_dtb, dtb)) && !boot_job &&
+    /* Another kernel is installed before its boot image is made: one job does both, and the packages. */
+    int kernel_changed = strcmp(old_kernel, boot_kernel) != 0;
+    int queued_boot = !kernel_changed && (strcmp(old_cmdline, boot_cmdline) || strcmp(old_dtb, dtb)) && !boot_job &&
                       submit_job("boot", NULL, &boot_job, "%s", NULL, NULL) == 0;
-    int queued_pkg = 0, mod_changed = strcmp(old_drivers, drivers) != 0;
+    int mod_changed = strcmp(old_drivers, drivers) != 0;
     for (int pass = 0; !mod_changed && pass < 2; pass++) {
         const struct module_packages *from = pass ? machine_mod_pkgs : old_mod_pkgs;
         struct module_packages *to = pass ? old_mod_pkgs : machine_mod_pkgs;
@@ -4990,20 +4983,24 @@ static void choose_machine(int i)
             if (strcmp(from[k].pkgs, m ? m->pkgs : "") && module_id_installed(from[k].mod)) { mod_changed = 1; break; }
         }
     }
-    if (mod_changed && !pkg_job) { start_pkg_job("sync", ""); queued_pkg = pkg_job != 0; }
+    snprintf(choice, sizeof choice, "select %s", boot_kernel);
+    if (kernel_changed) start_pkg_job("kernel", choice);
+    else if (mod_changed) start_pkg_job("sync", "");
+    int queued_pkg = pkg_job != 0;
     noticef(queued_gpu && queued_boot ? _("Machine profile: %s (applying GPU power and rebuilding boot image...).") :
             queued_gpu ? _("Machine profile: %s (applying GPU power...).") :
-            queued_boot ? _("Machine profile: %s (rebuilding boot image...).") : _("Machine profile: %s."), machine_labels[i]);
-    if (queued_pkg) { size_t len = strlen(notice); snprintf(notice + len, sizeof notice - len, _(" Syncing machine packages...")); }
-    if (applied < 0) { size_t len = strlen(notice); snprintf(notice + len, sizeof notice - len, _(" Not in effect: %s."), apply_why); }
+            queued_boot ? _("Machine profile: %s (rebuilding boot image...).") : _("Machine profile: %s."), machines[i].label);
+    if (queued_pkg) base_append(notice, sizeof notice, "", "%s", kernel_changed ? _(" Installing its kernel...") : _(" Syncing machine packages..."));
+    if (applied < 0) base_append(notice, sizeof notice, "", _(" Not in effect: %s."), apply_why);
 }
 
-static const char *machine_pick_group(int i, void *arg) { (void)arg; return machine_brands[i]; }
+static const char *machine_pick_group(int i, void *arg) { (void)arg; return machines[i].brand; }
 
 static int machine_pick_match(int i, const char *filter, void *arg)
 {
     (void)arg;
-    return str_find_ci(machine_profiles[i], filter) || str_find_ci(machine_labels[i], filter) || str_find_ci(machine_brands[i], filter);
+    const struct machine_entry *m = &machines[i];
+    return str_find_ci(m->profile, filter) || str_find_ci(m->label, filter) || str_find_ci(m->brand, filter);
 }
 
 static void machine_pick_draw_row(int item, const char *label, int is_sel, int current, struct ui_rect area, void *arg)
@@ -5019,12 +5016,12 @@ static void machine_pick_draw_row(int item, const char *label, int is_sel, int c
 static void pick_machine(void)
 {
     find_machines();
-    const char *items[sizeof machine_labels / sizeof *machine_labels];
-    for (int i = 0; i < nmachines; i++) items[i] = machine_labels[i];
+    const char *items[MAX_MACHINES];
+    for (int i = 0; i < nmachines; i++) items[i] = machines[i].label;
     int chosen = settings_pick_list((struct ui_pick){ .filterable = 1,
         .subtitle = "", .empty = _("No matching machine profile."),
         .group = machine_pick_group, .match = machine_pick_match, .draw_row = machine_pick_draw_row,
-    }, _("Machine profile: arrows to select; Enter: apply; Esc: back"), items, nmachines, cycle_step(active_machine, machine_profiles, sizeof machine_profiles[0], nmachines, 0));
+    }, _("Machine profile: arrows to select; Enter: apply; Esc: back"), items, nmachines, cycle_step(active_machine, machines, sizeof *machines, nmachines, 0));
     if (chosen >= 0) choose_machine(chosen);
 }
 
@@ -5189,7 +5186,7 @@ static void refresh_indexed_settings(void)
 static void invalidate_translated_caches(void)
 {
     entries_dirty = full_redraw = static_text_dirty = rule_labels_dirty = tpm_lang_dirty = users_lang_dirty = 1;
-    if (nmachines > 0) base_copy_z(machine_labels[0], sizeof machine_labels[0], _("generic PC"));
+    if (nmachines > 0) base_copy_z(machines[0].label, sizeof machines[0].label, _("generic PC"));
     hw_forget_readings();
     power_handoff_loaded = job_progress_id = hsi_loaded = 0;
     power_last_handoff[0] = job_progress_buf[0] = '\0';
@@ -5280,8 +5277,7 @@ static void load_static_text(enum static_text_id id)
                     size_t len = strlen(line);
                     if (len > 2 && line[0] == '[' && line[len - 1] == ']') {
                         line[len - 1] = '\0';
-                        if (n < 4) { size_t cur = strlen(names); snprintf(names + cur, sizeof names - cur, "%s%.20s", n ? ", " : "", line + 1); }
-                        n++;
+                        if (n++ < 4) base_append(names, sizeof names, ", ", "%.20s", line + 1);
                     }
                 }
                 if (f) fclose(f);
@@ -5507,6 +5503,7 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_MIRRORS, .section = SS_REPOS, .kind = SK_ACTION, .label = N_("Mirrors"), .repo_action = "rank", .hint = N_("Enter: rank the mirrors from here again (reflector, rate-mirrors)."), .repo_queued = N_("Ranking the mirrors (reflector, rate-mirrors)...") },
     { .id = SR_RANK_AUTO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Rank mirrors automatically"), .presets = rank_choices, .npresets = NRANK_CHOICES, .flags = SF_DECIMAL, .rc = &rc_bindings[RB_RANK_AUTO] },
     { .id = SR_KEYRING, .section = SS_REPOS, .kind = SK_ACTION, .label = N_("Package keyring"), .repo_action = "keyring", .hint = N_("Enter: rebuild the package keyring, update keyring packages, and verify all repositories."), .repo_queued = N_("Rebuilding and verifying the package keyring...") },
+    { .id = SR_KERNEL_REPO, .section = SS_REPOS, .kind = SK_FORM_OPEN, .label = N_("Board kernel from"), .source = &board_kernel_source, .hint = N_("Enter: the repository this board's own kernel comes from (https).") },
     { .id = SR_AUR_PROVIDER, .section = SS_AUR_PROV, .kind = SK_ACTION, .provider = SP_AUR_PROVIDER, .empty_note = N_("None yet: recorded when an AUR build asks you to choose between multiple providers."), .hint = N_("Delete or Enter: forget this choice so the next AUR build asks again.") },
     { .id = SR_OPT, .section = SS_OPTIONAL, .kind = SK_SERVICE_COMPONENT, .provider = SP_MODULE },
     { .id = SR_HOST, .text = hostname_text, .format = "%.63s   %s", .text_suffix = N_("(Enter: change)"), .section = SS_ABOUT, .kind = SK_FORM_OPEN, .label = N_("Hostname"), .cache = ST_HOSTNAME, .hint = N_("Enter: set this computer's hostname (/etc/hostname).") },
@@ -5603,7 +5600,8 @@ static void refresh_keyboards(void)
 
 /* Whether a row is offered at all: Windows and its media are for x86-64 (locachy_sys.py's has_winmaint);
  * the face rows need their component in modules.json for this architecture, TrackPoint rows a pointing
- * stick; the circular-scroll range and dwell that mode, or a value set. */
+ * stick; a board has a kernel of its own where a DeviceTree describes it; the circular-scroll range and
+ * dwell that mode, or a value set. */
 static int setting_row_shown(const struct setting_row *r)
 {
 #if !defined(__x86_64__)
@@ -5611,6 +5609,7 @@ static int setting_row_shown(const struct setting_row *r)
 #endif
     if (r->id >= SR_FC && r->id <= SR_FC_IR && !module_find("howdy")) return 0;
     if ((r->flags & SF_TRACKPOINT) && !tp_present) return 0;
+    if (r->id == SR_KERNEL_REPO && access(HW_SYS_ROOT "/" HW_DEVICETREE "/compatible", R_OK) != 0) return 0;
     if ((r->id == SR_CIRC_WIDTH || r->id == SR_CIRC_DWELL) &&
         tp_scroll != LABWC_TP_SCROLL_CIRCULAR && !circular_width_set && !circular_delay_set) return 0;
     return 1;
@@ -5644,8 +5643,7 @@ static void build_entries(void)
             int idx;
             if (s->provider == SP_SINGLE) idx = s->id;
             else {
-                if (nruntime == runtime_capacity)
-                    runtime_rows = settings_grow_rows(runtime_rows, &runtime_capacity, sizeof *runtime_rows, "settings rows");
+                grow_rows(&runtime_rows, &runtime_capacity, nruntime, sizeof *runtime_rows, "settings rows");
                 struct row_ref *ref = &runtime_rows[nruntime];
                 char identity[KEYS_ID_SIZE];
                 ref->id = s->id;
@@ -6058,17 +6056,22 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
     case SR_BRI: if (bri_ok) snprintf(vbuf, vsize, "%d%%", (bri_cur * 100 + bri_max / 2) / bri_max); else describe_value(v, SV_TEXT, NULL, _("not supported"), NULL); break;
     case SR_MACH: {
         if (!nmachines) find_machines();
-        int mi = cycle_step(active_machine, machine_profiles, sizeof machine_profiles[0], nmachines, 0);
-        snprintf(vbuf, vsize, "%.60s  %s", mi > 0 ? machine_labels[mi] : (active_machine[0] ? active_machine : _("generic PC")), _("Enter: choose"));
+        int mi = cycle_step(active_machine, machines, sizeof *machines, nmachines, 0);
+        snprintf(vbuf, vsize, "%.60s  %s", mi > 0 ? machines[mi].label : (active_machine[0] ? active_machine : _("generic PC")), _("Enter: choose"));
         break;
     }
     case SR_BOOT_KERNEL: case SR_BOOT_HEADERS: {
         int kernel = rid == SR_BOOT_KERNEL;
         char note[64];
         snprintf(note, sizeof note, "  %s", pkg_job && !strcmp(pkg_action, "kernel") ? _("working...") :
-                 kernel ? _("Enter: apply") : kernel_headers_installed ? _("installed") : kernel_headers_declared ? _("not installed") : "");
-        if (kernel) { snprintf(vbuf, vsize, "%.63s", nkernel_choices ? kernel_choices[kernel_choice] : boot_kernel); describe_value(v, SV_CHOICE, NULL, vbuf, note); }
-        else describe_value(v, SV_SWITCH, NULL, kernel_headers_declared ? _("ON ") : _("OFF"), note);
+                 kernel ? kernel_key[0] ? _("Enter: its signing key") : _("Enter: apply") :
+                 nkernel_choices && !kernel_choices[0].headers ? _("none for this kernel") : kernel_headers_installed ? _("installed") : kernel_headers_declared ? _("not installed") : "");
+        if (kernel) {
+            const struct kernel_option *k = &kernel_choices[kernel_choice];
+            snprintf(vbuf, vsize, "%.63s%s%.31s%s", nkernel_choices ? k->name : boot_kernel,
+                     k->source[0] ? " (" : "", k->source, k->source[0] ? ")" : "");
+            describe_value(v, SV_CHOICE, NULL, vbuf, note);
+        } else describe_value(v, SV_SWITCH, NULL, kernel_headers_declared ? _("ON ") : _("OFF"), note);
         break;
     }
     case SR_BOOT_IMAGE: {
@@ -6482,11 +6485,9 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
                                _("Touchpads do not tap; none here clicks by pressing its surface");
             noticef(restart ? _("%s: programs after home, the shared display from its next start.") :
                 _("%s: programs after home, the shared display at once."), what);
-            if (clicks != CLICKS_TAP && !pads && !scan_pointing_devices(0)) {
-                size_t n = strlen(notice);
-                snprintf(notice + n, sizeof notice - n, " %s",
-                         _("No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
-            }
+            if (clicks != CLICKS_TAP && !pads && !scan_pointing_devices(0))
+                base_append(notice, sizeof notice, " ", "%s",
+                            _("No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
             return;
         }
         if (id == SR_CIRC) {
@@ -6682,7 +6683,12 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (id == SR_BOOT_KERNEL) {
             if (!nkernel_choices) load_kernel_choices();
             kernel_choice = step_wrap(kernel_choice, nkernel_choices, dir);
-            set_notice(_("Enter: install and select this kernel; the previous kernel stays available."));
+            kernel_key[0] = '\0';
+            set_notice(kernel_choices[kernel_choice].headers ?
+                       _("Enter: install and select this kernel; the previous kernel stays available.") :
+                       _("Enter: install and select this kernel. It has no headers package: drivers built on this machine are not available with it."));
+        } else if (nkernel_choices && !kernel_choices[0].headers) {
+            set_notice(_("This kernel has no headers package: drivers built on this machine are not available with it."));
         } else {
             load_kernel_state();
             start_pkg_job("kernel", kernel_headers_declared ? "headers off" : "headers on");
@@ -7232,8 +7238,10 @@ do_action: {
             else set_notice(_(job_wait_text(&pkg_job)));
         }
         else if (id == SR_BOOT_KERNEL) {
-            char args[96];
-            snprintf(args, sizeof args, "select %s", nkernel_choices ? kernel_choices[kernel_choice] : boot_kernel);
+            char args[96], *const ask[] = { "/usr/local/bin/locachy-build", "--trust-key", kernel_key, NULL };
+            if (kernel_key[0] && in_term(ask) != 0) { set_notice(_("The key is not trusted: the kernel stays as it is.")); return 1; }
+            kernel_key[0] = '\0';
+            snprintf(args, sizeof args, "select %s", nkernel_choices ? kernel_choices[kernel_choice].name : boot_kernel);
             start_pkg_job("kernel", args);
             set_notice(_("Applying the kernel choice through the host package manifest..."));
         } else if (id == SR_CPU_OPT) {
@@ -7400,6 +7408,10 @@ static void settings_poll_jobs(int force)
 
 static void settings_inventory_refresh(void)
 {
+    nrules = open_rules(rule_types, rule_values, MAX_RULES);
+    rule_labels_dirty = 1;
+    load_aur_providers();
+    load_nets(); load_kernel_state(); load_drm_cards();
     paired_hosts(0);
     ssh_load_keys(NULL, 0);
     load_ssh_host_fp();
@@ -7419,10 +7431,6 @@ static void refresh_visible_settings(int shown)
     }
     if (shown) {
         if (category == CAT_POWER || search[0]) power_refresh_devices();
-        nrules = open_rules(rule_types, rule_values, MAX_RULES);
-        rule_labels_dirty = 1;
-        load_aur_providers();
-        load_nets(); load_kernel_state(); load_drm_cards();
         settings_inventory_refresh();
         opt_cache_dirty = 1;
         refresh_indexed_settings();
@@ -7564,11 +7572,8 @@ int main(int argc, char **argv)
 
     screen_open(BASE_FONT);
     keys_open();
-    nrules = open_rules(rule_types, rule_values, MAX_RULES);
-    load_aur_providers();
-    load_nets(); load_fingers(); load_face_models(); load_bridges(NULL, 0);
-    load_tpm_status(); load_duress_status(); load_repos();
-    load_kernel_state(); load_kernel_choices(); load_drm_cards();
+    load_fingers(); load_face_models(); load_bridges(NULL, 0);
+    load_tpm_status(); load_duress_status(); load_repos(); load_kernel_choices();
     load_gpu_graphics(); load_gpu_driver_status(); load_gpu_power_status();
     load_modules();
     settings_inventory_refresh();

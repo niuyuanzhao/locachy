@@ -63,8 +63,7 @@ static struct ui_app hw_ui;
 
 /* --- Hardware report rows and upstream readers --- */
 
-static struct hw_row *hw_push(int kind, const char *key, enum theme_role role, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
+__attribute__((format(printf, 4, 5)))
 static struct hw_row *hw_push(int kind, const char *key, enum theme_role role, const char *fmt, ...)
 {
     if (nhw_rows >= HW_MAX_ROWS) return NULL;
@@ -194,8 +193,7 @@ static void load_about_summary(void)
     else if (dmi[1][0]) snprintf(about_hw_model, sizeof about_hw_model, "%.32s%s%.56s", maker, maker[0] ? " " : "", dmi[1]);
     if (!about_hw_model[0]) base_read_attr(HW_SYS_ROOT, HW_DEVICETREE, "model", about_hw_model, sizeof about_hw_model);
     if (dmi[4][0] && strlen(about_hw_model) + strlen(dmi[4]) + 10 < sizeof about_hw_model)
-        snprintf(about_hw_model + strlen(about_hw_model), sizeof about_hw_model - strlen(about_hw_model),
-                 "%sBIOS %s", about_hw_model[0] ? ", " : "", dmi[4]);
+        base_append(about_hw_model, sizeof about_hw_model, ", ", "BIOS %s", dmi[4]);
 
     if (base_read_attr(HW_PROC_ROOT, NULL, "sys/kernel/osrelease", about_kernel_ver, sizeof about_kernel_ver) != 0) {
         struct utsname u; if (uname(&u) == 0) base_copy_z(about_kernel_ver, sizeof about_kernel_ver, u.release);
@@ -208,7 +206,7 @@ static void load_about_summary(void)
         if ((p = strstr(strip[i], "znver")) != NULL) *p = '\0';
     }
     if (about_cpu_brand[0] && ci.logical > 0 && strlen(about_cpu_brand) + 16 < sizeof about_cpu_brand)
-        snprintf(about_cpu_brand + strlen(about_cpu_brand), sizeof about_cpu_brand - strlen(about_cpu_brand), " (%d threads)", ci.logical);
+        base_append(about_cpu_brand, sizeof about_cpu_brand, "", " (%d threads)", ci.logical);
 
     unsigned long long mem[10]; hw_read_meminfo(mem); about_mem_total[0] = '\0';
     if (mem[0] > 0) snprintf(about_mem_total, sizeof about_mem_total, "%.1f GiB", (double)mem[0] / (double)(1ULL << 30));
@@ -393,16 +391,13 @@ static void hw_collect_memory(void)
             else snprintf(sn, sizeof sn, _("Slot %d"), slots);
             if (!flds[5][0] || !strncasecmp(flds[5], "No Module", 9)) hw_push(HWROW_KV, sn, THEME_DIM, "%s", _("Empty"));
             else {
-                size_t dp = (size_t)snprintf(desc, sizeof desc, "%.24s%s%.16s", flds[5], flds[6][0] ? " " : "", flds[6]);
-                if (base_dmi_meaningful(flds[7]) && dp + 28 < sizeof desc)
-                    dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " @ %.20s", flds[7]);
-                if (base_dmi_meaningful(flds[8]) && dp + 50 < sizeof desc)
-                    dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " [%.20s%s%.24s]", flds[8],
-                                           base_dmi_meaningful(flds[9]) ? " " : "", base_dmi_meaningful(flds[9]) ? flds[9] : "");
-                else if (base_dmi_meaningful(flds[9]) && dp + 34 < sizeof desc)
-                    dp += (size_t)snprintf(desc + dp, sizeof desc - dp, " [%.28s]", flds[9]);
-                if (base_dmi_meaningful(flds[10]) && dp + 20 < sizeof desc)
-                    snprintf(desc + dp, sizeof desc - dp, " %.16s", flds[10]);
+                int part = base_dmi_meaningful(flds[9]);
+                snprintf(desc, sizeof desc, "%.24s%s%.16s", flds[5], flds[6][0] ? " " : "", flds[6]);
+                if (base_dmi_meaningful(flds[7])) base_append(desc, sizeof desc, " @ ", "%.20s", flds[7]);
+                if (base_dmi_meaningful(flds[8]))
+                    base_append(desc, sizeof desc, " ", "[%.20s%s%.24s]", flds[8], part ? " " : "", part ? flds[9] : "");
+                else if (part) base_append(desc, sizeof desc, " ", "[%.28s]", flds[9]);
+                if (base_dmi_meaningful(flds[10])) base_append(desc, sizeof desc, " ", "%.16s", flds[10]);
                 hw_push(HWROW_KV, sn, THEME_FG, "%s", desc);
             }
         }
@@ -606,11 +601,11 @@ static void hw_scan_lspci(int gpus_only)
                     base_read_attr(HW_SYS_ROOT, sub, "current_link_speed", sp, sizeof sp);
                     base_read_attr(HW_SYS_ROOT, sub, "current_link_width", wd, sizeof wd);
                     snprintf(k, sizeof k, "%.23s  %.22s", sbdf, fld[0][0] ? fld[0] : "PCI device");
-                    size_t vp = (size_t)snprintf(v, sizeof v, "%.36s%s%.56s", fld[1], (fld[1][0] && fld[2][0]) ? " " : "", fld[2]);
-                    if (drv[0] && vp + 24 < sizeof v) vp += (size_t)snprintf(v + vp, sizeof v - vp, " [%.18s]", drv);
-                    if (sp[0] && !strstr(sp, "Unknown") && wd[0] && atoi(wd) > 0 && vp + 24 < sizeof v) {
+                    snprintf(v, sizeof v, "%.36s%s%.56s", fld[1], (fld[1][0] && fld[2][0]) ? " " : "", fld[2]);
+                    if (drv[0]) base_append(v, sizeof v, "", " [%.18s]", drv);
+                    if (sp[0] && !strstr(sp, "Unknown") && wd[0] && atoi(wd) > 0) {
                         char *pcie = strstr(sp, " PCIe"); if (pcie) *pcie = '\0';
-                        snprintf(v + vp, sizeof v - vp, " (%.12s x%.4s)", sp, wd);
+                        base_append(v, sizeof v, "", " (%.12s x%.4s)", sp, wd);
                     }
                 }
                 hw_push(HWROW_KV, k, THEME_FG, "%s", v);
@@ -745,12 +740,11 @@ static void hw_add_net_rows(const char *ifn, const char *ns, const char *st, lon
 {
     char title[96], line[140];
     snprintf(title, sizeof title, "%.48s (%.24s)", ifn, ns); hw_push(HWROW_SECTION, title, 0, NULL);
-    int w = snprintf(line, sizeof line, "%s", st && st[0] ? st : "unknown");
-    size_t sp = (size_t)base_clamp(w, 0, sizeof line - 1);
-    if (mbps > 0 && sp + 24 < sizeof line) sp += (size_t)snprintf(line + sp, sizeof line - sp, ", %lld Mbps", mbps);
-    if (drv && drv[0] && strcmp(drv, "-") != 0 && sp + 20 < sizeof line) snprintf(line + sp, sizeof line - sp, "  [driver: %.32s]", drv);
-    hw_push(HWROW_KV, _("Link & driver"), st && !strcmp(st, "up") ? THEME_SUCCESS : THEME_FG, "%s", line);
-    if (mac && mac[0] && strcmp(mac, "-") != 0) hw_push(HWROW_KV, _("MAC address"), THEME_FG, "%s", mac);
+    base_copy_z(line, sizeof line, st[0] ? st : "unknown");
+    if (mbps > 0) base_append(line, sizeof line, ", ", "%lld Mbps", mbps);
+    if (drv[0] && strcmp(drv, "-") != 0) base_append(line, sizeof line, "  ", "[driver: %.32s]", drv);
+    hw_push(HWROW_KV, _("Link & driver"), !strcmp(st, "up") ? THEME_SUCCESS : THEME_FG, "%s", line);
+    if (strcmp(mac, "-") != 0) hw_push(HWROW_KV, _("MAC address"), THEME_FG, "%s", mac);
     if (rx > 0 || tx > 0) {
         char rxs[48], txs[48]; text_human_size(rx, rxs, sizeof rxs); text_human_size(tx, txs, sizeof txs);
         hw_push(HWROW_KV, _("Traffic"), THEME_FG, _("RX %s  /  TX %s"), rxs, txs);
@@ -838,9 +832,8 @@ static void hw_collect_firmware(void)
         any = hw_push(HWROW_KV, _("DeviceTree model"), THEME_FG, "%s", val) != NULL;
         snprintf(path, sizeof path, "%s/%s/compatible", HW_SYS_ROOT, HW_DEVICETREE);
         ssize_t len = base_read_text(path, names, sizeof names);
-        size_t n = 0;
-        for (ssize_t at = 0; at < len && n < sizeof list; at += (ssize_t)strlen(names + at) + 1)
-            n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", n ? ", " : "", names + at);
+        for (ssize_t at = 0; at < len; at += (ssize_t)strlen(names + at) + 1)
+            base_append(list, sizeof list, ", ", "%s", names + at);
         any |= hw_push(HWROW_KV, _("DeviceTree compatible"), THEME_FG, "%s", list) != NULL;
     }
     if (!any) hw_push(HWROW_NOTE, "", 0, "%s", _("No DMI firmware strings reported."));

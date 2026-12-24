@@ -396,9 +396,7 @@ struct periph_cam_import *periph_cam_import_open(const char *peer_name,
     char file[sizeof "periph-cam-65535.meta"];
     snprintf(file, sizeof file, "periph-cam-%u.meta", (unsigned)slot);
     if (base_path_join(im->meta_path, sizeof im->meta_path, meta_dir ? meta_dir : "/run/locachy", file) < 0) {
-        int saved = errno;
-        free(im);
-        errno = saved;
+        free(im); /* keeps errno */
         return NULL;
     }
     camera_label(im->peer, sizeof im->peer, peer_name);

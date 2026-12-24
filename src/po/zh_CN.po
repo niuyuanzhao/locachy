@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-22 14:24+0000\n"
+"POT-Creation-Date: 2026-12-23 14:08+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -8016,6 +8016,16 @@ msgid "auto (%s)"
 msgstr "自动（%s）"
 
 #: progs/installer.c
+#, c-format
+msgid "%s (not tried on this computer)"
+msgstr "%s（未在这台电脑上试过）"
+
+#: progs/installer.c
+#, c-format
+msgid "%s (this session runs on it)"
+msgstr "%s（本次会话正在使用）"
+
+#: progs/installer.c
 msgid "filesystems mounted at /mnt"
 msgstr "挂载在 /mnt 的文件系统"
 
@@ -8168,6 +8178,10 @@ msgid "Machine profile"
 msgstr "机型配置"
 
 #: progs/installer.c
+msgid "Kernel"
+msgstr "内核"
+
+#: progs/installer.c
 msgid "Packages' CPU level"
 msgstr "软件包的 CPU 级别"
 
@@ -8179,6 +8193,11 @@ msgstr "阵列用作计算存储"
 #, c-format
 msgid "Repository section %s"
 msgstr "软件源分区 %s"
+
+#: progs/installer.c
+#, c-format
+msgid "%s, recognised"
+msgstr "%s（自动识别）"
 
 #: progs/installer.c progs/settings.c
 msgid "not set"
@@ -8467,6 +8486,15 @@ msgstr "宿主程序"
 #: progs/installer.c
 msgid "in a container"
 msgstr "在容器中"
+
+#: progs/installer.c
+#, c-format
+msgid "The kernel comes from %s."
+msgstr "内核来自 %s。"
+
+#: progs/installer.c
+msgid "the distribution's repositories"
+msgstr "发行版的软件源"
 
 #: progs/installer.c
 msgid "Own builds for the CPU"
@@ -8866,6 +8894,10 @@ msgstr "按 Enter 或 s 从列表直接选择，或在终端（t）里执行命�
 msgid ""
 "Ctrl+C copies the command; c then continues where the installation stopped."
 msgstr "Ctrl+C 复制这条命令；之后按 c 从安装停下的地方继续。"
+
+#: progs/installer.c
+msgid "Nothing was written to a disk: b goes back to the choices."
+msgstr "没有写入任何磁盘：按 b 返回选择。"
 
 #: progs/installer.c
 #, c-format
@@ -9619,6 +9651,13 @@ msgstr "%s：已排队（前面还有 %d 个）；离开后它会继续。"
 #, c-format
 msgid "%s: running; it goes on if you leave."
 msgstr "%s：正在运行；退出本界面后仍会继续。"
+
+#. TRANSLATORS: %s names the distribution that makes this board's kernel.
+#: progs/packages.c
+#, c-format
+msgid ""
+"Key of %s; its owner can replace the kernel, and so controls this computer."
+msgstr "%s 的密钥；持有者可以更换内核，也就等于控制这台电脑。"
 
 #. TRANSLATORS: validpgpkeys is a recipe's (PKGBUILD's) field; keep it.
 #: progs/packages.c
@@ -15157,6 +15196,12 @@ msgid "Wait: %s is still being removed."
 msgstr "请稍候：%s 仍在卸载中。"
 
 #: progs/settings.c
+msgid ""
+"This kernel's signing key is not trusted yet: Enter on Boot kernel shows it "
+"and asks."
+msgstr "这个内核的签名密钥还没有被信任：在“启动内核”上按 Enter 查看并决定。"
+
+#: progs/settings.c
 msgid "Kernel package choice applied."
 msgstr "内核软件包选择已应用。"
 
@@ -15744,6 +15789,23 @@ msgstr "源码更新来自 %.120s：在 packages 中按 c 检查。"
 #: progs/settings.c
 msgid "Source updates off."
 msgstr "源码更新已关闭。"
+
+#: progs/settings.c
+msgid "Kernel repository unchanged."
+msgstr "内核来源没有改变。"
+
+#: progs/settings.c
+msgid "Repository of this board's kernel (https): "
+msgstr "这块主板的内核来源（https）："
+
+#: progs/settings.c
+msgid "Not an https:// address."
+msgstr "不是 https:// 地址。"
+
+#: progs/settings.c
+#, c-format
+msgid "This board's kernel from %.120s: c in packages checks it."
+msgstr "这块主板的内核来自 %.120s：在 packages 中按 c 检查。"
 
 #: progs/settings.c
 msgid "Branch to follow: "
@@ -16712,7 +16774,10 @@ msgid "Machine profile: %s."
 msgstr "机型配置：%s。"
 
 #: progs/settings.c
-#, c-format
+msgid " Installing its kernel..."
+msgstr " 正在安装它的内核…"
+
+#: progs/settings.c
 msgid " Syncing machine packages..."
 msgstr " 正在同步机型软件包……"
 
@@ -18183,6 +18248,14 @@ msgid "Rebuilding and verifying the package keyring..."
 msgstr "正在重建并校验软件包密钥环……"
 
 #: progs/settings.c
+msgid "Board kernel from"
+msgstr "主板内核来源"
+
+#: progs/settings.c
+msgid "Enter: the repository this board's own kernel comes from (https)."
+msgstr "Enter：设置这块主板专用内核的来源（https）。"
+
+#: progs/settings.c
 msgid "Delete or Enter: forget this choice so the next AUR build asks again."
 msgstr "Delete 或 Enter：清除该记录，下次 AUR 构建时重新询问。"
 
@@ -18771,6 +18844,14 @@ msgid "off at high threat level (the passphrase at power-on)"
 msgstr "高烈度下关闭（开机时输入口令）"
 
 #: progs/settings.c
+msgid "Enter: its signing key"
+msgstr "Enter：查看签名密钥"
+
+#: progs/settings.c
+msgid "none for this kernel"
+msgstr "这个内核没有"
+
+#: progs/settings.c
 #, c-format
 msgid "made %s"
 msgstr "生成于 %s"
@@ -19299,6 +19380,18 @@ msgid ""
 msgstr "Enter: 安装并选择此内核；保留之前的内核。"
 
 #: progs/settings.c
+msgid ""
+"Enter: install and select this kernel. It has no headers package: drivers "
+"built on this machine are not available with it."
+msgstr "Enter：安装并选用这个内核。它没有头文件包，在本机编译的驱动无法配合它使用。"
+
+#: progs/settings.c
+msgid ""
+"This kernel has no headers package: drivers built on this machine are not "
+"available with it."
+msgstr "这个内核没有头文件包，在本机编译的驱动无法配合它使用。"
+
+#: progs/settings.c
 msgid "Applying the headers choice through the host package manifest..."
 msgstr "正在通过宿主软件清单应用内核头文件选择…"
 
@@ -19748,6 +19841,10 @@ msgstr "内核参数未更改。"
 #: progs/settings.c
 msgid "Kernel options: letters, digits, spaces and . , : = / + - _ @ ! only."
 msgstr "内核参数只能包含字母、数字、空格和 . , : = / + - _ @ !。"
+
+#: progs/settings.c
+msgid "The key is not trusted: the kernel stays as it is."
+msgstr "密钥没有被信任：内核保持不变。"
 
 #: progs/settings.c
 msgid "Applying the kernel choice through the host package manifest..."

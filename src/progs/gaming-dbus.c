@@ -20,8 +20,6 @@ static const char xml[] =
 struct state {
     GMainLoop *loop;
     GDBusNodeInfo *info;
-    GDBusConnection *conn;
-    guint reg;
     pid_t target;
     const char *mode;
 };
@@ -72,10 +70,7 @@ static void on_bus_acquired(GDBusConnection *conn, const char *name, gpointer da
     static const GDBusInterfaceVTable vt = { on_method, on_get, on_set, { 0 } };
     struct state *st = data;
     g_autoptr(GError) err = NULL;
-    st->conn = conn;
-    st->reg = g_dbus_connection_register_object(conn, OBJ_PATH, st->info->interfaces[0],
-                                                &vt, st, NULL, &err);
-    if (!st->reg) {
+    if (!g_dbus_connection_register_object(conn, OBJ_PATH, st->info->interfaces[0], &vt, st, NULL, &err)) {
         g_printerr("gaming-dbus: %s\n", err->message);
         g_main_loop_quit(st->loop);
     }
@@ -112,15 +107,13 @@ int main(int argc, char **argv)
         return 1;
     }
     g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
-    struct state st = { loop, info, NULL, 0, target, "game" };
+    struct state st = { loop, info, target, "game" };
     g_unix_signal_add(SIGTERM, on_signal, loop);
     g_unix_signal_add(SIGINT, on_signal, loop);
     guint owner = g_bus_own_name(G_BUS_TYPE_SESSION, BUS_NAME,
                                  G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
                                  on_bus_acquired, NULL, on_name_lost, &st, NULL);
     g_main_loop_run(loop);
-    if (st.conn && st.reg)
-        g_dbus_connection_unregister_object(st.conn, st.reg);
-    g_bus_unown_name(owner);
+    g_bus_unown_name(owner); /* the object goes with the connection, at exit */
     return 0;
 }

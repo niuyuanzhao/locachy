@@ -509,15 +509,15 @@ def run_tests(scratch):
 
     # 17. Direct module unit checks for argv construction, manifest validation, and reload signaling.
     mod = load_module()
-    argv_root_ns = mod.download_policy(
-        model_spec["url"],
-        curl_bin="curl",
-        netns="locachy-net",
-        drop_privs=True,
-        allow_file_url=False,
-        euid=0,
-        already_in_netns=False,
-    ).argv(model_spec["url"], model_spec["size"])
+
+    def download_argv(*, netns="locachy-net", euid=0, inside=False, drop="1"):
+        with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_CURL": "curl", "LOCACHY_BATTERY_NETNS": netns,
+                                          "LOCACHY_BATTERY_DROP_PRIVS": drop}), \
+                mock.patch.object(mod.os, "geteuid", return_value=euid), \
+                mock.patch.object(mod.lsys, "in_target_netns", return_value=inside):
+            return mod.download_policy(model_spec["url"]).argv(model_spec["url"], model_spec["size"])
+
+    argv_root_ns = download_argv()
     check(
         "root download argv places ip netns exec outermost and setpriv nobody before curl",
         argv_root_ns[:12] == [
@@ -529,15 +529,7 @@ def run_tests(scratch):
         f"argv={argv_root_ns!r}",
     )
 
-    argv_nonroot_ns = mod.download_policy(
-        model_spec["url"],
-        curl_bin="curl",
-        netns="locachy-net",
-        drop_privs=True,
-        allow_file_url=False,
-        euid=1000,
-        already_in_netns=False,
-    ).argv(model_spec["url"], model_spec["size"])
+    argv_nonroot_ns = download_argv(euid=1000)
     check(
         "non-root download argv keeps ip netns exec and omits setpriv",
         argv_nonroot_ns[:5] == ["ip", "netns", "exec", "locachy-net", "curl"]
@@ -545,15 +537,7 @@ def run_tests(scratch):
         f"argv={argv_nonroot_ns!r}",
     )
 
-    argv_in_ns = mod.download_policy(
-        model_spec["url"],
-        curl_bin="curl",
-        netns="locachy-net",
-        drop_privs=False,
-        allow_file_url=False,
-        euid=0,
-        already_in_netns=True,
-    ).argv(model_spec["url"], model_spec["size"])
+    argv_in_ns = download_argv(inside=True, drop="0")
     check(
         "already-in-netns argv skips ip netns exec",
         argv_in_ns[0] == "curl" and "ip" not in argv_in_ns,
@@ -562,15 +546,7 @@ def run_tests(scratch):
 
     bad_ns_rejected = False
     try:
-        mod.download_policy(
-            model_spec["url"],
-            curl_bin="curl",
-            netns="../evil",
-            drop_privs=False,
-            allow_file_url=False,
-            euid=1000,
-            already_in_netns=False,
-        )
+        download_argv(netns="../evil", euid=1000, drop="0")
     except mod.Failure:
         bad_ns_rejected = True
     check("invalid netns name with path traversal is rejected", bad_ns_rejected)

@@ -365,12 +365,7 @@ static int load_table(struct table *tb, const char *path)
                 q.out[q.nout++] = v < 0x110000 ? (uint32_t)v : 0xFFFD;
             }
             if (q.nout == 0) continue;
-            if (tb->nsequences == size) {
-                size = size ? 2 * size : 256;
-                struct sequence *more = realloc(tb->sequences, (size_t)size * sizeof *tb->sequences);
-                if (!more) continue;
-                tb->sequences = more;
-            }
+            if (!base_grow(&tb->sequences, &size, (size_t)tb->nsequences + 1, sizeof *tb->sequences)) continue;
             tb->sequences[tb->nsequences++] = q;
         } else if (sscanf(line, "%15s %63s", field, value) == 2) {
             for (int i = 0; i < 5; i++) {

@@ -245,8 +245,7 @@ static void broker_log(const char *format, ...)
     (void)!write(log_fd, line, strlen(line));
 }
 
-static int packet_line(int sock, int fd, const char *format, ...) __attribute__((format(printf, 3, 4)));
-static int packet_line(int sock, int fd, const char *format, ...)
+__attribute__((format(printf, 3, 4))) static int packet_line(int sock, int fd, const char *format, ...)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 1];
     va_list ap;
@@ -617,8 +616,7 @@ static int install_listener(int id, int fd, int ifindex)
     return rc;
 }
 
-static void exit_stranded(void) __attribute__((noreturn));
-static void exit_stranded(void)
+__attribute__((noreturn)) static void exit_stranded(void)
 {
     broker_log("cannot return to the home namespace");
     _exit(1); /* Dying returns the cable and closes the listeners. */
@@ -1732,8 +1730,7 @@ static int check_carrier_lost(int allow_transient)
     return 0;
 }
 
-static void startup_fail(const char *text) __attribute__((noreturn));
-static void startup_fail(const char *text)
+__attribute__((noreturn)) static void startup_fail(const char *text)
 {
     broker_log("%s", text);
     packet_line(control, -1, EXTDISPLAY_BROKER_ERROR "%s", text);

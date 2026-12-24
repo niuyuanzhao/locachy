@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """locachy_vm.py's QEMU command lines for each guest architecture, the UEFI files
-it finds for them, and what a VM app's configuration asks for. No QEMU runs:
-doubles answer "-machine help" and qemu-img's info.
+it finds for them, what a VM app's configuration asks for, and how a session
+ends. No QEMU runs: doubles answer "-machine help" and qemu-img's info.
   python3 -B tools/test-vm.py [SCRATCH_PARENT]
 """
 import importlib.util
@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -184,7 +185,7 @@ class Firmware(unittest.TestCase):
         def capture(command, **options):
             if "custom-argv" not in command:
                 return real(command, **options)
-            asked.append(list(map(str, command[command.index("custom-argv") + 1:])))
+            asked.append(json.loads(command[command.index("custom-argv") + 2]))
             return subprocess.CompletedProcess(command, 0, b"qemu\0", b"")
 
         for number, (arch, choice, uefi) in enumerate((("x86_64", None, False), ("x86_64", "1", True),
@@ -202,8 +203,28 @@ class Firmware(unittest.TestCase):
                     mock.patch.object(vm.locachy_sys, "capture_command", capture):
                 self.assertEqual(vm._prepare_vm(args), ["0", "0", "", "qemu"])
                 given = asked[-1]
-                self.assertEqual(given[given.index("--qemu") + 1], self.qemu[arch])
-                self.assertEqual(("--uefi" in given, given[-2:] == ["--state-dir", str(state)]), (uefi, uefi), given)
+                self.assertEqual(given["qemu"], self.qemu[arch])
+                self.assertEqual((given["uefi"], given["state_dir"]), (uefi, str(state) if uefi else None), given)
+
+
+class Session(unittest.TestCase):
+    def test_a_failed_start_ends_only_once_qemu_is_gone(self):
+        """A killed QEMU with much memory or a passed-through device outlives stop_processes' limit."""
+        started = []
+
+        def ready(_qemu, _helpers):
+            raise RuntimeError("not ready")
+        with mock.patch.object(vm, "stop_processes"), self.assertRaisesRegex(RuntimeError, "not ready"):
+            vm.run_vm_session(["sleep", "0.5"], ready=ready, on_start=started.append)
+        self.assertEqual([qemu.returncode for qemu in started], [0])
+
+    def test_a_signal_before_qemu_ends_the_helpers_and_starts_none(self):
+        def helpers_ready(_helpers):
+            os.kill(os.getpid(), signal.SIGTERM)
+        before = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(SystemExit) as stopped:
+            vm.run_vm_session(["sleep", "9"], on_helpers=helpers_ready, on_start=self.fail, abort_on_signal=True)
+        self.assertEqual((stopped.exception.code, signal.getsignal(signal.SIGTERM)), (143, before))
 
 
 if __name__ == "__main__":

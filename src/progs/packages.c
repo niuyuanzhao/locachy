@@ -108,6 +108,7 @@
 #endif
 #define BUILD_TOOL "sudo locachy-build"
 #define MANIFEST "/etc/locachy/packages"
+#define BOARD_KERNEL "linux-board" /* locachy_sys.py's name for the board's own kernel */
 /* As locachy-pkg takes them when rc.conf does not say. */
 #define DEFAULT_UPDATE_REPO "https://github.com/niuyuanzhao/locachy.git"
 #define DEFAULT_APPS_REPO   "https://github.com/niuyuanzhao/locachy-apps.git"
@@ -224,8 +225,7 @@ static struct timespec update_job_seen;
 
 static char said[512]; /* the notice to copy: the last one said, not what a copy says of itself */
 
-static void say_notice(int error, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void say_notice(int error, const char *fmt, ...)
+__attribute__((format(printf, 2, 3))) static void say_notice(int error, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -234,46 +234,25 @@ static void say_notice(int error, const char *fmt, ...)
     ui_notice_set(&pkg_notice, error ? THEME_ERROR : THEME_ACCENT_TEXT, "%s", said);
 }
 
-static int valid_packages(const char *s, int max);
-
-/* A repository and its branch as an update follows them, or off. */
-static void follows(char *out, size_t size, const char *repo, const char *branch)
+/* A repository and its branch as an update follows them, or off: whether it follows one. */
+static int follows(char *out, size_t size, const char *repo, const char *branch)
 {
-    if (!repo[0] || !strcmp(repo, "0") || !strcmp(repo, "off")) base_copy_z(out, size, _("off"));
-    else snprintf(out, size, "%.250s (%.120s)", repo, branch[0] ? branch : "main");
+    int on = repo[0] && strcmp(repo, "0") && strcmp(repo, "off");
+    if (on) snprintf(out, size, "%.250s (%.120s)", repo, branch[0] ? branch : "main");
+    else base_copy_z(out, size, _("off"));
+    return on;
 }
 
-/* Run the package query directly with a child-only catalog override for search. */
+/* What the package query argv prints, all of it (freed by the caller), and its status; -1 without. */
 #define CAPTURE_MAX (8u << 20)
-static int run_capture_env(char *const argv[], const char *catalog, char **out)
+static int run_capture(char *const argv[], char **out)
 {
-    extern char **environ;
-    static const char key[] = "LOCACHY_APPS_CATALOG=";
-    char *buf = malloc(CAPTURE_MAX), *entry = NULL, **env = NULL;
+    char *buf = malloc(CAPTURE_MAX);
     *out = NULL;
     if (!buf) return -1;
-    int rc = -1;
-    if (catalog) {
-        size_t n = 0, kept = 0;
-        while (environ[n]) n++;
-        env = calloc(n + 2, sizeof *env);
-        if (!env || asprintf(&entry, "%s%s", key, catalog) < 0) goto done;
-        for (size_t i = 0; i < n; i++)
-            if (strncmp(environ[i], key, sizeof key - 1)) env[kept++] = environ[i];
-        env[kept] = entry;
-    }
-    rc = base_child_run(&(struct base_child_spec){
-        .argv = argv, .envp = env, .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL,
-        .out = { .buf = buf, .cap = CAPTURE_MAX },
-    });
-    if (rc >= 0 && rc < 128 && strlen(buf) < CAPTURE_MAX - 1) {
-        *out = buf;
-        buf = NULL;
-    } else rc = -1;
-done:
-    free(env);
-    free(entry);
-    free(buf);
+    int rc = base_run_capture(argv, buf, CAPTURE_MAX, NULL, 0, 0);
+    if (rc >= 0 && rc < 128 && strlen(buf) < CAPTURE_MAX - 1) *out = buf;
+    else { free(buf); rc = -1; }
     return rc;
 }
 
@@ -356,10 +335,8 @@ static void load_all(void)
         { "apps_repo", rc[2], sizeof rc[2], 0 },   { "apps_branch", rc[3], sizeof rc[3], 0 },
     };
     conf_read_fields(RC_FILE, rcf, 4);
-    base_read_line(SOURCE_COMMIT, commit, sizeof commit);
-    commit[strcspn(commit, " \t\r\n")] = '\0';
-    base_read_line(SOURCE_PENDING, pending, sizeof pending);
-    pending[strcspn(pending, " \t\r\n")] = '\0';
+    base_read_attr("", NULL, SOURCE_COMMIT, commit, sizeof commit);
+    base_read_attr("", NULL, SOURCE_PENDING, pending, sizeof pending);
     follows(from, sizeof from, rc[0], rc[1]);
     if (commit[0] && pending[0])
         snprintf(source_line, sizeof source_line, _("LOCachy source: %.7s installed, %.7s not finished; updates: %s"), commit, pending, from);
@@ -374,8 +351,7 @@ static void load_all(void)
     if (apps_missing) base_copy_z(inst, sizeof inst, _("none installed"));
     else if (!strcmp(catalog[0], "bootstrap")) base_copy_z(inst, sizeof inst, _("from the system, not yet from the apps repository"));
     else snprintf(inst, sizeof inst, !strcmp(catalog[0], "medium") ? _("%.7s from the installation medium") : _("%.7s from the apps repository"), csha);
-    follows(from, sizeof from, rc[2], rc[3]);
-    int apps_on = rc[2][0] && strcmp(rc[2], "0") && strcmp(rc[2], "off");
+    int apps_on = follows(from, sizeof from, rc[2], rc[3]);
     snprintf(apps_line, sizeof apps_line, _("App presets: %s; updates: %s"), inst, from);
 
     /* Load cached update plan. */
@@ -385,7 +361,7 @@ static void load_all(void)
     static const struct target initial[] = { { .name = "host" }, { .name = "locachy" }, { .name = "apps" } };
     ntargets = 2 + apps_on;
     memcpy(targets, initial, (size_t)ntargets * sizeof *targets);
-    if (run_capture_env((char *[]){ (char *)PKG, "plan", "--cached", "--machine", NULL }, NULL, &out) != 0) plan_failed = 1;
+    if (run_capture((char *[]){ (char *)PKG, "plan", "--cached", "--machine", NULL }, &out) != 0) plan_failed = 1;
     else {
         for (char *cur = out; cur && *cur;) {
             int n = base_tsv_next(&cur, f, 5);
@@ -410,10 +386,7 @@ static void load_all(void)
                 if (!t->rebuild++) snprintf(t->why, sizeof t->why, r->kind == PLAN_LOCAL ? _("local package %.180s") : "%.180s", r->what);
             } else if (r->kind == PLAN_MERGE) t->merge++;
             else if (r->kind == PLAN_STATE) base_copy_z(t->state, sizeof t->state, r->what);
-            else if (r->kind == PLAN_NOTE) {
-                size_t len = strlen(t->note);
-                snprintf(t->note + len, sizeof t->note - len, "%s%s", len ? "; " : "", r->what);
-            }
+            else if (r->kind == PLAN_NOTE) base_append(t->note, sizeof t->note, "; ", "%s", r->what);
         }
         for (int i = 0; i < ntargets; i++)
             targets[i].marked = (targets[i].repo || targets[i].aur || targets[i].rebuild || targets[i].missing) &&
@@ -428,7 +401,7 @@ static void load_all(void)
     closure[0] = '\0';
     installed = -1;
     foreign = installed_bytes = 0;
-    if (run_capture_env((char *[]){ (char *)PKG, "status", "--machine", NULL }, NULL, &out) != 0) status_failed = 1;
+    if (run_capture((char *[]){ (char *)PKG, "status", "--machine", NULL }, &out) != 0) status_failed = 1;
     else {
         for (char *cur = out; cur && *cur;) {
             int n = base_tsv_next(&cur, f, 4);
@@ -513,12 +486,42 @@ static void reset_job_view(int id, const char *state)
     update_job_running();
 }
 
+/* What a job of kind does with its arguments (a: a space between them), for a person. */
+static void job_describe(const char *kind, const char *a, char *out, size_t size)
+{
+    static const struct base_label map[] = {
+        { "pkg-plan", N_("check for updates") },
+        { "locachy-source", N_("update LOCachy source") },
+        { "pkg-sync", N_("bring the host to its manifest") },
+        { "pkg-install", N_("add %s to the host") },
+        { "pkg-remove", N_("remove %s from the host") },
+        { "pkg-swap", "swap %s" },
+        { "kernel-select", "kernel select %s" },
+        { "kernel-headers", "kernel headers %s" },
+        { "repos-rank", "locachy-repos rank" },
+        { "repos-rank-due", "locachy-repos rank --due" },
+        { "repos-set", "locachy-repos %s" },
+        { "repos-keyring", "locachy-repos keyring" },
+        { "boot", "locachy-boot" },
+        { "app-build", N_("build %s") },
+        { "app-host-build", N_("install %s on the host") },
+        { "app-rollback", N_("roll back %s") },
+        { "app-remove", N_("remove %s") },
+    };
+    const char *fmt = base_label_lookup(map, sizeof map / sizeof *map, kind, NULL), *data = strstr(a, " --data");
+    if (!strcmp(kind, "app-remove") && data && !data[7]) {
+        char name[64];
+        snprintf(name, sizeof name, "%.*s", (int)(data - a), a);
+        snprintf(out, size, _("remove %s and its home"), name);
+    } else if (fmt) snprintf(out, size, _(fmt), a);
+    else snprintf(out, size, "%s %s", !strcmp(kind, "pkg-apply") ? _("Apply:") : kind, a);
+}
+
 /* A system job of kind with args (continued: what was left of one that
  * stopped for keys), the one this program follows now. */
-static void submit_job(const char *label, const char *kind, char *const args[], int continued)
+static void submit_job(const char *kind, char *const args[], int continued)
 {
-    if (!kind) { say_notice(1, _("Cannot start %s."), label); return; }
-    char why[256] = "";
+    char why[256] = "", label[sizeof job_label], text[sizeof job_args] = "";
     int id = 0, position = 0;
     if (job_watch.id) {
         say_notice(1, _("Wait: %s is still running."), job_label);
@@ -533,6 +536,9 @@ static void submit_job(const char *label, const char *kind, char *const args[], 
         conf_read_fields(path, &host_field, 1);
         if (host) kind = "app-host-build";
     }
+    for (int i = 0; args[i]; i++) base_append(text, sizeof text, " ", "%s", args[i]);
+    if (continued) base_copy_z(label, sizeof label, job_label);
+    else job_describe(kind, text, label, sizeof label);
     if (jobs_submit(kind, (const char *const *)args, &id, &position, why, sizeof why) < 0) {
         say_notice(1, _("Cannot start %s: %s"), label, why);
         return;
@@ -548,8 +554,6 @@ static void submit_job(const char *label, const char *kind, char *const args[], 
     else if (position) say_notice(0, _("%s: queued (%d before it); it goes on if you leave."), label, position);
     else say_notice(0, _("%s: running; it goes on if you leave."), label);
 }
-
-static void key_source(const char *name, char *out, size_t size);
 
 /* Which of them a person has trusted since: locachy-build --trust-key takes
  * each one it trusts out of UNTRUSTED_KEYS. Without that file none is taken
@@ -584,12 +588,20 @@ static int wanted_keys_refresh(void)
     return changed;
 }
 
+static char board_key_owner[200]; /* of BOARD_KERNEL's key, as the job's output names it */
+
 /* Where a key comes from: the validpgpkeys of the recipe it was named in,
- * LOCachy's own of that name, else the AUR's (of that package base). */
+ * LOCachy's own of that name, else the AUR's (of that package base); for the
+ * board's kernel its owner, and what trusting it allows. */
 static void key_source(const char *name, char *out, size_t size)
 {
     char path[400];
     struct stat st;
+    if (!strcmp(name, BOARD_KERNEL)) {
+        /* TRANSLATORS: %s names the distribution that makes this board's kernel. */
+        snprintf(out, size, _("Key of %s; its owner can replace the kernel, and so controls this computer."), board_key_owner);
+        return;
+    }
     snprintf(path, sizeof path, "%s/%.63s", RECIPES, name);
     if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         /* TRANSLATORS: validpgpkeys is a recipe's (PKGBUILD's) field; keep it. */
@@ -599,6 +611,11 @@ static void key_source(const char *name, char *out, size_t size)
         /* TRANSLATORS: validpgpkeys is a recipe's (PKGBUILD's) field; keep it. */
         snprintf(out, size, _("validpgpkeys of the AUR's recipe: %s"), path);
     }
+}
+
+static void key_sources(void)
+{
+    for (int i = 0; i < nwanted; i++) key_source(wanted[i].name, wanted[i].origin, sizeof wanted[i].origin);
 }
 
 /* locachy-jobs cuts ROW.args at ROW_ARGS (400 bytes, copy_cut): if r->args is
@@ -618,47 +635,7 @@ static int check_job(int force, int startup)
         return changed;
     const struct jobs_row *r = &ev.row;
     if (ev.kind == JOBS_WATCH_ATTACH) {
-        static const struct { const char *kind, *fmt; int with_arg; } map[] = {
-            { "pkg-plan", N_("check for updates"), 0 },
-            { "locachy-source", N_("update LOCachy source"), 0 },
-            { "pkg-sync", N_("bring the host to its manifest"), 0 },
-            { "pkg-install", N_("add %s to the host"), 1 },
-            { "pkg-remove", N_("remove %s from the host"), 1 },
-            { "pkg-swap", "swap %s", 1 },
-            { "kernel-select", "kernel select %s", 1 },
-            { "kernel-headers", "kernel headers %s", 1 },
-            { "repos-rank", "locachy-repos rank", 0 },
-            { "repos-rank-due", "locachy-repos rank --due", 0 },
-            { "repos-set", "locachy-repos %s", 1 },
-            { "repos-keyring", "locachy-repos keyring", 0 },
-            { "boot", "locachy-boot", 0 },
-            { "app-rollback", N_("roll back %s"), 1 },
-        };
-        const char *a = r->args;
-        if (!strcmp(r->kind, "pkg-apply")) {
-            snprintf(job_label, sizeof job_label, "%s %s", _("Apply:"), a);
-        } else if (!strcmp(r->kind, "app-build") || !strcmp(r->kind, "app-host-build")) {
-            int host = 0;
-            for (int i = 0; i < nconts; i++) host |= !strcmp(conts[i].name, a) && conts[i].conf.host;
-            snprintf(job_label, sizeof job_label, host ? _("install %s on the host") : _("build %s"), a);
-        } else if (!strcmp(r->kind, "app-remove")) {
-            size_t len = strlen(a);
-            int data = len > 7 && !strcmp(a + len - 7, " --data");
-            char name[sizeof r->args];
-            snprintf(name, sizeof name, "%.*s", (int)(data ? len - 7 : len), a);
-            snprintf(job_label, sizeof job_label, data ? _("remove %s and its home") : _("remove %s"), name);
-        } else {
-            int matched = 0;
-            for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
-                if (!strcmp(r->kind, map[i].kind)) {
-                    if (map[i].with_arg) snprintf(job_label, sizeof job_label, _(map[i].fmt), a);
-                    else snprintf(job_label, sizeof job_label, "%s", _(map[i].fmt));
-                    matched = 1;
-                    break;
-                }
-            }
-            if (!matched) snprintf(job_label, sizeof job_label, "%s %s", r->kind, a);
-        }
+        job_describe(r->kind, r->args, job_label, sizeof job_label);
         reset_job_view(r->id, jobs_ended(r) ? NULL : r->state);
         if (strlen(r->args) >= JOBS_ROW_ARGS_SAFE) {
             job_kind[0] = '\0';
@@ -712,12 +689,14 @@ static int check_job(int force, int startup)
                 if (result < 0) {
                     say("packages: cannot read source signing keys: %s", strerror(errno));
                     nwanted = read_keys = 0;
-                } else if (result > 0) key_source(wanted[nwanted - 1].name, wanted[nwanted - 1].origin, sizeof wanted[0].origin);
+                } else if (!result && nwanted && !strcmp(wanted[nwanted - 1].name, BOARD_KERNEL) &&
+                           sscanf(line, "  owner: %199[^\r\n]", board_key_owner) == 1) continue;
             }
             if (read_providers) { line[strcspn(line, "\r\n")] = '\0'; aur_prov_feed(&pending_prov, line); }
         }
         free(line);
         if (f) fclose(f);
+        key_sources();
         has_providers = read_providers && aur_prov_finalize(&pending_prov, AUR_PROVIDERS_FILE);
     }
     if (has_providers) {
@@ -746,11 +725,8 @@ static int check_job(int force, int startup)
     else say_notice(1, _("%s: failed; its output is below (and in %s)."), job_label, job_log);
     if (!live_end) return 1;
     load_all();
-    char build_prefix[32];
-    snprintf(build_prefix, sizeof build_prefix, _("build %s"), "");
-    size_t blen = strlen(build_prefix);
-    for (int i = 0; ok && blen > 0 && strncmp(job_label, build_prefix, blen) == 0 && i < nconts; i++) {
-        if (strcmp(conts[i].name, job_label + blen) == 0 && !conts[i].conf.command[0])
+    for (int i = 0; ok && !strcmp(r->kind, "app-build") && i < nconts; i++) {
+        if (strcmp(conts[i].name, r->args) == 0 && !conts[i].conf.command[0])
             /* TRANSLATORS: Enter is the Enter key; keep it. */
             say_notice(0, _("%s built; its command is not set: Enter, then Command, lists what its packages run."),
                        conts[i].name);
@@ -776,26 +752,12 @@ static void row_text(int i, char *line, size_t size, int *dim)
                      t->repo ? P_("%d update, some from the AUR", "%d updates, some from the AUR", total) :
                      P_("%d update, from the AUR", "%d updates, from the AUR", total), total);
         }
-        if (t->missing) {
-            size_t n = strlen(what);
-            if (n) {
-                snprintf(what + n, sizeof what - n, "; ");
-                n = strlen(what);
-            }
-            snprintf(what + n, sizeof what - n,
-                     P_("%d declared to install", "%d declared to install", t->missing), t->missing);
-        }
-        if (t->rebuild) {
-            size_t n = strlen(what);
-            snprintf(what + n, sizeof what - n, n ? _("; rebuild: %s") : _("rebuild: %s"), t->why);
-        }
-        if (t->merge) { /* the app presets: configurations that follow them */
-            char merged[160];
-            size_t n = strlen(what);
-            snprintf(merged, sizeof merged, P_("%d configuration follows its new preset",
-                                               "%d configurations follow their new presets", t->merge), t->merge);
-            snprintf(what + n, sizeof what - n, "%s%s", n ? "; " : "", merged);
-        }
+        if (t->missing) base_append(what, sizeof what, "; ", P_("%d declared to install", "%d declared to install", t->missing),
+                                    t->missing);
+        if (t->rebuild) base_append(what, sizeof what, "", what[0] ? _("; rebuild: %s") : _("rebuild: %s"), t->why);
+        if (t->merge) /* the app presets: configurations that follow them */
+            base_append(what, sizeof what, "; ", P_("%d configuration follows its new preset",
+                                                    "%d configurations follow their new presets", t->merge), t->merge);
         if (t->note[0]) { /* first: the rest of the row may not fit */
             char rest[300];
             memcpy(rest, what, sizeof rest);
@@ -1011,8 +973,7 @@ static void help_screen(void *arg)
     if (ui_help(_("Packages keys"), packages_keys) == ACT_QUIT) quit_asked = 1;
 }
 
-static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
-                         const struct ui_pointer *ptr, void *arg);
+static struct ui_app main_app;
 
 static const char *pkg_tab_label(int i, char *buf, size_t size, void *arg)
 {
@@ -1091,23 +1052,6 @@ static void pkg_draw_row(int i, struct ui_rect area, int selected, int focused, 
     if (selected) screen_fill(area.col, area.row, area.cols, 1, ACCENT);
     screen_text(area.col + 2, area.row, line, selected ? ON_ACCENT : dim ? DIM : FG, selected ? ACCENT : BG);
 }
-
-static int pkg_tick(struct ui_app *, void *);
-static int pkg_wake(struct ui_app *, enum ui_wake_reason, const struct pollfd *, size_t, void *);
-static int pkg_input(struct ui_app *, const struct ui_input *, void *);
-
-static void pkg_sync(struct ui_app *, void *);
-static void pkg_post_paint(struct ui_app *, void *);
-
-static struct ui_app main_app = {
-    .tab_count = PAGES, .tab_label = pkg_tab_label,
-    .draw_header = pkg_draw_header, .draw_row = pkg_draw_row,
-    .focus = UI_FOCUS_LIST, .reserve_notice = 1,
-    .pane = &pkg_pane, .pane_visible = 1, .pane_title = lower_title,
-    .notice_buf = &pkg_notice,
-    .on_event = pkg_app_event, .on_tick = pkg_tick, .on_wake = pkg_wake, .on_input = pkg_input,
-    .on_sync = pkg_sync, .post_paint = pkg_post_paint,
-};
 
 static void pkg_sync(struct ui_app *app, void *arg)
 {
@@ -1267,18 +1211,13 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
         pkg_pane.nlines = n;
         pkg_pane.top = page == CONTAINERS ? (details_from = base_clamp(details_from, 0, max)) : 0;
         if (page == CONTAINERS && max && details_rows > 0) {
-            size_t len = strlen(lower_title);
-            char where[64];
-            snprintf(where, sizeof where, _("lines %d-%d of %d"), details_from + 1, details_from + details_rows, n);
+            base_append(lower_title, sizeof lower_title, "   ", _("lines %d-%d of %d"), details_from + 1, details_from + details_rows, n);
             /* TRANSLATORS: PgUp/PgDn are key names; keep them. */
-            snprintf(lower_title + len, sizeof lower_title - len, "   %s   %s", where, _("PgUp/PgDn: scroll"));
+            base_append(lower_title, sizeof lower_title, "   ", "%s", _("PgUp/PgDn: scroll"));
         }
         has_copy = n != 0;
     }
-    if (has_copy) {
-        size_t len = strlen(lower_title);
-        snprintf(lower_title + len, sizeof lower_title - len, "   %s", _("Ctrl+A, Ctrl+C: copy all"));
-    }
+    if (has_copy) base_append(lower_title, sizeof lower_title, "   ", "%s", _("Ctrl+A, Ctrl+C: copy all"));
     int cursor = page == UPDATES ? 0 : pkg_pane.top;
     for (int i = 0; i < area.rows && i < pkg_pane.nlines - pkg_pane.top; i++) {
         char line[512];
@@ -1555,7 +1494,7 @@ static void form_lookup(struct form *f)
     }
     argv[argc] = NULL;
     if (argc == 2) { say_notice(0, "%s", ""); return; }
-    if (run_capture_env(argv, NULL, &out) != 0) {
+    if (run_capture(argv, &out) != 0) {
         free(out);
         say_notice(1, "%s", _("Package lookup failed (locachy-pkg info failed)."));
         return;
@@ -1656,11 +1595,9 @@ static int read_conf_bytes(const char *path, char *buf, size_t size, size_t *len
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     ssize_t n = base_read_regular_fd(fd, buf, size);
-    int saved = errno;
-    close(fd);
-    if (n < 0) { errno = saved; return -1; }
-    *len = (size_t)n;
-    return 0;
+    base_close(fd);
+    *len = n < 0 ? 0 : (size_t)n;
+    return n < 0 ? -1 : 0;
 }
 
 static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, void *arg)
@@ -1964,7 +1901,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
             static char items[64][320], programs[64][256], arguments[64][256];
             char title[200], *w[3], *out = NULL;
             int n = 0;
-            if (run_capture_env((char *[]){ (char *)PKG, "commands", f->name, NULL }, NULL, &out) != 0) {
+            if (run_capture((char *[]){ (char *)PKG, "commands", f->name, NULL }, &out) != 0) {
                 say_notice(1, "%s", _("Could not list container commands (locachy-pkg commands failed)."));
             } else {
                 for (char *cur = out; cur && *cur && n < 63;) {
@@ -2081,9 +2018,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                     if ((mkdir(APP_RUNTIME, 0700) == 0 || errno == EEXIST) && (mkdir(lock_dir, 0700) == 0 || errno == EEXIST)) {
                         snprintf(lock_path, sizeof lock_path, "%s/control.lock", lock_dir);
                         lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-                        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
-                            int saved = errno; close(lock); errno = saved; lock = -1;
-                        }
+                        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) { base_close(lock); lock = -1; }
                     }
                     int r = -1, why;
                     if (lock < 0) why = errno;
@@ -2116,16 +2051,13 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         }
         if (!saved_ok) return quit_asked ? UI_FORM_QUIT : 1;
         if (fld == F_BUILD) {
-            char state[16], label[160];
+            char state[16];
             read_state(f->name, state, sizeof state);
             if (strcmp(state, "closed") != 0) {
                 /* TRANSLATORS: b is the b key; keep it. */
                 say_notice(1, _("%s saved; it is %s: stop it (home), then b builds it."),
                            f->name, base_app_state_label(state));
-            } else {
-                snprintf(label, sizeof label, f->config.host ? _("install %s on the host") : _("build %s"), f->name);
-                submit_job(label, "app-build", (char *[]){ f->name, NULL }, 0);
-            }
+            } else submit_job("app-build", (char *[]){ f->name, NULL }, 0);
         }
         return 2;
     } else if (fld == F_CANCEL) {
@@ -2242,16 +2174,20 @@ static int pkg_command_id(int key)
     return PK_NONE;
 }
 
+/* The pane's selection away: 1 if there was any. */
+static int pane_deselect(void)
+{
+    int had = textsel_active() || pane_all;
+    textsel_clear();
+    pane_all = 0;
+    return had;
+}
+
 static int pkg_dispatch(int cid, int clear)
 {
     if (cid == PK_QUIT) return UI_APP_QUIT;
     if (cid == PK_HELP) { help_screen(NULL); return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW; }
-    int dirty = 0;
-    if (clear && cid != PK_COPY && cid != PK_SELECT_ALL) {
-        dirty = textsel_active() || pane_all;
-        textsel_clear();
-        pane_all = 0;
-    }
+    int dirty = clear && cid != PK_COPY && cid != PK_SELECT_ALL && pane_deselect();
     if (cid == PK_COPY) {
         const char *copy = NULL;
         char *text = NULL, *command = NULL, prov_cmd[256] = "";
@@ -2324,7 +2260,7 @@ static int pkg_dispatch(int cid, int clear)
                 return UI_APP_REDRAW;
             }
         }
-        char args[sizeof job_args], *argv[JOB_ARGV + 1], label[160], kind[sizeof job_kind];
+        char args[sizeof job_args], *argv[JOB_ARGV + 1], kind[sizeof job_kind];
         int argc = 0, done[JOB_ARGV] = { 0 };
         if (!job_kind[0]) say_notice(1, _("%s cannot be continued: its arguments were not kept."), job_label);
         else {
@@ -2348,9 +2284,8 @@ static int pkg_dispatch(int cid, int clear)
                 for (int i = 0; i < argc; i++) if (!done[i]) argv[kept++] = argv[i];
                 if (kept > 0) argv[kept] = NULL;
             }
-            base_copy_z(label, sizeof label, job_label);
             base_copy_z(kind, sizeof kind, job_kind);
-            submit_job(label, kind, argv, 1);
+            submit_job(kind, argv, 1);
         }
         dirty = 1;
     } else if (cid == PK_PAGE || cid == PK_PREV_PAGE) {
@@ -2372,7 +2307,7 @@ static int pkg_dispatch(int cid, int clear)
         }
     } else if (cid == PK_LOG) { show_log = !show_log; dirty = 1; }
     else if (cid >= PK_CHECK && cid <= PK_REBOOT) {
-        char text[512] = "", label[160];
+        char text[512] = "";
         dirty = 1;
         if (cid == PK_SEARCH) {
             static struct search_hit hits[64];
@@ -2383,11 +2318,13 @@ static int pkg_dispatch(int cid, int clear)
             if (!valid_packages(text, 8)) { say_notice(1, "%s", _("Search terms: letters, digits and @ . _ + -.")); goto done; }
             say_notice(0, _("Searching recipes, repositories and the AUR for %s..."), text);
             ui_app_draw(&main_app);
-            char query[sizeof text], *argv[11] = { PKG, "search" }, *w[8], *out = NULL, *save = NULL;
+            char query[sizeof text], catalog[512], *w[8], *out = NULL, *save = NULL;
+            char *argv[13] = { "/usr/bin/env", catalog, PKG, "search" };
             base_copy_z(query, sizeof query, text);
-            int argc = 2, n = 0;
-            for (char *tok = strtok_r(query, " ", &save); tok && argc < 10; tok = strtok_r(NULL, " ", &save)) argv[argc++] = tok;
-            int rc = run_capture_env(argv, APPS_CATALOG, &out);
+            snprintf(catalog, sizeof catalog, "LOCACHY_APPS_CATALOG=%s", APPS_CATALOG);
+            int argc = 4, n = 0;
+            for (char *tok = strtok_r(query, " ", &save); tok && argc < 12; tok = strtok_r(NULL, " ", &save)) argv[argc++] = tok;
+            int rc = run_capture(argv, &out);
             for (char *cur = rc == 0 ? out : NULL; cur && *cur && n < 64;) {
                 int k = base_tsv_next(&cur, w, 8);
                 if (k < 3 || !w[0][0]) continue;
@@ -2412,10 +2349,7 @@ static int pkg_dispatch(int cid, int clear)
             int at = choose(title, items, n);
             if (at < 0) goto done;
             if (!app_search) {
-                if (hits[at].package[0]) {
-                    snprintf(label, sizeof label, _("add %s to the host"), hits[at].package);
-                    submit_job(label, "pkg-install", (char *[]){ hits[at].package, NULL }, 0);
-                }
+                if (hits[at].package[0]) submit_job("pkg-install", (char *[]){ hits[at].package, NULL }, 0);
             } else {
                 struct form seed = { .is_new = 1, .changed = 1, .button = B_BUILD };
                 base_copy_z(seed.name, sizeof seed.name, hits[at].name);
@@ -2441,23 +2375,23 @@ static int pkg_dispatch(int cid, int clear)
                 }
                 if (ok) edit_container_with(NULL, &seed);
             }
-        } else if (cid == PK_CHECK) submit_job(_("check for updates"), "pkg-plan", (char *[]){ NULL }, 0);
+        } else if (cid == PK_CHECK) submit_job("pkg-plan", (char *[]){ NULL }, 0);
         else if (cid == PK_MARK && sel[UPDATES] < ntargets) targets[sel[UPDATES]].marked ^= 1;
         else if (cid == PK_DETAILS && sel[UPDATES] < ntargets) show_log = 0;
         else if (cid == PK_APPLY) {
             char *argv[MAX_TARGETS + 1];
-            size_t qlen = (size_t)snprintf(text, sizeof text, "%s", _("Apply:"));
             int argc = 0;
+            base_copy_z(text, sizeof text, _("Apply:"));
             for (int i = 0; i < ntargets; i++) {
                 if (!targets[i].marked) continue;
                 argv[argc++] = targets[i].name;
-                if (qlen < sizeof text) qlen += (size_t)snprintf(text + qlen, sizeof text - qlen, " %s", targets[i].name);
+                base_append(text, sizeof text, " ", "%s", targets[i].name);
             }
             argv[argc] = NULL;
             if (!argc) say_notice(1, "%s", _("Nothing is marked (Space marks)."));
-            else if (yes(text)) submit_job(text, "pkg-apply", argv, 0);
+            else if (yes(text)) submit_job("pkg-apply", argv, 0);
         } else if (cid == PK_SOURCE && yes(_("Update LOCachy source and updater now (without host packages)?")))
-            submit_job(_("update LOCachy source"), "locachy-source", (char *[]){ NULL }, 0);
+            submit_job("locachy-source", (char *[]){ NULL }, 0);
         else if (cid == PK_REBOOT) {
             if (!base_power_ready())
                 /* TRANSLATORS: Home and SSH reach process 1; a window of this program cannot. */
@@ -2470,10 +2404,8 @@ static int pkg_dispatch(int cid, int clear)
             else if (cid == PK_ROLLBACK && c->conf.host) say_notice(1, "%s", _("Its packages are on the host; there is no private build to roll back."));
             else if (strcmp(c->state, "closed") != 0) say_notice(1, _("%s is %s: stop it (home) first."), c->name, base_app_state_label(c->state));
             else if (cid == PK_BUILD || cid == PK_ROLLBACK) {
-                if (cid == PK_BUILD || yes(_("Roll back to its previous build?"))) {
-                    snprintf(label, sizeof label, cid == PK_BUILD ? c->conf.host ? _("install %s on the host") : _("build %s") : _("roll back %s"), c->name);
-                    submit_job(label, cid == PK_BUILD ? "app-build" : "app-rollback", (char *[]){ c->name, NULL }, 0);
-                }
+                if (cid == PK_BUILD || yes(_("Roll back to its previous build?")))
+                    submit_job(cid == PK_BUILD ? "app-build" : "app-rollback", (char *[]){ c->name, NULL }, 0);
             } else if (cid == PK_REMOVE) {
                 snprintf(text, sizeof text, c->conf.host ? _("Remove %s from home? Host packages and your files will be kept.")
                                                          : _("Remove %s (its configuration and builds)?"), c->name);
@@ -2483,8 +2415,7 @@ static int pkg_dispatch(int cid, int clear)
                         snprintf(text, sizeof text, _("Its home too (%s/%s/data: its settings, its files)?"), STATE, c->name);
                         data = yes(text);
                     }
-                    snprintf(label, sizeof label, data ? _("remove %s and its home") : _("remove %s"), c->name);
-                    submit_job(label, "app-remove", (char *[]){ c->name, data ? "--data" : NULL, NULL }, 0);
+                    submit_job("app-remove", (char *[]){ c->name, data ? "--data" : NULL, NULL }, 0);
                 }
             }
         } else if (cid == PK_HOST_ADD) {
@@ -2493,18 +2424,17 @@ static int pkg_dispatch(int cid, int clear)
                 else {
                     char *argv[33], *save = NULL;
                     int argc = 0;
-                    snprintf(label, sizeof label, _("add %s to the host"), text);
                     for (char *w = strtok_r(text, " ", &save); w; w = strtok_r(NULL, " ", &save)) argv[argc++] = w;
                     argv[argc] = NULL;
-                    if (argc) submit_job(label, "pkg-install", argv, 0);
+                    if (argc) submit_job("pkg-install", argv, 0);
                 }
             }
         } else if (cid == PK_HOST_REMOVE && sel[HOST] < nleaves) {
             char *name = leaves[sel[HOST]];
             snprintf(text, sizeof text, _("Remove %s from the host (and what only it needs)?"), name);
-            if (yes(text)) { snprintf(label, sizeof label, _("remove %s from the host"), name); submit_job(label, "pkg-remove", (char *[]){ name, NULL }, 0); }
+            if (yes(text)) submit_job("pkg-remove", (char *[]){ name, NULL }, 0);
         } else if (cid == PK_HOST_SYNC && yes(_("Install what the manifest names and remove what it does not?")))
-            submit_job(_("bring the host to its manifest"), "pkg-sync", (char *[]){ NULL }, 0);
+            submit_job("pkg-sync", (char *[]){ NULL }, 0);
     }
 done:
     return quit_asked ? UI_APP_QUIT : dirty ? UI_APP_REDRAW : UI_APP_CONT;
@@ -2518,31 +2448,24 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
     case UI_APP_EV_SHOWN:
         load_all();
         if (nwanted) {
-            for (int i = 0; i < nwanted; i++) key_source(wanted[i].name, wanted[i].origin, sizeof wanted[i].origin);
+            key_sources();
             wanted_keys_refresh();
         }
         return UI_APP_REDRAW;
     case UI_APP_EV_TAB:
     case UI_APP_EV_SELECT:
-        textsel_clear();
-        pane_all = 0;
+        pane_deselect();
         if (ev == UI_APP_EV_TAB) { page = index; app->list_top = 0; }
         else sel[page] = index;
         return UI_APP_REDRAW;
     case UI_APP_EV_ACTIVATE:
         if (key == K_POINTER || !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR))) {
-            textsel_clear();
-            pane_all = 0;
+            pane_deselect();
             sel[page] = index;
             return pkg_dispatch(pkg_command_id('\n'), 0);
         }
         return UI_APP_CONT;
-    case UI_APP_EV_CANCEL: {
-        int had = textsel_active() || pane_all;
-        textsel_clear();
-        pane_all = 0;
-        return had ? UI_APP_REDRAW : UI_APP_CONT;
-    }
+    case UI_APP_EV_CANCEL: return pane_deselect() ? UI_APP_REDRAW : UI_APP_CONT;
     case UI_APP_EV_POINTER: {
         if (!ptr || !ptr->event) return UI_APP_CONT;
         const struct pointer_event *e = ptr->event;
@@ -2558,8 +2481,7 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
         }
         if (e->button == BTN_LEFT && e->pressed && !job_watch.id &&
             ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count) {
-            textsel_clear();
-            pane_all = 0;
+            pane_deselect();
             return choose_providers(ptr->hit - HIT_PROV_BASE);
         }
         struct ui_notice copy_feedback = {0};
@@ -2632,13 +2554,19 @@ static int pkg_input(struct ui_app *app, const struct ui_input *in, void *arg)
         return r != UI_APP_CONT ? r : changed ? UI_APP_REDRAW : UI_APP_TAKEN;
     }
     if ((in->key == K_UP || in->key == K_DOWN || in->key == K_BOL || in->key == K_EOL ||
-         in->key == K_PGUP || in->key == K_PGDN) && (textsel_active() || pane_all)) {
-        textsel_clear();
-        pane_all = 0;
-        app->dirty = 1;
-    }
+         in->key == K_PGUP || in->key == K_PGDN) && pane_deselect()) app->dirty = 1;
     return UI_APP_PASS;
 }
+
+static struct ui_app main_app = {
+    .tab_count = PAGES, .tab_label = pkg_tab_label,
+    .draw_header = pkg_draw_header, .draw_row = pkg_draw_row,
+    .focus = UI_FOCUS_LIST, .reserve_notice = 1,
+    .pane = &pkg_pane, .pane_visible = 1, .pane_title = lower_title,
+    .notice_buf = &pkg_notice,
+    .on_event = pkg_app_event, .on_tick = pkg_tick, .on_wake = pkg_wake, .on_input = pkg_input,
+    .on_sync = pkg_sync, .post_paint = pkg_post_paint,
+};
 
 int main(int argc, char **argv)
 {

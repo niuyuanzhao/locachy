@@ -39,6 +39,8 @@ def installer(arch):
 # The cases are an x86-64 machine's, wherever they run, but for those that name the other one.
 i, arm = installer("x86_64"), installer("aarch64")
 machine("x86_64").start()
+BOARD_ALIASES = i.lsys.board_aliases
+KRANE = ("google,krane-sku176", "google,krane", "mediatek,mt8183")  # mt8183-kukui-krane-sku176.dts
 
 
 class Install(unittest.TestCase):
@@ -93,6 +95,232 @@ class Install(unittest.TestCase):
         patch = mock.patch.object(self.keys, "trust", side_effect=trust)
         patch.start()
         self.addCleanup(patch.stop)
+        # The computer the tests run on is no machine profile's, whatever it is.
+        patch = self.board(modalias="dmi:bvnEDKII:bvr1:bd01/01/2026:svnQEMU:pnStandardPC(Q35+ICH9,2009):pvrpc-q35:")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def board(self, compatible=(), modalias=""):
+        """A computer whose firmware says this, as the kernel shows it in sysfs."""
+        root = Path(tempfile.mkdtemp(prefix="sysfs-", dir=self.tmp.name))
+        for name, data in (("firmware/devicetree/base/compatible", "".join(text + "\0" for text in compatible)),
+                           ("class/dmi/id/modalias", modalias and modalias + "\n")):
+            if data:
+                (root / "sys" / name).parent.mkdir(parents=True)
+                (root / "sys" / name).write_text(data)
+        return mock.patch.object(i.lsys, "board_aliases", lambda: BOARD_ALIASES(root))
+
+    def test_the_machine_is_recognised_by_what_the_firmware_calls_it(self):
+        """The real profiles against real names. The profile is in the options, so in the record, by its name."""
+        gpd = "dmi:bvnAmericanMegatrendsInternational,LLC.:bvr2.03:bd07/19/2022:br5.19:svnGPD:pnG1621-02:pvrDefaultstring:rvnGPD:rnG1621-02:"
+        deck = "dmi:bvnValve:bvrF7A0131:bd01/30/2024:br1.31:svnValve:pn{0}:pvr1:rvnValve:rn{0}:rvr1:cvnValve:ct3:cvr1:"
+        x230 = "dmi:bvnLENOVO:bvrG2ETB7WW(2.77):bd09/24/2019:svnLENOVO:pn23252FG:pvrThinkPadX230:rvnLENOVO:rn23252FG:"
+        for backend, arch, compatible, modalias, found in (
+                (arm, "aarch64", KRANE, "", "lenovo-duet-krane"),
+                (arm, "aarch64", ("google,juniper-sku16", "google,juniper", "mediatek,mt8183"), "", "generic"),
+                (i, "x86_64", (), gpd, "gpd-pocket-3"), (i, "x86_64", (), deck.format("Jupiter"), "valve-steam-deck"),
+                (i, "x86_64", (), deck.format("Galileo"), "valve-steam-deck"),
+                (i, "x86_64", (), gpd.replace("G1621-02", "G1621-021"), "generic"),
+                (i, "x86_64", (), x230, "generic"),  # the kit cannot be seen: never by itself
+                (arm, "aarch64", (), "", "generic")):
+            with self.subTest(found=found, names=compatible or modalias), machine(arch), self.board(compatible, modalias), \
+                 mock.patch.object(i.lsys, "running_kernel", lambda: ""):
+                parse = backend.make_parser().parse_args
+                self.assertEqual(parse(["--disk=/dev/vdb"]).machine, found)
+                for phase, paths in (("preflight", {}), ("target", {"root": self.root, "esp": self.esp})):
+                    argv = backend.installation_argv(parse(["--disk=/dev/vdb"]), phase=phase, **paths)
+                    self.assertEqual(argv[argv.index("--machine") + 1], found)
+                self.assertEqual(parse(["--machine", "generic"]).machine, "generic")  # and a choice stays
+
+    def test_the_most_exact_name_decides_and_two_equal_profiles_preselect_none(self):
+        source = Path(self.tmp.name) / "profiles"
+        (source / "machines").mkdir(parents=True)
+        for name, patterns in (("family", "of:acme,family"), ("tablet", "of:acme,none of:acme,tablet-*"),
+                               ("twin", "of:acme,tablet-9"), ("other", "")):
+            (source / f"machines/{name}.conf").write_text(f'description="{name}"\nboard="{patterns}"\n')
+        with mock.patch.object(i, "SOURCE", source):
+            for names, found in ((("acme,tablet-1", "acme,family"), "tablet"), (("acme,new", "acme,family"), "family"),
+                                 (("acme,tablet-9", "acme,family"), "generic"), (("acme,new",), "generic")):
+                with self.subTest(names=names), self.board(names):
+                    self.assertEqual(i.detected_machine(), found)
+
+    def test_the_kernel_is_the_running_one_where_a_devicetree_describes_the_board(self):
+        """Elsewhere the default: the x86-64 medium runs another distribution's signed kernel, or Arch's."""
+        ours = {"linux-board", "linux-aarch64", "linux-cachyos-bore", "linux", "linux-lts"}
+        for backend, arch, compatible, running, argv, kernel in (
+                (arm, "aarch64", KRANE, "linux-board", [], "linux-board"),
+                (arm, "aarch64", KRANE, "linux-aarch64", [], "linux-aarch64"),
+                (arm, "aarch64", KRANE, "", [], "linux-aarch64"),
+                (arm, "aarch64", KRANE, "linux-board", ["--kernel=linux-aarch64"], "linux-aarch64"),
+                (arm, "aarch64", (), "linux-board", [], "linux-aarch64"),
+                (i, "x86_64", (), "linux-board", [], "linux-cachyos-bore"),
+                (i, "x86_64", (), "linux", [], "linux-cachyos-bore"),
+                (i, "x86_64", (), "linux", ["--kernel=linux-lts"], "linux-lts")):
+            with self.subTest(arch=arch, board=compatible[:1], running=running, argv=argv), machine(arch), \
+                 self.board(compatible), mock.patch.object(i.lsys, "running_kernel", lambda: running):
+                args = backend.make_parser().parse_args(argv)
+                self.assertEqual(args.kernel, kernel)
+                self.assertEqual(ours & set(backend.selected_package_roots(args, [])), {kernel})
+                saved = backend.installation_argv(args, phase="preflight")
+                self.assertEqual(saved[saved.index("--kernel") + 1], kernel)
+        for name in ("linux-lts-headers", "bash", "linux;reboot"):
+            with self.assertRaisesRegex(ValueError, "not a kernel package name"):
+                i.check_choices(self.args("--kernel=" + name))
+
+    def test_make_root_lists_the_kernel_and_keeps_the_choices_in_the_targets_own_rc_conf(self):
+        """Its real steps, with a repository left out or none. The source's rc.conf has no such line: make.sh would
+        offer it as a default of that source and take it out of the system's with the first source update."""
+        text = (SOURCE / "make-root.sh").read_text()
+        start = text.index('python3 -I -B - "$s" ')
+        steps = text[start:text.index("\nPY\n", start) + 4]
+        start = text.index("for s in $repo_sections; do\n")
+        steps = text[start:text.index('"$work/repos.rc"\n', start) + 17] + "s=$root/usr/local/src/locachy\n" + steps
+        start = text.index("target_rc=$root/etc/locachy/rc.conf\n")
+        steps += text[start:text.index("\nfi\n", start) + 4]
+        read = i.config_helper().read_conf_file
+        for arch, choices in (("aarch64", (("linux-board", "core,extra,alarm,aur"), ("linux-aarch64", "core,extra"), ("", ""))),
+                              ("x86_64", (("", ""), ("", "core,extra"), ("linux-lts", "")))):
+            root = Path(self.tmp.name) / ("root-" + arch)
+            source = root / "usr/local/src/locachy"
+            shutil.copytree(SOURCE / "link", source / "link", ignore=shutil.ignore_patterns("__pycache__"))
+            default = i.lsys.arch_info(arch)["default_kernel"]
+            sections = i.lsys.arch_info(arch)["repo_sections"]
+            for kernel, repos in choices:  # one after the other: continued with another choice
+                for name in ("packages", "rc.conf"):
+                    shutil.copyfile(SOURCE / name, source / name)
+                before = (root / "etc/locachy/rc.conf").exists()
+                subprocess.run(["bash", "-euc", steps], check=True, env=dict(
+                    os.environ, root=str(root), here=str(SOURCE), cachy="", target_arch=arch, WITH_IME="0",
+                    WITH_FEATURES="", LOCACHY_INSTALLER="1", WITH_KERNEL=kernel, WITH_REPOS=repos,
+                    repo_sections=" ".join(sections), work=str(root)))
+                listed = set(i.config_helper().manifest_names((source / "packages").read_text()))
+                off = {"repo_" + section: "0" for section in sections if repos and section not in repos.split(",")}
+                with self.subTest(arch=arch, kernel=kernel, repos=repos):
+                    self.assertEqual(listed & {default, "linux-board", "linux-lts"}, {kernel or default})
+                    self.assertEqual({"boot_kernel", *("repo_" + section for section in sections)} & set(read(source / "rc.conf")), set())
+                    self.assertEqual((root / "etc/locachy/rc.conf").exists(), bool(kernel or off) or before)
+                    own = read(root / "etc/locachy/rc.conf")
+                    self.assertEqual(own.pop("boot_kernel", ""), kernel)
+                    self.assertEqual(own, {**read(SOURCE / "rc.conf"), **off} if kernel or off or before else {})
+
+    def board_package(self, *drivers, built_in=("ext4",)):
+        """A layer with a kernel package, as locachy_board leaves it; drivers: its modules, by their files' names."""
+        tree, layer = (Path(tempfile.mkdtemp(prefix=name, dir=self.tmp.name)) for name in ("kernel-", "layer-"))
+        modules = tree / "usr/lib/modules/7.3.7-mt81"
+        for name in drivers:
+            (modules / "kernel/drivers" / name).parent.mkdir(parents=True, exist_ok=True)
+            (modules / "kernel/drivers" / name).write_bytes(b"\x7fELF")
+        modules.mkdir(parents=True, exist_ok=True)
+        (modules / "modules.builtin").write_text("".join(f"kernel/fs/{name}.ko\n" for name in built_in))
+        (tree / ".PKGINFO").write_text("pkgname = linux-board\npkgver = 7.3.7-0\narch = aarch64\n")
+        subprocess.run(["bsdtar", "--zstd", "-cf", layer / "linux-board-7.3.7-0-aarch64.pkg.tar.zst", "-C", tree, ".PKGINFO", "usr"],
+                       check=True)
+        return layer
+
+    def arm_main(self, *argv, refresh, layer="/nonexistent"):
+        """locachy-install on the tablet with this session's board layer: (status, output, what was partitioned, the
+        packages whose keys were checked). The disk commands and the package lookup are the only doubles."""
+        out, partitioned, checked = io.StringIO(), [], []
+
+        def partition(args, passphrase=None):
+            partitioned.append(args.disk)
+            raise RuntimeError("the disk would be written now")
+
+        def check(source, packages, *rest):
+            checked.append((packages, rest[-1]))
+            return 0
+        keys = arm.install_keys()
+        with machine("aarch64"), self.board(KRANE), mock.patch.object(arm.lsys, "running_kernel", lambda: "linux-board"), \
+             mock.patch.object(sys, "argv", ["locachy-install", *argv]), mock.patch.object(arm.os, "geteuid", lambda: 0), \
+             mock.patch.object(arm, "RESUME_RECORD", self.record), mock.patch.object(arm, "RESUME_APPS", self.record.with_name("apps-catalog")), \
+             mock.patch.object(arm, "check_targets"), mock.patch.object(arm, "prepare_partitions", partition), \
+             mock.patch.object(arm, "run", lambda *a, **kw: self.fail(f"ran {a}")), mock.patch.object(arm, "cpu_model", lambda level: "native"), \
+             mock.patch.object(keys, "check", check), mock.patch.object(keys.board, "refresh", refresh), \
+             mock.patch.object(keys.board, "LAYER_DIR", Path(layer)), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            status = arm.main()
+        return status, out.getvalue(), partitioned, checked
+
+    def test_the_boards_key_is_a_persons_decision_before_the_disk_is_written(self):
+        key = arm.install_keys().board.offered_key()
+
+        def refused():
+            raise key
+        for argv in (["--disk=/dev/vdb", "--yes"], ["--resume", "--yes"]):  # asked again as long as the answer is no
+            status, said, partitioned, checked = self.arm_main(*argv, refresh=refused)
+            self.assertEqual((status, partitioned, checked), (3, [], []), said)
+            self.assertIn(f"Source key to trust: linux-board {key.fingerprint.upper()}\n", said)
+            self.assertIn(f"Trust them: locachy-install --trust-key {key.fingerprint.upper()}\n", said)
+            self.assertIn("Nothing was written to a disk.\nContinue with: locachy-install --resume\n", said)
+            record = json.loads(self.record.read_text())
+            self.assertEqual(record["phase"], "preflight")
+            self.assertEqual({option: record["argv"][record["argv"].index(option) + 1] for option in ("--machine", "--kernel")},
+                             {"--machine": "lenovo-duet-krane", "--kernel": "linux-board"})
+        # Another kernel needs no such key; its name is the package lookup's to check.
+        status, said, partitioned, checked = self.arm_main("--resume", "--yes", "--kernel=linux-rpi", refresh=refused)
+        self.assertEqual((status, partitioned, checked[0][1]), (1, ["/dev/vdb"], "linux-rpi"), said)
+
+    def test_a_board_kernel_that_cannot_be_had_leaves_the_disk_as_it_is(self):
+        def unknown():
+            raise arm.install_keys().board.BoardError("the repository has no kernel for this board (google,krane)")
+        status, said, partitioned, checked = self.arm_main("--disk=/dev/vdb", "--yes", refresh=unknown)
+        self.assertEqual((status, partitioned, checked), (1, [], []), said)
+        self.assertIn("locachy-install: installation preflight failed: this board's kernel is not ready: the repository has no "
+                      "kernel for this board (google,krane). Try again, or choose another one with --kernel\n", said)
+        self.assertIn("Nothing was written to a disk.\n", said)
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar is not installed")
+    def test_only_a_kernel_with_what_the_boot_image_needs_reaches_the_disk(self):
+        """The names are locachy-boot's own; an encrypted root needs more of them. The kernel is not looked up again."""
+        passphrase = Path(self.tmp.name) / "luks"
+        passphrase.write_text("DiskPass123\n")
+        encrypted = ["--encrypt", f"--luks-passphrase-file={passphrase}"]
+        plain, whole = ("input/evdev.ko.zst",), ("input/evdev.ko", "md/dm-crypt.ko.xz", "firmware/efi/efivarfs.ko")
+        for drivers, options, missing in (((), [], "evdev"), (plain, [], ""), (plain, encrypted, "dm_crypt, efivarfs"),
+                                          (whole, encrypted, "")):
+            with self.subTest(drivers=drivers, encrypted=bool(options)):
+                status, said, partitioned, checked = self.arm_main(
+                    "--disk=/dev/vdb", "--yes", *options, refresh=lambda: "", layer=self.board_package(*drivers))
+                self.assertEqual((status, partitioned), (1, [] if missing else ["/dev/vdb"]), said)
+                if missing:
+                    self.assertIn(f"linux-board has no {missing}, which the boot image needs", said)
+                    self.assertIn("Nothing was written to a disk.\n", said)
+                else:
+                    self.assertIn("linux-board: kernel 7.3.7-mt81 is complete; ", said)
+                    self.assertNotIn("Nothing was written", said)
+                    self.assertNotIn("linux-board", checked[0][0])
+                    self.assertIn("base", checked[0][0])
+        self.assertEqual(json.loads(self.record.read_text())["phase"], "partitioning")
+
+    def test_the_boards_kernel_and_its_key_are_carried_to_the_target_only_when_chosen(self):
+        keys, live = arm.install_keys(), Path(self.tmp.name) / "live"
+        layer, trusted = live / "var/cache/locachy-pkgs/board", live / "etc/locachy/board-keys"
+        for path, name in ((layer, "linux-board-2-1-aarch64.pkg.tar.zst"), (layer, "board.db"), (layer, ".state.json"),
+                           (trusted, "a.rsa.pub")):
+            path.mkdir(parents=True, exist_ok=True)
+            (path / name).write_text(name)
+        with mock.patch.object(keys.board, "LAYER_DIR", layer), mock.patch.object(keys.board, "KEYS_DIR", trusted):
+            keys.carry_board_layer(self.root, "linux-aarch64")
+            self.assertEqual(list(self.root.rglob("*board*")), [])
+            stale = self.root / layer.relative_to("/") / "linux-board-1-1-aarch64.pkg.tar.zst"  # an earlier attempt's
+            stale.parent.mkdir(parents=True)
+            stale.write_text("old")
+            keys.carry_board_layer(self.root, "linux-board")
+        for path in (layer, trusted):
+            self.assertEqual(sorted((p.name, p.read_text()) for p in (self.root / path.relative_to("/")).iterdir()),
+                             sorted((p.name, p.name) for p in path.iterdir()))
+
+    def test_a_kernel_no_repository_has_stops_the_preflight(self):
+        """The view has the repositories only: a kernel of the AUR's is not built during an installation."""
+        keys, ran = i.install_keys(), []
+
+        def run(command, **kw):
+            ran.append(command[0])
+            return subprocess.CompletedProcess(command, 1, "", "")
+        with mock.patch.object(keys, "key_root", return_value=Path("/")), mock.patch.object(keys.subprocess, "run", run), \
+             mock.patch.object(keys, "query_view", return_value=(Path("p.conf"), Path("db"))), \
+             self.assertRaisesRegex(ValueError, "no enabled repository has the kernel linux-nope"):
+            keys.check(i.SOURCE, ["base"], "x86-64", "x86-64", ["core"], None, "linux-nope")
+        self.assertEqual(ran, ["pacman"])
 
     APPS_URL = "https://example.org/locachy-apps.git"
 
@@ -501,6 +729,8 @@ with backend.installation_lock(private=True) as inherited:
         # The ESP: what an installation writes there, else nothing.
         (self.esp / "EFI/BOOT").mkdir(parents=True)
         (self.esp / "EFI/BOOT/BOOTX64.EFI").write_text("image")
+        (self.esp / "EFI/locachy").mkdir()
+        (self.esp / "EFI/locachy/boot-failed.txt").write_text("a start that stopped before its root")
         i.validate(str(self.root), str(self.esp), "a" * 32)
         (self.esp / "EFI/Microsoft").mkdir()
         with self.assertRaisesRegex(ValueError, "no installation of LOCachy wrote"):
@@ -567,7 +797,12 @@ with backend.installation_lock(private=True) as inherited:
                  mock.patch.object(arm, "tpm_status", lambda: {"tpm_version": 0}), \
                  mock.patch.object(arm, "host_security", lambda: None), \
                  mock.patch.object(arm, "tpm_advice", lambda st=None: (False, "passphrase", "no TPM")):
-                d = json.loads(json.dumps(arm.describe(arm.make_parser())))
+                with self.board(KRANE), mock.patch.object(arm.lsys, "running_kernel", lambda: "linux-board"):
+                    d = json.loads(json.dumps(arm.describe(arm.make_parser())))
+            self.assertEqual(d["machine_detected"], "lenovo-duet-krane")
+            repository = i.config_helper().read_conf_file(SOURCE / "rc.conf")["board_kernel_repo"]
+            self.assertEqual(d["kernels"], [{"name": "linux-board", "running": True, "source": repository},
+                                            {"name": "linux-aarch64", "running": False, "source": ""}])
             self.assertEqual(d["levels"], {"supported": ["aarch64"], "auto": "aarch64", "cpu_model": "native"})
             self.assertEqual((d["repo_sections"], d["defaults"]["repos"]), (own, own))
             self.assertIs(d["winmaint"]["has_winmaint"], False)
@@ -605,16 +840,18 @@ with backend.installation_lock(private=True) as inherited:
                         keys.prepare_preflight_keyring(directory, "aarch64")
 
     def test_install_order_and_names_of_each_architecture(self):
-        """The build gets the architecture's level and repositories, its mirrors ranked as it has them. The
+        """The build gets the architecture's level and repositories, its mirrors ranked as it has them, and the
+        kernel only where it is not the default one. The
         Secure Boot keys are made before the boot image (it is signed with them); the image is on the ESP,
         its fallback under the architecture's name, before the keys are enrolled and then the UEFI entry
         made, first, on that ESP; install.json is written last."""
         secret = Path(self.tmp.name) / "password"
         secret.write_text("UserPass123")
-        for backend, arch, level, fallback, sections, ranked in (
-                (i, "x86_64", "x86-64-v3", "BOOTX64.EFI", "core,extra,multilib", ["--cachyos-levels=v3"]),
-                (arm, "aarch64", "aarch64", "BOOTAA64.EFI", "core,extra,alarm,aur", [])):
-            root, saved = Path(self.tmp.name) / arch, Path(self.tmp.name) / (arch + "-esp")
+        for backend, arch, level, fallback, sections, ranked, kernel in (
+                (i, "x86_64", "x86-64-v3", "BOOTX64.EFI", "core,extra,multilib", ["--cachyos-levels=v3"], ""),
+                (arm, "aarch64", "aarch64", "BOOTAA64.EFI", "core,extra,alarm,aur", [], ""),
+                (arm, "aarch64", "aarch64", "BOOTAA64.EFI", "core,extra,alarm,aur", [], "linux-board")):
+            root, saved = (Path(self.tmp.name) / f"{arch}{kernel}{kind}" for kind in ("", "-esp"))
             for name in ("efi", "etc/locachy", "var/lib/locachy", "usr/local/lib/locachy/boot"):
                 (root / name).mkdir(parents=True)
             (root / "etc/locachy/packages").write_text("base\n")
@@ -638,7 +875,7 @@ with backend.installation_lock(private=True) as inherited:
 
             class Build:
                 def __init__(self, command, env, **kw):
-                    builds.append((command[-1], env["WITH_REPOS"]))
+                    builds.append((command[-1], env["WITH_REPOS"], env["WITH_KERNEL"]))
                     self.stdout = iter(())
 
                 def wait(self):
@@ -649,8 +886,9 @@ with backend.installation_lock(private=True) as inherited:
                 return subprocess.CompletedProcess(command, 0)
 
             args = backend.make_parser().parse_args(["--root", str(root), "--esp", str(root / "efi"), "--yes",
-                                                     "--password-file", str(secret), "--secure-boot"])
-            with self.subTest(arch=arch), machine(arch), mock.patch.object(backend, "run", run), \
+                                                     "--password-file", str(secret), "--secure-boot",
+                                                     *(["--kernel", kernel] if kernel else [])])
+            with self.subTest(arch=arch, kernel=kernel), machine(arch), mock.patch.object(backend, "run", run), \
                  mock.patch.object(subprocess, "Popen", Build), mock.patch.object(subprocess, "run", rank), \
                  mock.patch.object(backend.lsys, "capture_command",
                                    lambda command, **kw: subprocess.CompletedProcess(command, 0, "v3\n", "")), \
@@ -666,7 +904,7 @@ with backend.installation_lock(private=True) as inherited:
                 self.assertEqual(steps, [("secure-boot", [], False), ("locachy-boot", [], False),
                                          ("--enroll", image, False), ("locachy-efi", image, False)])
                 self.assertEqual(json.loads(summary.read_text())["cpu_level"], level)
-                self.assertEqual(builds, [(level, sections)])
+                self.assertEqual(builds, [(level, sections, kernel)])
                 self.assertEqual(ranks, [[sys.executable, "-I", str(SOURCE / "link/locachy-repos"), "rank", *ranked]])
 
     def test_tpm_advice_from_locachy_tpm_status(self):
@@ -752,6 +990,29 @@ with backend.installation_lock(private=True) as inherited:
     def args(self, *argv):
         return i.make_parser().parse_args(list(argv))
 
+    def test_the_mediums_disk_is_no_target_after_the_system_was_copied_to_memory(self):
+        """Nothing of the stick is mounted then, and it may have come back under another name: its IDs tell."""
+        used = i.live_disks
+        block = json.loads(json.dumps(self.BLOCK))
+        block["blockdevices"][1].update({"ptuuid": "0c0ffee0-1111", "uuid": None})
+        block["blockdevices"][1]["children"][0]["mountpoints"] = [None]
+        block["blockdevices"][2].update({"ptuuid": None, "uuid": "ABCD-1234"})
+        no_mounts = {"filesystems": [{"target": "/", "source": "airootfs"}]}
+        for ids, wanted in ((None, set()), ("", set()), ("0c0ffee0-1111\n", {"8:16"}), ("ABCD-1234\n", {"8:32"}),
+                            ("0c0ffee0-1111\n2026-12-24-07-00-00-00\n", {"8:16"}), ("gone\n", set())):
+            record = self.root / "medium-disk"
+            record.unlink(missing_ok=True)
+            if ids is not None:
+                record.write_text(ids)
+            with self.subTest(ids=ids), mock.patch.object(i, "MEDIUM_DISK", str(record)), \
+                 mock.patch.object(self, "BLOCK", block), mock.patch.object(i, "output", self.block_output):
+                self.assertEqual(used(no_mounts), wanted)
+                with mock.patch.object(i, "live_disks", lambda mounts=None: used(no_mounts)):
+                    self.assertEqual("8:16" not in wanted, "/dev/sdb" in [disk["path"] for disk in i.disks()])
+                    if "8:16" in wanted:
+                        with self.assertRaisesRegex(ValueError, "live medium's disk"):
+                            self.check_targets(self.args("--disk", "/dev/sdb"))
+
     def test_describe_lists_choices_defaults_and_disks_but_not_the_live_medium(self):
         self.make_catalog({"chatgpt": 'host="1"\npackage="chatgpt-desktop"\ncommand="/usr/bin/chatgpt"\n',
                            "firefox": 'package="firefox"\ncommand="/usr/bin/firefox"\n'}, fmt="2")
@@ -784,6 +1045,8 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual(d["apps"], {"text": f"{'c' * 12} of {self.APPS_URL} (next)", "not_newest": False})
         self.assertEqual(d["machines"][0], {"name": "generic", "description": "Generic PC"})
         self.assertIn("x230-agan", [m["name"] for m in d["machines"]])
+        self.assertEqual(d["machine_detected"], "generic")
+        self.assertEqual(d["kernels"], [{"name": "linux-cachyos-bore", "running": False, "source": ""}])
         self.assertNotIn("lenovo-duet-krane", [m["name"] for m in d["machines"]])
         self.assertEqual([x["name"] for x in d["ime"]], ["off", "en", "zh"])
         self.assertEqual(d["timezones"][0], "UTC")
@@ -1360,7 +1623,7 @@ with backend.installation_lock(private=True) as inherited:
         calls = []
         part_target = self.root.parent / "part-target"
         with mock.patch.object(i, "run", lambda cmd, **kw: calls.append((cmd, kw))), \
-             mock.patch.object(i, "disk_size_bytes", return_value=64 << 30):
+             mock.patch.object(i, "block_devices", return_value=[{"size": 64 << 30}]):
             args = type("Args", (), {
                 "disk": "/dev/nvme0n1", "swap_gib": 16, "encrypt": True,
                 "root": str(part_target), "esp": str(part_target / "efi"),
@@ -1527,6 +1790,43 @@ with backend.installation_lock(private=True) as inherited:
                 raise subprocess.CalledProcessError(32, command)
             return json.dumps({"blockdevices": [node]})
         return self.output(command)
+
+    def test_a_live_root_in_a_subdirectory_or_on_several_btrfs_devices_protects_its_disks(self):
+        """SOURCE as findmnt (util-linux 2.42.4) prints it for a bind mount and a Btrfs subvolume, of a Btrfs on
+        several devices with one of them; the kernel's list of those has the others."""
+        every = {d["path"] for d in self.MULTI_BLOCK["blockdevices"]}
+        sysfs = self.root.parent / "sys-btrfs"
+        source = ""
+
+        def output(command):
+            if command[0] == "findmnt":
+                return json.dumps({"filesystems": [{"target": "/", "source": source}]})
+            return self.multi_block_output(command)
+
+        with mock.patch.object(i, "output", output), mock.patch.object(i.storage(), "SYS_BTRFS_DIR", str(sysfs)):
+            for source, members, live in (
+                    ("/dev/nvme1n1p4[/arm/root]", (), {"/dev/nvme1n1"}),
+                    ("/dev/nvme0n1p2[/@]", ("nvme0n1p2",), {"/dev/nvme0n1"}),
+                    ("/dev/nvme0n1p2", ("nvme0n1p2", "nvme2n1"), {"/dev/nvme0n1", "/dev/nvme2n1"}),
+                    ("/dev/nvme0n1p2[/@]", ("nvme0n1p2", "nvme1n1p4"), {"/dev/nvme0n1", "/dev/nvme1n1"})):
+                shutil.rmtree(sysfs, ignore_errors=True)
+                devices = sysfs / "e6637f8e-8e41-40ef-b658-3b5acb94f808/devices"
+                devices.mkdir(parents=True)
+                for name in members:
+                    (devices / name).mkdir()
+                with self.subTest(source=source, members=members):
+                    self.assertEqual({d["path"] for d in i.disks()}, every - live)
+                    for disk in live:
+                        with self.assertRaisesRegex(ValueError, "on the running system's or the live medium's disk"):
+                            self.check_targets(self.args("--disk", disk))
+                    with self.assertRaisesRegex(ValueError, "on the running system's"):  # its other partitions too
+                        self.check_targets(self.args("--format-esp", min(live) + "p1", "--format-root", min(live) + "p2"))
+            # A running root whose disk has no name: no disk is offered, none is taken.
+            for source in ("/dev/root", "/dev/gone[/arm/root]", "/dev/nvme0n1p2[/arm/root"):
+                with self.subTest(source=source):
+                    self.assertRaises(subprocess.CalledProcessError, i.disks)
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.check_targets(self.args("--disk", "/dev/nvme2n1"))
 
     def test_extra_volumes_parse_and_target_validation(self):
         # Valid format, attach, raid1 array, raid10 with 4 disks, and auto encryption resolution.
@@ -1803,7 +2103,7 @@ with backend.installation_lock(private=True) as inherited:
         sfdisk_calls = []
         part_target = self.root.parent / "wm-target"
         with mock.patch.object(i, "run", lambda cmd, **kw: sfdisk_calls.append((cmd, kw))), \
-             mock.patch.object(i, "disk_size_bytes", lambda d: 200 << 30):
+             mock.patch.object(i, "block_devices", lambda d: [{"size": 200 << 30}]):
             wm_args = self.args("--disk", "/dev/nvme0n1", "--swap-gib", "8",
                                 "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "64",
                                 "--root", str(part_target), "--esp", str(part_target / "efi"))
@@ -2298,12 +2598,12 @@ with backend.installation_lock(private=True) as inherited:
             self.check_targets(self.args("--disk", "/dev/nvme10n1", "--winmaint-disk", "/dev/nvme10n1", "--winmaint-gib", "48"))
         part_target = self.root.parent / "floor-target"
         with mock.patch.object(i, "run", lambda cmd, **kw: None), \
-             mock.patch.object(i, "disk_size_bytes", lambda d: wm_floor):
+             mock.patch.object(i, "block_devices", lambda d: [{"size": wm_floor}]):
             i.prepare_partitions(self.args("--disk", "/dev/nvme10n1", "--swap-gib", "8",
                                            "--winmaint-disk", "/dev/nvme10n1", "--winmaint-gib", "48",
                                            "--root", str(part_target), "--esp", str(part_target / "efi")))
         with mock.patch.object(i, "run", lambda cmd, **kw: None), \
-             mock.patch.object(i, "disk_size_bytes", lambda d: wm_floor - 1), \
+             mock.patch.object(i, "block_devices", lambda d: [{"size": wm_floor - 1}]), \
              self.assertRaisesRegex(ValueError, "no room"):
             i.prepare_partitions(self.args("--disk", "/dev/nvme9n1", "--swap-gib", "8",
                                            "--winmaint-disk", "/dev/nvme9n1", "--winmaint-gib", "48",

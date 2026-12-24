@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Native OpenSSH in locachy-net. The listener runs in one cgroup; PAM moves each opened session into another."""
 
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import ctypes
 import errno
 from functools import partial
@@ -285,22 +285,18 @@ def keys_pending(user):
     # Walk directory components with O_DIRECTORY|O_NOFOLLOW and read a regular file safely.
     home = Path(os.path.normpath(pw.pw_dir))
     allowed_uids = {pw.pw_uid, 0}
-    home_fd = ssh_fd = None
     try:
-        home_fd = lsys.open_dir_nofollow(home)
-        ssh_fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
-        # The old walk treated / as the root anchor, not the user's directory.
-        for fd in (ssh_fd,) if home == Path("/") else (home_fd, ssh_fd):
-            info = os.fstat(fd)
-            if info.st_uid not in allowed_uids or info.st_mode & 0o002:
-                return []
-        data = _read_key_file("authorized_keys", dir_fd=ssh_fd, allowed_uids=allowed_uids)
+        with ExitStack() as stack:
+            home_fd = lsys.open_dir_nofollow(home)
+            stack.callback(os.close, home_fd)
+            ssh_fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+            stack.callback(os.close, ssh_fd)
+            for info in map(os.fstat, (home_fd, ssh_fd)):
+                if info.st_uid not in allowed_uids or info.st_mode & 0o002:
+                    return []
+            data = _read_key_file("authorized_keys", dir_fd=ssh_fd, allowed_uids=allowed_uids)
     except (OSError, ValueError):
         return []
-    finally:
-        for fd in (ssh_fd, home_fd):
-            if fd is not None:
-                os.close(fd)
     raw = data.decode("utf-8", errors="replace")
     seen = set()
     with suppress(OSError, RuntimeError):
@@ -446,7 +442,7 @@ def tailnet_identity(peer_ip):
 
 
 def receive_key(user, timeout):
-    def receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
+    def receive_worker(listeners, token, parent, deadline):
         # The parent retains authority; this child only reads requests and writes replies.
         if os.geteuid() == 0:
             with suppress(OSError):
@@ -459,13 +455,10 @@ def receive_key(user, timeout):
             prctl.restype = ctypes.c_int
             prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
         failures, expected_path = 0, "/" + token
-        with os.fdopen(to_parent_fd, "w", encoding="utf-8", buffering=1) as to_parent, \
-                os.fdopen(from_parent_fd, "r", encoding="utf-8") as from_parent:
+        with parent.makefile("rw", encoding="utf-8") as channel:
             while (remaining := deadline - time.monotonic()) > 0:
                 try:
                     ready, _w, _x = select.select(listeners, [], [], min(remaining, 0.5))
-                except InterruptedError:
-                    continue
                 except OSError:
                     return
                 for sock in ready:
@@ -487,10 +480,10 @@ def receive_key(user, timeout):
                         accepted = False
                         if req is not None:
                             try:
-                                print(json.dumps({"peer_ip": peer[0], "body": req}), file=to_parent, flush=True)
-                                if not select.select([from_parent], [], [], max(0, deadline - time.monotonic()))[0]:
+                                print(json.dumps({"peer_ip": peer[0], "body": req}), file=channel, flush=True)
+                                if not select.select([parent], [], [], max(0, deadline - time.monotonic()))[0]:
                                     return
-                                reply_line = from_parent.readline()
+                                reply_line = channel.readline()
                             except OSError:
                                 return
                             if not reply_line:
@@ -563,29 +556,21 @@ def receive_key(user, timeout):
         if use_enroll_fw and _nft_sets_exist("ssh_enroll"):
             checked(("nft", "-f", "-"), input=filter_set_rules("ssh_enroll", (entry[:3] for entry in bound_sockets), (DEVICE, "lo")), text=True)
 
-        p2c_r, p2c_w = os.pipe()
-        c2p_r, c2p_w = os.pipe()
+        child, parent = socket.socketpair()
         deadline = time.monotonic() + timeout
         for stream in (sys.stdout, sys.stderr):
             stream.flush()
-        try:
-            pid = os.fork()
-        except OSError:
-            for fd in (p2c_r, p2c_w, c2p_r, c2p_w):
-                os.close(fd)
-            raise
+        pid = os.fork()
         if pid == 0:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_DFL)
-            for fd in (p2c_w, c2p_r):
-                os.close(fd)
+            child.close()
             try:
-                receive_worker([s for _i, _a, _p, s in bound_sockets], token, c2p_w, p2c_r, deadline)
+                receive_worker([s for _i, _a, _p, s in bound_sockets], token, parent, deadline)
             finally:
                 os._exit(0)
 
-        for fd in (p2c_r, c2p_w):
-            os.close(fd)
+        parent.close()
         for _ifname, _addr, _port, sock in bound_sockets:
             sock.close()
         bound_sockets.clear()
@@ -595,23 +580,16 @@ def receive_key(user, timeout):
         interrupted = set()
         previous = {sig: signal.signal(sig, lambda signum, _: interrupted.add(signum))
                     for sig in (signal.SIGTERM, signal.SIGINT)}
+        pidfd = os.pidfd_open(pid)
         try:
-            with os.fdopen(c2p_r, "r", encoding="utf-8") as from_child, \
-                    os.fdopen(p2c_w, "w", encoding="utf-8", buffering=1) as to_child:
+            with child, child.makefile("rw", encoding="utf-8") as channel:
                 while not interrupted:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return 124
-                    try:
-                        ready, _w, _x = select.select([from_child], [], [], min(remaining, 0.1))
-                    except InterruptedError:
+                    if not select.select([child], [], [], min(remaining, 0.1))[0]:
                         continue
-                    if not ready:
-                        if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                            pid = -1
-                            return 124 if time.monotonic() >= deadline else 1
-                        continue
-                    line = from_child.readline()
+                    line = channel.readline()  # empty: the child ended
                     if not line:
                         return 124 if time.monotonic() >= deadline else 1
                     req = json.loads(line)
@@ -623,20 +601,13 @@ def receive_key(user, timeout):
                         parsed = _parse_pubkey_line(key_lines[0], allow_tab=True)
                     except (ValueError, subprocess.SubprocessError) as exc:
                         print(json.dumps({"accepted": False, "status": "400 Bad Request",
-                                          "body": f"Invalid SSH public key: {exc}\n"}), file=to_child, flush=True)
+                                          "body": f"Invalid SSH public key: {exc}\n"}), file=channel, flush=True)
                         continue
                     with suppress(OSError):
                         print(json.dumps({"accepted": True, "status": "200 OK",
                                           "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n"}),
-                              file=to_child, flush=True)
-                    flush_deadline = time.monotonic() + 1.0
-                    while time.monotonic() < flush_deadline:
-                        with suppress(ChildProcessError):
-                            if os.waitpid(pid, os.WNOHANG)[0] != pid:
-                                time.sleep(0.01)
-                                continue
-                        pid = -1
-                        break
+                              file=channel, flush=True)
+                    select.select([pidfd], [], [], 1.0)  # the child ends once it has sent the reply
                     host, login = tailnet_identity(peer_ip)
                     if host:
                         print(f"HOST\t{host}\t{login}", flush=True)
@@ -647,22 +618,14 @@ def receive_key(user, timeout):
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-            if pid > 0:
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGTERM)
-                wait_deadline = time.monotonic() + 2.0
-                while True:
-                    with suppress(ChildProcessError):
-                        if os.waitpid(pid, os.WNOHANG)[0] != pid:
-                            if time.monotonic() >= wait_deadline:
-                                with suppress(ProcessLookupError):
-                                    os.kill(pid, signal.SIGKILL)
-                                with suppress(ChildProcessError):
-                                    os.waitpid(pid, 0)
-                                break
-                            time.sleep(0.02)
-                            continue
-                    break
+            with suppress(ProcessLookupError):
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    signal.pidfd_send_signal(pidfd, sig)
+                    if select.select([pidfd], [], [], 2.0)[0]:
+                        break
+            os.close(pidfd)
+            with suppress(ChildProcessError):
+                os.waitpid(pid, 0)
     finally:
         for _i, _a, _p, sock in bound_sockets:
             with suppress(OSError):
@@ -1037,10 +1000,11 @@ def main(argv):
     root = os.geteuid() == 0
     receive_override = (os.environ.get("LOCACHY_SSH_NO_NETNS") == "1"
                         and os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip())
-    if not root and not receive_override:
+    receiving = command == "--receive-key" and args
+    if not root and not (receiving and receive_override):
         raise RuntimeError("this operation requires root privileges")
     os.umask(0o077)
-    if command == "--receive-key" and args:
+    if receiving:
         user, *rest = args
         timeout = RECEIVE_DEFAULT_TIMEOUT
         if rest:
@@ -1051,8 +1015,6 @@ def main(argv):
                 raise ValueError(f"invalid receive timeout: {raw!r}")
             timeout = int(raw)
         return receive_key(user, timeout)
-    if not root:
-        raise RuntimeError("this operation requires root privileges")
     if len(args) not in WRITE_ARITY.get(command, ()):
         raise RuntimeError("run as root from process 1's service_tailnet_ssh")
     if command == "--keys-add":

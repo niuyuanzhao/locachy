@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# archiso's own, for a kernel without dm-snapshot too: that is for an ext4 image on the medium, and ours is EROFS.
+eval "$(sed 's/"dm-snapshot"/"dm-snapshot?"/' /usr/lib/initcpio/install/archiso)"

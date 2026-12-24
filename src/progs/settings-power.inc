@@ -519,8 +519,7 @@ static int power_plot_sample(int dx, int width, int pixel, struct settings_plot_
 struct power_kv { const char *k; char v[160]; enum theme_role role; };
 struct power_details { struct power_kv rows[18]; int split[2], n; };
 
-static void power_kv_add(struct power_details *d, const char *k, int present, enum theme_role role, const char *fmt, ...)
-    __attribute__((format(printf, 5, 6)));
+__attribute__((format(printf, 5, 6)))
 static void power_kv_add(struct power_details *d, const char *k, int present, enum theme_role role, const char *fmt, ...)
 {
     if ((size_t)d->n >= sizeof d->rows / sizeof *d->rows) return;

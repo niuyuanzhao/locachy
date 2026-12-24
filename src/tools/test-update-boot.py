@@ -32,6 +32,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 LINK = SOURCE / "link"
 SCRATCH = sys.argv[1] if len(sys.argv) > 1 else None
 RELEASE = "6.18.2-1-cachyos"
+VERSION = "#1 SMP PREEMPT_DYNAMIC Tue, 16 Dec 2025 08:00:00 +0000"
 UKI = "/efi/EFI/locachy/locachy.efi"
 CMDLINE = "quiet loglevel=0 printk.devkmsg=on net.ifnames=0 intel_iommu=on i915.enable_psr=0"
 failures = []
@@ -91,12 +92,13 @@ SEALED_DIRECT = '{"enrolled": {"/dev/sda2": [{"type": "systemd-tpm2", "pcrs": [7
 FIRMWARE_ONLY = '{"enrolled": {"/dev/sda2": [{"type": "systemd-tpm2", "pcrs": [0, 7], "signed_pcrs": []}]}}'
 
 
-@case("boot target: release, uki, cmdline, kexec=1 and an empty reason, in that order, mode 0644, without a PCR 11 binding")
+@case("boot target: release, version, uki, cmdline, kexec=1 and an empty reason, in that order, mode 0644, without a PCR 11 binding")
 def _(tmp):
     target = tmp / "boot-target"
-    r = writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, UKI, CMDLINE)
+    r = writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, VERSION, UKI, CMDLINE)
     expect(r.returncode == 0, r.stdout + r.stderr)
-    expect(target.read_text() == f"release={RELEASE}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n", target.read_text())
+    expect(target.read_text() == f"release={RELEASE}\nversion={VERSION}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n",
+           target.read_text())
     expect(stat.S_IMODE(target.stat().st_mode) == 0o644, oct(target.stat().st_mode))
 
 
@@ -104,7 +106,7 @@ def _(tmp):
 def _(tmp):
     target = tmp / "boot-target"
     for status in ('{"enrolled": {}}', '{"enrolled": {"/dev/sda2": []}}'):
-        r = writer(target, status_tool(tmp, status), RELEASE, UKI, CMDLINE)
+        r = writer(target, status_tool(tmp, status), RELEASE, VERSION, UKI, CMDLINE)
         expect(r.returncode == 0, r.stdout + r.stderr)
         expect(written(target)["kexec"] == "1" and written(target)["kexec_reason"] == "", target.read_text())
 
@@ -112,7 +114,7 @@ def _(tmp):
 @case("boot target: kexec=0 with the reason when the unlock is sealed to the signed PCR 11 policy")
 def _(tmp):
     target = tmp / "boot-target"
-    r = writer(target, status_tool(tmp, SEALED_SIGNED), RELEASE, UKI, CMDLINE)
+    r = writer(target, status_tool(tmp, SEALED_SIGNED), RELEASE, VERSION, UKI, CMDLINE)
     expect(r.returncode == 0, r.stdout + r.stderr)
     values = written(target)
     expect(values["kexec"] == "0", target.read_text())
@@ -123,20 +125,20 @@ def _(tmp):
 @case("boot target: kexec=0 when PCR 11 is bound directly")
 def _(tmp):
     target = tmp / "boot-target"
-    r = writer(target, status_tool(tmp, SEALED_DIRECT), RELEASE, UKI, CMDLINE)
+    r = writer(target, status_tool(tmp, SEALED_DIRECT), RELEASE, VERSION, UKI, CMDLINE)
     expect(r.returncode == 0 and written(target)["kexec"] == "0", r.stdout + r.stderr + target.read_text())
 
 
 @case("boot target: kexec=0, saying why, while the image has a DeviceTree: locachy-tpm's call keeps it, an image without one ends it")
 def _(tmp):
     target, tool = tmp / "boot-target", status_tool(tmp, FIRMWARE_ONLY)
-    r = writer(target, tool, RELEASE, UKI, CMDLINE, dtb="/boot/dtbs/acme/rev1.dtb\n/boot/dtbs/acme/rev2.dtb")
+    r = writer(target, tool, RELEASE, VERSION, UKI, CMDLINE, dtb="/boot/dtbs/acme/rev1.dtb\n/boot/dtbs/acme/rev2.dtb")
     expect(r.returncode == 0, r.stdout + r.stderr)
     before, values = target.read_text(), written(target)
     expect(values["kexec"] == "0" and "carries a DeviceTree" in values["kexec_reason"], before)
     r = writer(target, tool)
     expect(r.returncode == 0 and target.read_text() == before, r.stdout + r.stderr + target.read_text())
-    r = writer(target, tool, RELEASE, UKI, CMDLINE)
+    r = writer(target, tool, RELEASE, VERSION, UKI, CMDLINE)
     values = written(target)
     expect(r.returncode == 0 and (values["kexec"], values["kexec_reason"]) == ("1", ""), r.stdout + r.stderr + target.read_text())
 
@@ -148,7 +150,7 @@ def _(tmp):
     for tool, why in ((status_tool(tmp, error=lines, name="failing"), "cannot read LUKS metadata from /dev/sda2"),
                       (tmp / "absent-tool", str(tmp / "absent-tool")),
                       (status_tool(tmp, "not json", name="garbled"), "gave no binding list")):
-        r = writer(target, tool, RELEASE, UKI, CMDLINE)
+        r = writer(target, tool, RELEASE, VERSION, UKI, CMDLINE)
         expect(r.returncode == 0, r.stdout + r.stderr)
         values = written(target)
         expect(values["kexec"] == "0" and why in values["kexec_reason"], target.read_text())
@@ -159,11 +161,11 @@ def _(tmp):
 def _(tmp):
     target = tmp / "boot-target"
     tool = status_tool(tmp, FIRMWARE_ONLY)
-    expect(writer(target, tool, "6.18.1-1-cachyos", UKI, CMDLINE).returncode == 0, "first write")
+    expect(writer(target, tool, "6.18.1-1-cachyos", VERSION, UKI, CMDLINE).returncode == 0, "first write")
     before = target.read_text()
     with open(target) as reader:
         inode = os.fstat(reader.fileno()).st_ino
-        r = writer(target, tool, RELEASE, UKI, CMDLINE)
+        r = writer(target, tool, RELEASE, VERSION, UKI, CMDLINE)
         expect(r.returncode == 0, r.stdout + r.stderr)
         # A reader that had the file open still has the whole old file.
         expect(reader.read() == before, "the open file changed in place")
@@ -176,16 +178,25 @@ def _(tmp):
 @case("boot target: locachy-tpm's call (no arguments) rewrites only the kexec lines")
 def _(tmp):
     target = tmp / "boot-target"
-    expect(writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, UKI, CMDLINE).returncode == 0, "first write")
+    expect(writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, VERSION, UKI, CMDLINE).returncode == 0, "first write")
     r = writer(target, status_tool(tmp, SEALED_SIGNED))
     expect(r.returncode == 0, r.stdout + r.stderr)
     values = written(target)
-    expect((values["release"], values["uki"], values["cmdline"], values["kexec"]) == (RELEASE, UKI, CMDLINE, "0"), target.read_text())
+    expect((values["release"], values["version"], values["uki"], values["cmdline"], values["kexec"]) ==
+           (RELEASE, VERSION, UKI, CMDLINE, "0"), target.read_text())
     r = writer(target, status_tool(tmp, FIRMWARE_ONLY))
     expect(r.returncode == 0 and written(target)["kexec"] == "1", r.stdout + r.stderr + target.read_text())
 
 
-@case("boot target: a file from before cmdline= gets all five lines in order; locachy-tpm's call adds none")
+@case("boot target: an image that does not tell its build has an empty version=, and no other image's stays")
+def _(tmp):
+    target, tool = tmp / "boot-target", status_tool(tmp, FIRMWARE_ONLY)
+    for version in (VERSION, ""):
+        r = writer(target, tool, RELEASE, version, UKI, CMDLINE)
+        expect(r.returncode == 0 and written(target)["version"] == version, r.stdout + r.stderr)
+
+
+@case("boot target: a file from before version= and cmdline= gets all six lines in order; locachy-tpm's call adds none")
 def _(tmp):
     target = tmp / "boot-target"
     old = f"release=6.18.1-1-cachyos\nuki={UKI}\nkexec=1\nkexec_reason=\n"
@@ -196,9 +207,9 @@ def _(tmp):
            target.read_text())
     values = written(target)
     expect((values["release"], values["uki"], values["kexec"]) == ("6.18.1-1-cachyos", UKI, "0"), target.read_text())
-    r = writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, UKI, CMDLINE)
+    r = writer(target, status_tool(tmp, FIRMWARE_ONLY), RELEASE, VERSION, UKI, CMDLINE)
     expect(r.returncode == 0, r.stdout + r.stderr)
-    expect(target.read_text() == f"release={RELEASE}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n",
+    expect(target.read_text() == f"release={RELEASE}\nversion={VERSION}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n",
            target.read_text())
 
 
@@ -214,10 +225,11 @@ def _(tmp):
 def _(tmp):
     target = tmp / "boot-target"
     tool = status_tool(tmp, FIRMWARE_ONLY)
-    expect(writer(target, tool, RELEASE, UKI, CMDLINE).returncode == 0, "first write")
+    expect(writer(target, tool, RELEASE, VERSION, UKI, CMDLINE).returncode == 0, "first write")
     before = target.read_text()
-    for args in ((RELEASE,), (RELEASE, UKI), ("6.18 2", UKI, CMDLINE), (RELEASE, "EFI/locachy/locachy.efi", CMDLINE),
-                 ("", UKI, CMDLINE), (RELEASE, UKI, "quiet\nrd.break"), (RELEASE, UKI, CMDLINE, "x")):
+    for args in ((RELEASE,), (RELEASE, UKI), ("6.18 2", VERSION, UKI, CMDLINE), ("", VERSION, UKI, CMDLINE),
+                 (RELEASE, VERSION, "EFI/locachy/locachy.efi", CMDLINE), (RELEASE, "#1\n#2", UKI, CMDLINE),
+                 (RELEASE, VERSION, UKI, "quiet\nrd.break"), (RELEASE, VERSION, UKI, CMDLINE, "x")):
         r = writer(target, tool, *args)
         expect(r.returncode != 0 and "give RELEASE" in r.stderr, f"{args}: {r.returncode} {r.stderr}")
         expect(target.read_text() == before, f"{args}: changed")
@@ -227,7 +239,7 @@ def _(tmp):
 def _(tmp):
     blocker = tmp / "var"
     blocker.write_text("a file where the directory should be\n")
-    r = writer(blocker / "boot-target", status_tool(tmp, FIRMWARE_ONLY), RELEASE, UKI, CMDLINE)
+    r = writer(blocker / "boot-target", status_tool(tmp, FIRMWARE_ONLY), RELEASE, VERSION, UKI, CMDLINE)
     expect(r.returncode == 1 and "not written" in r.stderr, f"{r.returncode} {r.stderr}")
 
 
@@ -252,7 +264,7 @@ def _(tmp):
     text = re.sub(r'(?m)^LOCACHY_BOOT_TARGET=.*$', f'LOCACHY_BOOT_TARGET="{target}"', text)
     text = re.sub(r'(?m)^LOCACHY_TPM_TOOL=.*$', f'LOCACHY_TPM_TOOL="{tool}"', text)
     (lib / "locachy_rc.sh").write_text(text)
-    target.write_text(f"release={RELEASE}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n")
+    target.write_text(f"release={RELEASE}\nversion={VERSION}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n")
     boot = tmp / "locachy-boot"
     with mock.patch.object(tpm, "RC_LIBRARY", lib / "locachy_rc.sh"), mock.patch.object(tpm, "LOCACHY_BOOT", boot):
         # Without locachy-boot there is no image and no boot target: nothing runs.
@@ -285,6 +297,8 @@ class Modules:
         text = (LINK / "locachy-modules-preserve").read_text()
         expect(text.count("modules=/usr/lib/modules\n") == 1 and text.count("/proc/1/root") == 1, "helper layout")
         text = text.replace("modules=/usr/lib/modules\n", f"modules={self.modules}\n")
+        self.previous = tmp / "locachy-prev.efi"
+        text = text.replace("/efi/EFI/locachy/locachy-prev.efi", str(self.previous))
         text = text.replace("/proc/1/root", "/" if running_root else str(other))
         self.script = tmp / "locachy-modules-preserve"
         self.script.write_text(text)
@@ -397,6 +411,18 @@ def _(tmp):
     expect(not m.keep.exists(), f"stale copies stayed: {list(m.keep.iterdir()) if m.keep.exists() else ''}")
 
 
+@case("modules post: a kept tree stays while its kernel is in the previous boot image, and goes with it")
+def _(tmp):
+    m = Modules(tmp)
+    m.tree(RELEASE)
+    old = m.tree("6.17.9-1-cachyos")
+    (old / ".locachy-preserved").write_text("")
+    for release, kept in (("6.17.9-1-cachyos", True), (RELEASE, False)):
+        m.previous.write_bytes(b"MZ\0\xff.uname\0" + release.encode() + b"\0\xfe")
+        r = m.run("post")
+        expect(r.returncode == 0 and (old / "kernel/drivers/net/nic.ko.zst").is_file() == kept, f"{release}: {r.stdout}{r.stderr}")
+
+
 @case("modules pre: a tree restored here (marked) is not copied again: pacman does not own it")
 def _(tmp):
     m = Modules(tmp)
@@ -462,7 +488,7 @@ def hook(name):
     return sections
 
 
-@case("modules hooks: pre before a kernel's install, upgrade or removal; post after every transaction; make.sh installs them")
+@case("modules hooks: pre before a kernel's install, upgrade or removal; post after every transaction; install-pkg-tools puts them in place before the host's packages")
 def _(tmp):
     pre, post = hook("10-locachy-modules-pre.hook"), hook("10-locachy-modules-post.hook")
     ops = [("Operation", "Install"), ("Operation", "Upgrade"), ("Operation", "Remove")]
@@ -474,12 +500,12 @@ def _(tmp):
     expect(post["Trigger"] == [("Type", "Package"), *ops, ("Target", "*")], post["Trigger"])
     expect(dict(post["Action"])["When"] == "PostTransaction", post["Action"])
     expect(dict(post["Action"])["Exec"] == "/usr/local/lib/locachy/locachy-modules-preserve post", post["Action"])
-    make = (SOURCE / "make.sh").read_text()
-    for spec in ('"644:10-locachy-modules-pre.hook:/etc/pacman.d/hooks/10-locachy-modules-pre.hook"',
-                 '"644:10-locachy-modules-post.hook:/etc/pacman.d/hooks/10-locachy-modules-post.hook"'):
-        expect(spec in make, spec)
-    loop = make[make.index("# Scripts installed into $lib"):make.index('install_file 755 "$src/link/$f" "$lib/$f"')]
-    expect(" locachy-modules-preserve " in loop, "helper not installed into $lib")
+    # An older keeper removes the tree of a kernel that comes back: pacman may write over it only beside this one.
+    text = (SOURCE / "link/install-pkg-tools").read_text()
+    for line in ('install_file 755 "$src/link/locachy-modules-preserve" "$lib/locachy-modules-preserve"\n',
+                 "for hook in 10-locachy-modules-pre 10-locachy-modules-post; do\n",
+                 '    install_file 644 "$src/link/$hook.hook" "/etc/pacman.d/hooks/$hook.hook"\n'):
+        expect(line in text, line)
 
 
 @case("boot hook: every file a package puts into the boot image starts it, whatever the architecture, and only those")

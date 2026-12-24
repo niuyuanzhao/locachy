@@ -310,7 +310,7 @@ static const char *compute_cat_label(int i, char *buf, size_t size, void *arg)
     if (ctx->search) snprintf(buf, size, "%-26.26s  %-22.22s  %9s  %.40s", e->label, e->alias, sz, e->host);
     else snprintf(buf, size, "%-24.24s  %-22.22s  %9s  %.32s", rel, e->alias, sz, e->version);
     for (int k = 0; k < compute_snap.nimages; k++)
-        if (!strcmp(compute_snap.images[k].catalog_product, e->id)) { size_t len = strlen(buf); snprintf(buf + len, size - len, "%s", _("  (imported)")); break; }
+        if (!strcmp(compute_snap.images[k].catalog_product, e->id)) { base_append(buf, size, "", "%s", _("  (imported)")); break; }
     return buf;
 }
 
@@ -631,10 +631,7 @@ static int compute_form_extra(const struct ui_field *field, char *buf, size_t si
         if (off >= 0 && off < s->n) { snprintf(buf, size, _(s->fmt), s->item[off]); break; }
         if (off == MAX_ENV_MOUNTS) { base_copy_z(buf, size, _(s->add)); break; }
     }
-    if (r->volume_kind == VOLUME_BIND_RUNNING) {
-        size_t len = strlen(buf);
-        snprintf(buf + len, size - len, "  %s", _("[after a stop]"));
-    }
+    if (r->volume_kind == VOLUME_BIND_RUNNING) base_append(buf, size, "", "  %s", _("[after a stop]"));
     return 0;
 }
 

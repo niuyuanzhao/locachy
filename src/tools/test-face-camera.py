@@ -142,9 +142,8 @@ class Camera(unittest.TestCase):
         for configured in (face, "/dev/video3"):
             with self.subTest(device_path=configured):
                 self.config.write_text("[video]\ndevice_path = %s\n" % configured)
-                with mock.patch.object(cam, "video_nodes", return_value=list(kinds)), \
-                        mock.patch.object(cam, "capture_device", side_effect=capture), \
-                        mock.patch.object(cam.glob, "glob", return_value=list(medias)):
+                with mock.patch.object(cam, "capture_device", side_effect=capture), \
+                        mock.patch.object(cam.glob, "glob", return_value=[*kinds, *medias]):
                     self.assertEqual(cam.ordinary_nodes(), ["/dev/video0", "/dev/video4", "/dev/media0"])
         print("PASS camera=\"1\" nodes: ordinary capture nodes and their media nodes only; never the infrared "
               "candidate, howdy's or the emitter's camera, nor media nodes they (or unknown nodes) share", flush=True)

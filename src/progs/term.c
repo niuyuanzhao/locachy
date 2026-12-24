@@ -657,9 +657,7 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
         return toast_expire > 0;
     }
     if (event->button == BTN_LEFT && event->pressed) {
-        int was_active = selection.active;
-        int old_a = selection.anchor < selection.end ? selection.anchor : selection.end;
-        int old_b = selection.anchor > selection.end ? selection.anchor : selection.end;
+        int was_active = selection.active, old_anchor = selection.anchor, old_end = selection.end;
         selection.active = 0;
         selection.dragging = 1;
         selection.anchor = selection.end = row * cols + col;
@@ -682,9 +680,8 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
                     bounds[side] = at;
                 }
             }
-            int a = bounds[0], b = bounds[1];
-            selection.anchor = row * cols + a;
-            selection.end = row * cols + b;
+            selection.anchor = row * cols + bounds[0];
+            selection.end = row * cols + bounds[1];
             selection.active = 1;
         } else if (event->clicks >= 3 && n > 0) { /* a line */
             selection.anchor = row * cols;
@@ -693,7 +690,7 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
         }
         if (event->clicks >= 2) selection.dragging = 0;
         if (selection.active) *notice = selection_clipboard(1, 0);
-        if (was_active) dirty_row_range(old_a / cols, old_b / cols);
+        if (was_active) dirty_row_range(old_anchor / cols, old_end / cols);
         if (selection.active) dirty_row_range(selection.anchor / cols, selection.end / cols);
         return was_active || selection.active;
     }

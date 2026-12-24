@@ -17,6 +17,11 @@
 # GRUB and signed kernel), with no prompt and no key of LOCachy's own. Without
 # network access to Fedora's repository the medium is built without it, and
 # says so. LOCACHY_ISO_SB=0 leaves it out. The chain is x86-64's only.
+# ARM64: the medium also has the kernels that boards' own distribution makes for
+# them, and its GRUB takes the right one by the board's name (installer/medium-boards).
+# They come from a signed repository, whose key a person has accepted on this
+# machine (link/locachy_board.py trust-key); without all of them no medium is
+# made. LOCACHY_BOARD_KERNELS=0 makes one with the generic kernel alone.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
@@ -123,10 +128,17 @@ if [ "$arch" != x86_64 ]; then
     sb_want=0
     sb_note="make-installer: there is no signed boot chain for $level: this medium starts only with Secure Boot off"
 fi
+boards_want=${LOCACHY_BOARD_KERNELS:-1}
+case "$boards_want" in 0|1) ;; *) die "LOCACHY_BOARD_KERNELS must be 0 or 1 (got: $boards_want)" ;; esac
+[ "$arch" != x86_64 ] || boards_want=0
 
 if [ "$profile_only" = 0 ]; then
     command -v "$mkarchiso" >/dev/null || die "mkarchiso is not available"
-    [ "$arch" = x86_64 ] || grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no mirror"
+    if [ "$arch" != x86_64 ]; then
+        grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no mirror"
+        command -v grub-mkstandalone >/dev/null || die "grub is needed for the medium's boot loader"
+        python3 -I -c 'import libfdt' || die "libfdt (dtc) is needed for the boards' DeviceTrees (installer/medium-boards)"
+    fi
     if [ "$sb_want" = 1 ]; then
         for tool in curl bsdtar zstd depmod; do
             command -v "$tool" >/dev/null || die "$tool is needed for the Secure Boot chain (sb-chain.py)"
@@ -150,7 +162,19 @@ cp -a "$src"/{base,init,progs,edit,link,tools,po,machines,pkgbuilds,aur-patches,
 # The upstream profile remains the template. These are only image metadata
 # overrides, not a copied archiso implementation or a replacement initramfs.
 sed "s/x86_64/$arch/; s/x86-64/$level/" "$payload/installer/profiledef.append" >>"$profile/profiledef.sh"
-python3 -I "$payload/installer/rescue-boot-entries.py" "$profile"
+# Every initramfs finds the medium with our hook instead of archiso's own search.
+cp -r "$payload/installer/initcpio" "$root/etc/"
+hooks=etc/mkinitcpio.conf.d/archiso.conf
+sed 's/^\(HOOKS=(.* archiso\) /\1 locachy_medium /' "$baseline/airootfs/$hooks" >"$root/$hooks"
+grep -q ' locachy_medium ' "$root/$hooks" || die "archiso's hooks changed: $baseline/airootfs/$hooks"
+if [ "$arch" = x86_64 ]; then
+    python3 -I "$payload/installer/rescue-boot-entries.py" "$profile"
+else
+    # GRUB, which can choose the kernel by the board (systemd-boot cannot).
+    printf "bootmodes=('uefi.grub')\n" >>"$profile/profiledef.sh"
+    rm -rf "$profile/grub"
+    cp -r "$payload/installer/grub" "$payload/installer/grub-embed.cfg" "$profile/"
+fi
 { cat "$baseline/packages.x86_64"; printf '\n'; cat "$payload/installer/packages.x86_64"; } |
     awk 'NF && $1 !~ /^#/ && !seen[$1]++ {print $1}' |
     python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import locachy_sys
@@ -165,11 +189,9 @@ else
     pacman_conf=$work/pacman.conf
     python3 -IB "$payload/link/locachy-repos" config --level "$level" --rc /dev/null |
         sed '/^CheckSpace$/d' >"$pacman_conf" || die "locachy-repos failed"
-    # The kernel package has neither archiso's file name nor its boards'
-    # DeviceTrees in the image. (mkarchiso's own way to add them, with the
-    # package stubble, takes one vendor's; its warning about that is expected.)
-    printf '%s\n' $(arch_fact bootstrap_packages) systemd-ukify >>"$work/packages"
-    install -D -m 644 "$payload/installer/medium-kernel.hook" "$root/etc/pacman.d/hooks/90-locachy-medium-kernel.hook"
+    # apk-tools: the installer fetches the board's own kernel with it. (mkarchiso
+    # misses stubble, its own way to add DeviceTrees, which is for one vendor's.)
+    printf '%s\n' $(arch_fact bootstrap_packages) apk-tools >>"$work/packages"
 fi
 install -m 644 "$work/packages" "$profile/packages.$arch"
 # archiso honors a nondefault profile CacheDir. Do not reuse a host cache
@@ -344,22 +366,29 @@ if [ "$sb_want" = 1 ]; then
         printf '%s\n' "$sb_note" >&2
     fi
 fi
-# Keep the packaged builder intact. This small tracked patch only prevents
-# random-seed writes on read-only optical media and provides the optional
-# Secure Boot hook; drift in upstream stops here.
+echo '{}' >"$work/board-kernels.json"
+[ "$boards_want" = 0 ] || python3 -I "$payload/installer/medium-boards" kernels "$root" "$work/board-kernels.json" ||
+    { status=$?; echo "make-installer: the boards' own kernels are missing (the reason above); LOCACHY_BOARD_KERNELS=0 makes a medium without them" >&2; exit "$status"; }
+boards_tool=
+[ "$arch" = x86_64 ] || boards_tool=$payload/installer/medium-boards
+# Keep the packaged builder intact. This tracked patch prevents random-seed writes
+# on read-only optical media, provides the optional Secure Boot hook, prepares GRUB
+# for the boards and gives each image an ID of its own; drift in upstream stops here.
 cp "$(command -v "$mkarchiso")" "$work/mkarchiso"
 patch --batch --fuzz=0 -p1 -d "$work" <"$payload/installer/archiso-readonly-seed.patch"
 LOCACHY_ISO_SB_HOOK="$sb_hook" \
 LOCACHY_ISO_SB_CHAIN="$sb_chain" \
+LOCACHY_ISO_BOARDS="$boards_tool" \
+LOCACHY_MEDIUM_ID="$(cat /proc/sys/kernel/random/uuid)" \
     "$work/mkarchiso" -w "$work/build" -o "$out" "$profile"
 live=$work/build/$arch/airootfs/usr/local
 [ -x "$live/bin/rescue" ] || {
     cat "$live/lib/locachy/live.log" >&2 || :
     die "the medium's own programs were not built in its root (the reason above); its image in $out is not usable"
 }
-python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_chain" "$arch" "$level" <<'PY'
+python3 -I - "$profile" "$out" "$payload" "$catalog" "$origin" "$sb_chain" "$arch" "$level" "$work/board-kernels.json" <<'PY'
 import json, pathlib, sys, time
-profile, out, payload, catalog, origin, sb_chain, arch, level = sys.argv[1:]
+profile, out, payload, catalog, origin, sb_chain, arch, level, boards = sys.argv[1:]
 profile, out, payload, catalog, origin = map(pathlib.Path, (profile, out, payload, catalog, origin))
 images = sorted(out.glob('*.iso'))
 if len(images) != 1:
@@ -382,7 +411,7 @@ record = {'cpu_baseline': level, 'target_built_on_install': True, 'iso': image.n
           'sha256': checksum, 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
           'packages': (profile / f'packages.{arch}').read_text().splitlines(), 'source_sha256': inputs,
           'source_origin': json.loads(origin.read_text(encoding='utf-8')), 'apps_catalog_sha256': catalog_inputs,
-          'secure_boot': secure_boot}
+          'secure_boot': secure_boot, 'board_kernels': json.loads(pathlib.Path(boards).read_text())}
 write_json_atomic(out / 'build.json', record, locked=False)
 PY
 printf 'make-installer: ISO output: %s\n' "$out"

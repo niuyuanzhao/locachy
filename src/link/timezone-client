@@ -2,10 +2,7 @@
 # Follow the default route, except through full-system Tor; Clash routes only this root lookup directly.
 set -u
 
-SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
 NS=${LOCACHY_TIMEZONE_NETNS:-$LOCACHY_NETNS_DEFAULT}
 ZONES=${LOCACHY_TIMEZONE_ZONES:-/usr/share/zoneinfo}

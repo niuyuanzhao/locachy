@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "base.h"
 #include "battery-tflite.h"
 
 #include <float.h>
@@ -79,7 +80,8 @@ struct pb_entry {
 
 struct pb_list {
     struct pb_entry *v;
-    size_t n, cap;
+    size_t n;
+    int cap;
 };
 
 /* ExamplePreprocessorConfig's fields, by field number - 1. */
@@ -542,18 +544,12 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
         struct pb_entry e = {0};
         if (pb_next_tag(&s, &fn, &wt) < 0 || fn > PB_LISTS || wt != 2 || pb_read_bytes(&s, &sub) < 0) return -1;
         struct pb_list *l = &p->list[fn - 1];
-        if (l->n == l->cap) {
-            size_t next = l->cap ? (l->cap <= PB_MAX_ENTRIES / 2 ? l->cap * 2 : PB_MAX_ENTRIES) : 16;
-            struct pb_entry *nv = next > l->cap ? realloc(l->v, next * sizeof *nv) : NULL;
-            if (!nv) return -1;
-            l->v = nv;
-            l->cap = next;
-        }
+        if (l->n == PB_MAX_ENTRIES || !base_grow(&l->v, &l->cap, l->n + 1, sizeof *l->v)) return -1;
         int ok = 1;
         if (value_wt[fn - 1] < 0) {
             ok = !memchr(sub.data, '\0', sub.len) && (e.name = strndup((const char *)sub.data, sub.len)) != NULL;
         } else {
-            size_t cap = 0;
+            int cap = 0;
             uint32_t mfn, mwt, vwt = (uint32_t)value_wt[fn - 1];
             uint64_t raw;
             while (ok && sub.pos < sub.len) {
@@ -590,16 +586,8 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
                             continue;
                         }
                         size_t add = floats.len / 4;
-                        if (add > PB_MAX_BOUNDARIES - e.count) { ok = 0; break; }
-                        if (e.count + add > cap) {
-                            size_t next = cap ? 2 * cap : 16;
-                            if (next < e.count + add) next = e.count + add;
-                            if (next > PB_MAX_BOUNDARIES) next = PB_MAX_BOUNDARIES;
-                            float *nb = realloc(e.boundaries, next * sizeof *nb);
-                            if (!nb) { ok = 0; break; }
-                            e.boundaries = nb;
-                            cap = next;
-                        }
+                        if (add > PB_MAX_BOUNDARIES - e.count ||
+                            !base_grow(&e.boundaries, &cap, e.count + add, sizeof *e.boundaries)) { ok = 0; break; }
                         const struct fb_buf view = { floats.data, floats.len };
                         for (size_t off = 0; ok && off < floats.len; off += 4)
                             ok = fb_read_f32(&view, off, &e.boundaries[e.count++]) == 0;

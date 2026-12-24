@@ -1620,7 +1620,7 @@ ss_images = {
     },
 }
 
-parsed_amd64 = _cm0.parse_simplestreams_catalog(ss_base_url, ss_index, ss_images, arch="amd64")
+parsed_amd64 = _cm0.parse_simplestreams_catalog(ss_base_url, ss_images, arch="amd64")
 parsed_ids = [e["id"] for e in parsed_amd64]
 ub_ent = next((e for e in parsed_amd64 if e["id"] == "ubuntu:resolute:amd64:default"), {})
 arch_ent = next((e for e in parsed_amd64 if e["id"] == "archlinux:current:amd64:default"), {})
@@ -1628,7 +1628,6 @@ check("catalog: parses multi-distro Simplestreams v1, picks latest version, filt
       parsed_ids == ["alpine:3.24:amd64:default", "archlinux:current:amd64:default", "ubuntu:resolute:amd64:default"]
       and ub_ent.get("version") == "20260415_07:42"
       and ub_ent.get("sha256") == ub_sha
-      and ub_ent.get("has_vm_disk") is True
       and ub_ent.get("primary_alias") == "ubuntu/26.04"
       and arch_ent.get("primary_alias") == "archlinux"
       and not any("arm64" in i or "evil" in i for i in parsed_ids),
@@ -1637,12 +1636,8 @@ check("catalog: parses multi-distro Simplestreams v1, picks latest version, filt
 # Reject path traversal in index.json stream path as well
 bad_idx_err = ""
 try:
-    _cm0.parse_simplestreams_catalog(
-        ss_base_url,
-        {"format": "index:1.0", "index": {"images": {"datatype": "image-downloads", "format": "products:1.0", "path": "../evil/images.json"}}},
-        ss_images,
-        arch="amd64",
-    )
+    _cm0._select_simplestreams_images_path(
+        {"format": "index:1.0", "index": {"images": {"datatype": "image-downloads", "format": "products:1.0", "path": "../evil/images.json"}}})
 except _cm0.ComputeError as exc:
     bad_idx_err = str(exc)
 check("catalog: index.json ../ traversal stream path is rejected",
@@ -1743,7 +1738,7 @@ shape_products = dict([
     *(_numbered("NixOS", "nixos", r) for r in ("unstable", "26.05", "26.11")),
     _numbered("Archlinux", "archlinux", "current"),
 ])
-shape_entries = _cm0.parse_simplestreams_catalog(ss_base_url, None, {"products": shape_products}, arch="amd64")
+shape_entries = _cm0.parse_simplestreams_catalog(ss_base_url, {"products": shape_products}, arch="amd64")
 shape_order = {}
 for e in shape_entries:
     shape_order.setdefault(e["os"], []).append((e["release_version"], e["release"]))
@@ -1865,13 +1860,6 @@ try:
 except _cm0.ComputeError as exc:
     http_err = str(exc)
 check("image: fetch refuses non-HTTPS URL", "https://" in http_err, http_err)
-
-# _argv_is_compute_serve exact argv check (never substring match on unrelated args)
-check("daemon-detect: _argv_is_compute_serve matches real serve argv and rejects unrelated commands mentioning 'serve'",
-      _cm0._argv_is_compute_serve(["/usr/local/bin/locachy-compute", "serve", "--port", "27184"])
-      and _cm0._argv_is_compute_serve(["python3", "/usr/local/bin/locachy-compute", "serve"])
-      and not _cm0._argv_is_compute_serve(["/usr/local/bin/locachy-compute", "run", "env1", "--", "serve"])
-      and not _cm0._argv_is_compute_serve(["grep", "locachy-compute", "serve"]))
 
 # Store and report updated env settings without launching a guest.
 r_ng = run_cli(COMPUTE, "env", "create", "edit-me", "--image", "mini-ubuntu", "--no-gpu", "--net", "none")
@@ -2275,6 +2263,8 @@ srv = subprocess.Popen(
 )
 try:
     check("mtls: server binds and writes ready marker", wait_path(ready_file, 5))
+    check("daemon-detect: status reports the running service",
+          json_of(run_cli(COMPUTE, "status", "--json")).get("daemon_running") is True)
 
     # Create rogue client cert (NOT paired)
     rogue_dir = OUT / "rogue-creds"
@@ -2357,6 +2347,10 @@ finally:
 check("serve: SIGTERM ends the service and removes its control socket",
       srv.returncode == 0 and not (RUN / "compute-run" / "control").exists(),
       f"exit={srv.returncode} socket={(RUN / 'compute-run' / 'control').exists()}")
+# Its serve.pid stays, but no longer locked.
+check("daemon-detect: status reports the stopped service",
+      (RUN / "compute-run" / "serve.pid").is_file()
+      and json_of(run_cli(COMPUTE, "status", "--json")).get("daemon_running") is False)
 
 # The live compute-client bind check requires the isolated network fixture.
 if MODE == "network":
@@ -3529,7 +3523,7 @@ PYEOF
     env LOCACHY_COMPUTE_BASE="$nr/compute-base" LOCACHY_COMPUTE_RUN="$nr_locked" LOCACHY_COMPUTE_KVM=0 \
         PATH="$nr/shim:$PATH" python3 "$tree/link/locachy-compute" vm run nrvm >"$nr/locked.out" 2>&1 || rc_locked=$?
     chmod 0700 "$nr_locked"
-    if [ "$rc_locked" -ne 0 ] && grep -q "cannot be created by uid $uid" "$nr/locked.out"; then
+    if [ "$rc_locked" -ne 0 ] && grep -Eq "cannot be created( or opened)? by uid $uid" "$nr/locked.out"; then
         note PASS "vm-run: uid $uid refuses an unwritable run directory with a clear error"
     else
         note FAIL "vm-run: unwritable run dir: rc=$rc_locked $(cat "$nr/locked.out")"

@@ -337,8 +337,20 @@ static void describe_with(const char *tpm_json)
     write_file(D("describe.json"), text, 0644);
 }
 
+/* The description of a board a DeviceTree describes: its profile recognised, two kernels to choose from. */
+static void describe_board(void)
+{
+    static char text[sizeof describe + 1024];
+    const char *at = strstr(describe, "\"repo_sections\": ");
+    snprintf(text, sizeof text, "%.*s%s%s", (int)(at - describe), describe,
+             "\"machine_detected\": \"hp-omen-17-ck1\", \"kernels\": [{\"name\": \"linux-board\", \"running\": true,"
+             " \"source\": \"https://mirror.example.org/main\"}, {\"name\": \"linux-aarch64\", \"running\": false, \"source\": \"\"}], ", at);
+    write_file(D("describe.json"), text, 0644);
+}
+
 /* locachy-install: the description; else how it was called, its secret
  * files (content and mode), and an installation's progress lines. */
+#define BOARD_KEY "2FDB7D2828407F888583F6CE11A67EBD04589257D7F091303FB301B33CFB034F"
 static const char fake_install[] =
     "#!/bin/sh\n"
     "d=$(dirname \"$0\")\n"
@@ -386,6 +398,10 @@ static const char fake_install[] =
     "  echo 'Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE'\n"
     "  echo 'Continue with: locachy-install --resume'; exit 4\n"
     "fi\n"
+    "if [ -e \"$d/board-key\" ]; then case \" $* \" in *' --kernel=linux-board '*)\n"
+    "  echo 'Source key to trust: linux-board " BOARD_KEY "'\n"
+    "  echo 'Nothing was written to a disk.'\n"
+    "  echo 'Continue with: locachy-install --resume'; exit 3;; esac; fi\n"
     "if [ -e \"$d/keys-many\" ] && [ \"$1\" != --resume ]; then\n"
     "  echo '== x86-64-v2: build mounted target'\n"
     "  i=1\n"
@@ -484,6 +500,45 @@ static void to_summary(const char *pass_again)
     k(SNAP);
 }
 
+/* The profile and the kernel are preselected and can be changed; a stop before anything is written says so
+ * and leads back to the choices, where another kernel goes on without the key. */
+static void test_board(void)
+{
+    describe_board();
+    write_file(D("board-key"), "", 0644);
+    to_summary("correct horse");
+    k(K_PGUP); k(SNAP);         /* System */
+    k(K_BOL); k(K_DOWN); k(K_RIGHT); k(SNAP); k(K_LEFT);
+    k(K_PGDN); k(SNAP);
+    k(K_EOL); k('\n'); k('y');
+    for (int i = 0; i < 6; i++) k(WAIT);
+    k(SNAP); k(K_F1); k(SNAP); k(27);
+    k('b'); k(SNAP);
+    k(K_PGUP); k(K_BOL); k(K_DOWN); k(K_RIGHT); k(K_PGDN);
+    k(K_EOL); k('\n'); k('y');
+    for (int i = 0; i < 10; i++) k(WAIT);
+    k(SNAP);
+    run("a recognised board: its profile, its kernel, the key of that kernel refused, another kernel");
+    assert(snapped("< HP OMEN 17-ck1xxx (board 8A1A), recognised >"));
+    assert(snapped("< linux-board (this session runs on it) >") && snapped("The kernel comes from https://mirror.example.org/main."));
+    assert(snapped("< linux-aarch64 (not tried on this computer) >") && snapped("The kernel comes from the distribution's repositories."));
+    char row[160];
+    snprintf(row, sizeof row, "%-30s %s", "Kernel", "linux-board (this session runs on it)"); /* the summary's */
+    assert(snapped(row));
+    assert(snapped("Waiting for you: source signing keys to trust.") && snapped(BOARD_KEY));
+    assert(snapped("Nothing was written to a disk: b goes back to the choices.") && snapped("b: back to the summary"));
+    assert(snapped("Back to the summary after a failure"));
+    assert(mode == M_DONE && snapped("LOCachy is installed"));
+    char *calls = slurp(D("calls")), *first = strstr(calls, "--yes "), *second = first ? strstr(first + 1, "--yes ") : NULL;
+    printf("%s", calls);
+    assert(first && second && !strstr(calls, "--resume"));
+    assert(strstr(calls, " --machine=hp-omen-17-ck1 --kernel=linux-board "));
+    assert(strstr(second, " --machine=hp-omen-17-ck1 --kernel=linux-aarch64 "));
+    unlink(D("board-key"));
+    write_file(D("describe.json"), describe, 0644);
+    printf("PASS installer board: profile and kernel preselected, a stop before any write leads back to the choices\n");
+}
+
 static int fixture_session(struct json_object *state, int sealed)
 {
     const char *text = json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN);
@@ -496,7 +551,8 @@ static int fixture_session(struct json_object *state, int sealed)
 static void test_session_handoff(void)
 {
     printf("== sealed choices: atomic restore, rejected input and one-exec descriptor\n");
-    assert(load_description() == 0);
+    describe_board();
+    assert(load_description() == 0 && nkernels == 2);
     memset(&c, 0, sizeof c);
     set_defaults();
     base_copy_z(c.password, sizeof c.password, "fixture-user-secret");
@@ -522,6 +578,7 @@ static void test_session_handoff(void)
     base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/sda");
     c.winmaint_gib = 64;
     base_copy_z(c.screen_rotation, sizeof c.screen_rotation, "DSI-1=270");
+    c.kernel = 1;
     c.lang = ui_lang = 1;
     recovered_installation = 1;
     struct choices expected = c;
@@ -540,8 +597,9 @@ static void test_session_handoff(void)
 
     /* Missing fields, wrong types, unknown names and overlong secrets must
      * preserve every prior choice, the action and the non-secret UI flags. */
-    for (int test = 0; test < 8; test++) {
+    for (int test = 0; test < 9; test++) {
         struct json_object *bad = json_tokener_parse(text);
+        if (test == 8) json_object_object_add(bad, "kernel_name", json_object_new_string("linux-gone"));
         if (test == 0) json_object_object_del(bad, "disk_mode");
         if (test == 1) json_object_object_add(bad, "encrypt", json_object_new_string("2"));
         if (test == 2) json_object_array_add(jobj_get(bad, "modules"), json_object_new_string("removed-module"));
@@ -572,6 +630,7 @@ static void test_session_handoff(void)
     json_object_put(state);
     explicit_bzero(text, sizeof text);
     explicit_bzero(&expected, sizeof expected);
+    write_file(D("describe.json"), describe, 0644);
     printf("PASS installer session: sealed roundtrip, atomic rejection, no helper inheritance\n");
 }
 
@@ -1063,7 +1122,7 @@ int main(int argc, char **argv)
     assert(strstr(calls, "--check --disk=/dev/sda --swap-gib=8 --encrypt --luks-passphrase-file="));
     assert(strstr(calls, "--yes --disk=/dev/sda --swap-gib=8 --encrypt --luks-passphrase-file="));
     assert(strstr(calls, "--user=boot-test --hostname=locachy --language=en_US.UTF-8 --keymap=us --timezone=auto"));
-    assert(strstr(calls, "--ime=off --no-copy-network --features=desktop --containers=foot --level=auto --cpu=auto"));
+    assert(strstr(calls, "--ime=off --no-copy-network --features=desktop --containers=foot --machine=generic --level=auto --cpu=auto"));
     assert(strstr(calls, "--repos=core,extra,multilib --update-repo=https://github.com/niuyuanzhao/locachy.git --update-branch=main"
                          " --apps-repo=https://github.com/niuyuanzhao/locachy-apps.git --apps-branch=main"));
     assert(!strstr(calls, "correct horse") && !strstr(calls, "Locachy123"));
@@ -1429,7 +1488,11 @@ int main(int argc, char **argv)
     calls = slurp(D("calls"));
     assert(strstr(calls, "--check ") && strstr(calls, " --update-branch=main --apps-repo=off --apps-branch=next"));
     assert(strstr(calls, " --machine=hp-omen-17-ck1 "));
+    /* One kernel only (no DeviceTree): nothing about it is shown or passed. */
+    assert(!strstr(calls, "--kernel=") && !snapped("The kernel comes from") && !snapped("this session runs on it"));
+    assert(!snapped("recognised"));
 
+    test_board();
     test_multi_disk_storage_and_winmaint();
     test_session_handoff();
     test_refresh_exec_failure();

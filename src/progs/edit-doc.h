@@ -24,9 +24,8 @@ struct undo_item {
 
 struct undo_group {
     struct undo_item *items;
-    size_t n, size;
-    size_t cursor_before, anchor_before, cursor_after, anchor_after;
-    int safe;                 /* a safe point: nothing more merges into it */
+    size_t n, cursor_before, anchor_before, cursor_after, anchor_after;
+    int size, safe;           /* safe: a safe point, nothing more merges into it */
 };
 
 struct doc {
@@ -41,7 +40,8 @@ struct doc {
     struct syntax *syntax;
     char syntax_why[640];     /* why it has no highlighting */
     struct undo_group *groups;
-    size_t done, count, size; /* groups [0, done) are done, [done, count) can be redone */
+    size_t done, count;       /* groups [0, done) are done, [done, count) can be redone */
+    int size;
     long saved;               /* done when it was last saved (or loaded); -1: none */
     struct undo_group *open;  /* the edit being made (doc_begin .. doc_end) */
     struct stat st;           /* the file as last read or written (st_ino 0: none) */

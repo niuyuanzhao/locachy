@@ -182,7 +182,6 @@ struct cc_rect { int x, y, w, h; };
 static int direct_cc_output;
 static uint32_t *direct_cc_under;
 
-static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 static void hover_frame(struct output *o);
 static void cursor_put(int fd);
 static void soft_cursor_flush(struct output *o, int draw);
@@ -206,7 +205,6 @@ static struct cc_rect direct_cc_geometry(struct output_surface *c);
 static int bar_show(int idx, const char *title, const char *ime);
 
 static void direct_cc_close(int flush);
-static void direct_bar_refresh(int flush_now);
 static void direct_cc_expand_rect(struct drm_clip_rect *d, int x0, int y0, int x1, int y1, uint32_t w, uint32_t h);
 static struct output_surface *direct_canvas(int idx)
 {

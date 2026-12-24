@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-22 14:24+0000\n"
+"POT-Creation-Date: 2026-12-23 14:08+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -7955,6 +7955,16 @@ msgid "auto (%s)"
 msgstr ""
 
 #: progs/installer.c
+#, c-format
+msgid "%s (not tried on this computer)"
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "%s (this session runs on it)"
+msgstr ""
+
+#: progs/installer.c
 msgid "filesystems mounted at /mnt"
 msgstr ""
 
@@ -8107,6 +8117,10 @@ msgid "Machine profile"
 msgstr ""
 
 #: progs/installer.c
+msgid "Kernel"
+msgstr ""
+
+#: progs/installer.c
 msgid "Packages' CPU level"
 msgstr ""
 
@@ -8117,6 +8131,11 @@ msgstr ""
 #: progs/installer.c
 #, c-format
 msgid "Repository section %s"
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "%s, recognised"
 msgstr ""
 
 #: progs/installer.c progs/settings.c
@@ -8401,6 +8420,15 @@ msgstr ""
 
 #: progs/installer.c
 msgid "in a container"
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "The kernel comes from %s."
+msgstr ""
+
+#: progs/installer.c
+msgid "the distribution's repositories"
 msgstr ""
 
 #: progs/installer.c
@@ -8802,6 +8830,10 @@ msgstr ""
 #: progs/installer.c
 msgid ""
 "Ctrl+C copies the command; c then continues where the installation stopped."
+msgstr ""
+
+#: progs/installer.c
+msgid "Nothing was written to a disk: b goes back to the choices."
 msgstr ""
 
 #: progs/installer.c
@@ -9555,6 +9587,13 @@ msgstr ""
 #: progs/packages.c
 #, c-format
 msgid "%s: running; it goes on if you leave."
+msgstr ""
+
+#. TRANSLATORS: %s names the distribution that makes this board's kernel.
+#: progs/packages.c
+#, c-format
+msgid ""
+"Key of %s; its owner can replace the kernel, and so controls this computer."
 msgstr ""
 
 #. TRANSLATORS: validpgpkeys is a recipe's (PKGBUILD's) field; keep it.
@@ -15065,6 +15104,12 @@ msgid "Wait: %s is still being removed."
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"This kernel's signing key is not trusted yet: Enter on Boot kernel shows it "
+"and asks."
+msgstr ""
+
+#: progs/settings.c
 msgid "Kernel package choice applied."
 msgstr ""
 
@@ -15646,6 +15691,23 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Source updates off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Kernel repository unchanged."
+msgstr ""
+
+#: progs/settings.c
+msgid "Repository of this board's kernel (https): "
+msgstr ""
+
+#: progs/settings.c
+msgid "Not an https:// address."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "This board's kernel from %.120s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
@@ -16609,7 +16671,10 @@ msgid "Machine profile: %s."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
+msgid " Installing its kernel..."
+msgstr ""
+
+#: progs/settings.c
 msgid " Syncing machine packages..."
 msgstr ""
 
@@ -18063,6 +18128,14 @@ msgid "Rebuilding and verifying the package keyring..."
 msgstr ""
 
 #: progs/settings.c
+msgid "Board kernel from"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: the repository this board's own kernel comes from (https)."
+msgstr ""
+
+#: progs/settings.c
 msgid "Delete or Enter: forget this choice so the next AUR build asks again."
 msgstr ""
 
@@ -18654,6 +18727,14 @@ msgid "off at high threat level (the passphrase at power-on)"
 msgstr ""
 
 #: progs/settings.c
+msgid "Enter: its signing key"
+msgstr ""
+
+#: progs/settings.c
+msgid "none for this kernel"
+msgstr ""
+
+#: progs/settings.c
 #, c-format
 msgid "made %s"
 msgstr ""
@@ -19173,6 +19254,18 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"Enter: install and select this kernel. It has no headers package: drivers "
+"built on this machine are not available with it."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"This kernel has no headers package: drivers built on this machine are not "
+"available with it."
+msgstr ""
+
+#: progs/settings.c
 msgid "Applying the headers choice through the host package manifest..."
 msgstr ""
 
@@ -19618,6 +19711,10 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Kernel options: letters, digits, spaces and . , : = / + - _ @ ! only."
+msgstr ""
+
+#: progs/settings.c
+msgid "The key is not trusted: the kernel stays as it is."
 msgstr ""
 
 #: progs/settings.c

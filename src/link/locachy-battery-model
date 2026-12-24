@@ -99,25 +99,22 @@ def validate_manifest(data, *, allow_file_url=False):
     return {"schema_version": 1, "model_id": model_id, "source": source, "artifacts": artifacts}
 
 
-def load_manifest(path=None, *, allow_file_url=None):
+def load_manifest(path=None):
     if path is None:
         sibling = Path(__file__).resolve().with_name("battery-adaptive-manifest.json")
         default = sibling if not DEFAULT_MANIFEST.is_file() and sibling.is_file() else DEFAULT_MANIFEST
         path = lsys.env_path("LOCACHY_BATTERY_MANIFEST", default)
     target = Path(path)
-    if allow_file_url is None:
-        allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
     try:
         data = locachy_config.read_json(target, locachy_config.RAISE_IF_MISSING)
     except OSError as exc:
         raise Failure(f"cannot read manifest {target}: {exc}") from None
     except ValueError as exc:
         raise Failure(f"manifest {target} is not valid JSON: {exc}") from None
-    return validate_manifest(data, allow_file_url=allow_file_url)
+    return validate_manifest(data, allow_file_url=os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1")
 
 
-def inspect_installation(manifest, mdir=None):
-    target_dir = Path(mdir) if mdir is not None else lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR) / "model"
+def inspect_installation(manifest, target_dir):
     arts = {
         key: {"filename": spec["filename"], "path": str(target_dir / spec["filename"]),
               "state": "missing", "expected_size": spec["size"],
@@ -186,28 +183,19 @@ def inspect_installation(manifest, mdir=None):
     return result
 
 
-def download_policy(
-    url, *, curl_bin=None, netns=None, drop_privs=None,
-    allow_file_url=None, euid=None, already_in_netns=None,
-):
-    curl_bin = (os.environ.get("LOCACHY_BATTERY_CURL", "").strip() or "curl") if curl_bin is None else curl_bin
-    if netns is None:
-        netns = os.environ.get("LOCACHY_BATTERY_NETNS", DEFAULT_NETNS).strip()
-    drop_privs = (os.environ.get("LOCACHY_BATTERY_DROP_PRIVS", "1").strip() != "0") if drop_privs is None else drop_privs
-    if allow_file_url is None:
-        allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
-    euid = os.geteuid() if euid is None else euid
-
+def download_policy(url):
+    """How curl fetches url, one of a validated manifest (a file:// one is then an allowed fixture's)."""
+    netns = os.environ.get("LOCACHY_BATTERY_NETNS", DEFAULT_NETNS).strip()
     if netns and not lsys.NETNS_RE.fullmatch(netns):
         raise Failure(f"invalid network namespace name: {netns!r}")
-    in_ns = lsys.in_target_netns(netns) if netns and already_in_netns is None else bool(already_in_netns)
     # Always try `ip netns exec` when outside the configured namespace; a
     # missing namespace fails in ip itself (including in the fixture runner).
-    prefix = ["ip", "netns", "exec", netns] if netns and not in_ns else []
+    prefix = ["ip", "netns", "exec", netns] if netns and not lsys.in_target_netns(netns) else []
     return locachy_network.HttpsPolicy(
-        curl=curl_bin, connect_timeout=20, max_time=120, max_redirs=5,
-        deadline=time.monotonic() + DOWNLOAD_WALL_TIMEOUT, cwd="/", drop=drop_privs and euid == 0,
-        fixture_file=allow_file_url and url.startswith("file://"), netns_policy=lambda argv: prefix + argv,
+        curl=os.environ.get("LOCACHY_BATTERY_CURL", "").strip() or "curl",
+        connect_timeout=20, max_time=120, max_redirs=5, deadline=time.monotonic() + DOWNLOAD_WALL_TIMEOUT, cwd="/",
+        drop=os.environ.get("LOCACHY_BATTERY_DROP_PRIVS", "1").strip() != "0" and os.geteuid() == 0,
+        fixture_file=url.startswith("file://"), netns_policy=lambda argv: prefix + argv,
     )
 
 
@@ -296,17 +284,7 @@ def main(argv=None):
         for label, path in (("history", mdir.parent), ("model", mdir)):
             if path.is_symlink():
                 raise Failure(f"{label} directory {path} is a symlink, refused")
-            path.mkdir(mode=0o755, parents=(path != mdir), exist_ok=True)
-            if path != mdir:
-                try:
-                    fd = lsys.open_dir_nofollow(path.absolute())
-                except OSError as exc:
-                    raise Failure(f"history directory {path} is not a real directory: {exc}") from None
-                try:
-                    with suppress(PermissionError):
-                        os.fchmod(fd, 0o755)
-                finally:
-                    os.close(fd)
+            lsys.ensure_dir(path, 0o755)
     try:
         dfd = lsys.open_dir_nofollow(mdir.absolute())
     except FileNotFoundError:
@@ -321,9 +299,6 @@ def main(argv=None):
     artifacts = manifest["artifacts"]
     staged = []
     try:
-        if fetch:
-            with suppress(PermissionError):
-                os.fchmod(dfd, 0o755)
         lsys.flock_wait(dfd)
         if fetch:
             current = inspect_installation(manifest, mdir)
@@ -350,29 +325,22 @@ def main(argv=None):
                         os.close(tfd)
                 except (OSError, locachy_network.TransferError) as exc:
                     raise Failure(f"{key}: {exc}") from exc
-            for idx, (tmp, final) in enumerate(staged):
+            for tmp, final in staged:
                 os.replace(tmp, final)
-                staged[idx] = (None, final)
             payload = {**manifest, "installed_at": int(time.time()),
                        "artifacts": {key: {field: spec[field] for field in ("filename", "size", "sha512")}
                                      for key, spec in artifacts.items()}}
             locachy_config.write_json_atomic(mdir / INSTALLED_META_NAME, payload, mode=0o644, locked=False)
         else:
-            targets = [spec["filename"] for spec in artifacts.values()] + [INSTALLED_META_NAME]
-            with suppress(OSError):
-                for name in os.listdir(dfd):
-                    if name.startswith(".fetch-") and name not in targets:
-                        with suppress(OSError):
-                            if not stat.S_ISDIR(os.lstat(name, dir_fd=dfd).st_mode):
-                                targets.append(name)
-            for name in targets:
+            stale = [entry.name for entry in os.scandir(dfd)
+                     if entry.name.startswith(".fetch-") and not entry.is_dir(follow_symlinks=False)]
+            for name in [*(spec["filename"] for spec in artifacts.values()), INSTALLED_META_NAME, *stale]:
                 with suppress(FileNotFoundError):
                     os.unlink(name, dir_fd=dfd)
         os.fsync(dfd)
     finally:
         for tmp, _ in staged:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
         os.close(dfd)
     if not fetch:
         with suppress(OSError):

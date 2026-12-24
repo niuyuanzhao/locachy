@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""medium-boards: an installation medium's kernels, and which one starts which board (make-installer.sh).
+
+  kernels ROOT RECORD  the kernels that boards' own distribution makes for them (locachy_board.py), into the live
+                       system ROOT: modules, boot/vmlinuz-NAME, boot/dtb-NAME/. RECORD: what they are, as JSON.
+  generic BOOT ROOT    the same for ROOT's packaged kernel, whose /boot is BOOT: vmlinuz-linux, dtb-linux/.
+
+dtb-NAME/BOARD.dtb.gz is NAME's DeviceTree for BOARD, its first "compatible" string, by which the medium's GRUB
+finds both (grub.cfg). A board has at most one kernel beside the generic one.
+"""
+import collections
+import gzip
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import libfdt
+
+LINK = Path(__file__).resolve().parents[1] / "link"
+sys.path.insert(0, str(LINK))
+import locachy_board  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
+import locachy_transaction  # noqa: E402
+
+
+def boards(files):
+    """{board: its DeviceTree file}, and the names that do not settle which file is right."""
+    named, found = collections.defaultdict(list), {}
+    for path in sorted(files):
+        tree = libfdt.FdtRo(path.read_bytes())
+        named[tree.getprop(0, "compatible").as_stringlist()[0]].append((path, tree.getprop(0, "model").as_str()))
+    for name, group in named.items():
+        # One name: a board, and the same board with an option (X.dtb, X-camera.dtb). The plain one is right. Where
+        # they are different models, or none is plain, only the firmware's own DeviceTree says which board it is.
+        plain = [path for path, _ in group if all(other.stem.startswith(path.stem) for other, _ in group)]
+        if plain and len({model for _, model in group}) == 1 and re.fullmatch(r"[\w,.+-]+", name, re.ASCII):
+            found[name] = plain[0]
+    return found, sorted(named.keys() - found)
+
+
+def add_kernel(root, boot, name, trees):
+    """The kernel whose modules have just come into root: name them, and write its boards. Returns their directory."""
+    modules = [path for path in root.glob("usr/lib/modules/*") if not (path / "pkgbase").exists()]
+    if len(modules) != 1:
+        raise RuntimeError(f"{name}: no module directory of its own in {root}")
+    (modules[0] / "pkgbase").write_text(name + "\n")  # mkinitcpio's pacman hook makes initramfs-NAME.img by it
+    (boot / f"dtb-{name}").mkdir(parents=True)
+    for board, path in trees.items():
+        (boot / f"dtb-{name}/{board}.dtb.gz").write_bytes(gzip.compress(path.read_bytes(), 6, mtime=0))
+    return modules[0]
+
+
+def own_kernels(index):
+    """{kernel: the patterns of its boards' DeviceTree files}, for boards that a person can start from a stick: their
+    device package is not one that a computer flashes, and it starts through systemd-boot or a Chromebook's firmware."""
+    patterns, says, found = index.device_trees(), collections.defaultdict(dict), collections.defaultdict(set)
+    for line in locachy_board._nobody("grep", "-rs", "^deviceinfo_", index.net / "usr/share/deviceinfo", check=False).splitlines():
+        path, key, value = re.fullmatch(r"(.*?):deviceinfo_(\w+)=(.*)", line).groups()
+        says[Path(path).name][key] = value.strip('"')
+
+    def needs(package, seen):
+        for name in set(map(locachy_board._name, index.packages[package].get("depends", ()))) - seen:
+            seen.add(name)
+            for part in index.called[name]:
+                if part.startswith(("device-", "soc-")):
+                    needs(part, seen)
+        return seen
+
+    for package, files in patterns.items():
+        say = says[package].get
+        if say("flash_method", "none") in ("", "none") and say("generate_bootimg") != "true" and (
+                say("generate_depthcharge_image") == "true" or "systemd-boot" in needs(package, set())):
+            for kernel in index.kernels(package):
+                found[kernel].update(f"{file}.dtb" for file in files)
+    return found
+
+
+def kernels(root, record):
+    """What the repository has for boards that it alone starts. An error leaves no medium with a part of them."""
+    root, trees, made = Path(root), {}, {}
+    with tempfile.TemporaryDirectory(prefix="locachy-medium-") as work:
+        work = Path(work)
+        work.chmod(0o755)
+        for module in LINK.glob("locachy_*.py"):  # LINK may be root's alone
+            shutil.copy(module, work)
+        index = locachy_board._Index(work, {})
+        for kernel, patterns in own_kernels(index).items():
+            index.apk("fetch", "--output", index.net, kernel, net=True, limit=index.packages[kernel]["file-size"])
+            locachy_board._nobody("mkdir", index.net / kernel)
+            apk = index.net / f"{kernel}-{index.packages[kernel]['version']}.apk"
+            locachy_board._nobody("bsdtar", "-xf", apk, "-C", index.net / kernel, "--include", "*.dtb")
+            trees[kernel] = apk, {name: path for name, path in boards((index.net / kernel).rglob("*.dtb"))[0].items()
+                                  if any(path.match(pattern) for pattern in patterns)}
+        count = collections.Counter(name for _, of in trees.values() for name in of)
+        print("medium-boards: several kernels, so the generic one:", *(name for name in count if count[name] > 1))
+        for kernel, (apk, of) in trees.items():
+            if of := {name: path for name, path in of.items() if count[name] == 1}:
+                locachy_board._nobody(sys.executable, "-I", work / "locachy_board.py", "convert", "--", apk, index.net, next(iter(of)))
+                package, = index.net.glob("*.pkg.tar.zst")
+                subprocess.run(["bsdtar", "-xf", package, "-C", root, "usr"], check=True)
+                package.unlink()
+                name = kernel.removeprefix("linux-")
+                modules = add_kernel(root, root / "boot", name, of)
+                shutil.move(modules / "vmlinuz", root / f"boot/vmlinuz-{name}")
+                subprocess.run(["depmod", "-b", root, "-m", "/usr/lib/modules", modules.name], check=True)
+                made[name] = {"package": kernel, "version": index.packages[kernel]["version"], "release": modules.name, "boards": sorted(of)}
+                print(f"medium-boards: {kernel} {made[name]['version']}: {len(of)} boards", flush=True)
+    Path(record).write_text(json.dumps({"repository": index.url, "date": index.date.isoformat(), "kernels": made}))
+
+
+def generic(boot, root):
+    """The packaged kernel. Its DeviceTrees stay in the live system beside its modules, for locachy_board.find()."""
+    boot = Path(boot)
+    (boot / "Image").rename(boot / "vmlinuz-linux")
+    found, unsettled = boards((boot / "dtbs").rglob("*.dtb"))
+    modules = add_kernel(Path(root), boot, "linux", found)
+    (modules / "pkgbase").unlink()  # the package says whose it is
+    shutil.move(boot / "dtbs", modules)
+    print(f"medium-boards: {modules.name}: {len(found)} boards; the firmware's own DeviceTree for {len(unsettled)} whose "
+          f"name several different ones have: {' '.join(unsettled)}", flush=True)
+    for kernel in boot.glob("vmlinuz-*"):
+        if not (boot / f"initramfs-{kernel.name[8:]}.img").is_file():
+            raise RuntimeError(f"mkinitcpio made no initramfs-{kernel.name[8:]}.img in the live system")
+
+
+def main(argv):
+    try:
+        {"kernels": kernels, "generic": generic}[argv[0]](*argv[1:])
+    except locachy_board.KeyNeeded as key:
+        return locachy_transaction.refuse_board_key(key, LINK / "locachy-build")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(lsys.run_cli("medium-boards", main, sys.argv[1:]))

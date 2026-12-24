@@ -10,6 +10,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -113,6 +114,38 @@ static void test_text(void)
     CHECK(!url_has_scheme("/abs/path") && !url_has_scheme("1http://x") && !url_has_scheme("relative") &&
           !url_has_scheme("") && !url_has_scheme(NULL));
     puts("PASS str_find_ci and url_has_scheme");
+}
+
+/* Every growing array and appended text of the programs goes through these two. */
+static void test_grow_append(void)
+{
+    struct wide { char name[40]; int at; } *v = NULL;
+    int cap = 0, moves = 0;
+    CHECK(base_grow(&v, &cap, 0, sizeof *v) && !v && !cap);
+    for (int n = 0; n < 1000; n++) {
+        int had = cap;
+        CHECK(base_grow(&v, &cap, (size_t)n + 1, sizeof *v) && cap > n && (cap == had || cap >= 2 * had));
+        moves += cap != had;
+        v[n] = (struct wide){ "row", n };
+    }
+    CHECK(moves < 12);
+    for (int n = 0; n < 1000; n++) CHECK(v[n].at == n && !strcmp(v[n].name, "row"));
+    /* Refused (more than an int counts, more bytes than there are): the array as it was. */
+    struct wide *was = v;
+    volatile size_t most = (size_t)INT_MAX + 1, huge = SIZE_MAX / 2;
+    int full = cap;
+    errno = 0;
+    CHECK(!base_grow(&v, &cap, most, sizeof *v) && errno == EOVERFLOW && v == was && cap == full);
+    errno = 0;
+    CHECK(!base_grow(&v, &cap, (size_t)cap + 1, huge) && errno == ENOMEM && v == was && cap == full && v[999].at == 999);
+    free(v);
+
+    char s[8] = "";
+    base_append(s, sizeof s, ", ", "%d", 12); CHECK(!strcmp(s, "12"));
+    base_append(s, sizeof s, ", ", "%s", "ab"); CHECK(!strcmp(s, "12, ab"));
+    base_append(s, sizeof s, ", ", "%s", "cd"); CHECK(!strcmp(s, "12, ab,"));
+    base_append(s, sizeof s, NULL, "%s", "x"); CHECK(!strcmp(s, "12, ab,"));
+    puts("PASS base_grow keeps the array through growth and refusal; base_append separates and cuts");
 }
 
 static void test_names(void)
@@ -977,6 +1010,7 @@ int main(int argc, char **argv)
         return 2;
     }
     test_text();
+    test_grow_append();
     test_names();
     test_unicode();
     test_conf_buf();

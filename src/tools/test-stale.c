@@ -229,6 +229,22 @@ static void kernel_cases(void)
     CHECK(stale_kernel(at("kernel/newer"), installed, sizeof installed) == 1 && !strcmp(installed, "0.0.1-stale-test"));
     verdict(before, "stale_kernel: another release is stale (1), the last release= counts");
 
+    /* The same release: its build decides, where the file tells it. */
+    before = failures;
+    snprintf(text, sizeof text, "release=%s\nversion=%s\nkexec=1\n", u.release, u.version);
+    put(at("kernel/samebuild"), text);
+    CHECK(stale_kernel(at("kernel/samebuild"), installed, sizeof installed) == 0 && !strcmp(installed, u.release));
+    snprintf(text, sizeof text, "release=%s\nversion=\nkexec=1\n", u.release);
+    put(at("kernel/nobuild"), text);
+    CHECK(stale_kernel(at("kernel/nobuild"), installed, sizeof installed) == 0 && !strcmp(installed, u.release));
+    snprintf(text, sizeof text, "release=%s\nversion=#2 SMP PREEMPT Wed Dec  9 17:02:49 UTC 2026\nkexec=1\n", u.release);
+    put(at("kernel/otherbuild"), text);
+    size_t len = strlen(u.release);
+    CHECK(stale_kernel(at("kernel/otherbuild"), installed, sizeof installed) == 1 && !strncmp(installed, u.release, len) &&
+          !strcmp(installed + len, "#2_SMP_PREEMPT_Wed_Dec__9_17:02:49_UTC_2026"));
+    CHECK(stale_kernel(at("kernel/otherbuild"), installed, len + 4) == 1 && !strcmp(installed + len, "#2_"));
+    verdict(before, "stale_kernel: another build of the running release is stale (1) under a name of its own; an unknown build is not");
+
     before = failures;
     errno = 0;
     CHECK(stale_kernel(at("kernel/none"), installed, sizeof installed) < 0 && errno == ENOENT && !installed[0]);

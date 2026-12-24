@@ -87,27 +87,13 @@ static void die(int code, const char *fmt, ...)
 /* ---- Bounded stdout writer ---- */
 
 struct outbuf {
-    unsigned char buf[16384];
-    size_t len;
     size_t total;
     int full;
     int pipe_closed;
 };
 
-static int out_flush(struct outbuf *o)
-{
-    if (base_write_all(STDOUT_FILENO, o->buf, o->len, 0) < 0) {
-        if (errno != EPIPE) die(EXIT_ERR, "write stdout: %s", strerror(errno));
-        o->pipe_closed = 1;
-        o->len = 0;
-        return -1;
-    }
-    o->len = 0;
-    return 0;
-}
-
-/* Write one complete UTF-8 byte sequence (len 1..4) without exceeding the
- * 1 MiB output cap or splitting a multi-byte character across the cap. */
+/* Write whole UTF-8 characters without exceeding the 1 MiB output cap or
+ * splitting one across it. 0, or -1 once the reader has closed stdout. */
 static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
 {
     if (o->full || o->pipe_closed || n == 0) return o->pipe_closed ? -1 : 0;
@@ -115,15 +101,11 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
         o->full = 1;
         return 0;
     }
-    size_t remaining = n;
-    while (remaining) {
-        size_t room = sizeof o->buf - o->len;
-        size_t take = remaining < room ? remaining : room;
-        memcpy(o->buf + o->len, p, take);
-        p += take;
-        o->len += take;
-        remaining -= take;
-        if (remaining && out_flush(o) < 0) return -1;
+    /* ferror too: fwrite reports bytes it kept when only its flush failed. */
+    if (fwrite(p, 1, n, stdout) != n || ferror(stdout)) {
+        if (errno != EPIPE) die(EXIT_ERR, "write stdout: %s", strerror(errno));
+        o->pipe_closed = 1;
+        return -1;
     }
     o->total += n;
     if (o->total >= MAX_OUTPUT_BYTES) o->full = 1;
@@ -216,19 +198,14 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
             uint32_t cp = UINT32_MAX;
             if (closed) {
                 size_t len = (size_t)(p - entity);
-                if (len && *entity == '#') {
-                    const unsigned char *d = entity + 1;
-                    unsigned base = 10;
-                    if (d < p && (*d == 'x' || *d == 'X')) { base = 16; d++; }
-                    uint32_t v = 0;
-                    for (const unsigned char *digit = d; digit < p; digit++) {
-                        unsigned char c = *digit;
-                        unsigned val = c >= '0' && c <= '9' ? c - '0' :
-                                       base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-                                       base == 16 && c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
-                        if (val >= base || (v = v * base + val) > 0x10FFFF) break;
-                        if (digit + 1 == p) cp = v;
-                    }
+                if (*entity == '#') {
+                    int hex = entity[1] == 'x' || entity[1] == 'X';
+                    const char *digits = (const char *)entity + 1 + hex;
+                    /* Digits up to the ';' only: strtoul alone would take a blank, a sign or "0x". */
+                    size_t count = strspn(digits, hex ? "0123456789abcdefABCDEF" : "0123456789");
+                    int valid = count && digits + count == (const char *)p;
+                    unsigned long v = valid ? strtoul(digits, NULL, hex ? 16 : 10) : UINT32_MAX;
+                    if (v <= 0x10FFFF) cp = (uint32_t)v;
                 } else {
                     for (size_t i = 0; i < sizeof named_ents / sizeof named_ents[0]; i++)
                         if (len == named_ents[i].len && !memcmp(entity, named_ents[i].name, len)) {
@@ -323,13 +300,8 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
 
 /* ---- ZIP container extraction (DOCX / ODT / EPUB) via libarchive ---- */
 
-enum zip_kind {
-    ZK_DOCX = 1,
-    ZK_ODT  = 2,
-    ZK_EPUB = 3,
-};
-
-static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind kind, struct outbuf *o)
+/* The text of its one member named member, or (NULL: an EPUB) of every XHTML and HTML file in it. */
+static void extract_zip_doc(const unsigned char *data, size_t size, const char *member, struct outbuf *o)
 {
     struct archive *a = archive_read_new();
     if (!a) die(EXIT_ERR, "out of memory");
@@ -358,45 +330,35 @@ static void extract_zip_doc(const unsigned char *data, size_t size, enum zip_kin
         while (name[0] == '.' && name[1] == '/') name += 2;
         while (name[0] == '/') name++;
         if (!*name) continue;
-        if (kind == ZK_EPUB) {
+        if (!member) {
             const char *ext;
             (void)search_file_kind(name, &ext);
             if (strcasecmp(ext, "xhtml") && strcasecmp(ext, "html") && strcasecmp(ext, "htm")) continue;
-        } else if (strcasecmp(name, kind == ZK_DOCX ? "word/document.xml" : "content.xml")) continue;
+        } else if (strcasecmp(name, member)) continue;
         if (archive_entry_is_encrypted(e)) die(EXIT_ERR, "archive member is encrypted");
         /* Reject obvious zip bombs before decompressing when header declares a huge size. */
         if (archive_entry_size_is_set(e) && archive_entry_size(e) > (la_int64_t)MAX_MEMBER_BYTES)
             die(EXIT_TOO_LARGE, "archive member exceeds size limit");
         if (total_unpacked >= MAX_UNPACKED_TOTAL) break;
 
-        size_t cap = 16384, member_len = 0;
+        /* Room for the most it may have; only the pages written are used. */
+        size_t cap = MAX_UNPACKED_TOTAL - total_unpacked, member_len = 0;
+        if (cap > MAX_MEMBER_BYTES) cap = MAX_MEMBER_BYTES;
         unsigned char *member_buf = malloc(cap);
         if (!member_buf) die(EXIT_ERR, "out of memory");
-        for (;;) {
-            if (member_len == cap) {
-                if (cap >= MAX_MEMBER_BYTES) break;
-                size_t ncap = cap * 2u > MAX_MEMBER_BYTES ? MAX_MEMBER_BYTES : cap * 2u;
-                unsigned char *nbuf = realloc(member_buf, ncap);
-                if (!nbuf) die(EXIT_ERR, "out of memory");
-                member_buf = nbuf;
-                cap = ncap;
-            }
-            size_t want = cap - member_len;
-            if (want > MAX_UNPACKED_TOTAL - total_unpacked) want = MAX_UNPACKED_TOTAL - total_unpacked;
-            if (want == 0) break;
-            la_ssize_t nr = archive_read_data(a, member_buf + member_len, want);
+        while (member_len < cap) {
+            la_ssize_t nr = archive_read_data(a, member_buf + member_len, cap - member_len);
             if (nr < 0) { prefix = "zip member read failed"; fallback = "corrupt member"; goto fail; }
             if (nr == 0) break;
             member_len += (size_t)nr;
-            total_unpacked += (size_t)nr;
-            if (member_len >= MAX_MEMBER_BYTES || total_unpacked >= MAX_UNPACKED_TOTAL) break;
         }
+        total_unpacked += member_len;
         matched = 1;
-        struct xml_stripper xs = { .out = o, .html_mode = kind == ZK_EPUB,
+        struct xml_stripper xs = { .out = o, .html_mode = !member,
                                    .emitted_any = emitted, .need_space = emitted };
         int sr = xml_strip_buffer(&xs, member_buf, member_len);
         free(member_buf);
-        if (sr < 0 || kind != ZK_EPUB) break;
+        if (sr < 0 || member) break;
         emitted = xs.emitted_any;
     }
 
@@ -433,8 +395,6 @@ static void extract_pdf(const unsigned char *data, size_t size, struct outbuf *o
     fz_stext_page *stext = NULL;
     fz_device *dev = NULL;
     fz_buffer *buf = NULL;
-    int err_code = 0;
-    char err_msg[256] = "";
 
     fz_var(stm);
     fz_var(doc);
@@ -442,7 +402,6 @@ static void extract_pdf(const unsigned char *data, size_t size, struct outbuf *o
     fz_var(stext);
     fz_var(dev);
     fz_var(buf);
-    fz_var(err_code);
 
     fz_try(ctx) {
         fz_register_document_handlers(ctx);
@@ -491,14 +450,11 @@ static void extract_pdf(const unsigned char *data, size_t size, struct outbuf *o
         fz_drop_stream(ctx, stm);
     }
     fz_catch(ctx) {
-        err_code = 1;
         const char *m = fz_caught_message(ctx);
-        snprintf(err_msg, sizeof err_msg, "pdf: %s", m && *m ? m : "extraction failed");
-        fz_ignore_error(ctx);
+        die(EXIT_ERR, "pdf: %s", m && *m ? m : "extraction failed");
     }
 
     fz_drop_context(ctx);
-    if (err_code) die(EXIT_ERR, "%s", err_msg);
 }
 #endif
 
@@ -562,13 +518,11 @@ int main(int argc, char **argv)
     unsigned char *data = malloc(cap);
     if (!data) die(EXIT_ERR, "out of memory");
     ssize_t nread = base_read_regular_fd(fd, (char *)data, cap);
-    close(fd);
+    base_close(fd);
     if (nread < 0) {
-        int err = errno;
-        free(data);
-        if (err == EFBIG) die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-        if (err == EINVAL) die(EXIT_NOT_REGULAR, "not a regular file");
-        die(EXIT_ERR, "read: %s", strerror(err));
+        if (errno == EFBIG) die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
+        if (errno == EINVAL) die(EXIT_NOT_REGULAR, "not a regular file");
+        die(EXIT_ERR, "read: %s", strerror(errno));
     }
     size_t len = (size_t)nread;
 
@@ -576,8 +530,8 @@ int main(int argc, char **argv)
     int is_text = search_file_kind(path, &ext) == SEARCH_KIND_TEXT;
     struct outbuf out = { 0 };
 
-    static const struct zip_format { const char *ext; enum zip_kind kind; } zip_exts[] = {
-        { "docx", ZK_DOCX }, { "odt", ZK_ODT }, { "epub", ZK_EPUB }, { NULL, 0 },
+    static const struct zip_format { const char *ext, *member; } zip_exts[] = {
+        { "docx", "word/document.xml" }, { "odt", "content.xml" }, { "epub", NULL }, { NULL, NULL },
     };
     const struct zip_format *zip = zip_exts;
     while (zip->ext && strcasecmp(ext, zip->ext)) zip++;
@@ -586,11 +540,9 @@ int main(int argc, char **argv)
         if (len < 4 || data[0] != 'P' || data[1] != 'K' ||
             !((data[2] == 0x03 && data[3] == 0x04) ||
               (data[2] == 0x05 && data[3] == 0x06) ||
-              (data[2] == 0x07 && data[3] == 0x08))) {
-            free(data);
+              (data[2] == 0x07 && data[3] == 0x08)))
             die(EXIT_ERR, "not a valid %s zip archive", zip->ext);
-        }
-        extract_zip_doc(data, len, zip->kind, &out);
+        extract_zip_doc(data, len, zip->member, &out);
     } else if (!strcasecmp(ext, "pdf") || (!is_text && len >= 5 && !memcmp(data, "%PDF-", 5))) {
 #if HAVE_MUPDF
         extract_pdf(data, len, &out);
@@ -617,7 +569,8 @@ int main(int argc, char **argv)
     }
 
     free(data);
-    if (!out.pipe_closed) (void)out_flush(&out);
     /* If stdout closed (SIGPIPE/EPIPE), exit quietly as required by contract. */
+    if (!out.pipe_closed && fflush(stdout) != 0 && errno != EPIPE)
+        die(EXIT_ERR, "write stdout: %s", strerror(errno));
     return EXIT_OK;
 }

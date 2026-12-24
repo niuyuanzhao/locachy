@@ -18,7 +18,6 @@ import shutil
 import stat
 import sys
 import tempfile
-import time
 import urllib.parse
 
 # Its sibling helper modules (link/locachy_*.py, installed together) import
@@ -239,9 +238,6 @@ def tree_digest(path, *, format="recipe", names=None, error=UpstreamError):
     return h.hexdigest()
 
 
-tree_hash = tree_digest
-
-
 def read_srcinfo(data):
     """Read repeated .SRCINFO / .PKGINFO fields without shell evaluation.
 
@@ -434,8 +430,7 @@ def is_git_tracked(baseline_dir):
     return recipe_declaration(baseline_dir).get("provider") == "git"
 
 
-def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch="",
-                          commit="", tag="", net=None, run=None):
+def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch="", net=None, run=None):
     """The immutable candidate of a provider "git" recipe: the upstream recipe
     files at one fetched commit, LOCachy's adapter and inputs, and a generated
     PKGBUILD that pins the commit. Nothing is executed on the host. Returns the
@@ -446,8 +441,7 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     if not REPO_URL_RE.fullmatch(repo):
         raise UpstreamError(f"unsupported repository URL: {repo!r}")
     ref_branch = _ref(branch or cfg["branch"], BRANCH_RE, "branch name")
-    want_commit = _ref((commit or cfg["commit"]).strip().lower(), COMMIT_RE, "pinned commit", optional=True)
-    want_tag = _ref((tag or cfg["tag"]).strip(), TAG_RE, "pinned tag", tag=True, optional=True)
+    want_commit, want_tag = cfg["commit"], cfg["tag"]
     ref = want_commit or (f"refs/tags/{want_tag}" if want_tag else f"refs/heads/{ref_branch}")
     # Fetch shallowly into a private bare repository and read paths; no checkout or hooks.
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
@@ -503,8 +497,9 @@ def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
     return Path(lock_path).parent / "recipe"
 
 
-def sync_git_candidate(name, baseline_dir, state_dir, *, net=None, activate=False):
-    """Resolve an active git recipe or pin a fresh candidate; builds may activate it."""
+def sync_git_candidate(name, baseline_dir, state_dir, *, net=None, activate=False, **origin):
+    """Resolve an active git recipe or pin a fresh candidate (from origin, prepare_git_candidate's
+    repo_url and branch, when given); builds may activate it."""
     if not activate:
         try:
             recipe = Path(effective_recipe(name, baseline_dir, state_dir))
@@ -514,7 +509,7 @@ def sync_git_candidate(name, baseline_dir, state_dir, *, net=None, activate=Fals
             return recipe, lock_path, validate_git_candidate(lock_path, name, baseline_dir, state_dir)
         except UpstreamError:
             pass
-    lock_path = prepare_git_candidate(name, baseline_dir, state_dir, net=net)
+    lock_path = prepare_git_candidate(name, baseline_dir, state_dir, net=net, **origin)
     if activate:
         activate_git_candidate(lock_path, name, baseline_dir, state_dir)
     return lock_path.parent / "recipe", lock_path, validate_git_candidate(lock_path, name, baseline_dir, state_dir)
@@ -620,8 +615,8 @@ def _seal_candidate(name, baseline_dir, state_dir, cfg, local, upstream, recipe,
                     stream.write(data)
                 target.chmod(0o600)
         lock = dict(lock, schema=SCHEMA, name=name, patch_revision=cfg["patch_revision"],
-                    local_input_hash=local_hash, upstream_tree_hash=tree_hash(temp / "upstream"),
-                    effective_recipe_hash=tree_hash(temp / "recipe"),
+                    local_input_hash=local_hash, upstream_tree_hash=tree_digest(temp / "upstream"),
+                    effective_recipe_hash=tree_digest(temp / "recipe"),
                     input_hashes={k: hashlib.sha256(v).hexdigest() for k, v in extras.items()}, recipe="recipe")
         lock["candidate_id"] = identity = hashlib.sha256(locachy_config.json_bytes(lock, indent=None, compact=True)).hexdigest()
         locachy_config.write_json_record(temp / "lock.json", lock, locked=False,
@@ -664,7 +659,7 @@ def _intact_candidate(path):
                 st = full.lstat()
                 if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
                     raise UpstreamError("candidate tree is not protected")
-    if tree_hash(path.parent / "upstream") != lock.get("upstream_tree_hash"):
+    if tree_digest(path.parent / "upstream") != lock.get("upstream_tree_hash"):
         raise UpstreamError("upstream recipe tree changed")
     return lock
 
@@ -840,7 +835,7 @@ def validate_candidate(lock_path, name, baseline_dir, state_dir, *, provider=Non
         raise UpstreamError("local recipe or patch changed since Check")
     if lock.get("gate") != cfg.get("gate") or lock.get("patch_revision") != cfg["patch_revision"]:
         raise UpstreamError("candidate gate or patch revision changed")
-    if lock.get("recipe") != "recipe" or tree_hash(path.parent / "recipe") != lock.get("effective_recipe_hash"):
+    if lock.get("recipe") != "recipe" or tree_digest(path.parent / "recipe") != lock.get("effective_recipe_hash"):
         raise UpstreamError("effective candidate recipe changed")
     return lock
 

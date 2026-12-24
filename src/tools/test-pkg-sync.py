@@ -24,6 +24,8 @@ loader = importlib.machinery.SourceFileLoader("sync_package_tool", str(SOURCE / 
 spec = importlib.util.spec_from_loader(loader.name, loader)
 pkg = importlib.util.module_from_spec(spec)
 loader.exec_module(pkg)
+import locachy_aur
+import locachy_board
 import locachy_upstream
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 INSTALL_TRACKED = pkg.install_tracked
@@ -865,7 +867,7 @@ class VulkanDriver(unittest.TestCase):
              mock.patch.object(pkg, "baseline_recipes", lambda: {}), \
              mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
              mock.patch.object(pkg, "local_recipes", lambda build=False: {}), \
-             mock.patch.object(pkg, "dirty_tracked", lambda t: []), \
+             mock.patch.object(pkg, "local_rebuilds", lambda recipes, installed: []), \
              mock.patch.object(pkg, "run_pacman", fake_pacman), \
              mock.patch.object(pkg.subprocess, "check_output", fake_check_output):
             buf = io.StringIO()
@@ -1394,6 +1396,123 @@ class Lookup(unittest.TestCase):
                 pkg.unknown_packages(["xorg-host"])
 
 
+class BoardKernel(unittest.TestCase):
+    """A machine whose profile names the board's own kernel and a driver package. The kernel has no headers and is
+    in no repository of the host; package files are real, pacman and the refresh are doubles, the AUR is never asked."""
+    BOARD = pkg.lsys.BOARD_KERNEL
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pkg-board-", dir=SCRATCH)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.layer = self.root / "board"
+        self.layer.mkdir()
+        (self.root / "packages").write_text("base\n", encoding="utf-8")
+        (self.root / "rc.conf").write_text('machine="acme"\n', encoding="utf-8")
+        (self.root / "machines").mkdir()
+        (self.root / "machines/acme.conf").write_text(
+            f'boot_kernel="{self.BOARD}"\ndriver_packages="acme-uart"\n', encoding="utf-8")
+        (self.root / "built-host").write_text("host-hash\n", encoding="utf-8")
+        self.installed, self.calls, self.answer = {"base": []}, [], ""
+        doubles = dict(
+            MANIFEST=str(self.root / "packages"), RC_CONF=str(self.root / "rc.conf"), MACHINES_DIR=str(self.root / "machines"),
+            LOCAL_DB=str(self.root / "local"), BUILDER_DIR=str(self.root / "builder"), BUILT_HOST_FILE=str(self.root / "built-host"),
+            load_manifest=lambda path=None: ["base"], module_definitions=dict,
+            load_installed_db=lambda: (dict(self.installed), {n: [n] for n in self.installed}, {"base"}),
+            local_packages=lambda db=None: {n: "7.3.7-1" for n in self.installed}, baseline_recipes=dict,
+            local_recipes=lambda build=True: {}, tracked_recipes=lambda recipes: {}, local_names=lambda recipes=None: set(),
+            local_rebuilds=lambda *args: [], recipe_outputs=lambda recipes=None: {}, containers=list, pacman_names=lambda *args: [],
+            needed_vulkan_drivers=lambda *args: [], needed_gpu_packages=lambda *args: [], apps_rows=lambda *args: [],
+            transaction_closure=lambda names, *, resolve=False: set(names) <= {"dkms", "apk-tools"}, source_state=lambda: "rebuild",
+            run_pacman=self.pacman, run=lambda cmd, **how: self.fail(f"a build was started: {cmd}"),
+            plan_inputs=lambda: self.calls.append("inputs") or {}, recorded_source_commit=str, host_hash=lambda: "host-hash",
+            repo_updates=lambda: self.calls.append("databases") or ([], dict.fromkeys(("base", "dkms", "apk-tools"), "7.3.7-1")))
+        self.keys = self.root / "board-keys"
+        self.keys.mkdir()
+        (self.keys / "accepted.rsa.pub").touch()
+        for module, values in ((pkg, doubles), (pkg.lsys, {"BOARD_LAYER": str(self.layer)}),
+                               (pkg.shutil, {"which": lambda name: "/usr/bin/" + name}),
+                               (locachy_board, {"KEYS_DIR": self.keys, "refresh": self.refresh}),
+                               (locachy_aur, {"rpc_info": lambda names, **how: self.assertEqual(list(names), []) or []})):
+            for name, value in values.items():
+                patch = mock.patch.object(module, name, value)
+                patch.start()
+                self.addCleanup(patch.stop)
+
+    def package(self, version):
+        (self.root / ".PKGINFO").write_text(f"pkgname = {self.BOARD}\npkgver = {version}\n", encoding="utf-8")
+        path = self.layer / f"{self.BOARD}-{version}-aarch64.pkg.tar.zst"
+        subprocess.run(["bsdtar", "-acf", str(path), "-C", str(self.root), ".PKGINFO"], check=True)
+        return path
+
+    def refresh(self):
+        self.calls.append("refresh")
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def pacman(self, command, *, quiet=False):
+        self.calls.append(command)
+        self.installed.update({self.BOARD: []} if "-U" in command else {n: [] for n in ("dkms", "apk-tools") if n in command})
+        return True
+
+    def sync(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return pkg.cmd_sync(), out.getvalue()
+
+    def plan(self):
+        self.calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(pkg, "source_state", lambda: "ready"):
+            return pkg.plan(check_source=False)
+
+    def test_sync_installs_the_profiles_kernel_and_keeps_it(self):
+        """The newest of the layer's files; its headers, which nothing has, are asked for nowhere."""
+        self.package("7.3.7-2")
+        newest = self.package("7.3.10-1")
+        status, out = self.sync()
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.calls, ["refresh", ["pacman", "-U", "--needed", "--noconfirm", *OWN, str(newest)],
+                                      ["pacman", "-S", "--needed", "--noconfirm", *OWN, "apk-tools", "dkms"]])
+        self.calls.clear()
+        status, out = self.sync()  # neither installed again nor purged as undeclared
+        self.assertEqual((status, self.calls), (0, []), out)
+        self.assertIn(self.BOARD, pkg.compute_closure(["base"], self.installed, None, roots_only=True))
+
+    def test_sync_stops_for_the_key_before_it_installs_anything(self):
+        (self.keys / "accepted.rsa.pub").unlink()
+        status, out = self.sync()
+        self.assertEqual((status, self.calls), (pkg.KEYS_REFUSED, []), out)
+        self.assertIn(f"Source key to trust: {self.BOARD} {locachy_board.offered_key().fingerprint.upper()}\n", out)
+        self.assertEqual(self.installed, {"base": []})
+
+    def test_check_refreshes_the_layer_first_and_shows_what_the_profile_needs(self):
+        rows = self.plan()
+        self.assertEqual(self.calls, ["refresh", "inputs", "databases"])
+        self.assertIn(("host", "missing", self.BOARD, "", "machine profile package"), rows)
+        self.assertNotIn(self.BOARD + "-headers", [row[2] for row in rows])
+
+    def test_a_note_is_no_change_of_the_host(self):
+        """Installed, its layer gone from the databases: the AUR is not asked for its name, nothing is to be done."""
+        self.installed.update({self.BOARD: [], "dkms": [], "apk-tools": []})
+        key = locachy_board.offered_key()
+        for answer, text in (("the mirror did not answer;\nthe installed kernel stays", "the mirror did not answer; the installed"),
+                             (locachy_board.BoardError("no kernel for this board"), "no kernel for this board"),
+                             (key, "its key is not trusted yet")):
+            with self.subTest(text=text):
+                self.answer = answer
+                rows = self.plan()
+                self.assertEqual([row[:2] for row in rows], [("host", "note")], rows)
+                self.assertTrue(rows[0][2].startswith(self.BOARD + ": ") and text in rows[0][2], rows)
+                self.assertEqual(pkg.targets_of(rows), [])
+        self.assertLess(len(rows[0][2]), 200)  # packages.c keeps no more of it
+
+    def test_a_machine_without_it_never_asks_for_it(self):
+        (self.root / "rc.conf").write_text("", encoding="utf-8")
+        self.assertEqual(self.plan(), [])
+        self.assertEqual(self.calls, ["inputs", "databases"])
+
+
 class JobRoute(unittest.TestCase):
     """Online, every host mutation is a fixed system job; nothing changes the
     host in the calling process, and forms without a job are refused."""
@@ -1547,7 +1666,7 @@ class DomainInheritance(unittest.TestCase):
 
 
 class InstalledSize(unittest.TestCase):
-    """get_installed_size reads the entry whose %NAME% is the package: git's
+    """A package's size is of the entry whose %NAME% is the package: git's
     entry is never git-lfs's, whatever order the database is listed in."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pkg-size-", dir=SCRATCH)
@@ -1558,23 +1677,23 @@ class InstalledSize(unittest.TestCase):
             (db / directory).mkdir()
             (db / directory / "desc").write_text(
                 f"%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%SIZE%\n{size}\n", encoding="utf-8")
-        p = mock.patch.object(pkg, "LOCAL_DB", str(db))
-        p.start()
-        self.addCleanup(p.stop)
+        self.db = str(db)
+
+    def sizes(self, *names):
+        return {name: {n: r["size"] for n, r in pkg.locachy_stack.local_db_records(self.db, name=name).items()}
+                for name in names}
 
     def test_each_name_gets_its_own_entry(self):
-        self.assertEqual(pkg.get_installed_size("git"), "2.0M")
-        self.assertEqual(pkg.get_installed_size("git-lfs"), "5K")
-        self.assertEqual(pkg.get_installed_size("gi"), "")
-        self.assertEqual(pkg.get_installed_size("not-installed"), "")
+        self.assertEqual(self.sizes("git", "git-lfs", "gi", "not-installed"),
+                         {"git": {"git": 2097152}, "git-lfs": {"git-lfs": 5120}, "gi": {}, "not-installed": {}})
+        self.assertEqual({n: r["size"] for n, r in pkg.locachy_stack.local_db_records(self.db).items()},
+                         {"git": 2097152, "git-lfs": 5120})
 
     def test_the_listing_order_does_not_pick_the_prefix_entry(self):
         """A first-match lookup returns git-lfs's size for git when git-lfs is
         listed first; the answer must not depend on that order."""
-        listed = pkg.glob.glob
-        with mock.patch.object(pkg.glob, "glob", lambda pattern: sorted(listed(pattern), reverse=True)):
-            self.assertEqual(pkg.get_installed_size("git"), "2.0M")
-            self.assertEqual(pkg.get_installed_size("git-lfs"), "5K")
+        with mock.patch.object(pkg.locachy_stack, "sorted", lambda names: sorted(names, reverse=True), create=True):
+            self.assertEqual(self.sizes("git", "git-lfs"), {"git": {"git": 2097152}, "git-lfs": {"git-lfs": 5120}})
 
 
 class UpdateState(unittest.TestCase):
@@ -1727,7 +1846,8 @@ class RunPacman(unittest.TestCase):
     def test_databases_that_cannot_be_checked_refuse_a_sync(self):
         err = io.StringIO()
         with mock.patch.object(pkg, "host_databases_mismatch", HOST_DATABASES_MISMATCH), \
-                mock.patch.object(pkg.locachy_stack, "published_mismatch", side_effect=OSError("no such file")), \
+                mock.patch.object(pkg.locachy_stack.locachy_config, "read_json", return_value={}), \
+                mock.patch.object(pkg.locachy_stack, "repositories", side_effect=OSError("no such file")), \
                 contextlib.redirect_stderr(err):
             self.assertFalse(pkg.run_pacman(["pacman", "-S", "x"]))
         self.assertEqual(self.runs, [])

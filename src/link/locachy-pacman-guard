@@ -28,8 +28,6 @@ Boundaries, by design:
 - pacman -Sy alone (a database refresh) runs no transaction, so no hook: it
   is not guarded, and neither is anything that writes to the host without pacman.
 """
-from importlib import import_module
-from functools import partial
 import os
 import select
 import sys
@@ -39,13 +37,11 @@ sys.dont_write_bytecode = True
 # else /usr/local/lib/locachy (also on every python3's path: locachy.pth).
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
+import locachy_jobs as jobs  # noqa: E402
+
 LOCK = "/run/locachy/pkg.lock"  # the same domain locachy-pkg and the jobs runner use
 PACMAN_CONF = "/etc/pacman.conf"
 PACMAN_SYNC = "/var/lib/pacman/sync"
-
-
-jobs = partial(import_module, "locachy_jobs")
-stack = partial(import_module, "locachy_stack")
 
 
 def fail(message):
@@ -77,16 +73,16 @@ def hold(lock_fd, pidfd):
 
 def pre():
     try:
-        module = jobs()
-        mode = module.execution_mode()
+        mode = jobs.execution_mode()
     except (OSError, RuntimeError, ValueError) as e:
         return fail(f"cannot tell whether this is a system job: {e}; the transaction is refused")
     if mode != "queue":
         return 0  # a job holds the domain for its own pacman; offline has none
-    pid = module.pacman_ancestor()
+    pid = jobs.pacman_ancestor()
     if pid is None:
         return fail("not run by pacman; the transaction is refused")
     try:
+        import locachy_stack as stack
         import locachy_transaction as transaction
     except ImportError as e:
         return fail(f"cannot take the host package domain ({e}); the transaction is refused")
@@ -96,13 +92,7 @@ def pre():
         return fail("the host package domain is busy (a LOCachy job or package operation runs); "
                     "nothing changed, try again later")
     # Checked under the domain: no LOCachy transaction can publish meanwhile.
-    try:
-        repository_stack = stack()
-    except ImportError as e:
-        mismatch = f"the published repository databases cannot be checked ({e})"
-    else:
-        mismatch = repository_stack.published_mismatch(PACMAN_SYNC, PACMAN_CONF, repository_stack.RECORD)
-    if mismatch:
+    if mismatch := stack.published_mismatch(PACMAN_SYNC, PACMAN_CONF, stack.RECORD):
         os.close(fd)
         return fail(f"{mismatch}; nothing changed. A plain pacman replaced the stacked repository "
                     "databases: LOCachy's update publishes them again")
@@ -111,7 +101,7 @@ def pre():
     except OSError as e:
         os.close(fd)
         return fail(f"cannot follow pacman ({e}); nothing changed")
-    if module.pacman_ancestor(target=pid) != pid:
+    if jobs.pacman_ancestor(target=pid) != pid:
         os.close(pidfd)
         os.close(fd)
         return fail("pacman changed while it was followed; nothing changed")

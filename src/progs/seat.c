@@ -809,7 +809,6 @@ int main(int argc, char **argv)
             else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
         }
     }
-    seat_display_card[0] = '\0';
     const char *card_env = getenv("LOCACHY_DRM_CARD");
     if (card_env && *card_env) snprintf(seat_display_card, sizeof seat_display_card, "%s", card_env);
     else rc_get("display_card", seat_display_card, sizeof seat_display_card);
@@ -863,7 +862,6 @@ int main(int argc, char **argv)
     int cfd = -1, comp_status = 0;
     double display_started = uptime();
     pid_t bar_pid = -1, control_pid = -1;
-    window_requests = -1;
     if (startup == CLIENTS_STARTED) start_labwc_clients(ctl, &bar_pid, &control_pid);
 
     say("seat: started %s (pid %d), seatd socket %s", argv[1], (int)comp_pid, sock_path);

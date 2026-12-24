@@ -185,10 +185,8 @@ static void win_closed(struct wl_toplevel *t)
     wl_capture_free(&w->ow.cap);
     wl_image_free(&w->ow.img);
     wl_image_free(&w->scaled);
-    for (struct output *o = OUTPUTS; o; o = (struct output *)o->lo.next) {
-        o->selected = o->hovered = -1;
-        o->layout_dirty = o->lo.dirty = 1;
-    }
+    for (struct output *o = OUTPUTS; o; o = (struct output *)o->lo.next) o->selected = o->hovered = -1;
+    invalidate_layouts(t);
 }
 
 static const struct wl_toplevel_ops win_ops = {
@@ -320,11 +318,7 @@ static void label(uint32_t *px, int W, int H, int cx, int y, int width, const ch
     panel_text_fit(fit, sizeof fit, s, width - 2 * pad, f);
     int tw = panel_text_width(fit, f) + 2 * pad;
     wl_draw_round_rect(px, W, H, cx - tw / 2, y, tw, ch + ch / 4, ch / 3, 0, bg);
-    if ((bg >> 24) == 255) {
-        panel_text(px, W, H, W, cx - tw / 2 + pad, y + ch / 8, fit, fg, bg, f);
-    } else {
-        wl_draw_text_over(px, W, H, cx - tw / 2 + pad, y + ch / 8, fit, fg, f, ch, INT_MAX);
-    }
+    panel_text(px, W, H, W, cx - tw / 2 + pad, y + ch / 8, fit, fg, bg, f);
 }
 
 /* How far a window dragged by touch is on its way down: 0 where pressed, 1

@@ -187,19 +187,15 @@ def _https_capture(cmd, policy, limit, deadline, *, stdout=None):
         raise TransferTooLarge(_("more than {limit} bytes").format(limit=exc.limit)) from exc
 
 
-def fetch_https(url, *, policy: HttpsPolicy | None = None, netns=NS, timeout=60, text=False,
-                attempts=1, retry_delay=0, clock=time, privilege_policy=None) -> bytes | str:
+def fetch_https(url, *, policy: HttpsPolicy, text=False, attempts=1, retry_delay=0, clock=time,
+                privilege_policy=None) -> bytes | str:
     """Fetch bounded metadata, returning bytes or decoded UTF-8 text.
 
-    The default is 8 MiB, no redirects, and a required network namespace.
-    An explicit policy controls namespace and timing, and can cap the whole
+    The policy controls namespace and timing, and can cap the whole
     retry budget with deadline. By default root fetches run as nobody; callers
     with an existing privilege/namespace wrapper can supply privilege_policy. Callers own
     authority validation and fallback policy.
     """
-    if policy is None:
-        policy = HttpsPolicy(max_bytes=8 << 20, max_time=timeout, cwd="/",
-                             netns_policy=partial(locachy_sys.netns_argv, ns=netns, required=True))
     limit = policy.max_bytes
     if limit is None or limit <= 0 or attempts < 1 or retry_delay < 0:
         raise ValueError(_("metadata fetch needs a positive byte limit and attempt budget"))

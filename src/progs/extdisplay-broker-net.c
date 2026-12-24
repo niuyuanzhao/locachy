@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #endif
 
+#include "base.h"
 #include "extdisplay-broker.h"
 #include "file-io.h"
 
@@ -127,12 +128,7 @@ static int link_each(struct nlmsghdr *h, void *context)
     if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
     if (list->count == list->max) {
         if (!list->grow) return 0;
-        if (list->max > INT_MAX / 2) return -EOVERFLOW;
-        int max = list->max ? list->max * 2 : 16;
-        struct link_info *more = reallocarray(list->links, (size_t)max, sizeof *more);
-        if (!more) return -errno;
-        list->links = more;
-        list->max = max;
+        if (!base_grow(&list->links, &list->max, (size_t)list->count + 1, sizeof *list->links)) return -errno;
     }
     struct link_info *info = &list->links[list->count++];
     struct ifinfomsg *ifi = NLMSG_DATA(h);

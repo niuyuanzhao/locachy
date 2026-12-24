@@ -150,12 +150,11 @@ static int skip_disk(const char *name)
     return 0;
 }
 
-/* A partition's sysfs directory is in its disk's; reads line if out != NULL, else writes path into path. */
+/* The first line of a disk's file in sysfs, or of a partition's, whose directory is in its disk's. */
 static int block_attr(const char *disk, const char *part, const char *file, char *out, size_t size)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s/sys/block%s%s%s%s%s%s", SYS_ROOT, disk ? "/" : "", disk ? disk : "",
-             part ? "/" : "", part ? part : "", file ? "/" : "", file ? file : "");
+    snprintf(path, sizeof path, "%s/sys/block/%s/%s%s%s", SYS_ROOT, disk, part ? part : "", part ? "/" : "", file);
     return base_read_line(path, out, size) < 0 ? -1 : 0;
 }
 
@@ -194,8 +193,7 @@ static int classify(const char *name, struct disk *k)
             snprintf(file, sizeof file, "%s/subsystem", real);
             ssize_t len = readlink(file, link, sizeof link - 1);
             link[len > 0 ? len : 0] = '\0';
-            const char *subsystem = strrchr(link, '/');
-            subsystem = subsystem ? subsystem + 1 : link;
+            const char *subsystem = base_path_name(link);
             firewire |= !strcmp(subsystem, "firewire");
             if (!strcmp(subsystem, "usb")) {
                 char line[128];
@@ -625,22 +623,19 @@ static void scan(void)
         char out[sizeof managed_uuids + 1], err[512];
         char *argv[] = { DRIVES_STORAGE, "owned-uuids", "--manifest", DRIVES_VOLUMES, NULL };
         int rc = base_run_capture(argv, out, sizeof out, err, sizeof err, 2000), saved = errno;
-        volumes_generation = vst; volumes_loaded = 1; nmanaged_uuids = 0; volumes_bad = 1;
-        if (rc != 0) {
+        volumes_generation = vst; volumes_loaded = 1; nmanaged_uuids = 0; volumes_bad = rc != 0;
+        if (rc != 0)
             say("drives: cannot read registered UUIDs from %s: %.270s; pausing automount", DRIVES_VOLUMES,
                 err[0] ? err : rc < 0 ? strerror(saved) : "storage query failed");
-        } else {
-            int ok = 1;
-            for (const char *p = out; *p;) {
-                const char *end = strchr(p, '\n');
-                if (!end || end == p || (size_t)(end - p) >= sizeof managed_uuids[0] || nmanaged_uuids >= MAX_MANAGED_UUIDS) {
-                    say("drives: invalid or too many registered UUIDs in %s; pausing automount", DRIVES_VOLUMES);
-                    ok = 0; break;
-                }
-                snprintf(managed_uuids[nmanaged_uuids++], sizeof managed_uuids[0], "%.*s", (int)(end - p), p);
-                p = end + 1;
+        for (const char *p = out; !volumes_bad && *p;) {
+            const char *end = strchr(p, '\n');
+            if (!end || end == p || (size_t)(end - p) >= sizeof managed_uuids[0] || nmanaged_uuids >= MAX_MANAGED_UUIDS) {
+                say("drives: invalid or too many registered UUIDs in %s; pausing automount", DRIVES_VOLUMES);
+                volumes_bad = 1;
+                break;
             }
-            if (ok) volumes_bad = 0;
+            snprintf(managed_uuids[nmanaged_uuids++], sizeof managed_uuids[0], "%.*s", (int)(end - p), p);
+            p = end + 1;
         }
     }
     retry_pending = 0;
@@ -880,7 +875,6 @@ static int eject_job(int c, const struct drive *d, const char *name)
             }
             if (!medium) {
                 say("drives: %s: SYNCHRONIZE CACHE %s, START STOP UNIT %s", k->name, status[0], status[1]);
-                how = "flushed";
             } else if (!ok) {
                 how = "flushed (the medium was not ejected)";
             } else {
@@ -1013,10 +1007,8 @@ static void lock_watch_event(const struct inotify_event *ev, void *arg)
     int *due = arg;
     if (*due < 0 || (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))) {
         *due = -1;
-    } else {
-        const char *leaf = strrchr(DRIVES_LOCKED, '/');
-        if ((ev->mask & IN_Q_OVERFLOW) || (ev->len && !strcmp(ev->name, leaf ? leaf + 1 : DRIVES_LOCKED)))
-            *due = 1;
+    } else if ((ev->mask & IN_Q_OVERFLOW) || (ev->len && !strcmp(ev->name, base_path_name(DRIVES_LOCKED)))) {
+        *due = 1;
     }
 }
 
@@ -1058,32 +1050,26 @@ static int setup_top(void)
     return 0;
 }
 
+/* --classify's line for a disk: name, kind, diskseq. */
+static void print_kind(const char *name)
+{
+    struct disk k = { 0 };
+    printf("%s\t%s\t%llu\n", name, kind_names[classify(name, &k)], disk_seq(name));
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--classify") == 0) {
-        DIR *block = NULL;
-        if (argc == 2) {
-            char path[PATH_MAX];
-            snprintf(path, sizeof path, "%s/sys/block", SYS_ROOT);
-            block = opendir(path);
-            if (!block) return 0;
+        for (int i = 2; i < argc; i++) {
+            const char *name = base_path_name(argv[i]);
+            if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) >= sizeof disks[0].name) return 2;
+            print_kind(name);
         }
-        for (int i = 2;;) {
-            const char *name;
-            if (block) {
-                struct dirent *e = readdir(block);
-                if (!e) break;
-                name = e->d_name;
-                if (skip_disk(name)) continue;
-            } else {
-                if (i == argc) break;
-                const char *arg = argv[i++], *slash = strrchr(arg, '/');
-                name = slash ? slash + 1 : arg;
-                if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) >= sizeof disks[0].name) return 2;
-            }
-            struct disk k = { 0 };
-            printf("%s\t%s\t%llu\n", name, kind_names[classify(name, &k)], disk_seq(name));
-        }
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/sys/block", SYS_ROOT);
+        DIR *block = argc == 2 ? opendir(path) : NULL;
+        for (struct dirent *e; block && (e = readdir(block)) != NULL;)
+            if (!skip_disk(e->d_name)) print_kind(e->d_name);
         if (block) closedir(block);
         return 0;
     }
@@ -1108,8 +1094,6 @@ int main(int argc, char **argv)
     int sigfd = base_signalfd_open(signals, sizeof signals / sizeof *signals, 1, &oldmask);
     if (sigfd < 0) {
         say("drives: signalfd failed: %m");
-        if (uevent >= 0) close(uevent);
-        if (control >= 0) close(control);
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);

@@ -276,6 +276,9 @@ static struct tray_item *item_find(const struct tray *t, const struct item_key *
     return NULL;
 }
 
+/* The watcher's name for an item: the bus name and the object path. */
+static GVariant *item_id(const struct tray_item *it) { return g_variant_new_printf("%s%s", it->bus, it->path); }
+
 static void item_props(GObject *src, GAsyncResult *res, gpointer data)
 {
     struct item_key *k = data;
@@ -293,7 +296,7 @@ static void item_props(GObject *src, GAsyncResult *res, gpointer data)
         bars_dirty = 1;
     }
     if (v) g_variant_unref(v);
-    free(k);
+    g_free(k);
 }
 
 /* Fetch on registration and on any status notifier signal. */
@@ -301,16 +304,11 @@ static void item_update(GDBusConnection *conn, const gchar *sender, const gchar 
                         const gchar *signal, GVariant *params, gpointer data)
 {
     (void)sender; (void)path; (void)iface; (void)signal; (void)params;
-    const struct item_key *key = data;
-    const struct tray *t = tray_of(conn);
-    if (!item_find(t, key)) return;
-    struct item_key *k = malloc(sizeof *k);
-    if (k) {
-        *k = *key;
+    const struct item_key *k = data;
+    if (item_find(tray_of(conn), k))
         g_dbus_connection_call(conn, k->bus, k->path, "org.freedesktop.DBus.Properties", "GetAll",
                                g_variant_new("(s)", ITEM_IFACE), G_VARIANT_TYPE("(a{sv})"),
-                               G_DBUS_CALL_FLAGS_NONE, 2000, NULL, item_props, k);
-    }
+                               G_DBUS_CALL_FLAGS_NONE, 2000, NULL, item_props, g_memdup2(k, sizeof *k));
 }
 
 static void item_gone(GDBusConnection *conn, const gchar *bus, gpointer data)
@@ -328,11 +326,9 @@ static void item_gone(GDBusConnection *conn, const gchar *bus, gpointer data)
         if (!it) break;
         *p = it->next;
         if (bus) {
-            char id[400];
-            snprintf(id, sizeof id, "%s%s", it->bus, it->path);
             say("locachy-bar: %s: a tray item went away", t->name);
             g_dbus_connection_emit_signal(conn, NULL, "/StatusNotifierWatcher", WATCHER, "StatusNotifierItemUnregistered",
-                                          g_variant_new("(s)", id), NULL);
+                                          g_variant_new("(@s)", item_id(it)), NULL);
         }
         if (it->watch) g_bus_unwatch_name(it->watch);
         if (it->signals && conn) g_dbus_connection_signal_unsubscribe(conn, it->signals);
@@ -362,18 +358,14 @@ static void watcher_call(GDBusConnection *conn, const gchar *sender, const gchar
             base_copy_z(it->title, sizeof it->title, t->name);
             while (*tail) tail = &(*tail)->next;
             *tail = it;
-            struct item_key *watch = malloc(sizeof k), *signals = malloc(sizeof k);
-            if (watch) *watch = k;
-            if (signals) *signals = k;
             it->watch = g_bus_watch_name_on_connection(conn, it->bus, G_BUS_NAME_WATCHER_FLAGS_NONE,
-                                                       NULL, item_gone, watch, free);
-            it->signals = g_dbus_connection_signal_subscribe(conn, it->bus, ITEM_IFACE, NULL, it->path,
-                                                             NULL, G_DBUS_SIGNAL_FLAGS_NONE, item_update, signals, free);
+                                                       NULL, item_gone, g_memdup2(&k, sizeof k), g_free);
+            it->signals = g_dbus_connection_signal_subscribe(conn, it->bus, ITEM_IFACE, NULL, it->path, NULL,
+                                                             G_DBUS_SIGNAL_FLAGS_NONE, item_update,
+                                                             g_memdup2(&k, sizeof k), g_free);
             item_update(conn, NULL, NULL, NULL, NULL, NULL, &k);
-            char id[400];
-            snprintf(id, sizeof id, "%s%s", it->bus, it->path);
             g_dbus_connection_emit_signal(conn, NULL, "/StatusNotifierWatcher", WATCHER, "StatusNotifierItemRegistered",
-                                          g_variant_new("(s)", id), NULL);
+                                          g_variant_new("(@s)", item_id(it)), NULL);
             say("locachy-bar: %s: tray item %s%s", t->name, it->bus, it->path);
             forget_buttons(NULL);
         }
@@ -394,11 +386,8 @@ static GVariant *watcher_get(GDBusConnection *conn, const gchar *sender, const g
     if (strcmp(prop, "RegisteredStatusNotifierItems") == 0) {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
-        for (struct tray_item *it = t ? t->items : NULL; it; it = it->next) {
-            char id[400];
-            snprintf(id, sizeof id, "%s%s", it->bus, it->path);
-            g_variant_builder_add(&b, "s", id);
-        }
+        for (struct tray_item *it = t ? t->items : NULL; it; it = it->next)
+            g_variant_builder_add_value(&b, item_id(it));
         return g_variant_builder_end(&b);
     }
     if (strcmp(prop, "IsStatusNotifierHostRegistered") == 0) return g_variant_new_boolean(TRUE);
@@ -702,12 +691,8 @@ static void taskbar_collect(const struct bar *b, struct taskbar_frame *list)
     for (struct window *w = FIRST_WIN; w && list->count < MAX_ENTRIES; w = (struct window *)w->tl.next) {
         /* A window is in the list of each screen it is on; one on none (minimized,
          * or not yet shown), in the list of the screen it was last on, or of all. */
-        int on = w->tl.noutputs == 0;
-        for (int i = 0; i < w->tl.noutputs; i++) if (w->tl.outputs[i] == b->output) on = 1;
-        if (w->tl.noutputs == 0 && w->last) {
-            for (struct bar *o = bars; o; o = o->next)
-                if (o->output == w->last) { on = o == b; break; }
-        }
+        int on = w->tl.noutputs == 0 && (!w->last || w->last == b->output);
+        for (int i = 0; i < w->tl.noutputs; i++) on |= w->tl.outputs[i] == b->output;
         if (!on) continue;
         struct entry *x = &list->entries[list->count++];
         *x = (struct entry){ .win = w, .top = w->tl.title[0] ? w->tl.title : _("(untitled)") };
@@ -757,17 +742,15 @@ static void draw_windows(struct bar *b, const struct taskbar_frame *list, uint32
     int scroll = width < BUTTON_MIN * cw || n > MAX_BUTTONS - 2;
     int need_compact = avail < BUTTON_MIN * cw || (scroll && avail < BUTTON_MIN * cw + 2 * arrow);
     int shown = n;
-    char compact_top[96], compact_bottom[96];
     struct entry compact = { 0 };
     if (need_compact) {
         if (avail < 4 * cw) return;
         /* TRANSLATORS: %d is open window/tray count on a compact taskbar switcher button; keep short. */
-        snprintf(compact_top, sizeof compact_top, _("Win %d"), n);
+        snprintf(compact.second, sizeof compact.second, _("Win %d"), n);
+        compact.top = compact.second;
         /* TRANSLATORS: compact taskbar button hint: opens window overview; keep short. */
-        base_copy_z(compact_bottom, sizeof compact_bottom,
-                    focus >= 0 && e[focus].top && e[focus].top[0] ? e[focus].top : _("Switch"));
-        compact = (struct entry){ .top = compact_top, .bottom = compact_bottom,
-                                  .style = list->attention ? ENTRY_ATTENTION : ENTRY_FOCUSED };
+        compact.bottom = focus >= 0 && e[focus].top[0] ? e[focus].top : _("Switch");
+        compact.style = list->attention ? ENTRY_ATTENTION : ENTRY_FOCUSED;
         width = avail > BUTTON_MAX * cw ? BUTTON_MAX * cw : avail;
         shown = 1;
         scroll = b->first = 0;
@@ -791,8 +774,8 @@ static void draw_windows(struct bar *b, const struct taskbar_frame *list, uint32
     for (int i = b->first; i < n && i < b->first + shown; i++) {
         const struct entry *entry = need_compact ? &compact : &e[i];
         char top[160], bottom[160];
-        panel_text_fit(top, need_compact ? sizeof compact_top : sizeof top, entry->top, room, f);
-        panel_text_fit(bottom, need_compact ? sizeof compact_bottom : sizeof bottom, entry->bottom, room, f);
+        panel_text_fit(top, sizeof top, entry->top, room, f);
+        panel_text_fit(bottom, sizeof bottom, entry->bottom, room, f);
         uint32_t bg = entry->style == ENTRY_FOCUSED ? WIN_ON : entry->style == ENTRY_ATTENTION ? WIN_ATTN : WIN_BG;
         uint32_t top_fg = entry->style == ENTRY_FOCUSED ? WIN_ON_FG :
                           entry->style == ENTRY_ATTENTION ? theme_argb(THEME_BG, 0xFF000000u) :
@@ -971,9 +954,6 @@ static void render_osk(struct overlay *o);
 static void osk_toggle_focus(int nav);
 enum osk_input { OSK_DOWN, OSK_MOVE, OSK_UP, OSK_CANCEL, OSK_FORGET };
 static int osk_input_step(enum osk_input event, int touch, int32_t id, double x, double y);
-static void catchers(int on);
-
-static int question_active(void);
 
 static uint64_t desktop_wait_pressed;
 
@@ -1223,13 +1203,13 @@ static void bar_click(struct bar *b, double lx, double ly, uint32_t button, uint
         case STATUS_CC: bar_cc_action(r->cc_action, NULL); break;
         case STATUS_ROTATE: { int on; if (cc_rotation(bar_tablet_on, &on, 1)) bars_dirty = 1; break; }
         case STATUS_CLOSE: {
-            struct window *target = NULL, *fallback = NULL;
-            for (struct window *w = FIRST_WIN; w && !target; w = (struct window *)w->tl.next) {
+            struct window *target = NULL;
+            int here = 0; /* target is on this screen; otherwise the last one with the focus */
+            for (struct window *w = FIRST_WIN; w && !here; w = (struct window *)w->tl.next) {
                 if (!w->tl.activated || w->tl.minimized) continue;
-                fallback = w;
-                for (int k = 0; k < w->tl.noutputs; k++) if (w->tl.outputs[k] == b->output) { target = w; break; }
+                target = w;
+                for (int k = 0; k < w->tl.noutputs; k++) here |= w->tl.outputs[k] == b->output;
             }
-            if (!target) target = fallback;
             if (target) { zwlr_foreign_toplevel_handle_v1_close(target->tl.handle); if (display) wl_display_flush(display); }
             break;
         }
@@ -1605,7 +1585,7 @@ static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
     if (o->l.surf && out && out != o->output) overlay_destroy(o);
     if (!o->l.surf) { const struct bar *b = *bar_for_output(out, NULL); o->scale120 = b && b->l.viewport ? b->l.scale120 : 120; }
     int scaled = o->l.surf ? o->l.viewport != NULL : layer_globals.scale_mgr && layer_globals.viewporter;
-    if (outp) *outp = out;
+    *outp = out;
     return scaled ? o->scale120 : 120;
 }
 
@@ -1784,7 +1764,6 @@ static int nlayouts, active_layout, cur_layout; /* the seat's; the last key's ke
 static struct xkb_compose_state *compose_st;
 static struct zwp_virtual_keyboard_v1 *text_vkbd;
 static int input_epoch;
-static void reset_keyboard_state(void);
 static void clear_virtual_keys(void);
 
 /* Caps Lock locked, as the keyboard's xkb state has it. */
@@ -2298,6 +2277,11 @@ static void desktop_wait_set(uint64_t generation)
     else render_desktop_wait(&desktop_wait);
 }
 
+static int question_active(void)
+{
+    return modal_specs[visible_modal].route == ROUTE_QUESTION || again.pending;
+}
+
 /* The overview is a separate Wayland client (also started by labwc), not a
  * foreign toplevel. Use the same runtime pid file and comm check it uses to
  * detect another instance, without signalling that process. */
@@ -2748,7 +2732,12 @@ static int open_credentials(int client, int user)
 #define BAR_APP_COMMAND "/usr/local/bin/locachy-app"
 #endif
 
-static int bar_needs_own_tor(const char *name);
+static int bar_needs_own_tor(const char *name)
+{
+    char events[PATH_MAX + 128];
+    snprintf(events, sizeof events, app_events_path, LAUNCH_CGROUP_ROOT, name);
+    return own_tor_needed(LAUNCH_CONF_DIR, events, name);
+}
 
 #ifndef BAR_CONTROL_SOCKET
 #define BAR_CONTROL_SOCKET "/run/user/0/locachy-control.sock"
@@ -2852,18 +2841,6 @@ static void deliver(int client, const char *name, int user_picked)
     if (bar_needs_own_tor(name))
         modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = client, .name = name, .target = choose.target });
     else deliver_app(client, name, choose.target, 0);
-}
-
-static int question_active(void)
-{
-    return modal_specs[visible_modal].route == ROUTE_QUESTION || again.pending;
-}
-
-static int bar_needs_own_tor(const char *name)
-{
-    char events[PATH_MAX + 128];
-    snprintf(events, sizeof events, app_events_path, LAUNCH_CGROUP_ROOT, name);
-    return own_tor_needed(LAUNCH_CONF_DIR, events, name);
 }
 
 /* Show or expire a warning; an active chooser keeps its own FD. */
@@ -3310,17 +3287,15 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
     if (!px) return card_h;
 
     uint32_t bg = in_center ? theme_argb(THEME_SURFACE, 0xFF1C2836u) : OVL_BG, border = NOTE_LINE;
-    uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu), acc_bg = theme_argb(THEME_ACCENT, 0xFF46669Au);
-    uint32_t on_acc = theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu);
     int card_hi = hovered && hovered->kind == NOTE_HIT_CARD && hovered->note_idx == idx;
     panel_fill(px, bw, bh, bw, ox, oy, card_w, card_h, bg);
-    wl_draw_round_rect(px, bw, bh, ox, oy, card_w, card_h, 0, 1, card_hi ? acc_bg : border);
+    wl_draw_round_rect(px, bw, bh, ox, oy, card_w, card_h, 0, 1, card_hi ? WIN_ON : border);
     if (stripe) panel_fill(px, bw, bh, bw, ox + 1, oy + 1, 3, card_h - 2,
-                           n->urgency == 2 ? theme_argb(THEME_WARNING, 0xFFFFD17Au) : acc_bg);
+                           n->urgency == 2 ? theme_argb(THEME_WARNING, 0xFFFFD17Au) : WIN_ON);
 
     int close_w = cw * 3, close_x = ox + card_w - pad_x - close_w;
     int close_hi = hovered && hovered->kind == NOTE_HIT_CLOSE && hovered->note_idx == idx;
-    uint32_t xbg = close_hi ? acc_bg : bg, xfg = close_hi ? on_acc : NOTE_DIM;
+    uint32_t xbg = close_hi ? WIN_ON : bg, xfg = close_hi ? WIN_ON_FG : NOTE_DIM;
     panel_fill(px, bw, bh, bw, close_x, meta_y, close_w, ch, xbg);
     panel_text(px, bw, bh, bw, close_x + cw, meta_y, "x", xfg, xbg, fbold);
     note_hit_add(hl, close_x - 2, meta_y - 2, close_x + close_w + 2, meta_y + ch + 2, NOTE_HIT_CLOSE, idx, 0);
@@ -3341,7 +3316,7 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
         if (ax + aw > ox + card_w - pad_x) aw = ox + card_w - pad_x - ax;
         if (aw < 3 * cw) break;
         int hi = hovered && hovered->kind == NOTE_HIT_ACTION && hovered->note_idx == idx && hovered->action_idx == k;
-        uint32_t abg = hi ? acc_bg : ctrl_bg, afg = hi ? on_acc : OVL_FG1;
+        uint32_t abg = hi ? WIN_ON : WIN_BG, afg = hi ? WIN_ON_FG : OVL_FG1;
         char fit[64];
         panel_text_fit(fit, sizeof fit, n->actions[k].label, aw - cw, freg);
         panel_fill(px, bw, bh, bw, ax, act_y, aw, btn_h, abg);
@@ -3355,7 +3330,8 @@ static int note_card_paint(struct note *n, int idx, uint32_t *px, int bw, int bh
     return card_h;
 }
 
-static int right_panel_max_h(struct wl_output *out, uint32_t s120, int sh, int margin)
+/* The room below the bar for a panel with this margin, in buffer pixels. */
+static int panel_max_h(struct wl_output *out, uint32_t s120, int sh, int margin)
 {
     const struct bar *ob = *bar_for_output(out, NULL);
     int bar_h = (int)bar_total_height(ob, s120);
@@ -3387,7 +3363,7 @@ static void render_notes(struct overlay *o)
     int max_lw = sw > 2 * o->margin + (center ? 0 : 80) ? sw - 2 * o->margin : sw;
     int lw = center ? NOTE_CENTER_WIDTH_LOGICAL : NOTE_WIDTH_LOGICAL;
     int panel_w = wl_scale_pixels(lw < max_lw ? lw : max_lw, s120);
-    int max_h = right_panel_max_h(out, s120, sh, o->margin);
+    int max_h = panel_max_h(out, s120, sh, o->margin);
     int cap_h = max_h * 7 / 10 < hdr_h + 4 * ch ? max_h : max_h * 7 / 10;
 
     int index[NOTE_HISTORY], height[NOTE_HISTORY], count = 0, content_h = center && !nnotes ? ch + 2 * pad : 0;
@@ -3408,8 +3384,6 @@ static void render_notes(struct overlay *o)
     while (center && first < count && acc + height[first] <= notes_center_scroll) acc += height[first++];
 
     uint32_t *px = o->frame.px, bg = OVL_BG, border = NOTE_LINE;
-    uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu), acc_bg = theme_argb(THEME_ACCENT, 0xFF46669Au);
-    uint32_t on_acc = theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu);
     int have_hover = hits->hover >= 0 && hits->hover < hits->count;
     struct note_hit hovered = have_hover ? hits->items[hits->hover] : (struct note_hit){ 0 };
     hits->count = 0;
@@ -3429,7 +3403,7 @@ static void render_notes(struct overlay *o)
             if (!hbtns[i].show) continue;
             int bw_i = panel_text_width(hbtns[i].lbl, freg) + 2 * cw, bx = rx - bw_i;
             int hi = hbtns[i].active || (have_hover && hovered.kind == hbtns[i].kind);
-            uint32_t bbg = hi ? acc_bg : ctrl_bg, bfg = hi ? on_acc : OVL_FG1;
+            uint32_t bbg = hi ? WIN_ON : WIN_BG, bfg = hi ? WIN_ON_FG : OVL_FG1;
             panel_fill(px, o->bw, o->bh, o->bw, bx, pad, bw_i, btn_h, bbg);
             wl_draw_round_rect(px, o->bw, o->bh, bx, pad, bw_i, btn_h, 0, 1, border);
             panel_text(px, o->bw, o->bh, o->bw, bx + cw, pad + (btn_h - ch) / 2, hbtns[i].lbl, bfg, bbg, freg);
@@ -3459,8 +3433,8 @@ static void render_notes(struct overlay *o)
     if (max_scroll > 0 && view_h > 8) {
         int thumb_h = view_h * view_h / content_h < 16 ? 16 : view_h * view_h / content_h;
         int track_x = o->bw - pad - sb_w, thumb_y = body_top + (view_h - thumb_h) * notes_center_scroll / max_scroll;
-        panel_fill(px, o->bw, o->bh, o->bw, track_x, body_top, sb_w, view_h, ctrl_bg);
-        panel_fill(px, o->bw, o->bh, o->bw, track_x, thumb_y, sb_w, thumb_h, acc_bg);
+        panel_fill(px, o->bw, o->bh, o->bw, track_x, body_top, sb_w, view_h, WIN_BG);
+        panel_fill(px, o->bw, o->bh, o->bw, track_x, thumb_y, sb_w, thumb_h, WIN_ON);
     }
     if (center) {
         hits->hover = -1;
@@ -3603,16 +3577,12 @@ static const char *const launch_section_titles[SECTIONS] = {
 static const char *launch_label(const struct launch_item *it)
 {
     if (it->kind == LAUNCH_HEADER) return _(launch_section_titles[it->section]);
-    if (it->kind == LAUNCH_HOME) return _("home");
-    if (it->kind == LAUNCH_REBOOT) return _("reboot");
-    if (it->kind == LAUNCH_POWEROFF) return _("power off");
-    return it->name;
+    return it->kind == LAUNCH_CONTAINER || it->kind == LAUNCH_PROGRAM ? it->name : _(it->name);
 }
 
+/* What an entry (not a header) is, or how it opens. */
 static const char *launch_detail(const struct launch_item *it)
 {
-    if (it->kind == LAUNCH_HEADER) return NULL;
-    if (it->kind == LAUNCH_HOME || it->kind == LAUNCH_REBOOT || it->kind == LAUNCH_POWEROFF) return _("full screen");
     if (it->kind == LAUNCH_CONTAINER) return base_app_state_label(it->state);
     return it->can_window ? _("window") : _("full screen");
 }
@@ -3665,22 +3635,18 @@ static void launcher_refresh_states(int remeasure)
     if (!remeasure) return;
     launcher_dirty = 1;
     int name_cols = 0, detail_cols = 0, cols = overlay_cells(_(launch_hint_text)) + 2;
-    int has_detail = 0;
     for (int i = 0; i < launcher.list.count; i++) {
         const struct launch_item *it = &launcher.items[i];
         int label = overlay_cells(launch_label(it));
-        const char *detail = launch_detail(it);
-        if (it->kind != LAUNCH_HEADER && label > name_cols) name_cols = label;
-        if (detail) {
-            has_detail = 1;
-            int width = overlay_cells(detail);
-            if (width > detail_cols) detail_cols = width;
-        } else {
-            int width = label + (it->kind == LAUNCH_HEADER ? 2 : 4);
-            if (width > cols) cols = width;
+        if (it->kind == LAUNCH_HEADER) {
+            if (label + 2 > cols) cols = label + 2;
+            continue;
         }
+        int detail = overlay_cells(launch_detail(it));
+        if (label > name_cols) name_cols = label;
+        if (detail > detail_cols) detail_cols = detail;
     }
-    if (has_detail && name_cols + detail_cols + 8 > cols) cols = name_cols + detail_cols + 8;
+    if (name_cols + detail_cols + 8 > cols) cols = name_cols + detail_cols + 8;
     launcher.cols = cols;
     launcher.name_cols = name_cols;
 }
@@ -3695,22 +3661,15 @@ static int launch_heading(int item, void *arg)
 static void render_launcher(struct overlay *o)
 {
     if (visible_modal != MODAL_LAUNCHER || !layer_globals.compositor || !layer_globals.layer_shell) return;
-    struct wl_output *out = o->pin ? o->pin : focused_output();
-    const struct bar *ob = *bar_for_output(out, NULL);
-    uint32_t s120 = ob && ob->l.viewport ? ob->l.scale120 : 120;
-    int row_px = text_px(s120 / 120.0), cw = 0, ch = row_px;
+    struct wl_output *out;
+    uint32_t s120 = overlay_prepare(o, &out);
+    int row_px = text_px(s120 / 120.0), cw, ch, sh;
     const struct panel_font *font = panel_font(row_px, 1);
-    if (font) panel_font_size(font, &cw, &ch);
+    panel_font_size(font, &cw, &ch);
+    output_logical_size(out, s120, NULL, &sh);
     struct ui_list *l = &launcher.list;
-    int sh = 0, max_rows = l->count;
-    if (ch > 0) {
-        output_logical_size(out, s120, NULL, &sh);
-        int avail_logical = sh - (int)bar_total_height(ob, s120) - 8;
-        int avail_px = (int)((uint64_t)(avail_logical > 0 ? avail_logical : 0) * s120 / 120);
-        int fit = avail_px / ch - 2;
-        max_rows = fit < 4 ? 4 : fit;
-    }
-    int vis = base_clamp(max_rows, l->count > 0, l->count);
+    int fit = panel_max_h(out, s120, sh, 4) / (font ? ch : row_px) - 2;
+    int vis = base_clamp(fit < 4 ? 4 : fit, l->count > 0, l->count);
     if (l->area.rows != vis) {
         l->area.rows = vis;
         ui_scroll_to_entry(l->selected, l->count, vis, &l->top, l->heading_of, l->arg);
@@ -3725,8 +3684,7 @@ static void render_launcher(struct overlay *o)
         if (it->kind == LAUNCH_HEADER) { ovl_text(o, 1, r, launch_label(it), OVL_FG2, OVL_BG); continue; }
         uint32_t bg = sel ? OVL_SEL : OVL_BG;
         ovl_text(o, 3, r, launch_label(it), OVL_FG1, bg);
-        const char *detail = launch_detail(it);
-        if (detail) ovl_text(o, 6 + launcher.name_cols, r, detail, sel ? OVL_FG1 : OVL_FG2, bg);
+        ovl_text(o, 6 + launcher.name_cols, r, launch_detail(it), sel ? OVL_FG1 : OVL_FG2, bg);
     }
     if (l->count > vis) {
         char ind[32];
@@ -3873,21 +3831,19 @@ static void modal_step(enum modal_event event, struct modal_payload p)
             launcher.list = (struct ui_list){ .flags = UI_LIST_WHEEL_SCROLL, .heading_of = launch_heading };
             char containers[64][OPEN_NAME];
             int ncontainers = open_containers(containers, 64);
-            launch_add(LAUNCH_HOME, SECTION_CONTAINERS, "home");
+            launch_add(LAUNCH_HOME, SECTION_CONTAINERS, N_("home"));
             if (ncontainers > 0) {
                 launch_add(LAUNCH_HEADER, SECTION_CONTAINERS, NULL);
                 for (int i = 0; i < ncontainers; i++)
                     launch_add(LAUNCH_CONTAINER, SECTION_CONTAINERS, containers[i]);
             }
-            launch_add(LAUNCH_HEADER, SECTION_PROGRAMS, NULL);
-            launch_add(LAUNCH_PROGRAM, SECTION_PROGRAMS, "files");
-            enum section section = SECTION_PROGRAMS;
-            base_programs_each(launch_rc_program, &section);
-            section = SECTION_SYSTEM;
-            launch_add(LAUNCH_HEADER, section, NULL);
-            base_programs_each(launch_rc_program, &section);
-            launch_add(LAUNCH_REBOOT, SECTION_SYSTEM, "reboot");
-            launch_add(LAUNCH_POWEROFF, SECTION_SYSTEM, "power off");
+            for (enum section s = SECTION_PROGRAMS; s < SECTIONS; s++) {
+                launch_add(LAUNCH_HEADER, s, NULL);
+                if (s == SECTION_PROGRAMS) launch_add(LAUNCH_PROGRAM, s, "files");
+                base_programs_each(launch_rc_program, &s);
+            }
+            launch_add(LAUNCH_REBOOT, SECTION_SYSTEM, N_("reboot"));
+            launch_add(LAUNCH_POWEROFF, SECTION_SYSTEM, N_("power off"));
             launcher_refresh_states(1);
             launcher_wheel = 0;
             say("locachy-bar: the launcher");
@@ -3939,9 +3895,6 @@ static void launcher_run(int i, int full_screen)
 {
     if (i < 0 || i >= launcher.list.count || launcher.items[i].kind == LAUNCH_HEADER) return;
     struct launch_item it = launcher.items[i];
-    static const char *const power_request[] = {
-        [LAUNCH_REBOOT] = HOME_REQUEST_REBOOT, [LAUNCH_POWEROFF] = HOME_REQUEST_POWEROFF,
-    };
     if (full_screen && it.kind == LAUNCH_CONTAINER) return; /* containers only open on this desktop */
     modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     if (it.kind == LAUNCH_CONTAINER) {
@@ -3959,7 +3912,8 @@ static void launcher_run(int i, int full_screen)
         seat_open(SEAT_WINDOW, it.name, NULL);
         return;
     }
-    const char *power = (size_t)it.kind < sizeof power_request / sizeof *power_request ? power_request[it.kind] : NULL;
+    const char *power = it.kind == LAUNCH_REBOOT ? HOME_REQUEST_REBOOT :
+                        it.kind == LAUNCH_POWEROFF ? HOME_REQUEST_POWEROFF : NULL;
     if (it.kind == LAUNCH_HOME) say("locachy-bar: launcher: home");
     else if (!strcmp(it.name, "files")) { /* the built-in one: rc.conf cannot add another */
         char home[4096], dirs[256];
@@ -3989,7 +3943,6 @@ static void launcher_run(int i, int full_screen)
  */
 static enum osk_policy osk_policy = OSK_POLICY_TABLET;
 static int osk_dock_pref = 1;
-static int osk_height_pref = OSK_ROW_HEIGHT_DEF;
 static int im_pending_active;
 static uint32_t im_pending_purpose;
 static int im_password;
@@ -4017,19 +3970,10 @@ static struct osk_touch_slot osk_touch_slots[OSK_SLOTS_MAX];
 static void osk_logical_geometry(const struct osk *k, int screen_w, int screen_h, uint32_t s120,
                                  int *logical_h, int *exclusive_zone)
 {
-    if (!k || k->vis == OSK_HIDDEN || screen_w <= 0 || screen_h <= 0) {
-        if (logical_h) *logical_h = 0;
-        if (exclusive_zone) *exclusive_zone = 0;
-        return;
-    }
-    if (s120 == 0) s120 = 120;
-    int bw = wl_scale_pixels(screen_w, s120);
-    int bh = wl_scale_pixels(screen_h, s120);
-    int kh_px = osk_height(k, bw, bh, (int)s120);
-    int lh = kh_px > 0 ? (int)logical_ceil(kh_px, s120) : 0;
-    if (lh > screen_h) lh = screen_h;
-    if (logical_h) *logical_h = lh;
-    if (exclusive_zone) *exclusive_zone = k->dock ? lh : 0;
+    int px = osk_height(k, wl_scale_pixels(screen_w, s120), wl_scale_pixels(screen_h, s120), (int)s120);
+    int lh = px > 0 ? (int)logical_ceil(px, s120) : 0; /* 0: hidden */
+    *logical_h = lh < screen_h ? lh : screen_h;
+    *exclusive_zone = k->dock ? *logical_h : 0;
 }
 
 static void osk_sync_surface(void)
@@ -4060,17 +4004,14 @@ static void osk_config_reload(void)
     long row_px = strtol(height, NULL, 10);
     osk_policy = osk_policy_parse(policy);
     osk_dock_pref = strcmp(dock, "0") != 0 && strcmp(dock, "float") != 0;
-    osk_height_pref = row_px <= 0 ? OSK_ROW_HEIGHT_DEF : row_px > OSK_ROW_HEIGHT_MAX ? OSK_ROW_HEIGHT_MAX
-                    : base_clamp((int)row_px, OSK_ROW_HEIGHT_MIN, OSK_ROW_HEIGHT_MAX);
-    int dock_changed = osk.dock != osk_dock_pref;
-    int height_changed = osk.row_px != osk_height_pref;
-    if (dock_changed) osk_set_dock(&osk, osk_dock_pref);
-    if (height_changed) osk_set_row_height(&osk, osk_height_pref);
+    int old_dock = osk.dock, old_height = osk.row_px;
+    osk_set_dock(&osk, osk_dock_pref);
+    osk_set_row_height(&osk, row_px <= 0 ? 0 : row_px > OSK_ROW_HEIGHT_MAX ? OSK_ROW_HEIGHT_MAX : (int)row_px);
     if (osk_policy == OSK_POLICY_OFF && osk.vis != OSK_HIDDEN) {
         osk_hide_due = -1;
         osk_set_visibility(&osk, OSK_VIS_HIDE);
         osk_sync_surface();
-    } else if ((dock_changed || height_changed) && osk.vis != OSK_HIDDEN) {
+    } else if ((osk.dock != old_dock || osk.row_px != old_height) && osk.vis != OSK_HIDDEN) {
         osk_sync_surface();
     }
     panel_set_osk_state((int)osk.vis);
@@ -4079,23 +4020,16 @@ static void osk_config_reload(void)
 
 static void render_osk(struct overlay *o)
 {
-    int visible = osk.vis != OSK_HIDDEN && active;
-    if (visible && (!layer_globals.compositor || !layer_globals.layer_shell)) return;
-    struct wl_output *out = NULL;
-    uint32_t s120 = visible ? overlay_prepare(o, &out) : 120;
-    int want_h = 0, excl = 0;
-    if (visible) {
-        int sw, sh;
-        output_logical_size(out, s120, &sw, &sh);
-        osk_logical_geometry(&osk, sw, sh, s120, &want_h, &excl);
-    }
-    if (!want_h) {
-        if (o->l.surf) {
-            overlay_destroy(o);
-            if (display) wl_display_flush(display);
-        }
+    if (osk.vis == OSK_HIDDEN || !active) {
+        if (o->l.surf) { overlay_destroy(o); if (display) wl_display_flush(display); }
         return;
     }
+    if (!layer_globals.compositor || !layer_globals.layer_shell) return;
+    struct wl_output *out;
+    uint32_t s120 = overlay_prepare(o, &out);
+    int sw, sh, want_h, excl;
+    output_logical_size(out, s120, &sw, &sh);
+    osk_logical_geometry(&osk, sw, sh, s120, &want_h, &excl);
     if (!overlay_begin_px(o, out, s120, 0, (uint32_t)want_h, excl)) return;
     osk_set_size(&osk, o->bw, o->bh, (int)s120);
     osk_draw(&osk, o->frame.px, o->bw, o->bh, o->bw, 0);
@@ -4361,7 +4295,7 @@ static void render_quick(struct overlay *o)
     int sw, sh;
     output_logical_size(out, s120, &sw, &sh);
     int max_w = wl_scale_pixels(sw > 12 ? sw - 12 : sw, s120);
-    int max_h = right_panel_max_h(out, s120, sh, o->margin);
+    int max_h = panel_max_h(out, s120, sh, o->margin);
     int want_px_w = 0, want_px_h = 0;
     cc_layout_size(&bar_cc, s120, max_w, max_h, &want_px_w, &want_px_h);
     uint32_t want_w = logical_ceil(want_px_w, s120);
@@ -5055,6 +4989,12 @@ static void bar_exec(void)
     say("locachy-bar: cannot run %s (%s); this one goes on", exe_path, strerror(error));
 }
 
+/* *ms the earlier of the two waits; negative: none. */
+static void min_wait(int *ms, int other)
+{
+    if (other >= 0 && (*ms < 0 || other < *ms)) *ms = other;
+}
+
 /* Earliest tick, or -1 if none. Only the active desktop needs a clock tick. */
 static int wait_ms(void)
 {
@@ -5081,23 +5021,15 @@ static int wait_ms(void)
     }
     int ms = next < 0 ? -1 : next <= now ? 0 : (int)((next - now) * 1000) + 1;
     int64_t mono_ms = base_monotonic_ms();
-    if (osk_hide_due >= 0) {
-        int hide_ms = osk_hide_due <= (double)mono_ms ? 0 : (int)(osk_hide_due - (double)mono_ms) + 1;
-        if (ms < 0 || hide_ms < ms) ms = hide_ms;
-    }
-    if (active && osk.vis != OSK_HIDDEN) {
-        int osk_ms = osk_next_deadline_ms(&osk, mono_ms);
-        if (osk_ms >= 0 && (ms < 0 || osk_ms < ms)) ms = osk_ms;
-    }
+    if (osk_hide_due >= 0)
+        min_wait(&ms, osk_hide_due <= (double)mono_ms ? 0 : (int)(osk_hide_due - (double)mono_ms) + 1);
+    if (active && osk.vis != OSK_HIDDEN) min_wait(&ms, osk_next_deadline_ms(&osk, mono_ms));
     if (active && (visible_modal != MODAL_NONE || again.pending || osk.vis == OSK_FULL) && gamepad_enabled())
-        for (int i = 0; i < nkbds; i++) {
-            int gp_ms = gamepad_next_ms(&kbd_gp[i], mono_ms);
-            if (gp_ms >= 0 && (ms < 0 || gp_ms < ms)) ms = gp_ms;
-        }
+        for (int i = 0; i < nkbds; i++) min_wait(&ms, gamepad_next_ms(&kbd_gp[i], mono_ms));
     if (active) {
         int step;
         base_wall_period(5, &step);
-        if (ms < 0 || step < ms) ms = step;
+        min_wait(&ms, step);
     }
     return ms;
 }
@@ -5166,7 +5098,7 @@ int main(int argc, char **argv)
         p[wake_poll] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
         p[chooser_poll] = (struct pollfd){ .fd = choose.client, .events = POLLERR | POLLHUP };
         int timeout = wait_ms();
-        if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) timeout = gtimeout;
+        min_wait(&timeout, gtimeout);
         int polled = poll(p, (nfds_t)(chooser_poll + 1), timeout), poll_errno = errno;
         char drain[4096];
         if (polled > 0 && tray_watch >= 0 && (p[tray_poll].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {

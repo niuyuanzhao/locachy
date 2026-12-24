@@ -197,15 +197,10 @@ static int git_files(struct project *p)
             if (len < 3 || entry[1] != ' ' || entry[0] == 'S') continue;
             char full[PATH_MAX];
             struct stat st;
-            size_t rootlen = strlen(p->root);
-            if (len - 2 >= sizeof full || rootlen + 1 >= sizeof full - (len - 2)) continue;
-            memcpy(full, p->root, rootlen);
-            full[rootlen] = '/';
-            memcpy(full + rootlen + 1, entry + 2, len - 2);
-            full[rootlen + len - 1] = '\0';
+            if (base_path_join(full, sizeof full, p->root, entry + 2) < 0) continue;
             if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", full, strerror(errno)); break; }
             int there = stat(full, &st) == 0 && S_ISREG(st.st_mode); file_as_user(0);
-            if (there) node_walk(NULL, p->top, full + rootlen + 1);
+            if (there) node_walk(NULL, p->top, entry + 2);
         }
     }
     free(a); free(b);
@@ -368,15 +363,9 @@ static int list_tree(const struct node *node, const char *path, int depth, struc
         if (base_path_join(full, sizeof full, path, k->name) < 0) continue;
         if (!k->dir) {
             if (l->n == l->max) { l->truncated = 1; r = 0; }
-            else {
-                if (l->n == l->size) {
-                    int size = l->size ? l->size * 2 : 256;
-                    char **more = realloc(l->paths, (size_t)size * sizeof *more);
-                    if (!more) { r = -1; break; }
-                    l->paths = more; l->size = size;
-                }
-                if (!(l->paths[l->n] = strdup(full))) r = -1; else l->n++;
-            }
+            else if (!base_grow(&l->paths, &l->size, (size_t)l->n + 1, sizeof *l->paths) ||
+                     !(l->paths[l->n] = strdup(full))) r = -1;
+            else l->n++;
         } else if (node != &temp) r = list_tree(k, full, depth + 1, l);
         else {
             struct stat st;

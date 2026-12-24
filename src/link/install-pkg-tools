@@ -12,6 +12,15 @@ install -d /etc/locachy
 for module in "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
     install_file 644 "$module" "$lib/${module##*/}"
 done
+# The key locachy_board.py offers a person, beside it; one that is offered no more goes.
+install -d "$lib/board-keys"
+for key in "$lib"/board-keys/*.rsa.pub "$src"/link/board-keys/*.rsa.pub; do
+    if [ -f "$src/link/board-keys/${key##*/}" ]; then
+        install_file 644 "$src/link/board-keys/${key##*/}" "$lib/board-keys/${key##*/}"
+    else
+        rm -f "$key"
+    fi
+done
 for tool in locachy-build locachy-pkg locachy-repos; do
     install_file 755 "$src/link/$tool" "/usr/local/bin/$tool"
 done
@@ -25,6 +34,12 @@ trap 'rm -f "$pth"' EXIT
 printf '%s\n' "$lib" >"$pth"
 install_file 644 "$pth" "$site/locachy.pth"
 install_file 755 "$src/link/local-package-gate" "$lib/local-package-gate"
+# pacman's options for a kernel that comes back over its kept module tree (overwrite_kept_modules) need the
+# keeper that knows such a tree as its package's.
+install_file 755 "$src/link/locachy-modules-preserve" "$lib/locachy-modules-preserve"
+for hook in 10-locachy-modules-pre 10-locachy-modules-post; do
+    install_file 644 "$src/link/$hook.hook" "/etc/pacman.d/hooks/$hook.hook"
+done
 install_file 755 "$src/link/locachy-runtime-hook" "$lib/locachy-runtime-hook"
 install_file 644 "$src/link/92-locachy-runtime.hook" /etc/pacman.d/hooks/92-locachy-runtime.hook
 install_file 755 "$src/link/locachy-ime-deploy" "$lib/locachy-ime-deploy"

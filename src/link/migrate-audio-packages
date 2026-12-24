@@ -5,7 +5,6 @@ later removal by the user stays removed. The manifest is edited under
 packages.lock with the shared durable transaction (locachy_config)."""
 import os
 from pathlib import Path
-import stat
 import sys
 
 # LOCachy's helper modules (locachy_*.py): beside this file in the source tree,
@@ -24,8 +23,6 @@ def migrate(path, marker=MARKER):
     path, marker = Path(path), Path(marker)
     if marker.exists() or not path.exists():
         return False
-    if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError("audio package manifest must be a regular file")
     found = False
 
     def complete(text):

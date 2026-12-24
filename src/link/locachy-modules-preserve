@@ -22,13 +22,18 @@
 #         depmod made) and is marked .locachy-preserved; else the copy is
 #         dropped. Then the trees marked so, and copies, of a release that is not
 #         the running one are removed: the post hook of a later transaction does
-#         what upstream's cleanup does at boot, and nothing runs at boot.
+#         what upstream's cleanup does at boot, and nothing runs at boot. A tree
+#         whose kernel is in the previous boot image (locachy-boot) stays: that
+#         image is there to be started. A marked tree whose kernel is installed
+#         again (locachy-pkg lets pacman write over it) is its package's: the
+#         mark goes, not the tree.
 # Only on the root process 1 runs from: in another (a container's or a
 # build's root, the installer's chroot) uname -r is not that root's kernel.
 set -eu
 modules=/usr/lib/modules
 keep=$modules/.locachy-preserve
 mark=.locachy-preserved
+previous=/efi/EFI/locachy/locachy-prev.efi
 
 case "${1:-}" in
 pre | post) ;;
@@ -77,10 +82,13 @@ fi
 for dir in "$modules"/*/ "$keep"/*/; do
     dir=${dir%/}
     name=${dir##*/}
+    if [ -e "$dir/$mark" ] && [ -n "$(pacman -Qqo "$dir/modules.order" "$dir/vmlinuz" 2>/dev/null)" ]; then
+        rm -f "$dir/$mark"
+    fi
     [ -d "$dir" ] && [ "$name" != "$release" ] || continue
     case $dir in
     "$keep"/*) ;;
-    *) [ -e "$dir/$mark" ] || continue ;;
+    *) [ -e "$dir/$mark" ] && ! LC_ALL=C grep -qsaF -- "$name" "$previous" || continue ;;
     esac
     rm -rf "$dir"
     echo "locachy-modules-preserve: $dir removed (kernel $name no longer runs)"

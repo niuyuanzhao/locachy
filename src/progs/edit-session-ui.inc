@@ -62,11 +62,8 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
         to->format = d->format;
         to->readonly = d->readonly;
         if (d->path[0] && !(to->path = strdup(d->path))) goto memory;
-        if (discard_modified && mod) {
-            /* Keep the open file tab in the session without its discarded unsaved edits. */
-            to->modified = 0;
-            to->length = 0;
-        } else {
+        /* A discarded document keeps its tab in the session, without its unsaved edits. */
+        if (!discard_modified || !mod) {
             to->length = doc_len(d);
             to->modified = mod;
             if (to->modified && d->path[0] && d->st.st_ino) base_hex_encode(d->digest, DIGEST_SIZE, to->base);
@@ -96,9 +93,7 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
             };
         }
         to->ntabs = (size_t)kept;
-        if (kept == 0) to->current = -1;
-        else if (cur >= 0) to->current = cur;
-        else to->current = kept - 1;
+        to->current = cur >= 0 ? cur : kept - 1; /* -1: no tab */
     }
     free(doc_map);
     return 0;
@@ -176,13 +171,7 @@ static int session_apply(const struct edit_session_state *state)
     }
     while (ndocs) free_doc(docs[0]);
     free(docs);
-    for (int s = 0; s < MAX_SPACES; s++) {
-        for (int i = 0; i < spaces[s].ntabs; i++) {
-            mc_free(&spaces[s].tabs[i]);
-            fold_release(&spaces[s].tabs[i]);
-        }
-        free(spaces[s].tabs);
-    }
+    for (int s = 0; s < MAX_SPACES; s++) free(spaces[s].tabs);
     edit_layout_free(&view_layout);
     projects_free();
     project = NULL;
@@ -227,13 +216,7 @@ static int session_apply(const struct edit_session_state *state)
     follow_project();
     return 0;
 fail:
-    for (size_t i = 0; i < state->ndocuments; i++) if (prepared[i]) {
-        struct docui *u = ui_of(prepared[i]);
-        free(u->hl);
-        free(u);
-        doc_free(prepared[i]);
-        free(prepared[i]);
-    }
+    for (size_t i = 0; i < state->ndocuments; i++) if (prepared[i]) free_doc(prepared[i]);
     free(prepared);
     for (int s = 0; s < MAX_SPACES; s++) free(next[s].tabs);
     edit_layout_free(&next_layout);
@@ -346,12 +329,8 @@ static void session_startup(void)
     e = session_claim(session_name, &session_owner,
         _("Session '%s' is open in another edit window.\n"
           "This window does not record a session; close the other window or switch to another session."));
-    if (e == EBUSY) {
-        session_enabled = session_blocked = 0;
-        return;
-    }
     if (e) {
-        session_enabled = session_blocked = 1;
+        session_enabled = session_blocked = e != EBUSY;
         return;
     }
     e = edit_session_load(session_name, &state);
@@ -397,10 +376,9 @@ static int ask_quit(int confirm_modified)
     if ((mod || !session_enabled) && !query_close(NULL)) return 0;
     if (!session_enabled) return 1;
     if (session_blocked) {
-        const char *const buttons[] = { _("&Quit Without Replacing Recovery"), _("&Cancel") };
-        return ask(_("Protected Recovery"), _("This session's previous recovery is protected.\n"
-                   "Use Save Session As to preserve current work in another session before quitting."),
-                   buttons, 2, 1, 1) == 0;
+        return confirm(_("Protected Recovery"), _("This session's previous recovery is protected.\n"
+                       "Use Save Session As to preserve current work in another session before quitting."),
+                       _("&Quit Without Replacing Recovery"), 1);
     }
     int discarded = 0;
     if (mod) for (int i = 0; i < ndocs; i++) discarded |= doc_unsaved(docs[i]);
@@ -469,11 +447,10 @@ static int session_invoke(int id, void *arg)
     int owner = -1;
     if (session_claim(name, &owner, busy)) return 1;
     if (remove) {
-        const char *const buttons[] = { _("&Delete Session"), _("&Cancel") };
         char text[512];
         snprintf(text, sizeof text, _("Delete session '%s', including its unsaved recovery buffers?\n"
                  "This does not delete any document files."), name);
-        if (ask(_("Delete Session"), text, buttons, 2, 1, 1) == 0) {
+        if (confirm(_("Delete Session"), text, _("&Delete Session"), 1)) {
             e = edit_session_remove(name);
             if (e) session_error(name, "delete", _("Could not delete session '%s': %s."), e, 1);
             else say_toast(_("Session deleted"));
@@ -486,11 +463,9 @@ static int session_invoke(int id, void *arg)
             state = (struct edit_session_state){ .spaces = &first, .nspaces = 1, .sidebar = sidebar,
                                                 .sidebar_width = SIDE_DEFAULT, .layout = "0" };
         else if (id == SESSION_COPY) e = session_capture(&state, 0);
-        else if (!(e = edit_session_load(name, &state)) && state.recovered) {
-            const char *const buttons[] = { _("&Restore"), _("&Cancel") };
-            confirmed = ask(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
-                            buttons, 2, 0, 1) == 0;
-        }
+        else if (!(e = edit_session_load(name, &state)) && state.recovered)
+            confirmed = confirm(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
+                                _("&Restore"), 0);
         if (confirmed && !e) {
             if (id != SESSION_COPY && session_enabled) e = session_checkpoint(1, 1);
             if (!e && create) e = edit_session_create(name, &state, 0);

@@ -8,8 +8,18 @@
 `EFI/BOOT/BOOTAA64.EFI`，见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)）保留为
 可移动介质标准后备，不再是唯一正常启动入口。
 
-上一版直接复制旧的当前映像，不会用新生成的密钥重新构建或签名。尤其首次启用
+上一版是最近一次成功启动过的映像。更新时，只有正在运行的系统就是由即将被替换的那个映像
+启动的，才会把它复制为上一版（每个映像的命令行里都有自己的名字 `locachy.image=`）；所以
+多次更新而没有重启，或从 Previous 启动后再更新，都不会覆盖上一版。从 Previous 启动的系统
+会一直用它运行（见 [UPDATES.zh.md](UPDATES.zh.md) 的“更新何时生效”）。旧版本制作的映像没有
+名字；只要它比本次启动更早写入，而且固件表明启动的就是它，就算作正在运行的那个。复制时原样保留，不会
+用新生成的密钥重新构建或签名。尤其首次启用
 本机密钥安全启动之后，较早的未签名 Previous 不能在安全启动开启时引导。
+
+如果启动在挂载根系统之前就停下了（找不到根系统、加密的根系统没有打开、没有屏幕或键盘可以输入口令），
+内核日志会保存到 LOCachy 自己的 EFI 分区上的 `EFI/locachy/boot-failed.txt`，屏幕上会说明；
+文件最后几行写着原因。这个分区没有加密，日志里有硬件的名称、地址和序列号，但没有口令和密钥。
+下一次正常启动会删掉这个文件。高威胁烈度下（见 [DURESS.zh.md](DURESS.zh.md)）不会写这个文件。
 
 安装器写好映像后，运行已安装源码的 `locachy-efi --esp TARGET --first`，
 登记所选 ESP，把 `LOCachy` 和 `LOCachy (Previous)` 放到 BootOrder 前列，保留所有其他条目及其相对顺序。
@@ -65,6 +75,8 @@ Linux 开发机上的真实隔离测试：
 ```sh
 bash tools/test-efi-vm.sh RUNTIME_ROOT PACKAGE_CACHE NEW_OUTPUT
 ```
+
+RUNTIME_ROOT 是已经用 `make.sh --boot` 装好 LOCachy 的根目录，里面要有它的 `boot_kernel`；PACKAGE_CACHE 里要有 `systemd-ukify` 和 `python-pefile` 两个软件包。
 
 启动无盘的 2-vCPU/2-GiB OVMF 客机，使用独立 NVRAM 和一次性 128-MiB GPT ESP。
 运行时、源码及缓存只读，缓存中的 ukify/pefile 只在客机 overlay 解包。不暴露

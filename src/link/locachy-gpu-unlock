@@ -3,7 +3,6 @@
 import argparse
 from functools import partial
 import os
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -45,14 +44,8 @@ def recipe_packages():
 def prepare_recipe(repo="", branch=""):
     """Pin the upstream commit and make it the effective recipe; return the candidate lock."""
     root = root_path()
-    recipe, records = root / RECIPE_REL / RECIPE, root / RECORDS_REL
-    net = lsys.in_net([])
-    lock_path = locachy_upstream.prepare_git_candidate(
-        RECIPE, recipe, records, repo_url=repo, branch=branch,
-        net=(lambda cmd: net + cmd) if net else None,
-    )
-    locachy_upstream.activate_git_candidate(lock_path, RECIPE, recipe, records)
-    return locachy_upstream.validate_git_candidate(lock_path, RECIPE, recipe, records)
+    return locachy_upstream.sync_git_candidate(RECIPE, root / RECIPE_REL / RECIPE, root / RECORDS_REL, net=lsys.in_net,
+                                               activate=True, repo_url=repo, branch=branch)[2]
 
 
 def mutate(args):
@@ -87,9 +80,8 @@ def mutate(args):
         raise RuntimeError(f"{' '.join(missing)} not installed yet; run 'locachy-gpu-unlock install' first")
     if installing:
         lsys.update_manifest(add=packages, header=MANIFEST_HEADER, root=root)
-    dropin_root = root_path()
-    locachy_config.write_dropin(dropin_root / "etc/modules-load.d" / MODLOAD_NAME, MODLOAD_TEXT if enabled else None)
-    locachy_config.write_dropin(dropin_root / "etc/modprobe.d" / MODPROBE_NAME, MODPROBE_TEXT if enabled else None)
+    locachy_config.write_dropin(root / "etc/modules-load.d" / MODLOAD_NAME, MODLOAD_TEXT if enabled else None)
+    locachy_config.write_dropin(root / "etc/modprobe.d" / MODPROBE_NAME, MODPROBE_TEXT if enabled else None)
     lsys.write_rc_key("gpu_unlock_targets", target if enabled else None, root=root)
     if removing:
         lsys.update_manifest(remove=packages, header=MANIFEST_HEADER, root=root)
@@ -105,8 +97,48 @@ def mutate(args):
     return 0
 
 
+def status(args):
+    root = root_path()
+    gpus = lsys.detect_nvidia_pci(lsys.env_path("LOCACHY_GPU_UNLOCK_SYS_PCI", "/sys/bus/pci/devices"))
+    versions = {p: lsys.installed_pkg_version(p, root=root) for p in recipe_packages()}
+    cfg_target = lsys.read_rc_layered("gpu_unlock_targets", root=root) or "off"
+    targets = lsys.env_path("LOCACHY_GPU_UNLOCK_SYS_MODULE", "/sys/module/gpu_unlock") / "parameters/targets"
+    rt_targets = lsys.read_text_or(targets) if targets.is_file() else None
+    state = root / RECORDS_REL / "upstream" / RECIPE
+    try:
+        active = locachy_config.read_json(state / "active.json")
+        lock = locachy_config.read_json(state / "candidates" / active["candidate_id"] / "lock.json")
+        commit, pinned_ref = str(lock.get("packaging_commit", "")), str(lock.get("pinned_ref", ""))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        commit = pinned_ref = ""
+    data = {
+        "installed": all(versions.values()),
+        "dkms_version": versions.get("gpu-unlock-dkms", ""),
+        "firmware_version": versions.get("gpu-unlock-firmware", ""),
+        "package_versions": versions,
+        "configured_targets": cfg_target,
+        "runtime_loaded": rt_targets is not None,
+        "runtime_targets": rt_targets or "",
+        "modload_configured": (root / "etc/modules-load.d" / MODLOAD_NAME).is_file(),
+        "modprobe_configured": (root / "etc/modprobe.d" / MODPROBE_NAME).is_file(),
+        "nvidia_gpus": gpus,
+        "upstream_commit": commit,
+        "upstream_pinned": bool(pinned_ref),
+    }
+    shown = ", ".join(f"{p} {v}" for p, v in versions.items() if v)
+    lines = [f"installed: {'yes' if data['installed'] else 'no'}" + (f" ({shown})" if shown else ""),
+             f"configured_targets: {cfg_target}",
+             f"runtime_loaded: {'yes' if data['runtime_loaded'] else 'no'}"
+             + (f" (targets={data['runtime_targets']})" if data["runtime_targets"] else ""),
+             f"nvidia_gpus: {', '.join(g['bdf'] + '(' + g['device'] + ')' for g in gpus) or 'none'}"]
+    if commit:
+        lines.append(f"upstream_commit: {commit} ({'pinned' if pinned_ref else 'branch head when installed'})")
+    lsys.emit_status(data, args, lines, sort_keys=True)
+    return 0
+
+
 COMMANDS = {
-    "status": {"json": True, "help": "show installation, configuration, and NVIDIA PCI state"},
+    "status": {"func": status, "json": True, "help": "show installation, configuration, and NVIDIA PCI state"},
     "install": {"func": mutate, "help": "pin the upstream commit, build through locachy-build, install, enable",
                 "args": (("--target", {"default": "all", "help": "all or comma-separated PCI BDFs (e.g. 0000:01:00.0)"}),
                          ("--repo", {"default": "", "help": "override the upstream HTTPS repository URL"}),
@@ -120,49 +152,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="locachy-gpu-unlock")
     lsys.add_subcommands(ap.add_subparsers(dest="cmd", required=True), COMMANDS)
     args = ap.parse_args(argv)
-    if args.cmd != "status":
-        return lsys.run_cli(ap.prog, args.func, args)
-    try:
-        root = root_path()
-        gpus = lsys.detect_nvidia_pci(lsys.env_path("LOCACHY_GPU_UNLOCK_SYS_PCI", "/sys/bus/pci/devices"))
-        versions = {p: lsys.installed_pkg_version(p, root=root) for p in recipe_packages()}
-        cfg_target = lsys.read_rc_layered("gpu_unlock_targets", root=root) or "off"
-        targets = lsys.env_path("LOCACHY_GPU_UNLOCK_SYS_MODULE", "/sys/module/gpu_unlock") / "parameters/targets"
-        rt_targets = lsys.read_text_or(targets) if targets.is_file() else None
-        state = root / RECORDS_REL / "upstream" / RECIPE
-        try:
-            active = locachy_config.read_json(state / "active.json")
-            lock = locachy_config.read_json(state / "candidates" / active["candidate_id"] / "lock.json")
-            commit, pinned_ref = str(lock.get("packaging_commit", "")), str(lock.get("pinned_ref", ""))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            commit = pinned_ref = ""
-        data = {
-            "installed": all(versions.values()),
-            "dkms_version": versions.get("gpu-unlock-dkms", ""),
-            "firmware_version": versions.get("gpu-unlock-firmware", ""),
-            "package_versions": versions,
-            "configured_targets": cfg_target,
-            "runtime_loaded": rt_targets is not None,
-            "runtime_targets": rt_targets or "",
-            "modload_configured": (root / "etc/modules-load.d" / MODLOAD_NAME).is_file(),
-            "modprobe_configured": (root / "etc/modprobe.d" / MODPROBE_NAME).is_file(),
-            "nvidia_gpus": gpus,
-            "upstream_commit": commit,
-            "upstream_pinned": bool(pinned_ref),
-        }
-        shown = ", ".join(f"{p} {v}" for p, v in versions.items() if v)
-        lines = [f"installed: {'yes' if data['installed'] else 'no'}" + (f" ({shown})" if shown else ""),
-                 f"configured_targets: {cfg_target}",
-                 f"runtime_loaded: {'yes' if data['runtime_loaded'] else 'no'}"
-                 + (f" (targets={data['runtime_targets']})" if data["runtime_targets"] else ""),
-                 f"nvidia_gpus: {', '.join(g['bdf'] + '(' + g['device'] + ')' for g in gpus) or 'none'}"]
-        if commit:
-            lines.append(f"upstream_commit: {commit} ({'pinned' if pinned_ref else 'branch head when installed'})")
-        lsys.emit_status(data, args, lines, sort_keys=True)
-        return 0
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"{ap.prog}: {exc}", file=sys.stderr)
-        return 1
+    return lsys.run_cli(ap.prog, args.func, args)
 
 
 if __name__ == "__main__":

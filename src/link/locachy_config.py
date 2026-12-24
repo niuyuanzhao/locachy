@@ -363,16 +363,19 @@ def _name(name: str) -> bytes:
     return name.encode("ascii")
 
 
-def _changes(changes: Union[Mapping[str, Optional[Union[str, bytes]]], Iterable[tuple[str, Optional[Union[str, bytes]]]]]):
+def _changes(changes: Union[Mapping[str, Optional[Union[str, bytes]]], Iterable[tuple[str, Optional[Union[str, bytes]]]]],
+             *, plain=False):
     items = changes.items() if isinstance(changes, Mapping) else changes
     out = {}
     for name, value in items:
-        key = _name(name)
+        if plain and (not name or any(c in name for c in "=\r\n\0")):
+            raise ValueError("invalid key-value name")
+        key = name.encode("utf-8") if plain else _name(name)
         if key in out:
             raise ValueError("duplicate configuration name")
         if value is not None:
             value = value if isinstance(value, bytes) else value.encode("utf-8")
-            if any(c in value for c in (b'"', b"\r", b"\n", b"\0")):
+            if any(c in value for c in (b"\r", b"\n", b"\0")) or (b'"' in value and not plain):
                 raise ValueError("configuration value contains quote or newline")
         out[key] = value
     return out
@@ -409,18 +412,24 @@ def edit_conf_bytes(original: Optional[bytes], changes) -> bytes:
     return _rewrite_lines(original, _changes(changes))
 
 
-def update(path: Union[str, os.PathLike[str]], changes, expected=ANY, *, mode=0o644, preserve_mode=True) -> bool:
-    normalized = _changes(changes)
+def update(path: Union[str, os.PathLike[str]], changes, expected=ANY, *, mode=0o644, preserve_mode=True,
+           plain=False) -> bool:
+    """Set NAME="VALUE" lines, or with plain KEY=VALUE ones, and remove those whose value is None, atomically
+    under TARGET.lock. A file with values gets its directory made."""
+    normalized = _changes(changes, plain=plain)
     has_values = any(v is not None for v in normalized.values())
-    return transaction(path, lambda original: _rewrite_lines(original, normalized, ensure_newline=True)
+    parent = os.path.dirname(os.path.abspath(os.fspath(path)))
+    if not os.path.isdir(parent):
+        if not has_values:
+            return False
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+    return transaction(path, lambda original: _rewrite_lines(original, normalized, plain=plain, ensure_newline=not plain)
                        if original is not None or has_values else UNCHANGED,
                        mode=mode, preserve_mode=preserve_mode, expected=expected)
 
 
 def compare_exchange(path: Union[str, os.PathLike[str]], expected, replacement: Union[bytes, bytearray, memoryview]) -> bool:
-    expected_bytes = None if expected is None else bytes(expected)
-    replacement_bytes = bytes(replacement)
-    return transaction(path, lambda _old: replacement_bytes, expected=expected_bytes)
+    return transaction(path, lambda _old: replacement, expected=expected)
 
 
 def remove(path: Union[str, os.PathLike[str]], expected=ANY) -> bool:
@@ -516,34 +525,7 @@ def read_kv_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
     return values
 
 
-def set_kv_file(
-    path: Union[str, os.PathLike[str]],
-    changes: Mapping[str, Optional[str]],
-    *,
-    mode: int = 0o644,
-) -> bool:
-    """Update plain KEY=VALUE lines atomically under TARGET.lock."""
-    normalized: dict[bytes, Optional[bytes]] = {}
-    for key, value in changes.items():
-        if not key or any(c in key for c in ("=", "\r", "\n", "\0")):
-            raise ValueError("invalid key-value name")
-        kbytes = key.encode("utf-8")
-        if value is not None:
-            if any(c in value for c in ("\r", "\n", "\0")):
-                raise ValueError("invalid key-value value")
-            vbytes: Optional[bytes] = value.encode("utf-8")
-        else:
-            vbytes = None
-        normalized[kbytes] = vbytes
-
-    parent = os.path.dirname(os.path.abspath(os.fspath(path)))
-    has_values = any(v is not None for v in normalized.values())
-    if not os.path.isdir(parent):
-        if not has_values:
-            return False
-        os.makedirs(parent, mode=0o755, exist_ok=True)
-    return transaction(path, lambda original: _rewrite_lines(original, normalized, plain=True)
-                       if original is not None or has_values else UNCHANGED, mode=mode)
+PROFILE_ONLY = ("description", "brand", "arch", "board", "machine")  # about the profile itself; base/rc.c has the same
 
 
 def read_rc(
@@ -554,7 +536,7 @@ def read_rc(
     """Read NAME="VALUE" config entries layered over the machine profile.
 
     When the config selects a valid machine= profile, entries from
-    <machine_dir>/<machine>.conf (excluding description/brand/arch/machine) come first and
+    <machine_dir>/<machine>.conf (excluding PROFILE_ONLY) come first and
     every entry in path overrides them, an explicit key="" included: the same
     replay order as base/rc.c rc_read. machine_dir=None reads path alone.
     """
@@ -567,12 +549,10 @@ def read_rc(
     mpath = os.path.join(os.fspath(machine_dir), f"{mach}.conf")
     merged = {
         k: v for k, v in read_conf_file(mpath).items()
-        if k not in ("description", "brand", "arch", "machine")
+        if k not in PROFILE_ONLY
     }
     merged.update(rc_values)
     return merged
-
-
 
 
 def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700, *,
@@ -774,43 +754,37 @@ def write_json_record(path, obj, *, mode=0o600, err_cls=None, **options):
 
 
 def _cli(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    # the last release's tools, until the rebuild: --path FILE set -- KEY VALUE..., get --path FILE OPTIONS KEY
+    if argv[:1] == ["--path"]:
+        argv = ["change", argv[1], *map("=".join, zip(argv[4::2], argv[5::2], strict=True))]
+    elif argv[:2] == ["get", "--path"]:
+        argv = ["get", argv[2], argv[-1]]
     parser = argparse.ArgumentParser(prog="locachy_config", description="Read or atomically update LOCachy config files.")
-    parser.add_argument("--path", default=RC_CONF, help="Target configuration file path (default: /etc/locachy/rc.conf)")
-    parser.add_argument("--machine-dir", default=MACHINES_DIR,
-                        help="Machine profiles directory for layered reads (default: %(default)s)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub_path = ("--path", {"dest": "sub_path", "default": None})
     for name, help_text, arg_defs in (
-        ("get", "Read a key value", (sub_path, ("--machine-dir", {"dest": "sub_machine_dir"}),
-            ("--default", {}), ("--unlayered", {"action": "store_true"}), ("key", {}))),
-        ("set", "Set one or more KEY VALUE pairs atomically under TARGET.lock",
-            (sub_path, ("pairs", {"nargs": "+", "metavar": "KEY VALUE"}))),
-        ("unset", "Remove one or more keys atomically under TARGET.lock",
-            (sub_path, ("keys", {"nargs": "+", "metavar": "KEY"}))),
-        ("change", "Set KEY=VALUE or remove KEY in one transaction",
-            (("target", {}), ("edits", {"nargs": "+", "metavar": "KEY[=VALUE]"}))),
-        ("parse", "Read a config file under TARGET.lock and emit KEY\\0VALUE\\0", (("target", {}),)),
+        ("get", "Print KEY's value in the file alone, empty when it has none", (("key", {}),)),
+        ("change", "Set KEY=VALUE or remove KEY in one transaction", (("edits", {"nargs": "+", "metavar": "KEY[=VALUE]"}),)),
+        ("parse", "Read a config file under TARGET.lock and emit KEY\\0VALUE\\0", ()),
         ("read-rc", "Read layered rc.conf and emit KEY\\0VALUE\\0",
-            (("target", {}), ("mdir", {"nargs": "?", "default": MACHINES_DIR}),
-             ("--lines", {"nargs": "+", "metavar": "KEY"}))),
-        ("remove", "Remove a config file under TARGET.lock", (("target", {}),)),
+            (("mdir", {"nargs": "?", "default": MACHINES_DIR}), ("--lines", {"nargs": "+", "metavar": "KEY"}))),
+        ("remove", "Remove a config file under TARGET.lock", ()),
     ):
         p = sub.add_parser(name, help=help_text)
+        p.add_argument("target")
         for flag, kw in arg_defs:
             p.add_argument(flag, **kw)
 
     args = parser.parse_args(argv)
-    target = args.sub_path if getattr(args, "sub_path", None) is not None else args.path
-
     try:
         if args.cmd == "get":
-            mdir = args.sub_machine_dir if args.sub_machine_dir is not None else args.machine_dir
-            val = read_rc(target, machine_dir=None if args.unlayered else mdir).get(args.key, args.default)
-            if val is None:
-                return 1
-            sys.stdout.write(val + "\n")
-            return 0
-        if args.cmd in ("parse", "read-rc"):
+            print(read_conf_file(args.target).get(args.key, ""))
+        elif args.cmd == "change":
+            update(os.path.abspath(args.target),
+                   [tuple(e.split("=", 1)) if "=" in e else (e, None) for e in args.edits])
+        elif args.cmd == "remove":
+            remove(args.target)
+        else:
             if args.cmd == "parse":
                 seen: list[bytes] = []
                 transaction(args.target, lambda orig: (seen.append(bytes(orig)) if orig is not None else None) and UNCHANGED or UNCHANGED)
@@ -831,21 +805,6 @@ def _cli(argv: Optional[list[str]] = None) -> int:
                     raise ValueError("configuration contains NUL bytes")
                 out.write(key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0")
             out.flush()
-            return 0
-        if args.cmd == "change":
-            update(os.path.abspath(args.target),
-                   [tuple(e.split("=", 1)) if "=" in e else (e, None) for e in args.edits])
-        elif args.cmd == "set":
-            if len(args.pairs) % 2 != 0:
-                parser.error("set requires KEY VALUE pairs")
-            update(target, [(args.pairs[i], args.pairs[i + 1]) for i in range(0, len(args.pairs), 2)])
-        elif args.cmd == "unset":
-            if os.path.isdir(os.path.dirname(os.path.abspath(target))):
-                update(target, [(k, None) for k in args.keys])
-        elif args.cmd == "remove":
-            remove(args.target)
-        else:
-            return 2
         return 0
     except (OSError, ValueError) as exc:
         print(f"locachy_config: {exc}", file=sys.stderr)

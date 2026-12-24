@@ -208,9 +208,10 @@ static int parse_reply(const char *data, size_t len, int code)
     while (len > 0 && isspace((unsigned char)data[len - 1])) len--;
     struct json_object *reply = jobj_parse_strict(data, len, 32, 1);
     if (!reply) return 0;
-    struct json_object *ok = jobj_get(reply, "ok"), *out = jobj_get(reply, "output"), *err = jobj_get(reply, "error");
-    if (out && json_object_is_type(out, json_type_string)) log_text(json_object_get_string(out));
-    if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) log_text(json_object_get_string(err));
+    struct json_object *ok = jobj_get(reply, "ok");
+    const char *out = jobj_str(reply, "output", NULL), *err = jobj_str(reply, "error", NULL);
+    if (out) log_text(out);
+    if (err && err[0]) log_text(err);
     static struct snapshot next;
     memset(&next, 0, sizeof next);
     struct json_object *t = jobj_obj(reply, "target"), *l = jobj_obj(reply, "link");
@@ -260,10 +261,9 @@ static int parse_reply(const char *data, size_t len, int code)
     }
     if (snap_ok) state = next;
     known = snap_ok;
-    int success = ok && json_object_is_type(ok, json_type_boolean) && out && json_object_is_type(out, json_type_string) &&
-                  err && json_object_is_type(err, json_type_string) && known && json_object_get_boolean(ok) && code == 0;
+    int success = json_object_is_type(ok, json_type_boolean) && json_object_get_boolean(ok) && out && err && known && code == 0;
     if (success) tell(0, _("%s completed."), child.command);
-    else if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) tell(1, "%s", json_object_get_string(err));
+    else if (err && err[0]) tell(1, "%s", err);
     else tell(1, _("%s failed; state may be unknown. Inspect the output before continuing."), child.command);
     json_object_put(reply);
     return success;
@@ -758,9 +758,8 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
                 }, _("Keyboard layout"), items, nkeymap_names, current < 0 ? 0 : current);
                 if (chosen == UI_FORM_QUIT) begin_exit();
                 else {
-                    const char *pick = ctx.quick ? ctx.quick : chosen >= 0 ? items[chosen] : NULL;
-                    for (int i = 0; !ctx.quick && chosen >= 0 && ctx.typed[0] && i < nkeymap_names; i++)
-                        if (!strcmp(items[i], ctx.typed)) { pick = items[i]; break; }
+                    int exact = chosen >= 0 ? base_text_index(items, 0, nkeymap_names, ctx.typed) : -1;
+                    const char *pick = ctx.quick ? ctx.quick : exact >= 0 ? items[exact] : chosen >= 0 ? items[chosen] : NULL;
                     if (!pick) tell(0, "%s", _("Cancelled; nothing was requested."));
                     else if (!pick[0] || strspn(pick, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(pick))
                         tell(1, "%s", _("Enter a standard console or XKB layout name."));
@@ -848,11 +847,9 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
         return UI_APP_REDRAW;
     }
     if (key == K_PGUP || key == K_PGDN) { ui_pane_key(&output_pane, key, mods); return UI_APP_REDRAW; }
-    if (app->focus == UI_FOCUS_LIST) {
-        if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
-            app->list_sel = base_clamp(key == K_BOL ? 0 : key == K_EOL ? NACTIONS - 1 : app->list_sel + (key == K_UP ? -1 : 1), 0, NACTIONS - 1);
-            return UI_APP_REDRAW;
-        }
+    if (app->focus == UI_FOCUS_LIST && (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL)) {
+        app->list_sel = base_clamp(key == K_BOL ? 0 : key == K_EOL ? NACTIONS - 1 : app->list_sel + (key == K_UP ? -1 : 1), 0, NACTIONS - 1);
+        return UI_APP_REDRAW;
     }
     return UI_APP_CONT;
 }
@@ -871,10 +868,9 @@ int main(void)
             .flags = UI_LOG_CR_RECORD | UI_LOG_SANITIZE,
         }, NULL) < 0) {
         fprintf(stderr, "rescue: output log: %s\n", strerror(errno));
-        restore();
         return 1;
     }
-    if (!take_screen(1)) { fprintf(stderr, "rescue: no screen to use\n"); ui_log_dispose(&output_log); restore(); return 1; }
+    if (!take_screen(1)) { fprintf(stderr, "rescue: no screen to use\n"); return 1; }
     const char *layout_name = keys_layout_name("console");
     snprintf(keyboard, sizeof keyboard, "%s", wl_backend_requested() > 0 ? _("desktop window layout") : layout_name ? layout_name : "us");
     say("rescue: started"); start_helper("status", NULL, NULL);

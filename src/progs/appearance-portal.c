@@ -187,9 +187,7 @@ int main(void)
     g_signal_connect(monitor, "changed", G_CALLBACK(file_changed), &portal);
     g_autoptr(GDBusNodeInfo) info = g_dbus_node_info_new_for_xml(introspection, &error);
     static const GDBusInterfaceVTable vtable = { method_call, get_property, NULL, { 0 } };
-    guint registration = info ? g_dbus_connection_register_object(bus, PATH, info->interfaces[0],
-                                                                   &vtable, &portal, NULL, &error) : 0;
-    if (!registration) {
+    if (!info || !g_dbus_connection_register_object(bus, PATH, info->interfaces[0], &vtable, &portal, NULL, &error)) {
         g_printerr("appearance-portal: %s\n", error->message);
         return 1;
     }
@@ -197,8 +195,6 @@ int main(void)
     guint owner = g_bus_own_name_on_connection(bus, NAME, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
                                                NULL, name_lost, loop, NULL);
     g_main_loop_run(loop);
-    g_bus_unown_name(owner);
-    g_dbus_connection_unregister_object(bus, registration);
-    g_file_monitor_cancel(monitor);
+    g_bus_unown_name(owner); /* the object and the monitor go with the process */
     return 0;
 }

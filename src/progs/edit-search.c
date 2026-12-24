@@ -174,15 +174,8 @@ char *search_replacement(struct search *s, struct buffer *b, const char *in, int
 int search_valid(const char *pattern, int mode)
 {
     size_t n = strlen(pattern);
-    if (n == 0) return 0;
-    if (mode == SEARCH_WORDS) return pattern[0] != ' ' && pattern[0] != '\t' && pattern[n - 1] != ' ' && pattern[n - 1] != '\t';
-    if (mode == SEARCH_REGEX) {
-        struct search s = {0};
-        int valid = search_compile(&s, pattern, mode, 1) == 0;
-        search_free(&s);
-        return valid;
-    }
-    return 1;
+    if (n == 0 || mode != SEARCH_WORDS) return n > 0;
+    return pattern[0] != ' ' && pattern[0] != '\t' && pattern[n - 1] != ' ' && pattern[n - 1] != '\t';
 }
 
 int search_compile(struct search *s, const char *pattern, int mode, int match_case)

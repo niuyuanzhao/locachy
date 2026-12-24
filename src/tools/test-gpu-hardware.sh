@@ -768,8 +768,16 @@ assert drivers_record.read_text() == "acme-thermal/1.0 acme-thermal\nacme-uart/1
 assert (copy("acme-uart/1.0") / "acme_uart.c").is_file() and (copy("acme-thermal/1.0") / "dkms.conf").is_file()
 assert uart_ml.read_text() == "# before the others\nacme_uart\n" and stat.S_IMODE(uart_ml.stat().st_mode) == 0o644
 assert not (modload_d / "50-locachy-acme-thermal.conf").exists()
-assert run_drivers(TABLET)[1] == [], "an unchanged package was built again"
-print("PASS driver_packages: registered, built for every kernel with headers, modules-load.d drop-in; a second run builds nothing")
+r, calls = run_drivers(TABLET)
+assert calls == [], "an unchanged package was built again"
+assert r.stderr == "", f"the missing headers were said again: {r.stderr}"
+second = proot / "usr/lib/modules/6.0.1-bare"  # another kernel without them: said, and that one alone
+second.mkdir()
+(second / "modules.order").touch()
+r, calls = run_drivers(TABLET)
+assert calls == [] and r.stderr == "locachy-drivers: no headers, so nothing is built for kernel 6.0.1-bare\n", (calls, r.stderr)
+shutil.rmtree(second)
+print("PASS driver_packages: registered, built for every kernel with headers, modules-load.d drop-in; a second run builds nothing; a kernel without headers is said once")
 
 # An update: other sources of the same version, a new version, a new kernel, a load list taken back.
 (mdir / "acme-uart/acme_uart.c").write_text("/* fixed */\n", encoding="utf-8")
@@ -921,7 +929,11 @@ print("PASS GPU driver: an unrecorded older version is replaced; a mode change n
 # and purged only after they are removed; another kernel comes with its headers; a
 # driver that fails fails the plain sync alone, and is its last line.
 pkg_mod = load_script(src / "link/locachy-pkg", "locachy_pkg_mod")
-def pkg_sync(rc_text, installed, source="ready"):
+pkg_manifest = out / "pkg-manifest"
+pkg_manifest.write_text("base\n", encoding="utf-8")
+headers = lsys.arch_info()["default_kernel"] + "-headers"  # with them DKMS can build at all
+has_headers = {headers, "linux-lts-headers"}  # the repositories' headers: linux-bare is a kernel without
+def pkg_sync(rc_text, installed, source="ready", kernel="linux-lts"):
     rc_file.write_text(rc_text, encoding="utf-8")
     order, db = [], dict.fromkeys(installed, ())
     def pacman(command, *, quiet=False):
@@ -933,6 +945,8 @@ def pkg_sync(rc_text, installed, source="ready"):
         order.append("drivers")
         return ["a driver failed"]
     doubles = dict(RC_CONF=str(rc_file), MACHINES_DIR=str(mdir), module_definitions=dict, load_manifest=lambda *_: ["base"],
+                   MANIFEST=str(pkg_manifest), LOCAL_DB=str(out / "no-local-db"),
+                   transaction_closure=lambda names, *, resolve=False: set(names) <= has_headers,
                    load_installed_db=lambda: (dict(db), {n: [n] for n in db}, {"base"}), baseline_recipes=dict,
                    tracked_recipes=lambda _: {}, local_recipes=lambda build=True: {}, local_names=lambda recipes=None: set(),
                    needed_gpu_packages=lambda *_: [], gpu_packages=lambda *_: [], pacman_names=lambda *_: [], run_pacman=pacman,
@@ -950,17 +964,21 @@ def pkg_sync(rc_text, installed, source="ready"):
         assert pkg_mod.cmd_sync(first_install=True) == 0 and pkg_mod.cmd_sync(strict=True) == 1, said.getvalue()
         assert said.getvalue().endswith("locachy-pkg: driver packages failed: a driver failed\n"), said.getvalue()
         installs_with = []
-        patches.enter_context(mock.patch.object(pkg_mod, "kernel_packages", lambda: ["linux-lts"]))
+        patches.enter_context(mock.patch.object(pkg_mod, "kernel_packages", lambda: {
+            "linux-lts": ("core", True), "linux-bare": ("own", False)}))
         patches.enter_context(mock.patch.object(pkg_mod, "cmd_install", lambda names: installs_with.extend(names) or 1))
-        pkg_mod.cmd_kernel(["select", "linux-lts"])
+        pkg_mod.cmd_kernel(["select", kernel])
     return made, installs_with
-headers = lsys.arch_info()["default_kernel"] + "-headers"  # with them DKMS can build at all
 assert pkg_sync(TABLET, ["base"]) == ([f"install dkms {headers}", "drivers"], ["linux-lts", "linux-lts-headers"])
 assert pkg_sync('machine="acme-laptop"\n', ["base"])[0] == [f"install dkms {headers}", "drivers"]
+# A kernel without headers: none are asked for, neither for the one selected now nor for the next.
+assert pkg_sync(TABLET + 'boot_kernel="linux-bare"\n', ["base"]) == (
+    ["install dkms linux-bare", "drivers"], ["linux-lts", "linux-lts-headers"])
+assert pkg_sync(TABLET, ["base"], kernel="linux-bare")[1] == ["linux-bare"]
 assert pkg_sync(TABLET, ["base", "dkms"], source="rebuild")[0] == [f"install {headers}"]  # the machine data is still the old source's
 assert pkg_sync('machine="x230-agan"\n', ["base", "dkms"]) == (
     ["drivers", "-D --asdeps dkms", "-Rns --noconfirm dkms"], ["linux-lts"])
-print("PASS locachy-pkg: DKMS declared by the profile, installed before the drivers and purged after them; another kernel brings its headers")
+print("PASS locachy-pkg: DKMS declared by the profile, installed before the drivers and purged after them; another kernel brings its headers where it has any")
 
 # locachy-gpu-power apply without DKMS: the same sync first, once, then the driver.
 power_mod = load_script(src / "link/locachy-gpu-power", "locachy_gpu_power_mod")
@@ -1303,6 +1321,14 @@ nst_auto_amp = nv_status()
 assert nst_auto_amp["configured_branch"] == "auto"
 assert nst_auto_amp["installed_branch"] == "open"
 assert 'nvidia_driver="auto"' in (nvroot / "etc/locachy/rc.conf").read_text()
+
+# A removal that cannot take the drop-in away is not recorded as done; the next one finishes it.
+dropin_lock = nvroot / "etc/modprobe.d/40-locachy-nvidia.conf.lock"
+dropin_lock.unlink()
+dropin_lock.symlink_to("no-lock")
+run_nv("set", "off", expect_ok=False)
+assert 'nvidia_driver="auto"' in (nvroot / "etc/locachy/rc.conf").read_text()
+dropin_lock.unlink()
 
 # Remove driver cleanly
 run_nv("set", "off")

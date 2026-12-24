@@ -108,9 +108,6 @@ LANGUAGE_DEFAULTS = {"en": "en-US", "es": "es-ES", "fr": "fr-FR", "nb": "nb-NO",
                      "pt": "pt-PT", "zh": "zh-CN"}
 REGION_ALIASES = {"zh-HK": "zh-TW", "zh-MO": "zh-TW"}
 ISO_NAME = re.compile(rf"windows-{re.escape(WIN_VERSION)}-[a-z]{{2}}-[A-Z]{{2}}\.iso")
-# The host's Internet is in locachy-net (a system job runs where there is only
-# lo): cmd runs there when it exists and this process is not in it.
-in_net = locachy_sys.in_net
 
 
 class Failure(Exception):
@@ -185,11 +182,11 @@ real_root = partial(locachy_sys.is_real_host_root, 4294967295)
 
 
 def as_nobody(cmd):
-    """Drop to nobody inside locachy-net when running as real host root.
+    """Drop to nobody inside locachy-net (the host's Internet) when running as real host root.
     ip netns exec stays outermost because entering the netns requires root."""
     if real_root():
         cmd = locachy_sys.nobody_argv(cmd)
-    return in_net(cmd)
+    return locachy_sys.in_net(cmd)
 
 
 def fetch_text(url, what, max_bytes, referer=None, cookie_jar=None, max_redirs=3):
@@ -606,10 +603,7 @@ def main(argv=None):
                                         and Path(p).is_file() and os.access(p, os.R_OK)), iso)
                     except (OSError, subprocess.SubprocessError):
                         pass
-                try:
-                    if not iso.is_file() or not os.access(iso, os.R_OK):
-                        return UNAVAILABLE
-                except OSError:
+                if not os.path.isfile(iso) or not os.access(iso, os.R_OK):
                     return UNAVAILABLE
                 print(os.path.realpath(iso))
                 return 0

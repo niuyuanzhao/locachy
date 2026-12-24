@@ -1,0 +1,65 @@
+#!/usr/bin/ash
+# Finds the medium by the file whose name is this image's alone (/boot/ID.uuid, archiso's archisosearchuuid): on a
+# disk or CD made from the image, on a disk that its files were copied to, or in an image file (*.iso), whatever its
+# name. In place of archiso's own search, which mounts every file system of every disk: even read-only, that writes
+# the journal of one that was not shut down. These file systems have none, or (NTFS) leave it alone.
+
+run_hook() {
+    [ -z "$archisosearchfilename" ] || export mount_handler=locachy_medium_mount_handler
+}
+
+_medium_is() { # DEVICE: has it an ISO 9660 file system with the file?
+    mount --mkdir -r -t iso9660 "$1" /run/archiso/search 2>/dev/null || return
+    [ -e "/run/archiso/search$file" ]
+    set -- $?
+    umount /run/archiso/search
+    return "$1"
+}
+
+_medium_find() { # sets device, archisodevice (what archiso mounts) and image, when that is an image file
+    local seen=' ' type disk=/run/archiso/img_dev
+    for _ in $(seq "$(getarg rootdelay 30)"); do
+        for device in $(lsblk -lnpo NAME -e 1,7); do
+            type=$(blkid -p -s TYPE -o value "$device" 2>/dev/null)
+            case "$type$seen" in " "* | *" $device "*) continue ;; esac
+            seen="$seen$device "
+            archisodevice=$device
+            case "$type" in
+            iso9660) ! _medium_is "$device" || return 0 ;;
+            exfat | ntfs | vfat | udf)
+                mount --mkdir -o x-initrd.mount -r -t "$type" "$device" "$disk" 2>/dev/null || continue
+                [ ! -e "$disk$file" ] || { umount "$disk"; return 0; }
+                for image in "$disk"/*.[iI][sS][oO] "$disk"/*/*.[iI][sS][oO] "$disk"/*/*/*.[iI][sS][oO]; do
+                    [ -f "$image" ] && archisodevice=$(losetup --find --show --read-only --partscan "$image" 2>/dev/null) || continue
+                    # The EFI partition is an image's end: without it, this is an unfinished copy.
+                    ! { _medium_is "$archisodevice" && [ "$(blkid -p -s TYPE -o value "${archisodevice}p2" 2>/dev/null)" = vfat ]; } || return 0
+                    losetup -d "$archisodevice"
+                done
+                umount "$disk" ;;
+            esac
+        done
+        image=
+        sleep 1
+    done
+    echo "ERROR: this medium was not found: no disk, and no complete image file (*.iso) in the first three"
+    echo "   levels of folders of an exFAT, NTFS, FAT or UDF disk, has $file. Disks:"
+    lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL -e 1,7
+    return 1
+}
+
+locachy_medium_mount_handler() {
+    local file=$archisosearchfilename image= device= disk id
+    archisosearchfilename= archisosearchuuid=
+    msg ":: Looking for the medium: a disk or an image file with $file"
+    until _medium_find; do launch_interactive_shell; done
+    msg ":: Found the medium: $archisodevice${image:+ (${image#/run/archiso/img_dev/})}"
+    # The IDs of the disk it is on, for the installer (live_disks): it is let go once the system is in memory.
+    mkdir -p /run/archiso
+    disk=$(lsblk -dnrpo PKNAME "$device")
+    for id in PTUUID UUID; do blkid -p -s "$id" -o value "${disk:-$device}"; done >/run/archiso/medium-disk
+    archiso_mount_handler "$1"
+    if [ -n "$image" ] && [ "$copytoram" = y ]; then
+        losetup -d "$archisodevice" 2>/dev/null
+        umount /run/archiso/img_dev
+    fi
+}

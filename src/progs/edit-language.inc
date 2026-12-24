@@ -782,8 +782,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
     }
     if (previous && live_document(previous)) show_doc(active, previous);
     if (ok && (g_hash_table_size(text_paths) > 1 || (edit->annotations && edit->annotations->len))) {
-        const char *const choices[] = { _("&Apply"), _("&Cancel") };
-        ok = ask(_("Apply Workspace Edit"), summary->str, choices, 2, 0, 1) == 0;
+        ok = confirm(_("Apply Workspace Edit"), summary->str, _("&Apply"), 0);
         if (!ok) base_copy_z(language_failure, sizeof language_failure, _("The user did not apply the edit."));
     }
     /* In order: resource operations now, deferred text edits staged in turn. */
@@ -1167,9 +1166,9 @@ static void language_menu(void)
     if (selected >= 0) {
         int id = (size_t)selected < G_N_ELEMENTS(fixed) ? fixed[selected].id :
                  LANGUAGE_OPTION + selected - (int)G_N_ELEMENTS(fixed);
+        struct tab *t = cur_tab();
         if (id >= EA_LSP_METHOD) editor_dispatch(id, active, 0);
         else if (id == LANGUAGE_DIAGNOSTICS) {
-            struct tab *t = cur_tab();
             struct language_document *b = t ? language_binding(t->doc) : NULL;
             if (t && (!b || !b->diagnostics || !b->diagnostics->diagnostics->len))
                 post(t->doc, NOTE_INFO, 0, 3, "%s", _("No diagnostics."));
@@ -1183,7 +1182,6 @@ static void language_menu(void)
                 }
             }
         } else if (id == LANGUAGE_CONFIGURE) {
-            struct tab *t = cur_tab();
             if (t) {
                 const char *type = NULL; language_id(t->doc, &type); char **current = language_command(type);
                 GString *command = g_string_new(NULL);
@@ -1211,9 +1209,8 @@ static void language_menu(void)
                 }
             }
         } else if (id == LANGUAGE_RESTART || id == LANGUAGE_RESTART_ALL) {
-            struct tab *t = cur_tab();
             language_restart(t ? t->doc : NULL, id == LANGUAGE_RESTART_ALL);
-        } else if (id >= LANGUAGE_OPTION && id < LANGUAGE_OPTION + (int)LANGUAGE_OPTIONS) {
+        } else {
             int *option = language_options[id - LANGUAGE_OPTION].value, next = !*option;
             JsonNode *value = json_node_init_boolean(json_node_alloc(), next);
             if (language_store("options", language_options[id - LANGUAGE_OPTION].key, NULL, value) == 0) *option = next;

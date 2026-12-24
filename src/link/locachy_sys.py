@@ -41,6 +41,9 @@ PCI_BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$"
 NETNS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+KERNEL_NAME_RE = re.compile(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?(?<!-headers)")
+BOARD_KERNEL = "linux-board"  # the one package name of a board's own kernel (locachy_board.py)
+BOARD_LAYER = "/var/cache/locachy-pkgs/board"  # its repository, which alone may have that name
 
 
 def load_helper(name, script_file=None, *, module_name=None, extra_dirs=()):
@@ -142,9 +145,7 @@ def write_rc_key(key: str, value: Optional[str], *, root: Union[str, os.PathLike
                  rc: Optional[Union[str, os.PathLike[str]]] = None) -> None:
     """Update or remove KEY="VALUE" in rc.conf atomically under rc.conf.lock."""
     import locachy_config
-    rc_p = Path(rc) if rc is not None else Path(root) / "etc/locachy/rc.conf"
-    rc_p.parent.mkdir(parents=True, exist_ok=True)
-    locachy_config.update(os.path.abspath(rc_p), [(key, value)])
+    locachy_config.update(os.path.abspath(rc if rc is not None else Path(root) / "etc/locachy/rc.conf"), [(key, value)])
 
 
 def host_hash(short=False):
@@ -329,6 +330,12 @@ def command_detail(result) -> str:
         if value and value.strip():
             return value.strip()
     return _("exit {status}").format(status=result.returncode)
+
+
+def run_english(cmd, **kwargs):
+    """subprocess.run of a query whose output is read: captured as text, untranslated, with no input."""
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          env=dict(os.environ, LC_ALL="C"), **kwargs)
 
 
 def capture_tool(cmd, *, input_data=None, text=False, check=True, timeout=300, err_cls=RuntimeError):
@@ -943,7 +950,6 @@ def format_bytes(num: int) -> str:
         if val < 1024.0 or unit == "TiB":
             return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
         val /= 1024.0
-    return f"{int(num)} B"
 
 
 def add_subcommands(subparsers, specs):
@@ -1022,10 +1028,41 @@ def arch_info(arch: Optional[str] = None, *, level: Optional[str] = None) -> dic
     return {"arch": name, "default_level": ARCH_TABLE[name]["levels"][0], **ARCH_TABLE[name]}
 
 
-def filter_base_packages(names: Iterable[str], arch: Optional[str] = None) -> list[str]:
-    """The base list's packages, or the installation medium's, as arch has them (base_replace, base_drop)."""
+def filter_base_packages(names: Iterable[str], arch: Optional[str] = None, kernel: str = "") -> list[str]:
+    """The base list's packages, or the installation medium's, as arch has them (base_replace, base_drop),
+    with kernel in place of the default one."""
     info = arch_info(arch)
-    return list(dict.fromkeys(info["base_replace"].get(name, name) for name in names if name not in info["base_drop"]))
+    own = (info["base_replace"].get(name, name) for name in names if name not in info["base_drop"])
+    return list(dict.fromkeys(kernel if kernel and name == info["default_kernel"] else name for name in own))
+
+
+def selected_kernel(root: Union[str, os.PathLike[str]] | None = None, *, rc=None, mdir=None) -> str:
+    """The kernel package the next start uses: boot_kernel (rc.conf over the machine profile, both of
+    read_rc_layered), else the architecture's default. ValueError when boot_kernel names no kernel."""
+    name = read_rc_layered("boot_kernel", root=root or "/", rc=rc, mdir=mdir) or arch_info()["default_kernel"]
+    if not KERNEL_NAME_RE.fullmatch(name):
+        raise ValueError(f"boot_kernel is not a kernel package name: {name!r}")
+    return name
+
+
+def running_kernel() -> str:
+    """The package of the kernel that runs now, by the owner of the files in its modules directory that no
+    add-on package has (else the name kept there); BOARD_KERNEL for a directory of no package (the
+    installation medium's); "" without one."""
+    modules = Path("/usr/lib/modules") / os.uname().release
+    owners = capture_command(["pacman", "-Qoq", *(modules / name for name in ("modules.order", "modules.builtin"))],
+                             text=True, check=False).stdout.split()
+    for name in (*owners, read_text_or(modules / "pkgbase")):
+        if KERNEL_NAME_RE.fullmatch(name):
+            return name
+    return BOARD_KERNEL if modules.is_dir() else ""
+
+
+def board_aliases(root: Union[str, os.PathLike[str]] = "/") -> list[str]:
+    """What the firmware calls this machine: "of:" and each compatible string of its DeviceTree, the most
+    exact first, then the DMI modalias."""
+    tree = read_text_or(Path(root) / "sys/firmware/devicetree/base/compatible").split("\0")
+    return [*("of:" + name for name in tree if name), *filter(None, [read_text_or(Path(root) / "sys/class/dmi/id/modalias")])]
 
 
 def assume_installed_args(arch: Optional[str] = None) -> list[str]:
@@ -1033,16 +1070,20 @@ def assume_installed_args(arch: Optional[str] = None) -> list[str]:
     return [arg for item in arch_info(arch)["assume_installed"] for arg in ("--assume-installed", item)]
 
 
-def _arch_cli(argv: Sequence[str]) -> int:
-    """arch [--level LEVEL] FACT: one fact of this machine's architecture, or LEVEL's, for a shell script:
-    a list as words, a boolean as 1 or 0."""
+def _facts_cli(argv: Sequence[str]) -> int:
+    """For a shell script: board-aliases, one per line, or arch [--level LEVEL] FACT: one fact of this
+    machine's architecture, or LEVEL's; a list as words, a boolean as 1 or 0."""
+    if list(argv) == ["board-aliases"]:
+        for alias in board_aliases():
+            print(alias)
+        return 0
     level = argv[2] if len(argv) == 4 and argv[1] == "--level" else None
     if not argv or argv[0] != "arch" or len(argv) != (4 if level else 2):
-        raise ValueError("usage: locachy_sys.py arch [--level LEVEL] FACT")
+        raise ValueError("usage: locachy_sys.py board-aliases | arch [--level LEVEL] FACT")
     value = arch_info(level=level)[argv[-1]]
     print(" ".join(value) if isinstance(value, list) else int(value) if isinstance(value, bool) else value)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(run_cli("locachy_sys", _arch_cli, sys.argv[1:], exc_types=(ValueError, KeyError)))
+    sys.exit(run_cli("locachy_sys", _facts_cli, sys.argv[1:], exc_types=(ValueError, KeyError)))

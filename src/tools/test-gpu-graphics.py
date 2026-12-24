@@ -47,7 +47,7 @@ class GraphicsTest(unittest.TestCase):
         # Stub the CLI's privilege check without inventing kernel ownership for lock files.
         self.uid = mock.patch.object(gpu, "os", wraps=gpu.os).start().geteuid
         self.uid.return_value = 0
-        self.write = mock.patch.object(gpu, "write_value", side_effect=self.firmware_write).start()
+        self.write = mock.patch.object(gpu.lsys, "write_sysfs_attr", side_effect=self.firmware_write).start()
         # base/screen.c's route (progs/gpu-route): a stand-in with its exit status.
         self.route_tool = self.root / "gpu-route"
         mock.patch.object(gpu, "GPU_ROUTE", str(self.route_tool)).start()
@@ -72,10 +72,10 @@ class GraphicsTest(unittest.TestCase):
             if value is not None:
                 self.put(path, value)
 
-    def firmware_write(self, path, value):
+    def firmware_write(self, path, text):
         target = path.resolve(strict=True)
         self.assertIn(target, (self.mux, self.dgpu))
-        self.put(target, value)
+        target.write_text(text, encoding="ascii")
         if target == self.mux:
             self.put(self.pending, "1")
 
@@ -188,7 +188,7 @@ class GraphicsTest(unittest.TestCase):
                 rc, out, err = self.cli("set-mux", wanted)
                 self.assertEqual((rc, err), (0, ""))
                 self.assertIn("reboot required", out)
-                self.write.assert_called_once_with(self.graphics.attrs / "gpu_mux_mode" / "current_value", raw)
+                self.write.assert_called_once_with(self.graphics.attrs / "gpu_mux_mode" / "current_value", raw + "\n")
                 self.write.reset_mock()
                 self.assertEqual(self.mux.read_text(), raw + "\n")
                 self.assertEqual(self.dgpu.read_text(), "0\n")
@@ -262,7 +262,7 @@ class GraphicsTest(unittest.TestCase):
         for wanted, raw in (("off", "1"), ("on", "0")):
             with self.subTest(wanted=wanted):
                 self.assertEqual(self.cli("set-dgpu", wanted), (0, f"dgpu configured as {wanted}\n", ""))
-                self.write.assert_called_once_with(self.graphics.attrs / "dgpu_disable" / "current_value", raw)
+                self.write.assert_called_once_with(self.graphics.attrs / "dgpu_disable" / "current_value", raw + "\n")
                 self.write.reset_mock()
                 self.assertEqual(self.mux.read_text(), "1\n")
                 self.assertEqual(self.pending.read_text(), "0\n")
@@ -298,7 +298,7 @@ class GraphicsTest(unittest.TestCase):
 
     def test_mux_acceptance_needs_pending_reboot_readback(self):
         self.setup_firmware()
-        self.write.side_effect = self.put
+        self.write.side_effect = Path.write_text
         rc, out, err = self.cli("set-mux", "discrete")
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("pending reboot was not confirmed", err)

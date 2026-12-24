@@ -120,13 +120,7 @@ static struct {
 static void qo_add(struct doc *d, const char *path)
 {
     for (int i = 0; d && i < qo.n; i++) if (qo.e[i].doc == d) return;
-    if (qo.n == qo.size) {
-        int size = qo.size ? qo.size * 2 : 256;
-        struct qo_entry *more = realloc(qo.e, (size_t)size * sizeof *more);
-        if (!more) return;
-        qo.e = more;
-        qo.size = size;
-    }
+    if (!base_grow(&qo.e, &qo.size, (size_t)qo.n + 1, sizeof *qo.e)) return;
     struct qo_entry *e = &qo.e[qo.n];
     memset(e, 0, sizeof *e);
     if (!(e->path = strdup(path))) return;
@@ -238,18 +232,13 @@ static void qo_filter(const char *pattern)
     qsort(qo.shown, (size_t)qo.nshown, sizeof *qo.shown, qo_cmp_entry);
 }
 
-struct qo_box {
-    int x, y, w, h, list;    /* list: the rows of the list */
-};
-
-static void qo_geometry(struct qo_box *b)
+/* The box: the text field's row, then the list's. */
+static struct ui_rect qo_geometry(void)
 {
     int cols = screen_cols(), rows = screen_rows() - 2, cw, ch, top;
     screen_cells(&cw, &ch, &top);
-    cw = cw > 0 ? cw : 10; ch = ch > 0 ? ch : 20;
-    b->w = MIN(MAX((int)(cols / 2.4), 500 / cw), cols);
-    b->h = MIN(MAX(rows / 2, 250 / ch), rows);
-    b->x = (cols - b->w) / 2; b->y = 2; b->list = b->h - 1;
+    int w = MIN(MAX((int)(cols / 2.4), 500 / (cw > 0 ? cw : 10)), cols);
+    return (struct ui_rect){ (cols - w) / 2, 2, w, MIN(MAX(rows / 2, 250 / (ch > 0 ? ch : 20)), rows) };
 }
 
 static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
@@ -283,7 +272,6 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
 
 static void quick_open(void)
 {
-    struct qo_box b;
     char query[FIELD_SIZE] = "", pattern[FIELD_SIZE] = "";
     struct ui_edit field;
     ui_edit_init(&field, &edit_field_spec, query, sizeof query, NULL);
@@ -294,14 +282,15 @@ static void quick_open(void)
     int open_idx = -1;
     ime_set_focus(1);
     for (;;) {
-        draw(); ui_hits_clear(); qo_geometry(&b);
-        rows.area = (struct ui_rect){ b.x, b.y + 1, b.w, b.list };
-        rows.page_rows = b.list - 1;
+        draw(); ui_hits_clear();
+        struct ui_rect b = qo_geometry();
+        rows.area = (struct ui_rect){ b.col, b.row + 1, b.cols, b.rows - 1 };
+        rows.page_rows = b.rows - 2;
         rows.count = qo.nshown;
         const char *slash = strrchr(pattern, '/');
         rows.arg = (void *)(slash ? slash + 1 : pattern);
-        screen_fill(b.x, b.y, b.w, b.h, C_WINDOW);
-        ui_edit_draw(&field, (struct ui_rect){ b.x + 1, b.y, b.w - 2, 1 }, C_WTEXT, C_FIELD, C_ON_FOCUS(0x2A2E32), C_FOCUS);
+        screen_fill(b.col, b.row, b.cols, b.rows, C_WINDOW);
+        ui_edit_draw(&field, (struct ui_rect){ b.col + 1, b.row, b.cols - 2, 1 }, C_WTEXT, C_FIELD, C_ON_FOCUS(0x2A2E32), C_FOCUS);
         ui_list_draw(&rows); screen_flush();
         int key = edit_modal_wait(NULL), mods = keys_modifiers();
         if (quit_requested || key == 27) break;
@@ -314,7 +303,7 @@ static void quick_open(void)
                 break;
             }
             if (e && e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
-                (e->col < b.x || e->col >= b.x + b.w || e->row < b.y || e->row >= b.y + b.h)) break;
+                (e->col < b.col || e->col >= b.col + b.cols || e->row < b.row || e->row >= b.row + b.rows)) break;
             continue;
         }
         const char *commit = NULL, *notice = NULL;

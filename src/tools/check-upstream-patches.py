@@ -6,6 +6,10 @@ Two modes:
                            installer/archiso-readonly-seed.patch, and every
                            aur-patches/*.sed against live upstream metadata
                            without compiling.
+  --board-kernels          Where apk-tools is installed: check that the live
+                           repository of board kernels is signed with the key
+                           LOCachy offers, and has one kernel for the board of
+                           every ARM64 machine profile.
   --build-package TARGET   Inside an Arch Linux container, lock, build with
                            makepkg, install, and smoke-test one target:
                            libinput-pair, labwc-locachy, libmupdf, libpaper,
@@ -14,6 +18,7 @@ Two modes:
 
 import argparse
 from datetime import datetime, timezone
+import functools
 import importlib.util
 import json
 import os
@@ -433,6 +438,36 @@ def cmd_audit(args):
     return 1 if errors else 0
 
 
+def cmd_board_kernels(args):
+    sys.path.insert(0, str(SOURCE / "link"))
+    import locachy_board
+    import locachy_config
+    import locachy_sys
+    locachy_sys.arch_info = functools.partial(locachy_sys.arch_info, "aarch64")
+    rows, errors = [], []
+    with tempfile.TemporaryDirectory(prefix="board-keys-") as keys:
+        locachy_board.KEYS_DIR = Path(keys)
+        locachy_board.accept_key(locachy_board.offered_key().fingerprint)
+        for profile in sorted((SOURCE / "machines").glob("*.conf")):
+            told = locachy_config.read_conf_file(profile)
+            boards = [name.rstrip("*") for name in told.get("board", "").split() if name.startswith("of:")]
+            if told.get("arch") != "aarch64":
+                continue
+            row = {"kind": "board kernel", "target": f"machines/{profile.name}", "upstream": locachy_board.REPOSITORY,
+                   "updated": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "status": "PASS"}
+            try:
+                found = [locachy_board.find([board]) for board in boards]
+                if not found:
+                    raise ValueError("the profile has no board= with a DeviceTree name")
+                row["detail"] = "; ".join(f"{kernel['name']} {kernel['version']}" for kernel in found)
+            except (OSError, RuntimeError, ValueError) as error:
+                row.update(status="FAIL", detail=str(error).splitlines()[0][:140])
+                errors.append((row["target"], str(error)))
+            rows.append(row)
+    write_summary(render_markdown("Board Kernels", rows, errors), [args.summary, args.report])
+    return 1 if errors or not rows else 0
+
+
 def pacman_extra_version(pkg):
     proc = run_cmd(["pacman", "-Si", f"extra/{pkg}"], timeout=60)
     out = proc.stdout.decode("utf-8", errors="replace")
@@ -645,13 +680,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit", action="store_true", help="Audit all carried patches against live Arch/AUR (default).")
     mode.add_argument("--build-package", metavar="TARGET", help="Build and smoke-test one target inside Arch Linux.")
+    mode.add_argument("--board-kernels", action="store_true", help="Check the live repository of board kernels (needs apk-tools).")
     parser.add_argument("--summary", help="Append Markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY).")
     parser.add_argument("--report", help="Also write Markdown report to this file.")
     parser.add_argument("--out-dir", default="/tmp/locachy-ci-out", help="Output directory for build smoke artifacts.")
     args = parser.parse_args()
     if args.build_package:
         return cmd_build(args)
-    return cmd_audit(args)
+    return cmd_board_kernels(args) if args.board_kernels else cmd_audit(args)
 
 
 if __name__ == "__main__":

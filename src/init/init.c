@@ -110,8 +110,9 @@
 #define UPDATE_STATE UPDATE_STATE_FILE
 #endif
 #ifndef KERNEL_SWAP_MARK
-#define KERNEL_SWAP_MARK "/var/lib/locachy/kernel-swap" /* the release a full restart went to */
+#define KERNEL_SWAP_MARK "/var/lib/locachy/kernel-swap" /* the last release's process 1 reads it (update_start) */
 #endif
+#define IMAGE_NAME "locachy.image=" /* locachy-boot's, on each boot image's command line */
 #ifndef KEXEC
 #define KEXEC "/usr/bin/kexec"
 #endif
@@ -357,9 +358,9 @@ static struct update {
     char child_out[16384];
     struct { char name[48], cgroup[128]; } programs[UPDATE_PROGRAMS];
     int nprograms;
-    char installed[96];     /* the release the boot target names ("" unknown) */
     char kernel[200], restart_why[64], restarted[256], method_reason[256], error[256];
     char uki[256], cmdline[1024]; /* the boot target's image and its kernel command line */
+    char avoided[64];       /* the installed image, when this start was from another one (update_held) */
     double reexec_at;       /* when process 1 last replaced itself (ms) */
     char written[4096];     /* what UPDATE_STATE_FILE holds */
 } upd = { .state = UPDATE_IDLE, .jobs_running = -1, .watch = -1 };
@@ -582,6 +583,20 @@ static void boot_coldplug_start(void)
     coldplug_settled = settled[0];
 }
 
+/* Until the initramfs's drivers have seen every device there is, or the file
+ * until (NULL: none) is there; at most 5 s. */
+static void boot_drivers_wait(const char *until)
+{
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
+    while (coldplug_settled >= 0 && (!until || access(until, F_OK) != 0)) {
+        struct pollfd p = { .fd = coldplug_settled, .events = POLLIN };
+        int left = base_deadline_left_ms(&deadline);
+        if (poll(&p, 1, until && left > 50 ? 50 : left) > 0) { close(coldplug_settled); coldplug_settled = -1; }
+        else if (left <= 0) { say("init: the initramfs's drivers were still loading after 5000 ms; going on"); return; }
+    }
+}
+
+static const char *boot_failed(const char *why);
 static int boot_dev_ready;
 
 static int check_boot_dev(const char *dev)
@@ -759,9 +774,10 @@ static int run_cryptsetup(const char *cryptsetup, const char *dev, const char *m
     return -1;
 }
 
-/* Whether dev's LUKS2 header has a TPM token (systemd-tpm2, locachy-tpm12),
- * as cryptsetup prints it: only to say why the passphrase is asked. */
-static int has_tpm_token(const char *cryptsetup, const char *dev)
+/* The device that the TPM token in dev's LUKS2 header (systemd-tpm2,
+ * locachy-tpm12) needs, as cryptsetup prints it; NULL: no token. Only to wait
+ * for it and to say why the passphrase is asked. */
+static const char *tpm_token_device(const char *cryptsetup, const char *dev)
 {
     static char json[65536];
     char *const argv[] = { "cryptsetup", "luksDump", "--dump-json-metadata", (char *)dev, NULL };
@@ -769,8 +785,8 @@ static int has_tpm_token(const char *cryptsetup, const char *dev)
         .path = cryptsetup, .argv = argv, .flags = BASE_CHILD_DEFAULT_NULL,
         .out = { .buf = json, .cap = sizeof json },
     };
-    return base_child_run(&child) == 0 &&
-           (strstr(json, "\"systemd-tpm2\"") != NULL || strstr(json, "\"locachy-tpm12\"") != NULL);
+    if (!dev[0] || base_child_run(&child) != 0) return NULL;
+    return strstr(json, "\"systemd-tpm2\"") ? "/dev/tpmrm0" : strstr(json, "\"locachy-tpm12\"") ? "/dev/tpm0" : NULL;
 }
 
 /* The boot phases a TPM 2.0 key may be sealed to, measured into PCR 11 by
@@ -858,6 +874,7 @@ static int secret_touch_open(const char *path, void *arg)
     struct secret_touch d = { 0 };
     d.fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (d.fd < 0) return 0;
+    for (int i = 0; i < t->n; i++) if (input_same(t->device[i].fd, d.fd)) goto skip;
     unsigned long props = 0, keys[KEY_MAX / (sizeof(long) * CHAR_BIT) + 1] = { 0 };
     /* A touchpad advertises POINTER, not DIRECT. Positional
      * axes are queried with EVIOCGABS, which also gives their calibration. */
@@ -888,24 +905,36 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
              luks_root_dev[0] && luks_swap_dev[0] ? ", " : "", luks_swap_dev);
     struct secret_input s = { out, size, 0, 0 };
     struct secret_touches touch = { 0 };
-    struct pollfd p[LUKS_TOUCH_MAX];
+    struct pollfd fds[1 + LUKS_TOUCH_MAX] = { { .fd = open_uevent_socket(), .events = POLLIN } }, *const p = fds + 1;
+    const struct base_deadline silent = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
+    const char *no_input = NULL; /* none came in that time: what became of the log */
+    int scan = 1, input = 0;
     struct screen_output screen;
     uint32_t *pixels = NULL;
     int can_draw = screen_output_get(0, &screen) == 0 && screen.pixel_width > 0 && screen.pixel_height > 0;
-    if (can_draw && base_input_event_each(secret_touch_open, &touch) < 0)
-        say("init: cannot find touchscreens for the passphrase: %s", strerror(errno));
-    for (int i = 0; i < touch.n; i++) p[i] = (struct pollfd){ .fd = touch.device[i].fd, .events = POLLIN };
     osk_init(&luks_osk, 1);
     explicit_bzero(out, size);
     while (!s.done) {
+        if (scan) { /* at first, and when an input device came or went */
+            scan = input = 0;
+            keys_open();
+            if (can_draw && touch.n < LUKS_TOUCH_MAX && base_input_event_each(secret_touch_open, &touch) < 0)
+                say("init: cannot find touchscreens for the passphrase: %s", strerror(errno));
+            for (int i = 0; i < touch.n; i++) p[i] = (struct pollfd){ .fd = touch.device[i].fd, .events = POLLIN };
+        }
+        struct keys_keyboard keyboard; /* not the volume and power keys, which keys_open takes too */
+        if (!input) input = touch.n || keys_keyboards(&keyboard, 1) || gamepad_present();
+        if (!input && !no_input && base_deadline_left_ms(&silent) == 0)
+            no_input = boot_failed("no keyboard or touch screen for the passphrase");
         size_t nstars = 0;
         for (size_t i = 0; i < s.len && nstars < sizeof stars - 2; i++) nstars += ((unsigned char)out[i] & 0xC0) != 0x80;
         memset(stars, '*', nstars);
         stars[nstars] = '_';
         stars[nstars + 1] = '\0';
         snprintf(line, sizeof line, "%s: %s", label, stars);
-        const char *hint = can_draw && luks_osk.vis == OSK_HIDDEN ? _("Touch or press Arrows / X for on-screen keyboard") : NULL;
-        struct page page = { { title, partition, wrong, line, hint }, 2 };
+        const char *hint = !input && no_input ? _("No keyboard or touch screen found. Connect one: it works at once.") :
+            can_draw && luks_osk.vis == OSK_HIDDEN ? _("Touch or press Arrows / X for on-screen keyboard") : NULL;
+        struct page page = { { title, !input && no_input ? no_input : partition, wrong, line, hint }, 2 };
         draw_page(&page, 0);
         if (can_draw && luks_osk.vis == OSK_FULL) {
             int w = screen.pixel_width, scale120 = (int)(screen.scale * 120 + 0.5);
@@ -924,7 +953,13 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
             }
         }
         screen_flush();
-        int k = key_poll_many(p, (size_t)touch.n, osk_next_deadline_ms(&luks_osk, base_monotonic_ms()));
+        int k = key_poll_many(fds, (size_t)touch.n + 1, !input && !no_input ? base_deadline_left_ms(&silent) :
+                              osk_next_deadline_ms(&luks_osk, base_monotonic_ms()));
+        if (fds[0].revents) {
+            int lost, seen = base_drain_uevents(fds[0].fd, "input", &lost);
+            if (seen < 0) { close(fds[0].fd); fds[0].fd = -1; }
+            scan = seen || lost;
+        }
         if (k == K_DEL && (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT)) {
             osk_set_visibility(&luks_osk, OSK_VIS_HIDE);
             page.line[4] = "Restart the computer now? Y: yes, N or Esc: no";
@@ -948,7 +983,8 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
             if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 osk_touch(&luks_osk, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL);
                 close(p[i].fd);
-                p[i].fd = -1;
+                p[i] = p[--touch.n];
+                touch.device[i--] = touch.device[touch.n];
             } else if (can_draw && (p[i].revents & POLLIN)) {
                 struct secret_touch *d = &touch.device[i];
                 struct input_event events[64];
@@ -1002,7 +1038,7 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
         }
         if (!s.done) osk_tick(&luks_osk, base_monotonic_ms(), secret_osk_emit, &s);
     }
-    for (int i = 0; i < touch.n; i++) if (p[i].fd >= 0) close(p[i].fd);
+    for (int i = 0; i <= touch.n; i++) if (fds[i].fd >= 0) close(fds[i].fd);
     osk_init(&luks_osk, 1);
     free(pixels);
 }
@@ -1033,21 +1069,14 @@ static void unlock_with_passphrase(const char *why)
     char pass[256];
     const char *wrong = why;
     boot_duress_enabled = duress_configured();
-    if (screen_open("/font.psf")) {
+    int shown = screen_open("/font.psf");
+    if (shown) {
         console_graphics();
         screen_extended(1);
     }
-    /* Give the initramfs's drivers time to find the passphrase keyboard. */
-    if (coldplug_settled >= 0) {
-        struct pollfd p = { .fd = coldplug_settled, .events = POLLIN };
-        const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
-        int ready;
-        do { ready = poll(&p, 1, base_deadline_left_ms(&deadline)); } while (ready < 0 && errno == EINTR);
-        if (ready == 0) say("init: the initramfs's drivers were still loading after 5000 ms; going on");
-        else { close(coldplug_settled); coldplug_settled = -1; }
-    }
+    boot_drivers_wait(NULL); /* the passphrase's keyboard */
+    if (!shown) boot_failed("no screen for the passphrase");
     keys_leds(1);
-    keys_open();
     for (int attempt = 0; attempt < 5 && !(root_open && swap_open); attempt++) {
         say("init: waiting for LUKS2 passphrase on %s (attempt %d)",
             luks_root_dev[0] ? luks_root_dev : luks_swap_dev, attempt + 1);
@@ -1094,11 +1123,19 @@ static const char *unlock_with_tpm(void)
             luks_root_dev[0] ? luks_root_dev : luks_swap_dev);
         return NULL;
     }
-    if ((!root_open && has_tpm_token(cs, luks_root_dev)) || (!swap_open && has_tpm_token(cs, luks_swap_dev))) {
-        say("init: the TPM did not open LUKS2 %s", luks_root_dev[0] ? luks_root_dev : luks_swap_dev);
-        return "The TPM did not open the disk (firmware or Secure Boot changed): the passphrase.";
-    }
-    return NULL;
+    const char *tpm = !root_open ? tpm_token_device(cs, luks_root_dev) : NULL;
+    if (!tpm && !swap_open) tpm = tpm_token_device(cs, luks_swap_dev);
+    if (!tpm) return NULL;
+    say("init: the TPM did not open LUKS2 %s%s", luks_root_dev[0] ? luks_root_dev : luks_swap_dev,
+        access(tpm, F_OK) == 0 ? "" : ": there is no TPM device");
+    return "The TPM did not open the disk (no TPM, or firmware or Secure Boot changed): the passphrase.";
+}
+
+/* With high lock policy only a passphrase unlocks at power-on. */
+static int boot_policy_high(void)
+{
+    char policy[96];
+    return base_read_text("/etc/locachy/boot-policy", policy, sizeof policy) > 0 && strstr(policy, "lock_mode=high");
 }
 
 static void unlock_luks(void)
@@ -1117,14 +1154,15 @@ static void unlock_luks(void)
     mkdir("/run", 0755);
     mkdir("/run/cryptsetup", 0700);
     dm_control_open();
+    const int high = boot_policy_high();
+    if (!high && access("/dev/tpm0", F_OK) != 0) { /* its driver may still be loading: only a token waits */
+        const char *tpm = tpm_token_device(cryptsetup_path, luks_root_dev);
+        if (tpm || (tpm = tpm_token_device(cryptsetup_path, luks_swap_dev))) boot_drivers_wait(tpm);
+    }
     ensure_char_node_from_sysfs("/dev/tpm0", "/sys/class/tpm/tpm0/dev");
     ensure_char_node_from_sysfs("/dev/tpmrm0", "/sys/class/tpmrm/tpmrm0/dev");
     measure_phase("enter-initrd");
 
-    /* With high lock policy only a passphrase unlocks at power-on. */
-    char policy[96];
-    const int high = base_read_text("/etc/locachy/boot-policy", policy, sizeof policy) > 0 &&
-                     strstr(policy, "lock_mode=high");
     root_open = !luks_root_dev[0];
     swap_open = !luks_swap_dev[0] ||
                 (!high && run_cryptsetup(cryptsetup_path, luks_swap_dev, "locachy-swap-crypt", NULL) == 0);
@@ -1265,13 +1303,13 @@ static int winmaint_step(const char *tag, const char *const argv[], const char *
  * is mounted (preferring LOCACHY_EFI and /efi/EFI/locachy/locachy.efi over any
  * secondary ESP such as Maintenance Windows' p4). */
 static char root_data_dev[64];
-static int root_probe_only;
+static int root_probe_only; /* 1: only find the root, -1: only the ESPs */
 
 static int check_disk_dev(const char *dev)
 {
     /* swap header: label at 1052, signature at the end of the first page;
      * ext4: magic at 1080, label at 1144; FAT32: its type at 82, label at 71 (11 bytes) */
-    if (!root_probe_only && block_matches(dev, 82, "FAT32   ", 0)) {
+    if (root_probe_only <= 0 && block_matches(dev, 82, "FAT32   ", 0)) {
         int is_locachy_label = block_matches(dev, 71, "LOCACHY_EFI", 0);
         if (nesp_cands < MAX_ESP_CANDS) {
             if (is_locachy_label && nesp_cands > 0) {
@@ -1289,6 +1327,7 @@ static int check_disk_dev(const char *dev)
         }
         return 0;
     }
+    if (root_probe_only < 0) return 0;
     if (!root_probe_only && !swap_dev[0] && swap_matches(dev, "SWAPSPACE2") &&
         block_matches(dev, 1052, "locachy-swap", 1) && (!luks_only || is_mapper(dev, "locachy-swap-crypt"))) {
         /* With discards (a disk that has them): what the swap held before
@@ -1327,7 +1366,8 @@ static const char *disks(void)
  * systemd would mount, and /dev/fd and friends (devtmpfs has none). */
 static int switch_root(void)
 {
-    static const char *const moved[] = { "/dev", "/proc", "/sys" };
+    /* /dev last: a root that lacks a directory leaves the screen, the keys and the ESP reachable. */
+    static const char *const moved[] = { "/proc", "/sys", "/dev" };
     static const char *const links[][2] = {
         { "/proc/self/fd", "/dev/fd" }, { "/proc/self/fd/0", "/dev/stdin" },
         { "/proc/self/fd/1", "/dev/stdout" }, { "/proc/self/fd/2", "/dev/stderr" },
@@ -1458,7 +1498,9 @@ static void winmaint_try_shrink(void)
 /* The ESP at /efi, once the drivers (vfat) are there. When multiple FAT32
  * partitions exist (e.g. Maintenance Windows p4 alongside LOCachy p1), prefer
  * the candidate holding /efi/EFI/locachy/locachy.efi, then /efi/EFI/locachy,
- * and only fall back to any /efi/EFI when none carries LOCachy. */
+ * and only fall back to any /efi/EFI when none carries LOCachy. What an
+ * earlier start left there (boot_failed) goes: it is not about this one. */
+#define BOOT_FAILED "/efi/EFI/locachy/boot-failed.txt"
 static void esp_mount(void)
 {
     if (nesp_cands == 0 && esp_dev[0]) {
@@ -1478,6 +1520,7 @@ static void esp_mount(void)
         if (fallback || access("/efi/EFI/locachy/locachy.efi", F_OK) == 0 || access("/efi/EFI/locachy", F_OK) == 0) {
             memcpy(esp_dev, esp_cands[candidate], sizeof esp_dev);
             esp_dev[sizeof esp_dev - 1] = '\0';
+            if (remove(BOOT_FAILED) == 0) say("init: removed an old " BOOT_FAILED);
             return;
         }
         if (fallback_idx < 0 && access("/efi/EFI", F_OK) == 0) fallback_idx = i;
@@ -1491,11 +1534,14 @@ static void esp_mount(void)
 }
 
 /* Keep the kernel's log (ours included: say writes there) as
- * /var/log/locachy/boot-NNN.txt, one file per boot. */
-static void save_log(void)
+ * /var/log/locachy/boot-NNN.txt, one file per boot, or its newest MiB as
+ * BOOT_FAILED. Returns 0, or the errno. */
+static int save_log(int failed)
 {
     static char path[48];
-    if (!path[0]) {
+    char lock[64];
+    if (failed) base_copy_z(path, sizeof path, BOOT_FAILED);
+    else if (!path[0]) {
         int n = 1;
         mkdir("/var/log/locachy", 0700);
         if (chmod("/var/log/locachy", 0700) < 0) say("init: chmod /var/log/locachy: %s", strerror(errno));
@@ -1503,14 +1549,44 @@ static void save_log(void)
         while (access(path, F_OK) == 0 && ++n < 1000);
     }
     int size = klogctl(10, NULL, 0);
+    if (failed && size > 1 << 20) size = 1 << 20;
     char *buf = size > 0 ? malloc((size_t)size) : NULL;
     int len = buf ? klogctl(3, buf, size) : -1;
-    int fd = len > 0 ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-    if (fd < 0 || write(fd, buf, (size_t)len) != len || fsync(fd) < 0)
-        say("init: could not save the log to %s", path);
+    int err = len > 0 && conf_write_atomic(path, buf, (size_t)len, 0600) == 0 ? 0 : errno ? errno : EIO;
+    snprintf(lock, sizeof lock, "%s.lock", path);
+    unlink(lock); /* nobody else writes it */
+    if (err) say("init: could not save the log to %s: %s", path, strerror(err));
     else say("init: saved the log to %s (%d bytes)", path, len);
-    if (fd >= 0) close(fd);
     free(buf);
+    return err;
+}
+
+/* This start cannot go on, for the reason why: the kernel's log goes to
+ * LOCachy's own ESP, the one with EFI/locachy/locachy.efi (another system's
+ * and an installation medium's have none). The ESP is never encrypted: the log
+ * holds the hardware's names, addresses and serial numbers, partition names and
+ * times, no passphrase or key, and at the high threat level it is not kept. A
+ * child does it: a disk that hangs stops nothing. Returns the screen's line. */
+static const char *boot_failed(const char *why)
+{
+    static char told[160];
+    int high = boot_policy_high(), status = 0, err = 0;
+    say("init: this start stops here: %s", why);
+    pid_t pid = high ? -1 : fork();
+    if (pid == 0) {
+        root_probe_only = -1;
+        nesp_cands = 0;
+        each_block_dev(check_disk_dev);
+        esp_mount();
+        err = esp_dev[0] && access("/efi/EFI/locachy/locachy.efi", F_OK) == 0 ? save_log(1) : ENODEV;
+        _exit(esp_dev[0] && umount("/efi") < 0 && !err ? errno : err);
+    }
+    if (!high) err = pid < 0 || base_child_wait(pid, 10000, 0, &status) < 0 ? errno : WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+    const char *how = high ? N_("not kept at the high threat level") : !err ? N_("written") :
+                      err == ENODEV ? N_("LOCachy's partition was not found") : strerror(err);
+    say("init: " BOOT_FAILED ": %s", how);
+    snprintf(told, sizeof told, _("Log in EFI/locachy/boot-failed.txt on the EFI partition: %s"), _(how));
+    return told;
 }
 
 static void join(char *const argv[], char *out, size_t size)
@@ -3181,7 +3257,7 @@ static void shutdown_go(int how)
         else { swapoff(swap_dev); say("init: %s: its content discarded", swap_dev); }
     }
     if (esp_dev[0] && umount("/efi") < 0) say("init: umount /efi: %s", strerror(errno));
-    save_log();
+    save_log(0);
     sync();
     if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0) say("init: cannot make / read-only: %s", strerror(errno));
     reboot(how);
@@ -4636,10 +4712,14 @@ static int hibernate_attempt(const char *asked, enum hibernate_wake wake)
         power_notify_sleep(1);
         run_hooks(SLEEP_HOOK_DIR, "sleep", SLEEP_HOOK_MS, 0, "pre", asked, "hibernate");
         zram_swap_set(0, "before hibernation");
-        save_log();
+        save_log(0);
+        /* Not mounted in the image: a start before the resume may write there (boot_failed). */
+        int esp_away = esp_dev[0] && umount("/efi") == 0;
+        if (esp_dev[0] && !esp_away) say("init: umount /efi before hibernation: %s", strerror(errno));
         sync();
         failed = base_write_file(AT_FDCWD, "/sys/power/state", "disk") < 0;
         int err = errno;
+        if (esp_away) esp_mount();
         run_hooks(SLEEP_HOOK_DIR, "sleep", SLEEP_HOOK_MS, 0, "post", asked, "hibernate");
         if (failed) say("init: cannot hibernate: %s", strerror(err));
         else say("init: back from hibernation");
@@ -4659,7 +4739,7 @@ static double suspend(int lid)
     double a = uptime();
     int slept = 0, refused = 0;
     const char *asked = lid && resume_dev[0] ? "suspend-then-hibernate" : "suspend";
-    save_log();
+    save_log(0);
     sync();
     if (mem_sleep[0] && base_write_file(AT_FDCWD, "/sys/power/mem_sleep", mem_sleep) < 0)
         say("init: mem_sleep %s: %s; the kernel's mode instead", mem_sleep, strerror(errno));
@@ -5531,22 +5611,59 @@ static void boot_target_line(const char *key, const char *value, void *arg)
     if (field) base_copy_z(field, size, value);
 }
 
-/* The full restart's loop guard: KERNEL_SWAP_MARK names the release a full
- * restart went to. Running another, that restart did not land (the firmware
- * or a fallback entry started another image): none starts by itself again
- * while the boot target names that release. The mark goes once the release
- * runs or the boot target names another. 1 when held back (error set). */
-static int update_swap_guard(const char *installed)
+/* The names locachy-boot gave the installed image (the boot target's) and the one this system was started from
+ * (locachy.image= on their command lines); "" for an image of the release before names, or none. */
+static void image_names(char installed[64], char running[64])
 {
-    char mark[96];
-    struct utsname u = { .release = "?" };
-    if (base_target_release(KERNEL_SWAP_MARK, mark, sizeof mark) < 0) return 0;
-    if ((uname(&u) == 0 && !strcmp(u.release, mark)) || (installed[0] && strcmp(installed, mark))) {
-        if (unlink(KERNEL_SWAP_MARK) < 0 && errno != ENOENT) say("init: cannot remove " KERNEL_SWAP_MARK ": %s", strerror(errno));
-        return 0;
-    }
-    snprintf(upd.error, sizeof upd.error, "started %s instead of %s", u.release, mark);
+    struct boot_target t = { 0 };
+    char cmdline[4096];
+    conf_kv_read(LOCACHY_BOOT_TARGET, boot_target_line, &t);
+    if (base_read_text(PROC_ROOT "/cmdline", cmdline, sizeof cmdline) < 0) cmdline[0] = '\0';
+    const char *in = strstr(t.cmdline, IMAGE_NAME), *run = strstr(cmdline, IMAGE_NAME);
+    snprintf(installed, 64, "%.*s", in ? (int)strcspn(in, " \n") : 0, in ? in : "");
+    snprintf(running, 64, "%.*s", run ? (int)strcspn(run, " \n") : 0, run ? run : "");
+}
+
+/* A person went back to the previous image, or the firmware could not start the installed one: this system then
+ * neither goes over to that one nor to its process 1 by itself, until an update has made another (upd.avoided:
+ * the installed image's name at this start, when it was not the one started). 1 when held back (error set). */
+static int update_held(void)
+{
+    char installed[64], running[64];
+    if (!upd.avoided[0]) return 0;
+    image_names(installed, running);
+    if (strcmp(installed, upd.avoided)) { upd.avoided[0] = '\0'; return 0; }
+    snprintf(upd.error, sizeof upd.error, "this system was started from another boot image than the installed one, "
+             "and stays on it until you restart or update");
     return 1;
+}
+
+static void update_start(void)
+{
+    char running[64], release[96], mark[128];
+    image_names(upd.avoided, running);
+    if (!strcmp(upd.avoided, running)) upd.avoided[0] = '\0';
+    if (update_held()) { upd.state = UPDATE_FAILED; upd.checked = 1; say("init: update: %s", upd.error); return; }
+    /* For the last release's process 1, in the previous image: it does not go over to the release named here. */
+    if (!running[0] || base_target_release(LOCACHY_BOOT_TARGET, release, sizeof release) < 0) return;
+    int len = snprintf(mark, sizeof mark, "release=%s\n", release);
+    if (conf_write_atomic(KERNEL_SWAP_MARK, mark, (size_t)len, 0644) < 0)
+        say("init: cannot write %s: %s", KERNEL_SWAP_MARK, strerror(errno));
+}
+
+/* The last release's process 1, in the previous image, asks whether it may be replaced: not in a system that was
+ * started when the installed image was there already. */
+static int check_reexec(void)
+{
+    char installed[64], running[64];
+    struct stat st;
+    image_names(installed, running);
+    if (installed[0] && !running[0] && stat(LOCACHY_BOOT_TARGET, &st) == 0 && st.st_mtime < time(NULL) - (time_t)uptime()) {
+        puts("this system was started from the boot image before; it takes effect at the next restart");
+        return 1;
+    }
+    printf(REEXEC_MAGIC " %d %d\n", REEXEC_VERSION_MIN, REEXEC_VERSION);
+    return 0;
 }
 
 /* How the machine restarts: kexec into the boot target's image with its
@@ -5579,7 +5696,7 @@ static void update_scan_done(int ok, const char *status, double now)
     int kernel = 0, init_stale = 0, ended = 0;
     upd.nprograms = 0;
     upd.written[0] = '\0'; /* always refresh UPDATE_STATE mtime after a completed scan */
-    upd.installed[0] = upd.kernel[0] = upd.restart_why[0] = upd.error[0] = upd.method_reason[0] = '\0';
+    upd.kernel[0] = upd.restart_why[0] = upd.error[0] = upd.method_reason[0] = '\0';
     if (!upd.carried) upd.restarted[0] = '\0';
     upd.carried = 0;
     for (char *line = upd.child_out, *next; line && *line; line = next) {
@@ -5587,7 +5704,6 @@ static void update_scan_done(int ok, const char *status, double now)
         int rc, err, n;
         char running[96], installed[96];
         if (sscanf(line, "kernel %d %d %95s %95s", &rc, &err, running, installed) == 4) {
-            if (rc >= 0 && strcmp(installed, "-")) base_copy_z(upd.installed, sizeof upd.installed, installed);
             if (rc == 1) {
                 kernel = 1;
                 snprintf(upd.kernel, sizeof upd.kernel, "%s %s", running, installed);
@@ -5648,10 +5764,8 @@ static void update_scan_done(int ok, const char *status, double now)
     if (kernel) snprintf(upd.restart_why, sizeof upd.restart_why, "kernel");
     upd.state = upd.restart_why[0] ? UPDATE_WAITING_RESTART : init_stale ? UPDATE_WAITING_INIT :
                 upd.error[0] ? UPDATE_FAILED : upd.nprograms ? UPDATE_SERVICES : UPDATE_IDLE;
-    if (upd.state == UPDATE_WAITING_RESTART) {
-        update_method();
-        if (update_swap_guard(upd.installed)) upd.state = UPDATE_FAILED;
-    }
+    if (upd.state == UPDATE_WAITING_RESTART) update_method();
+    if ((upd.state == UPDATE_WAITING_RESTART || upd.state == UPDATE_WAITING_INIT) && update_held()) upd.state = UPDATE_FAILED;
     say("init: update check: %s%s%s%s%s%s", upd.restart_why[0] ? "restart for " : init_stale ? "process 1 replaced" : "done",
         upd.restart_why, upd.restarted[0] ? "; restarted " : "", upd.restarted, upd.error[0] ? "; " : "", upd.error);
 }
@@ -5913,19 +6027,12 @@ static int update_tick(double now)
     if (waiting) update_blockers(&b, upd.state == UPDATE_WAITING_RESTART);
     if (upd.checked || upd.state != UPDATE_IDLE) update_publish(waiting ? &b : NULL);
     if (!waiting || b.n || strcmp(update_apply, "all") != 0) return 0;
-    /* Nothing of the person's is open: the full restart. The release it goes to
-     * is marked first (the loop guard); kexec loads the image while everything
-     * still runs, so a failure leaves the system as it is. */
+    /* Nothing of the person's is open: the full restart. kexec loads the image while
+     * everything still runs, so a failure leaves the system as it is. */
     if (upd.state == UPDATE_WAITING_RESTART) {
         upd.state = UPDATE_SWAPPING;
         upd.dirty = 1;
         update_method();
-        if (upd.installed[0]) {
-            char mark[128];
-            int len = snprintf(mark, sizeof mark, "release=%s\n", upd.installed);
-            if (conf_write_atomic(KERNEL_SWAP_MARK, mark, (size_t)len, 0644) < 0)
-                say("init: cannot write " KERNEL_SWAP_MARK ": %s", strerror(errno));
-        }
         if (!upd.method_reason[0]) {
             char option[sizeof upd.cmdline + 16];
             snprintf(option, sizeof option, "--command-line=%s", upd.cmdline);
@@ -6108,10 +6215,7 @@ int main(int argc, char **argv)
 {
     /* A new binary proving it runs here, before it replaces process 1: the
      * record versions it reads, and nothing touched. */
-    if (argc > 1 && strcmp(argv[1], "--check-reexec") == 0 && getpid() != 1) {
-        printf(REEXEC_MAGIC " %d %d\n", REEXEC_VERSION_MIN, REEXEC_VERSION);
-        return 0;
-    }
+    if (argc > 1 && strcmp(argv[1], "--check-reexec") == 0 && getpid() != 1) return check_reexec();
     double started = uptime();
     int kfd[MAX_KBD], pfd[8], reboot_s = 0, sleeptest_s = 0;
     struct sample measured = { 0 };
@@ -6229,7 +6333,7 @@ int main(int argc, char **argv)
         int kstatus = access("/usr/lib/systemd/systemd-sysctl", X_OK) == 0 ?
                       run("/usr/lib/systemd/systemd-sysctl", sysctl, 0, NULL, 0) : 0;
         if (kstatus != 0) say("init: systemd-sysctl did not apply 50-locachy.conf (status %d)", kstatus);
-        save_log();
+        save_log(0);
         read_settings();
         modules_start("");
         say("init: drivers loaded at %.3f s", uptime());
@@ -6259,11 +6363,17 @@ int main(int argc, char **argv)
         say("init: applications discovered at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
     }
     say("init: opening screen at %.3f s", uptime());
-    if (screen_open(rooted ? BASE_FONT : "/font.psf")) {
+    int shown = screen_open(rooted ? BASE_FONT : "/font.psf");
+    struct page boot_page = { { "LOCachy: starting home" }, -2 };
+    if (!rooted) {
+        const char *why = data ? "The root could not be switched to." : luks_only && !root_open ? "The encrypted root was not opened." :
+            boot_dev_ready ? "The root could not be mounted." : "No partition is labelled locachy-root or locachy-crypt.";
+        boot_page = (struct page){ { "LOCachy: no root (locachy-root)", why, boot_failed(why) }, -1 };
+    }
+    if (shown) {
         console_graphics();
         screen_extended(1);
         screen_describe();
-        const struct page boot_page = { { rooted ? "LOCachy: starting home" : "LOCachy: no root (locachy-root)" }, -2 };
         draw_page(&boot_page, 1);
     }
 running:
@@ -6308,11 +6418,7 @@ running:
         if (!locked) { handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE); boot_session_start(); }
     }
     if (rooted) {
-        /* A full restart that did not land shows as failed, and the next
-         * one waits for another boot target (update_swap_guard). */
-        char installed[96] = "";
-        if (stale_kernel(LOCACHY_BOOT_TARGET, installed, sizeof installed) < 0) installed[0] = '\0';
-        if (update_swap_guard(installed)) { upd.state = UPDATE_FAILED; upd.checked = 1; say("init: update: %s", upd.error); }
+        if (!takeover) update_start();
         shutdown_look(); /* arm the jobs watch and take the initial snapshot */
         reconcile_services(NULL, 0, 0, base_monotonic_ms(), 1);
     }

@@ -156,7 +156,7 @@ static void run(const char *what, const int *keys)
 static void dump(void)
 {
     fprintf(stderr, "msg: %s\nrows: %d, stem: %s, format: %s\n", msg, nrows, arc.stem, arc.format);
-    for (int i = 0; i < nrows; i++) fprintf(stderr, "  %d %s (%c)\n", depth[i], nodes[rows[i]].name, nodes[rows[i]].type);
+    for (int i = 0; i < nrows; i++) fprintf(stderr, "  %s (%c)\n", nodes[rows[i]].name, nodes[rows[i]].type);
 }
 
 /* assert, with what is shown when it fails. */
@@ -266,7 +266,7 @@ int main(int argc, char **argv)
     extraction_defaults(&tx, 0);
     script = (const int[]){ '\t', KEY('\t', KEYS_SHIFT), '\t', '\t', '\t', '\t', '\t', '\n', END };
     step = 0;
-    int extract_ok = extraction_dialog(&tx, 0) == 1; /* once: check() evaluates twice */
+    int extract_ok = archive_dialog(&(struct dialog_ctx){ .x = &tx }, "Extract") == 1; /* once: check() evaluates twice */
     check(extract_ok && !quit);
 
     /* Ctrl+N: a zip (Right nine times from tar.gz) with a password, made

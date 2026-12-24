@@ -5,21 +5,13 @@
 # while host udev hotplug events arrive via locachy-net-udev.
 set -eu
 
-report() { # STATUS MESSAGE (0 warns, nonzero exits)
-    local status=$1 level=4
-    [ "$status" = 0 ] || level=3
-    printf 'gaming-session: %s\n' "$2" >&2
-    if [ -w /dev/kmsg ]; then
-        printf '<%s>gaming-session: %s\n' "$level" "$2" >/dev/kmsg 2>/dev/null || true
-    fi
-    [ "$status" = 0 ] || exit "$status"
-}
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
-is_zombie() {
-    local stat state
-    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-    read -r state _ <<<"${stat##*) }"
-    [ "$state" = Z ]
+report() { # STATUS MESSAGE (0 warns, nonzero exits)
+    local level=4
+    [ "$1" = 0 ] || level=3
+    locachy_kmsg --stderr gaming-session "$level" "$2"
+    [ "$1" = 0 ] || exit "$1"
 }
 
 # Parse raw `env` output (KEY=VALUE lines, unquoted) without shell evaluation.
@@ -49,34 +41,27 @@ run_as_user() {
     local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
     local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid=
     local exit_requested=0
-    local i rc steam_status exited_who= gdbus_ready=0 own power_action= power_error
+    local i rc steam_status exited_who= power_action= power_error
 
     if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
         exec >>"$log_file" 2>&1
     fi
 
-    stop_pid() {
-        local pid=$1 ticks=$2 group=${3:-0} j reaped=0
+    # The shell reaps an ended child at once, so kill -0 fails from then on.
+    stop_pid() { # PID TICKS [GROUP]: TERM, then KILL what is left after TICKS of 0.1 s
+        local pid=$1 ticks=$2 group=${3:-0} j
         [ -n "$pid" ] || return 0
         # Send SIGTERM to the leader first (even when group=1) so gamescope
         # shuts down its Xwayland children cleanly instead of restarting them.
-        if [ -e "/proc/$pid" ] && ! is_zombie "$pid"; then
-            kill -TERM "$pid" 2>/dev/null || true
-        elif [ "$group" = 1 ]; then
-            kill -TERM -- -"$pid" 2>/dev/null || true
-        fi
+        kill -TERM "$pid" 2>/dev/null || [ "$group" = 0 ] || kill -TERM -- -"$pid" 2>/dev/null || true
         for ((j = 0; j < ticks; j++)); do
-            if [ "$reaped" = 0 ] && { ! [ -e "/proc/$pid" ] || is_zombie "$pid"; }; then
-                wait "$pid" 2>/dev/null || true; reaped=1
-            fi
-            if [ "$reaped" = 1 ] && { [ "$group" != 1 ] || ! kill -0 -- -"$pid" 2>/dev/null; }; then break; fi
+            kill -0 "$pid" 2>/dev/null || { [ "$group" = 1 ] && kill -0 -- -"$pid" 2>/dev/null; } || break
             sleep 0.1
         done
-        if [ "$ticks" -gt 0 ] && { [ "$reaped" = 0 ] || { [ "$group" = 1 ] && kill -0 -- -"$pid" 2>/dev/null; }; }; then
-            if [ "$group" = 1 ]; then kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-            else kill -KILL "$pid" 2>/dev/null || true; fi
+        if [ "$j" = "$ticks" ]; then
+            { [ "$group" = 1 ] && kill -KILL -- -"$pid" 2>/dev/null; } || kill -KILL "$pid" 2>/dev/null || true
         fi
-        [ "$reaped" = 1 ] || wait "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
     }
 
     cleanup() {
@@ -102,38 +87,25 @@ run_as_user() {
 
     "${drop[@]}" dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
     dbus_pid=$!
-    for ((i = 0; i < 200; i++)); do
-        [ -S "$bus_sock" ] && break
-        if ! [ -e "/proc/$dbus_pid" ] || is_zombie "$dbus_pid"; then
-            rc=0; wait "$dbus_pid" || rc=$?; dbus_pid=
-            report 1 "session dbus-daemon exited before creating $bus_sock (status $rc)"
-        fi
-        sleep 0.05
-    done
-    [ -S "$bus_sock" ] || report 1 "session dbus-daemon did not create $bus_sock in time"
+    rc=0
+    locachy_wait_socket "$bus_sock" 200 0.05 "$dbus_pid" || rc=$?
+    if [ "$rc" = 2 ]; then
+        rc=0; wait "$dbus_pid" || rc=$?; dbus_pid=
+        report 1 "session dbus-daemon exited before creating $bus_sock (status $rc)"
+    fi
+    [ "$rc" = 0 ] || report 1 "session dbus-daemon did not create $bus_sock in time"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_sock"
 
     if [ -x "$gaming_dbus" ]; then
         "${drop[@]}" "$gaming_dbus" "$$" &
         gdbus_pid=$!
-        local limit=4
-        command -v dbus-send >/dev/null 2>&1 && limit=40
-        for ((i = 0; i < limit; i++)); do
-            if ! [ -e "/proc/$gdbus_pid" ] || is_zombie "$gdbus_pid"; then
+        if ! locachy_wait_dbus_name --session com.steampowered.SteamOSManager1 40 0.05 "$gdbus_pid"; then
+            if kill -0 "$gdbus_pid" 2>/dev/null; then
+                report 0 "$gaming_dbus did not claim com.steampowered.SteamOSManager1 within 2 s"
+            else
                 rc=0; wait "$gdbus_pid" || rc=$?; gdbus_pid=
                 report 0 "$gaming_dbus exited early (status $rc); Switch to Desktop D-Bus interface unavailable"
-                break
             fi
-            if [ "$limit" = 40 ]; then
-                own=$(dbus-send --session --print-reply=literal --reply-timeout=500 \
-                    --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                    org.freedesktop.DBus.NameHasOwner string:com.steampowered.SteamOSManager1 2>/dev/null || true)
-                [[ "$own" == *true* ]] && { gdbus_ready=1; break; }
-            fi
-            sleep 0.05
-        done
-        if [ "$limit" = 40 ] && [ -n "$gdbus_pid" ] && [ "$gdbus_ready" = 0 ]; then
-            report 0 "$gaming_dbus did not claim com.steampowered.SteamOSManager1 within 2 s"
         fi
     else
         report 0 "$gaming_dbus is absent; Switch to Desktop D-Bus interface unavailable"
@@ -142,7 +114,7 @@ run_as_user() {
     setsid /usr/lib/steamos/gamescope-session &
     gs_pid=$!
     for ((i = 0; i < 300; i++)); do
-        if ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+        if ! kill -0 "$gs_pid" 2>/dev/null; then
             rc=0; wait "$gs_pid" || rc=$?; gs_pid=
             report 1 "gamescope-session exited before writing $env_file (status $rc)"
         fi
@@ -169,10 +141,10 @@ run_as_user() {
         steam_pid=$!
         wait -n "$steam_pid" "$gs_pid" || steam_status=$?
         if [ "$exit_requested" = 0 ]; then
-            if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
+            if ! kill -0 "$steam_pid" 2>/dev/null; then
                 steam_status=0; wait "$steam_pid" || steam_status=$?; steam_pid=
                 exited_who=steam-launcher
-            elif ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+            elif ! kill -0 "$gs_pid" 2>/dev/null; then
                 steam_status=0; wait "$gs_pid" || steam_status=$?; gs_pid=
                 exited_who=gamescope-session
             fi
@@ -180,10 +152,10 @@ run_as_user() {
     fi
 
     if [ "$exit_requested" = 1 ]; then
-        if [ -n "$steam_pid" ] && [ -e "/proc/$steam_pid" ] && ! is_zombie "$steam_pid"; then
+        if [ -n "$steam_pid" ] && kill -0 "$steam_pid" 2>/dev/null; then
             "${drop[@]}" steam -shutdown </dev/null >/dev/null 2>&1 &
             for ((i = 0; i < 100; i++)); do
-                { ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; } && break
+                kill -0 "$steam_pid" 2>/dev/null || break
                 sleep 0.1
             done
         fi
@@ -340,12 +312,12 @@ group_opt=${group_opt:---clear-groups}
 ulimit -Hn 524288 2>/dev/null || report 0 "cannot raise hard open-file limit to 524288; using $(ulimit -Hn)"
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || report 0 "cannot raise soft open-file limit to hard limit"
 
-lang="${LANG:-}"
-cfg=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config}
-if { [ -z "$lang" ] || [ "$lang" = "C.UTF-8" ] || [ "$lang" = "C" ]; } && [ -x "$cfg" ]; then
-    lang_out=$("$cfg" rc get language 2>/dev/null) && [ -n "${lang_out#*=}" ] && lang=${lang_out#*=} || true
+lang=${LANG:-C.UTF-8}
+rc_language=
+if [ "$lang" = C.UTF-8 ] || [ "$lang" = C ]; then
+    locachy_rc_values language || :
+    lang=${rc_language:-$lang}
 fi
-[ -n "$lang" ] || lang="C.UTF-8"
 
 exec "$locachy_net" --keep-sys unshare --mount --propagation slave \
     "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$SEATD_SOCK" \

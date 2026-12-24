@@ -910,6 +910,49 @@ class UpdateTransaction(unittest.TestCase):
         self.assertIn("check it at:  https://wayland.freedesktop.org/libinput/doc/latest/ (its upstream project), https://gitlab.archlinux.org/archlinux/packaging/packages/libinput", report)
         self.assertNotIn("aur.archlinux.org", report)
 
+    def test_the_board_kernels_key_refuses_apply_before_any_change(self):
+        """The profile's kernel comes with a key nobody has accepted: Apply stops before the databases and pacman,
+        says whose key it is and what it allows, and goes on once it is accepted."""
+        board, name = pkg.helper_module("locachy_board"), pkg.BOARD_KERNEL
+        key, rows = board.offered_key(), [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+                                          ("host", "missing", pkg.BOARD_KERNEL, "", "machine profile package")]
+        fingerprint, accepted = key.fingerprint.upper(), self.root / "board-keys"
+        with mock.patch.object(pkg, "BUILDER_DIR", str(self.root / "builder")), \
+                mock.patch.object(board, "KEYS_DIR", accepted), \
+                mock.patch.object(pkg, "install_planned_missing", return_value=0) as install:
+            status, seq, out = self.apply_with_keys(rows, 0)
+            self.assertEqual((status, seq), (pkg.KEYS_REFUSED, []), out)
+            install.assert_not_called()
+            for text in (f"Source key to trust: {name} {fingerprint}", f"owner:        {key.owner}",
+                         "its owner can replace the kernel", f"then, root:   locachy-build --trust-key {fingerprint}",
+                         "===> refused before any change: host"):
+                self.assertIn(text, out)
+            self.assertNotIn("not done", out)
+            self.assertNotIn("validpgpkeys", out)
+            self.assertEqual((self.root / "builder/untrusted-keys").read_text(), f"{name} {fingerprint}\n")
+            # Another target alone does not need the kernel.
+            self.assertEqual(self.apply_with_keys(rows, 0, targets=["locachy"])[0], 0)
+            accepted.mkdir()
+            shutil.copy(key.path, accepted)
+            status, seq, out = self.apply_with_keys(rows, 0)
+        self.assertEqual(status, 0, out)
+        self.assertIn("publish databases", seq)
+        install.assert_called_once()
+
+    def test_trust_key_knows_the_board_kernels_key_from_an_openpgp_one(self):
+        """board-key: what it is, then accepted; status 2 for any other fingerprint, which goes to GnuPG."""
+        import locachy_board
+        key, out = locachy_board.offered_key(), io.StringIO()
+        with mock.patch.object(locachy_board, "accept_key") as accept, contextlib.redirect_stdout(out):
+            self.assertEqual(tx._cli(["board-key", "A" * 64]), 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(tx._cli(["board-key", key.fingerprint.upper()]), 0)
+            self.assertIn(key.owner, out.getvalue())
+            self.assertIn("its owner can replace the kernel", out.getvalue())
+            accept.assert_not_called()
+            self.assertEqual(tx._cli(["board-key", "--accept", key.fingerprint.upper()]), 0)
+        accept.assert_called_once()
+
     def test_ambiguous_aur_provider_refuses_apply_before_any_change(self):
         """Exit 4 from locachy-build --check-keys refuses Apply before any
         package, database or plan change, preserving structured provider lines."""
@@ -1413,17 +1456,16 @@ class CheckedDatabases(unittest.TestCase):
     def test_the_view_reads_the_real_local_database_through_a_link(self):
         (self.merged / "local").mkdir(parents=True)  # an empty directory: replaced by the link
         calls = []
-        stack = load("stack_for_merge_checked", LINK / "locachy_stack.py")
+        stack = load("stack_for_merge_linked", LINK / "locachy_stack.py")
 
         def fake_merge(source, target, repos):
             calls.append((source, target, repos))
             os.makedirs(target, exist_ok=True)
 
-        with mock.patch.object(pkg, "helper_module", lambda name: stack), \
-                mock.patch.object(stack, "merge", fake_merge), \
+        with mock.patch.object(stack, "merge", fake_merge), \
                 mock.patch.object(stack, "repositories", lambda config: ["core", "extra"]):
-            pkg.merge_checked()
-            pkg.merge_checked()
+            for _ in range(2):
+                stack.merge_linked(str(self.checked / "sync"), str(self.merged), str(self.db / "local"), pkg.PACMAN_CONFIG)
         self.assertTrue(os.path.islink(self.merged / "local"))
         self.assertEqual(os.readlink(self.merged / "local"), str(self.db / "local"))
         self.assertEqual(calls, [(str(self.checked / "sync"), str(self.merged / "sync"), ["core", "extra"])] * 2)
@@ -1438,7 +1480,7 @@ class CheckedDatabases(unittest.TestCase):
         (self.db / "sync/extra.db.sig").write_bytes(b"signature of the raw extra")
         recorded = []
         with mock.patch.object(pkg, "helper_module", lambda name: tx), \
-                mock.patch.object(tx, "record_published", lambda sync, record=None: recorded.append(
+                mock.patch.object(pkg.locachy_stack, "record", lambda sync, record=None: recorded.append(
                     (sync, record, (self.db / "db.lck").exists()))):
             pkg.publish_merged()
         self.assertEqual((self.db / "sync/core.db.sig").read_bytes(), b"signature of core")
@@ -1472,7 +1514,7 @@ class CheckedDatabases(unittest.TestCase):
 
         with mock.patch.object(pkg.subprocess, "run", run), \
                 mock.patch.object(pkg, "in_net", lambda command: command), \
-                mock.patch.object(pkg, "merge_checked", lambda: None), \
+                mock.patch.object(pkg.locachy_stack, "merge_linked"), \
                 mock.patch.object(pkg, "ignored_packages", lambda: set()), \
                 mock.patch.object(pkg, "local_packages", lambda db: {}):
             pkg.repo_updates()
@@ -1507,7 +1549,7 @@ class CheckedDatabases(unittest.TestCase):
                      "bash": "5.3-1"}
         with mock.patch.object(pkg.subprocess, "run", run), \
                 mock.patch.object(pkg, "in_net", lambda command: command), \
-                mock.patch.object(pkg, "merge_checked", lambda: None), \
+                mock.patch.object(pkg.locachy_stack, "merge_linked"), \
                 mock.patch.object(pkg, "ignored_packages", lambda: {"linux"}), \
                 mock.patch.object(pkg, "local_packages", lambda db: dict(installed)):
             updates, newest = pkg.repo_updates()
@@ -1525,7 +1567,7 @@ class CheckedDatabases(unittest.TestCase):
                     mock.patch.object(pkg.subprocess, "run", return_value=subprocess.CompletedProcess(
                         [], 1, stdout=":: Synchronizing package databases...\n", stderr=reason)), \
                     mock.patch.object(pkg, "in_net", side_effect=lambda c: ["ip", "netns", "exec", "locachy-net"] + c), \
-                    mock.patch.object(pkg, "merge_checked") as merge, \
+                    mock.patch.object(pkg.locachy_stack, "merge_linked") as merge, \
                     mock.patch.object(pkg, "save_plan") as save:
                 with self.assertRaises(RuntimeError) as error:
                     pkg.repo_updates()
@@ -1552,7 +1594,7 @@ class CheckedDatabases(unittest.TestCase):
             raise failure
         with mock.patch.object(pkg.subprocess, "run", side_effect=run), \
                 mock.patch.object(pkg, "in_net", side_effect=lambda c: c), \
-                mock.patch.object(pkg, "merge_checked") as merge:
+                mock.patch.object(pkg.locachy_stack, "merge_linked") as merge:
             with self.assertRaisesRegex(RuntimeError, "timed out") as error:
                 pkg.repo_updates()
         self.assertIn("Synchronizing", str(error.exception))
@@ -1577,7 +1619,7 @@ class CheckedDatabases(unittest.TestCase):
             return subprocess.CompletedProcess(command, 1, "", "error: core.db is unreadable")
         with mock.patch.object(pkg.subprocess, "run", side_effect=run), \
                 mock.patch.object(pkg, "in_net", side_effect=lambda c: c), \
-                mock.patch.object(pkg, "merge_checked"), mock.patch.object(pkg, "ignored_packages") as ignored:
+                mock.patch.object(pkg.locachy_stack, "merge_linked"), mock.patch.object(pkg, "ignored_packages") as ignored:
             self.assertRaisesRegex(RuntimeError, "core.db is unreadable", pkg.repo_updates)
         ignored.assert_not_called()
 
@@ -1677,7 +1719,7 @@ class CheckedDatabases(unittest.TestCase):
         stack = load("stack_for_views", LINK / "locachy_stack.py")
         with mock.patch.object(pkg, "PACMAN_CONFIG", str(conf)), \
                 mock.patch.object(pkg, "helper_module", lambda name: stack):
-            pkg.merge_checked()
+            stack.merge_linked(str(self.checked / "sync"), str(self.merged), str(self.db / "local"), str(conf))
             self.assertEqual(pkg.repo_info("extra/labwc")[:2], ("extra", "0.20.2-1"))
             self.assertEqual(pkg.repo_info("labwc")[:2], ("cachyos-extra-v3", "0.20.2-1.1"))
             self.assertEqual(pkg.repo_info("foot")[:2], ("extra", "1.24-1"))
@@ -2313,6 +2355,104 @@ class ContainerParallelApply(unittest.TestCase):
         joined = wrapped.replace(" \\\n", " ")
         self.assertEqual(shlex.split(joined.removeprefix("Trust them: ")),
                          ["locachy-install", "--trust-key", k1, k2, k3])
+
+
+@unittest.skipUnless(HAVE_PACMAN and os.geteuid() == 0, "real transactions need Linux root (a user namespace suffices)")
+class KeptModules(unittest.TestCase):
+    """A kernel installed again whose module tree locachy-modules-preserve has kept: real packages and pacman in a
+    root of their own, the hook's program run before and after each transaction as its pacman hooks run it."""
+    OLD, NEW = "6.17.9-1-cachyos", "6.18.2-1-cachyos"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="kept-modules-", dir=SCRATCH)
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name).resolve()
+        self.root, bin_dir = self.work / "root", self.work / "bin"
+        self.modules = self.root / "usr/lib/modules"
+        (self.root / "var/lib/pacman").mkdir(parents=True)
+        bin_dir.mkdir()
+        config = self.work / "pacman.conf"
+        config.write_text(f"[options]\nArchitecture = auto\nHookDir = {self.work}/hooks\nSigLevel = Never\nLocalFileSigLevel = Never\n")
+        self.running, self.previous = self.work / "running", self.work / "previous.efi"
+        for name, body in (("uname", f'cat "{self.running}"'),
+                           ("pacman", f'exec {shutil.which("pacman")} --root "{self.root}" --dbpath "{self.root}/var/lib/pacman" '
+                                      f'--config "{config}" --logfile /dev/null "$@"')):
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+            (bin_dir / name).chmod(0o755)
+        text = (LINK / "locachy-modules-preserve").read_text()
+        for old, new in (("modules=/usr/lib/modules\n", f"modules={self.modules}\n"), ("/proc/1/root", "/"),
+                         ("/efi/EFI/locachy/locachy-prev.efi", str(self.previous))):
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        self.hook = self.work / "locachy-modules-preserve"
+        self.hook.write_text(text)
+        for patch in (mock.patch.dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", LC_ALL="C"),
+                      mock.patch.object(pkg, "in_net", list), mock.patch.object(pkg.state, "MODULES", str(self.modules))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def package(self, version, release):
+        tree = self.work / version
+        modules = tree / "usr/lib/modules" / release
+        (modules / "kernel").mkdir(parents=True)
+        for name in ("vmlinuz", "modules.order", "kernel/nic.ko"):
+            (modules / name).write_text(f"{name} of {version}\n")
+        (tree / ".PKGINFO").write_text(f"pkgname = linux-demo\npkgver = {version}\npkgdesc = fixture\narch = any\nsize = 1\n")
+        archive = self.work / f"linux-demo-{version}-any.pkg.tar.zst"
+        subprocess.run(["bsdtar", "-acf", archive, "-C", tree, ".PKGINFO", "usr"], check=True)
+        return str(archive)
+
+    def transaction(self, archive):
+        """One transaction with the hook on both sides; without an archive, one that has nothing of a kernel."""
+        done = True
+        for step in ("pre", "pacman", "post"):
+            if step != "pacman":
+                subprocess.run(["sh", str(self.hook), step], check=True, stdout=subprocess.DEVNULL)
+            elif archive:
+                done = pkg.run_pacman(["pacman", "-U", "--noconfirm", archive], quiet=True)
+        return done
+
+    def marked(self):
+        return sorted(path.parent.name for path in self.modules.glob("*/.locachy-preserved"))
+
+    def test_a_kept_kernel_is_installed_again_and_stays_whole(self):
+        old, new = self.package("6.17.9-1", self.OLD), self.package("6.18.2-1", self.NEW)
+        self.running.write_text(self.OLD)
+        self.assertTrue(self.transaction(old))
+        self.assertTrue(self.transaction(new))
+        self.assertEqual(self.marked(), [self.OLD])  # the running kernel's, its package replaced
+        self.running.write_text(self.NEW)  # restarted; the previous image still has the old one
+        self.previous.write_text(self.OLD)
+        self.assertTrue(self.transaction(None))
+        self.assertEqual(self.marked(), [self.OLD])
+        refused = subprocess.run(["pacman", "-U", "--noconfirm", old], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("exists in filesystem", refused.stderr + refused.stdout)
+        self.assertTrue(self.transaction(old))
+        self.assertEqual(self.marked(), [self.NEW])  # the old one is its package's again
+        self.previous.write_text(self.NEW)  # nothing else protects the old one's tree now
+        self.assertTrue(self.transaction(None))
+        self.assertEqual((self.modules / self.OLD / "kernel/nic.ko").read_text(), "kernel/nic.ko of 6.17.9-1\n")
+        check = subprocess.run(["pacman", "-Qk", "linux-demo"], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("0 missing files", check.stdout)
+        # Back again to the one that runs: its tree is a package's, so the next update keeps it once more.
+        self.assertTrue(self.transaction(new))
+        self.assertEqual(self.marked(), [])
+        self.assertTrue(self.transaction(old))
+        self.assertEqual(self.marked(), [self.NEW])
+        self.assertTrue((self.modules / self.NEW / "kernel/nic.ko").is_file())
+
+    def test_a_tree_without_the_mark_is_never_written_over(self):
+        stray = self.modules / self.OLD / "kernel/nic.ko"
+        stray.parent.mkdir(parents=True)
+        stray.write_text("somebody's\n")
+        kept = self.modules / self.NEW
+        kept.mkdir()
+        (kept / ".locachy-preserved").touch()
+        self.assertEqual(pkg.state.overwrite_kept_modules(), ["--overwrite", f"usr/lib/modules/{self.NEW}/*"])
+        self.assertFalse(pkg.run_pacman(["pacman", "-U", "--noconfirm", self.package("6.17.9-1", self.OLD)], quiet=True))
+        self.assertEqual(stray.read_text(), "somebody's\n")
 
 
 class UnmanagedClosureAndPruning(unittest.TestCase):

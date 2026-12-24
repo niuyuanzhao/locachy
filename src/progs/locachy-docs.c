@@ -726,18 +726,13 @@ int main(int argc, char **argv)
     int ready[DOCS_CHILDREN][2];
     if (control < 0 || pipe2(ready[DOCS_BUS_CHILD], O_CLOEXEC) < 0 || pipe2(ready[DOCS_SERVER_CHILD], O_CLOEXEC) < 0) return 1;
 
-    char print[32], env_home[sizeof user.home + sizeof "HOME="], env_name[sizeof user.name + sizeof "USER="],
-         env_log[sizeof user.name + sizeof "LOGNAME="], env_xdg[sizeof runtime + sizeof "XDG_RUNTIME_DIR="];
-    snprintf(print, sizeof print, "--print-address=%d", READY_FD);
-    snprintf(env_home, sizeof env_home, "HOME=%s", user.home);
-    snprintf(env_name, sizeof env_name, "USER=%s", user.name);
-    snprintf(env_log, sizeof env_log, "LOGNAME=%s", user.name);
-    snprintf(env_xdg, sizeof env_xdg, "XDG_RUNTIME_DIR=%s", runtime);
-    /* Private runtime data, not the user's flatpak database. */
-    char *const env[] = { env_home, env_name, env_log, env_xdg, "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
-        "XDG_DATA_HOME=" DOCS_DATA, "DBUS_SESSION_BUS_ADDRESS=unix:path=" DOCS_BUS, NULL };
+    /* Kept while the service runs. Private runtime data, not the user's flatpak database. */
+    char *const env[] = { g_strconcat("HOME=", user.home, NULL), g_strconcat("USER=", user.name, NULL),
+        g_strconcat("LOGNAME=", user.name, NULL), g_strconcat("XDG_RUNTIME_DIR=", runtime, NULL),
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin", "XDG_DATA_HOME=" DOCS_DATA,
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=" DOCS_BUS, NULL };
     char *bus_argv[] = { "/usr/bin/dbus-daemon", "--config-file=" BUS_CONF, "--nofork", "--nopidfile",
-                         "--address=unix:path=" DOCS_BUS, print, NULL };
+                         "--address=unix:path=" DOCS_BUS, "--print-address=" G_STRINGIFY(READY_FD), NULL };
     char *server_argv[] = { SELF, "--user", NULL };
     pid_t children[DOCS_CHILDREN] = { 0 };
     const struct { char *const *argv; const char *name; int timeout; } parts[DOCS_CHILDREN] = {
@@ -753,18 +748,11 @@ int main(int argc, char **argv)
         const struct base_child_sandbox sandbox = { .uid = user.uid, .gid = user.gid, .cwd = "/", .death_signal = SIGTERM,
             .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_PDEATHSIG |
                      (server ? BASE_SANDBOX_NNP | BASE_SANDBOX_NONDUMPABLE : 0) };
-        struct base_child process;
-        if (base_child_start(&process, &(struct base_child_spec){
+        children[i] = base_child_start_pid(&(struct base_child_spec){
             .path = parts[i].argv[0], .argv = parts[i].argv, .envp = env, .map = map, .nmaps = server ? 3 : 2,
             .mask = &none, .sandbox = &sandbox, .flags = BASE_CHILD_CLOSE_FDS,
-        }) < 0) {
-            say("locachy-docs: cannot start %s: %s", parts[i].argv[0], strerror(errno));
-            children[i] = -1;
-        } else {
-            struct pollfd cfds[BASE_CHILD_POLL_MAX];
-            for (size_t cn = base_child_pollfds(&process, cfds, NULL); cn;) close(cfds[--cn].fd);
-            children[i] = process.pid;
-        }
+        });
+        if (children[i] < 0) say("locachy-docs: cannot start %s: %s", parts[i].argv[0], strerror(errno));
         if (server) close(control);
         close(ready[i][1]);
         /* Wait for the bus address or server ready line. Any bytes count,

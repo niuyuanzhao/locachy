@@ -310,6 +310,14 @@ int base_child_start(struct base_child *c, const struct base_child_spec *s)
     return 0;
 }
 
+pid_t base_child_start_pid(const struct base_child_spec *s)
+{
+    struct base_child c;
+    if (base_child_start(&c, s) < 0) return -1;
+    for (int i = 0; i < BASE_CHILD_POLL_MAX; i++) close_fd(&c.fd[i]);
+    return c.pid;
+}
+
 static int drain_output(int *fd, const struct base_child_sink *sink, size_t *used)
 {
     char chunk[4096];

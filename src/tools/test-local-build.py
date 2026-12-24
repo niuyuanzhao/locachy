@@ -121,6 +121,8 @@ class LocalBuild(unittest.TestCase):
                       " --build-gpgdir " + str(self.home) + "/.gnupg aur-tool", calls)
         self.assertIn("makepkg --force --noconfirm HOME=" + str(self.home), calls)
         self.assertNotIn("wrong-arch", calls)
+        # The package's log has when makepkg itself began and ended (tools/UPDATES.md).
+        self.assertRegex(result.stdout, r"(?s)example: makepkg start \d+\.\d+\n.*example: makepkg end \d+\.\d+\n")
         self.assertEqual((self.home / "local/example/guard.patch").read_text(), "patch data\n")
         self.assertTrue((self.handover / "example-1-1-x86_64.pkg.tar.zst").is_file())
         self.assertTrue((self.handover / "aur-tool-1-1-x86_64.pkg.tar.zst").is_file())
@@ -227,6 +229,44 @@ class LocalBuild(unittest.TestCase):
                                 env=env, text=True, capture_output=True, input="y\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not a full fingerprint: B467F0BF", result.stderr)
+
+    def test_trust_key_asks_for_the_board_kernels_key_and_leaves_gnupg_out(self):
+        """The key the board's kernel comes with is not an OpenPGP one: shown with its owner, asked for, accepted in
+        its own place; no key server and no keyring. Other fingerprints of its length still are GnuPG's."""
+        board, other = "AB" * 32, "CD" * 32
+        accepted = self.root / "accepted"
+        self.script.with_name("locachy_board.py").write_text(
+            "from types import SimpleNamespace\n"
+            f"offered_key = lambda: SimpleNamespace(fingerprint={board.lower()!r}, owner='Acme Linux', path='/keys/acme.pub')\n"
+            f"accept_key = lambda fingerprint: open({str(accepted)!r}, 'a').write(fingerprint + '\\n')\n")
+        self.command("getent", 'exit 0')
+        self.command("gpgconf", ':')
+        self.command("curl", 'exit 22')
+        self.command("gpg", 'echo "gpg $*" >>"$TEST_LOG"; case "$*" in *--recv-keys*|*--list-keys*) exit 2 ;; esac')
+        env = dict(self.env)
+        env.pop("LOCACHY_BUILD_STAGE")
+        listed = self.bdir / "untrusted-keys"
+        listed.write_text(f"linux-board {board}\nlyrebird-proxy {other}\n")
+        trust = lambda answer, *keys: subprocess.run(["bash", str(self.script), "--trust-key", *keys],
+                                                     env=env, text=True, capture_output=True, input=answer)
+        result = trust("n\n", board.lower())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{board}: the key of Acme Linux (/keys/acme.pub)", result.stdout)
+        self.assertIn("its owner can replace the kernel", result.stdout)
+        self.assertIn(f"{board}: not trusted", result.stdout)
+        self.assertFalse(accepted.exists())
+        self.assertIn(board, listed.read_text())
+        result = trust("y\n", board)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"{board}: trusted", result.stdout)
+        self.assertEqual(accepted.read_text(), board + "\n")
+        self.assertEqual(listed.read_text(), f"lyrebird-proxy {other}\n")
+        self.assertNotIn(board, self.log.read_text() if self.log.exists() else "")  # nothing asked GnuPG about it
+        result = trust("y\n", other)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{other}: no keyserver gave it", result.stdout)
+        self.assertIn(f"--recv-keys {other}", self.log.read_text())
+        self.assertEqual(accepted.read_text(), board + "\n")
 
     def test_trust_key_uses_recipe_pgp_key_and_reports_uidless_keyserver_honestly(self):
         key = "0365461DD812EA3A40C43C62D7D87F1F4D766DC1"
@@ -851,7 +891,7 @@ class AurCoinstallElfCheck(unittest.TestCase):
         self.compile_elf(self.prog, "int backend(void);\nint main(void) { return backend() - 42; }",
                          "-fPIE", "-pie", str(self.stub))
         self.install_shims()
-        self.assertIn("check-aur-elfs", SOURCE.read_text())
+        self.assertIn("check-pkg-elfs", SOURCE.read_text())
 
     def compile_elf(self, path, source, *flags):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -944,7 +984,7 @@ exit 98
                    TEST_HOST_LOADER_ERROR=host_loader_error, TEST_READ_ELF_FAILURE=readelf_failure,
                    LOCACHY_ELF_CHECK_HOST_ROOT=str(host_root if host_root is not None else self.host_root))
         return subprocess.run(
-            [sys.executable, "-IB", str(SOURCE.with_name("locachy_transaction.py")), "check-aur-elfs",
+            [sys.executable, "-IB", str(SOURCE.with_name("locachy_transaction.py")), "check-pkg-elfs",
              str(self.root), "demo-aur", str(self.builds_json)],
             env=env, text=True, capture_output=True,
         )
@@ -1791,9 +1831,15 @@ class AurProvidesResolution(unittest.TestCase):
         repo_pkgs = {"7zip", "base", "steam", "mangohud"}
         view = (str(self.root / "pacman.conf"), str(self.root / "merged"), str(src))
         buf = io.StringIO()
-        with mock.patch.object(locachy_aur, "pacman_found",
-                               side_effect=lambda action, dep, v=(): dep in repo_pkgs), \
-             contextlib.redirect_stdout(buf):
+        asked = []
+
+        def pacman(argv):
+            self.assertEqual(argv[:8], ["pacman", "--config", view[0], "--dbpath", view[1], "-Sp", "--noconfirm", "--"])
+            asked.append(argv[8:])
+            unknown = [name for name in argv[8:] if name not in repo_pkgs]
+            return subprocess.CompletedProcess(argv, bool(unknown), "", "".join(f"error: target not found: {name}\n" for name in unknown))
+
+        with mock.patch.object(locachy_aur.lsys, "run_english", side_effect=pacman), contextlib.redirect_stdout(buf):
             locachy_aur.keys(
                 ["7zip", "base", "gamescope-session-locachy",
                  "gpu-unlock-dkms", "gpu-unlock-firmware", "steam", "mangohud", "real-aur"],
@@ -1801,6 +1847,12 @@ class AurProvidesResolution(unittest.TestCase):
             )
         self.assertIn(f"real-aur {key} real-aur https://example.test/aur https://example.test/aur.tar.gz.sig",
                       buf.getvalue())
+        self.assertEqual(asked, [["7zip", "base", "mangohud", "real-aur", "steam"], ["7zip", "base", "mangohud", "steam"]])
+        # When pacman fails for another reason, it is asked for each name.
+        broken = subprocess.CompletedProcess([], 1, "", "error: unresolvable package conflicts detected\n")
+        with mock.patch.object(locachy_aur.lsys, "run_english", return_value=broken), \
+             mock.patch.object(locachy_aur, "pacman_found", side_effect=lambda action, dep, v: (action, v, dep) == ("-Sp", view, "base")):
+            self.assertEqual(locachy_aur.in_repositories({"steam", "base"}, view), {"base"})
         joined = "\n".join(queried_urls)
         self.assertIn("real-aur", joined)
         for local_or_repo in ("gamescope-session-locachy", "gpu-unlock", "7zip", "base", "steam"):

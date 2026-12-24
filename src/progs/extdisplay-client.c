@@ -52,12 +52,7 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
     const struct base_child_spec spec = { .path = EXTDISPLAY_WORKER_PATH, .argv = argv, .envp = env,
         .map = map, .nmaps = sizeof map / sizeof *map - (render_fd < 0), .mask = &none, .sandbox = &sandbox,
         .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL };
-    struct base_child process;
-    pid_t pid = base_child_start(&process, &spec) == 0 ? process.pid : -1;
-    if (pid > 0) {
-        struct pollfd fds[BASE_CHILD_POLL_MAX];
-        for (size_t n = base_child_pollfds(&process, fds, NULL); n;) close(fds[--n].fd);
-    }
+    pid_t pid = base_child_start_pid(&spec);
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);

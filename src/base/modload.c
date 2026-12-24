@@ -108,18 +108,6 @@ static int load_named(const char *raw, int respect_blacklist);
 
 enum mod_read_policy { MOD_INDEX, MOD_CONF, MOD_PROC };
 
-/* Grow a heap array by doubling when *n == *cap; returns 0 or -1 on OOM. */
-static int grow_array(void **arr, int n, int *cap, size_t elem, int init_cap)
-{
-    if (n < *cap) return 0;
-    int next = *cap ? *cap * 2 : init_cap;
-    void *p = realloc(*arr, elem * (size_t)next);
-    if (!p) return -1;
-    *arr = p;
-    *cap = next;
-    return 0;
-}
-
 /* Sized indexes, bounded regular .conf files, or a bounded procfs read
  * independent of st_size. Non-regular .conf overrides (e.g. /dev/null)
  * are intentionally quiet. */
@@ -236,7 +224,7 @@ static void add_module_options(const char *raw_name, const char *params)
         }
     }
     char *copy = NULL;
-    if (grow_array((void **)&mod_options, nmod_options, &capmod_options, sizeof *mod_options, 16) < 0 ||
+    if (!base_grow(&mod_options, &capmod_options, (size_t)nmod_options + 1, sizeof *mod_options) ||
         !(copy = strndup(params, plen))) {
         free(name);
         return;
@@ -258,7 +246,7 @@ static void add_blacklist(const char *raw_name)
     if (!name) return;
     normalise(name);
     if (is_blacklisted(name) ||
-        grow_array((void **)&blacklist, nblacklist, &capblacklist, sizeof *blacklist, 16) < 0) {
+        !base_grow(&blacklist, &capblacklist, (size_t)nblacklist + 1, sizeof *blacklist)) {
         free(name);
         return;
     }
@@ -284,7 +272,7 @@ static void add_softdep_target(char ***list, int *n, int *cap, const char *raw_t
         }
     }
     char *copy = NULL;
-    if (grow_array((void **)list, *n, cap, sizeof **list, 4) < 0 || !(copy = strdup(raw_target))) return;
+    if (!base_grow(list, cap, (size_t)*n + 1, sizeof **list) || !(copy = strdup(raw_target))) return;
     (*list)[(*n)++] = copy;
 }
 
@@ -328,7 +316,7 @@ static void parse_modprobe_text(char *text, int softdep_only)
                     normalise(norm);
                     sd = find_softdep(norm);
                     if (sd) free(norm);
-                    else if (grow_array((void **)&softdeps, nsoftdeps, &capsoftdeps, sizeof *softdeps, 16) < 0) {
+                    else if (!base_grow(&softdeps, &capsoftdeps, (size_t)nsoftdeps + 1, sizeof *softdeps)) {
                         free(norm);
                         break;
                     } else {
@@ -364,7 +352,7 @@ static void load_conf_dir_set(const char *root, const char *subdir, int modules_
             for (int i = 0; i < n && !shadowed; i++)
                 shadowed = strcmp(base_path_name(entries[i]), e->d_name) == 0;
             if (shadowed) continue;
-            if (grow_array((void **)&entries, n, &cap, sizeof *entries, 16) < 0) break;
+            if (!base_grow(&entries, &cap, (size_t)n + 1, sizeof *entries)) break;
             char full[1024];
             if (snprintf(full, sizeof full, "%s/%s", dirpath, e->d_name) >= (int)sizeof full) continue;
             if ((entries[n] = strdup(full)) != NULL) n++;
@@ -459,7 +447,7 @@ static int load_tables(void)
         char *colon = strchr(line, ':');
         if (!colon) continue;
         *colon = '\0';
-        if (grow_array((void **)&modules, nmodules, &cap_modules, sizeof *modules, 1024) < 0) {
+        if (!base_grow(&modules, &cap_modules, (size_t)nmodules + 1, sizeof *modules)) {
             say("modules: out of memory reading modules.dep");
             return -1;
         }
@@ -468,7 +456,7 @@ static int load_tables(void)
         if (!m->name) { nmodules--; continue; }
         int cap_deps = 0;
         for (char *save, *d = strtok_r(colon + 1, " ", &save); d; d = strtok_r(NULL, " ", &save)) {
-            if (grow_array((void **)&m->deps, m->ndeps, &cap_deps, sizeof *m->deps, 4) < 0 ||
+            if (!base_grow(&m->deps, &cap_deps, (size_t)m->ndeps + 1, sizeof *m->deps) ||
                 !(m->deps[m->ndeps] = name_of(d))) break;
             m->ndeps++;
         }
@@ -478,7 +466,7 @@ static int load_tables(void)
         if (strncmp(line, "alias ", 6) != 0 || !(pattern = strtok_r(line + 6, " ", &name)) || !name || !*name)
             continue;
         normalise(name);
-        if (grow_array((void **)&aliases, naliases, &cap_aliases, sizeof *aliases, 4096) < 0) {
+        if (!base_grow(&aliases, &cap_aliases, (size_t)naliases + 1, sizeof *aliases)) {
             say("modules: out of memory reading modules.alias");
             return -1;
         }
@@ -506,7 +494,7 @@ static int load_tables(void)
         const char *pat = aliases[i].pattern, *colon = strchr(pat, ':');
         size_t plen = colon ? (size_t)(colon - pat) : 0;
         if (!colon || !plen || plen >= sizeof buckets[0].prefix || is_wild(pat, plen)) {
-            if (grow_array((void **)&wild_aliases, nwild_aliases, &capwild_aliases, sizeof *wild_aliases, 32) < 0) {
+            if (!base_grow(&wild_aliases, &capwild_aliases, (size_t)nwild_aliases + 1, sizeof *wild_aliases)) {
                 aliases_indexed = 0;
                 break;
             }
@@ -515,7 +503,7 @@ static int load_tables(void)
         }
         struct alias_bucket *b = find_bucket(pat, plen);
         if (!b) {
-            if (grow_array((void **)&buckets, nbuckets, &capbuckets, sizeof *buckets, 32) < 0) {
+            if (!base_grow(&buckets, &capbuckets, (size_t)nbuckets + 1, sizeof *buckets)) {
                 aliases_indexed = 0;
                 break;
             }
@@ -524,7 +512,7 @@ static int load_tables(void)
             memcpy(b->prefix, pat, plen);
             b->prefix[plen] = '\0';
         }
-        if (grow_array((void **)&b->indices, b->count, &b->cap, sizeof *b->indices, 32) < 0) {
+        if (!base_grow(&b->indices, &b->cap, (size_t)b->count + 1, sizeof *b->indices)) {
             aliases_indexed = 0;
             break;
         }

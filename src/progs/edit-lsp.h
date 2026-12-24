@@ -76,8 +76,7 @@ typedef struct {
 } EdLspWorkspaceEdit;
 typedef struct {
     char *uri;
-    EdLspRange range, selection_range;
-    gboolean has_origin;
+    EdLspRange selection_range;
 } EdLspLocation;
 typedef struct EdLspSymbol {
     char *name, *detail, *uri;
@@ -85,7 +84,7 @@ typedef struct EdLspSymbol {
     GPtrArray *children;         /* EdLspSymbol*. */
 } EdLspSymbol;
 typedef struct {
-    char *message, *code;
+    char *message;
     EdLspRange range;
     int severity;
     gboolean unnecessary;
@@ -152,10 +151,8 @@ typedef struct {
     const char *text;           /* Rename name / workspace symbol query / on-type char. */
     const char *trigger;        /* Optional completion/signature trigger character. */
     gboolean retrigger, include_declaration;
-    unsigned tab_size;          /* Formatting: 0 = 4. */
     gboolean insert_spaces;
     GPtrArray *diagnostics;     /* Optional EdLspDiagnostic* for codeAction context. */
-    const char *only_kind;      /* e.g. "quickfix"; NULL requests all code actions. */
     const char *payload_json;   /* Resolve: completion/action's opaque payload_json. */
     const char *command, *arguments_json; /* workspace/executeCommand. */
 } EdLspRequest;

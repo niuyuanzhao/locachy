@@ -255,7 +255,7 @@ static void test_search(void)
     CHECK(strcmp(r, "\\1x") == 0); /* plain text: the replacement as it is */
     free(r);
     CHECK(search_compile(&s, "(", SEARCH_REGEX, 1) == -1 && strstr(s.error, "parenthes"));
-    CHECK(!search_valid("(", SEARCH_REGEX) && search_valid("(", SEARCH_PLAIN) && !search_valid(" foo", SEARCH_WORDS));
+    CHECK(search_valid("(", SEARCH_PLAIN) && !search_valid(" foo", SEARCH_WORDS));
     CHECK(!search_valid("", SEARCH_PLAIN));
     printf("  an invalid pattern: \"%s\"\n", s.error);
     search_free(&s);

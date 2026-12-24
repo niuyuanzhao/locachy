@@ -505,11 +505,23 @@ int base_target_release(const char *path, char *release, size_t size)
     return -1;
 }
 
+/* version= of the boot target file; the last one counts. */
+static void take_version(const char *key, const char *value, void *arg)
+{
+    if (!strcmp(key, "version")) base_copy_z(arg, sizeof ((struct utsname *)0)->version, value);
+}
+
 int stale_kernel(const char *target_file, char *installed, size_t size)
 {
     struct utsname u;
+    char version[sizeof u.version] = "";
     if (base_target_release(target_file, installed, size) < 0) return -1;
-    if (uname(&u) == 0) return strcmp(installed, u.release) != 0;
-    installed[0] = '\0';
-    return -1;
+    if (uname(&u) < 0) { installed[0] = '\0'; return -1; }
+    if (strcmp(installed, u.release) != 0) return 1;
+    conf_kv_read(target_file, take_version, version);
+    if (!version[0] || !strcmp(version, u.version)) return 0;
+    size_t len = strlen(installed);
+    base_copy_z(installed + len, size - len, version);
+    for (char *c = installed + len; *c; c++) if (*c == ' ') *c = '_';
+    return 1;
 }

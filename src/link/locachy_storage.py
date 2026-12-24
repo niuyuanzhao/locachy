@@ -22,7 +22,6 @@ from functools import partial
 import ctypes
 import errno
 import gettext
-import json
 import os
 from pathlib import Path
 import pwd
@@ -35,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, TypedDict
+from typing import Any
 
 sys.dont_write_bytecode = True
 # Its sibling helper modules (link/locachy_*.py) first, wherever this module was loaded from.
@@ -61,6 +60,7 @@ DEFAULT_DRIVES_BIN = "/usr/local/lib/locachy/drives"
 DEFAULT_USER_UID = 1000
 
 SYS_BLOCK_DIR = "/sys/class/block"
+SYS_BTRFS_DIR = "/sys/fs/btrfs"
 SYS_DM_MISC_DEV = "/sys/class/misc/device-mapper/dev"
 DEV_DIR = "/dev"
 DEV_MAPPER_DIR = "/dev/mapper"
@@ -174,25 +174,13 @@ def holds_winmaint_partition(node):
     return any(is_winmaint_partition(item) for item in (node, *(node.get("children") or ())))
 
 
-def _drives_dir_path(root: str | os.PathLike[str] | None = None) -> Path:
-    live = root is None or str(Path(root)) == "/"
-    if live and (env_val := os.environ.get("LOCACHY_DRIVES_DIR", "").strip()):
+def _drives_dir_path() -> Path:
+    if env_val := os.environ.get("LOCACHY_DRIVES_DIR", "").strip():
         return _abs_env("LOCACHY_DRIVES_DIR", env_val)
-    home = ""
-    if not live:
-        passwd_file = _resolved_path(root, "/etc/passwd")
-        if passwd_file.is_file():
-            for line in passwd_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                parts = line.split(":")
-                if len(parts) >= 6 and parts[2] == str(DEFAULT_USER_UID):
-                    home = parts[5]
-                    break
-    if not home:
-        with suppress(KeyError):
-            home = pwd.getpwuid(DEFAULT_USER_UID).pw_dir
-    if not home:
-        raise StorageError(f"cannot determine primary user home directory (uid {DEFAULT_USER_UID})")
-    return _resolved_path(root, str(Path(home) / "Drives"))
+    with suppress(KeyError):
+        if home := pwd.getpwuid(DEFAULT_USER_UID).pw_dir:
+            return Path(home) / "Drives"
+    raise StorageError(f"cannot determine primary user home directory (uid {DEFAULT_USER_UID})")
 
 
 def _primary_user_uid_gid() -> tuple[int, int]:
@@ -370,16 +358,9 @@ def read_rc_value(key: str, root: str | os.PathLike[str] | None = None) -> str:
 
 
 def write_rc_value(key: str, value: str | None, root: str | os.PathLike[str] | None = None) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9_]+", key):
-        raise StorageError(f"invalid rc.conf key: {key!r}")
-    if value is not None and any(ch in value for ch in ('"', "\n", "\r", "\x00")):
-        raise StorageError(f"invalid rc.conf value for {key}: {value!r}")
     path = rc_conf_path(root=root)
-    if value is None and not path.parent.is_dir():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        locachy_config.update(path, [(key, value)])
+        lsys.write_rc_key(key, value, rc=path)
     except (OSError, ValueError) as exc:
         raise StorageError(f"failed to update {path}: {exc}") from exc
 
@@ -391,17 +372,11 @@ def _probe_output(argv, *, timeout=15, check=False):
     return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
 
 
-def _probe_blkid_export(path: str) -> dict[str, str]:
-    if path and os.path.exists(path):
-        with suppress(StorageError):  # Pre-udev enrichment is best-effort.
-            return lsys.probe_blkid(path, output=_probe_output)
-    return {}
-
-
-def _probe_sfdisk_parts(disk_path: str) -> dict[str, dict[str, str]]:
+def _probe_quiet(argv) -> str:
+    """A best-effort probe: a command that fails or cannot run finds nothing."""
     with suppress(StorageError):
-        return lsys.probe_sfdisk_parts(disk_path, output=_probe_output)
-    return {}
+        return _probe_output(argv)
+    return ""
 
 
 def probe_lsblk(fixture_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
@@ -413,7 +388,8 @@ def probe_lsblk(fixture_path: str | os.PathLike[str] | None = None) -> list[dict
     )
     if fixture and os.environ.get("LOCACHY_STORAGE_ENRICH_FIXTURE") != "1":
         return tree
-    return lsys.enrich_blockdevices(tree, blkid=_probe_blkid_export, sfdisk=_probe_sfdisk_parts, sys_block=SYS_BLOCK_DIR)
+    return lsys.enrich_blockdevices(tree, blkid=partial(lsys.probe_blkid, output=_probe_quiet),
+                                    sfdisk=partial(lsys.probe_sfdisk_parts, output=_probe_quiet), sys_block=SYS_BLOCK_DIR)
 
 
 def is_mountpoint(path: Path | str) -> bool:
@@ -447,25 +423,37 @@ def root_is_encrypted(blockdevices: list[dict[str, Any]] | None = None) -> bool:
     return False
 
 
+def _btrfs_members(path: str) -> list[str]:
+    """The devices of the mounted Btrfs that path is a device of ([] when of none), from the kernel:
+    lsblk and findmnt show a Btrfs on several devices at one of them only."""
+    name = os.path.basename(os.path.realpath(path))
+    return next((["/dev/" + member for member in members] for fs in Path(SYS_BTRFS_DIR).glob("*/devices")
+                 if name in (members := sorted(os.listdir(fs)))), [])
+
+
+def mounted_devices(source: str) -> list[str]:
+    """The devices of a mounted filesystem, from findmnt's SOURCE of it: DEVICE, or DEVICE[/SUBDIRECTORY]
+    for a bind mount or a Btrfs subvolume."""
+    device = re.sub(r"\[/.*\]$", "", source)
+    return _btrfs_members(device) or [device]
+
+
 def busy_nodes(node: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Everything that keeps NODE or a part of it in use, in tree order, as
     (path, kind, detail). kind "mount": detail is the mount point ("[SWAP]" for
     swap). kind "holder": detail is the holder's type (lvm, crypt, raid1, ...).
 
     This is the one in-use rule, shared by the storage volumes and by
-    locachy-install: a mount point on the node or anywhere below it, or a
-    holder below it that is not a partition.
+    locachy-install: a mount point on the node or anywhere below it, a
+    holder below it that is not a partition, or a mounted Btrfs it is part of.
     """
     found: list[tuple[str, str, str]] = []
-    stack: list[tuple[dict[str, Any], bool]] = [(node, False)]
-    while stack:
-        item, is_child = stack.pop()
-        path = str(item.get("path") or item.get("name") or "")
-        if is_child and (kind := str(item.get("type") or "")) not in ("disk", "part"):
-            found.append((path, "holder", kind))
-        mps = item.get("mountpoints") or ([item.get("mountpoint")] if item.get("mountpoint") else [])
-        found.extend((path, "mount", str(mp)) for mp in mps if mp)
-        stack.extend((child, True) for child in reversed(item.get("children") or []))
+    for index, item in enumerate(flatten_blockdevices([node])):  # the first is NODE itself
+        if index and (kind := str(item.get("type") or "")) not in ("disk", "part"):
+            found.append((item["path"], "holder", kind))
+        found.extend((item["path"], "mount", str(mp)) for mp in item["mountpoints"])
+        if not item["mountpoints"] and _btrfs_members(item["path"]):
+            found.append((item["path"], "holder", "btrfs"))
     return found
 
 
@@ -511,14 +499,11 @@ def _disk_system_reasons(
             continue
         dpath = str(dev.get("path") or dev.get("name") or "")
         seen = dict.fromkeys(busy_reason(*item, inventory=True) for item in busy_nodes(dev))
-        stack = [dev]
-        while stack:
-            node = stack.pop()
+        for node in flatten_blockdevices([dev]):
             part, uuid = (str(node.get(k) or "").lower() for k in ("partuuid", "uuid"))
             seen.update((f"volume:{by_id[key]}", None) for key in (("part_uuid", part), ("luks_uuid", uuid), ("fs_uuid", uuid)) if key in by_id)
             if is_winmaint_partition(node, winmaint_uuids):
                 seen[WINMAINT_REASON] = None
-            stack.extend(reversed(node.get("children") or []))
         if seen:
             reasons[dpath] = list(seen)
     return reasons
@@ -540,7 +525,7 @@ def live_medium_disks() -> set[str]:
     live medium, so the boot USB is never offered or partitioned on a guess."""
     mount = "/run/archiso/bootmnt"
     capture = partial(lsys.capture_command, text=True, timeout=120, env=dict(os.environ, LC_ALL="C"))
-    fm = capture(["findmnt", "--noheadings", "--output", "SOURCE", "--mountpoint", mount], check=False)
+    fm = capture(["findmnt", "--noheadings", "--nofsroot", "--output", "SOURCE", "--mountpoint", mount], check=False)
     src = fm.stdout.strip() if fm.returncode == 0 else ""
     if not src:
         if fm.returncode != 0 and not os.path.lexists(mount):
@@ -580,27 +565,21 @@ def list_disks(root: str | os.PathLike[str] | None = None, *,
         for line in text.splitlines()
         if len(parts := line.strip().split("\t")) >= 2 and parts[0] and parts[1]
     }
-    env_state = os.environ.get("LOCACHY_DRIVES_DISKS", "").strip()
-    state_path = env_state if env_state else (DEFAULT_DRIVES_DISKS if live else "")
+    state_path = os.environ.get("LOCACHY_DRIVES_DISKS", "").strip() or (DEFAULT_DRIVES_DISKS if live else "")
     drives_kinds: dict[str, str] = {}
-    if state_path:
-        try:
-            published = parse_kinds(Path(state_path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            published = {}
-        for kname, _dev in disks:
-            if (entry := published.get(kname)) is None:
+    published = parse_kinds(lsys.read_text_or(state_path)) if state_path else {}
+    for kname, _dev in disks:
+        if (entry := published.get(kname)) is None:
+            continue
+        kind, seq = entry
+        if live and seq > 0:
+            raw_seq = lsys.read_text_or(Path(SYS_BLOCK_DIR) / kname / "diskseq")
+            if raw_seq.isdigit() and int(raw_seq) != seq:
                 continue
-            kind, seq = entry
-            if live and seq > 0:
-                raw_seq = lsys.read_text_or(Path(SYS_BLOCK_DIR) / kname / "diskseq")
-                if raw_seq.isdigit() and int(raw_seq) != seq:
-                    continue
-            drives_kinds[kname] = kind
+        drives_kinds[kname] = kind
 
     missing = [k for k, _dev in disks if k and k not in drives_kinds]
-    env_bin = os.environ.get("LOCACHY_DRIVES_BIN", "").strip()
-    drives_bin = env_bin if env_bin else (DEFAULT_DRIVES_BIN if live else "")
+    drives_bin = os.environ.get("LOCACHY_DRIVES_BIN", "").strip() or (DEFAULT_DRIVES_BIN if live else "")
     if missing and drives_bin and os.access(drives_bin, os.X_OK):
         with suppress(StorageError):
             entries = parse_kinds(_probe_output([drives_bin, "--classify", *missing], timeout=10))
@@ -732,9 +711,9 @@ def _bind_remount_at(target, fd, reopen, *, bind_flags, source=None, rollback=Tr
         raise
 
 
-def ensure_drives_top(root: str | os.PathLike[str] | None = None, *, top: Path | None = None) -> Path:
+def ensure_drives_top(*, top: Path | None = None) -> Path:
     """Ensure ~/Drives exists as a root-owned 0755 shared mountpoint."""
-    top = top if top is not None else _drives_dir_path(root=root)
+    top = top if top is not None else _drives_dir_path()
     if not top.parent.is_dir():
         raise StorageError(f"user home directory does not exist: {top.parent}")
     with suppress(FileExistsError):
@@ -865,15 +844,6 @@ def ensure_podman_suid_mount(podman_dir: Path | str, *, owner_uid: int) -> bool:
             os.close(fd)
     except OSError as exc:
         raise StorageError(f"cannot prepare Podman mount at {target_path}: {exc}") from exc
-    return True
-
-
-def unmount_podman_suid_mount(podman_dir: Path | str) -> bool:
-    """Remove a Podman store mount without following a final symlink."""
-    target = Path(os.path.normpath(str(podman_dir)))
-    if not is_mountpoint(target):
-        return False
-    _syscall_umount2(str(target), UMOUNT_NOFOLLOW)
     return True
 
 
@@ -1042,8 +1012,6 @@ def mount_volume(name: str, *, degraded: bool = False, passphrase_file: str = ""
                 "ntfs": [*uid_gid, "dmask=022", "fmask=133"], "exfat": [*uid_gid, "dmask=022", "fmask=133"],
                 "vfat": [*uid_gid, "umask=022", "showexec", "utf8", "shortname=mixed", "flush"],
             }
-            if fs not in fs_options:
-                raise StorageError(f"unsupported filesystem type: {fs!r}")
             opt_list = [*fs_options[fs], "nosuid", "nodev", *(["degraded"] if fs == "btrfs" and degraded else [])]
             opt_list.extend(tok for tok in (t.strip() for t in vol.get("mount_options", "").split(",")) if tok and tok not in opt_list)
             _run(["mount", "-t", "ntfs3" if fs == "ntfs" else fs, "-o", ",".join(opt_list), dev_paths[0], str(mp)], check=True, timeout=60)
@@ -1131,7 +1099,8 @@ def umount_volume(
                                  or mountinfo_for(podman_dir, exact=True, strict=True) is not None)
                 if backs_compute and _compute_workloads_active():
                     raise StorageError(f"volume {name!r} backs active compute workloads; stop running containers and VMs before unmounting")
-            unmount_podman_suid_mount(podman_dir)
+            if is_mountpoint(podman_dir):
+                _syscall_umount2(str(podman_dir), UMOUNT_NOFOLLOW)
             unproject_from_drives(name)
             if is_mountpoint(mp):
                 _run(["umount", str(mp)], check=True, timeout=60)
@@ -1186,7 +1155,8 @@ umount_all = partial(_mount_batch, shutdown=True)
 
 # ---- Partitioning, formatting, attachment, creation ----
 
-_blkid_value = partial(lsys.probe_blkid, direct=False, output=_probe_output)
+def _blkid_value(path: str, tag: str) -> str:
+    return lsys.probe_blkid(path, tag=tag, direct=False, output=_probe_output)
 
 
 def _ensure_safe_target_disks(
@@ -1360,8 +1330,6 @@ def create_volume(
         raise StorageError("at least one device must be provided")
     if reserve_tail_mib and mode != "format":
         raise StorageError("--reserve-tail-mib applies only to --mode format")
-    if reserve_tail_mib < 0:
-        raise StorageError("--reserve-tail-mib must be 0 or more")
 
     with _lock_volumes(root):
         cfg = load_config(root=root)
@@ -1605,47 +1573,13 @@ def remove_volume(
 # ---- Status & health reporting ----
 
 
-def _parse_btrfs_stats(raw: str, *, json_format: bool) -> dict[str, Any] | None:
-    stats: dict[str, dict[str, int]] = {}
-    if json_format:
-        try:
-            data = json.loads(raw)
-            entries = data.get("device-stats") if isinstance(data, dict) else None
-            if not isinstance(entries, list):
-                return None
-            for entry in entries:
-                if not isinstance(entry, dict) or not (dev := str(entry.get("device") or entry.get("devid") or "")):
-                    return None
-                counters = {key: int(entry[key])
-                            for key in ("write_io_errs", "read_io_errs", "flush_io_errs", "corruption_errs", "generation_errs")
-                            if entry.get(key) is not None}
-                if not counters:
-                    return None
-                stats[dev] = counters
-        except (TypeError, ValueError):
-            return None
-    else:
-        for line in raw.splitlines():
-            if m := re.match(r"^\[([^\]]+)\]\.([A-Za-z0-9_]+)\s+([0-9]+)\s*$", line.strip()):
-                stats.setdefault(m[1], {})[m[2]] = int(m[3])
-    return {"devices": stats, "total_errors": sum(sum(counters.values()) for counters in stats.values())} if stats else None
-
-
-_parse_btrfs_stats_json = partial(_parse_btrfs_stats, json_format=True)
-_parse_btrfs_stats_text = partial(_parse_btrfs_stats, json_format=False)
-
-
 def _btrfs_device_stats(mp: Path) -> dict[str, Any] | None:
-    if not shutil.which("btrfs"):
-        return None
-    for flags, parser in ((["--format", "json"], _parse_btrfs_stats_json), ([], _parse_btrfs_stats_text)):
-        try:
-            raw = _probe_output(["btrfs", *flags, "device", "stats", str(mp)])
-        except StorageError:
-            return None
-        if raw and (parsed := parser(raw)) is not None:
-            return parsed
-    return None
+    """Each device's error counters, from btrfs' lines "[DEVICE].COUNTER  NUMBER"; None when it prints none."""
+    stats: dict[str, dict[str, int]] = {}
+    for line in _probe_quiet(["btrfs", "device", "stats", str(mp)]).splitlines():
+        if m := re.fullmatch(r"\[([^\]]+)\]\.([A-Za-z0-9_]+)\s+([0-9]+)", line.strip()):
+            stats.setdefault(m[1], {})[m[2]] = int(m[3])
+    return {"devices": stats, "total_errors": sum(sum(counters.values()) for counters in stats.values())} if stats else None
 
 
 def status_report(root: str | os.PathLike[str] | None = None, *,
@@ -1750,22 +1684,7 @@ def parse_compute_volume_spec(spec: str) -> dict[str, str]:
 
 # ---- Installer CLI spec parser ----
 
-class VolumeSpec(TypedDict):
-    name: str
-    mode: str
-    devs: list[str]
-    fs: str
-    raid: str
-    role: str
-    encrypt: str
-    effective_encrypt: str
-    compute_storage: bool
-    auto_mount: bool
-    mount_options: str
-    reserve_tail_mib: int
-
-
-def parse_volume_spec(raw: str, *, encrypt_root: bool = False) -> VolumeSpec:
+def parse_volume_spec(raw: str, *, encrypt_root: bool = False) -> dict[str, Any]:
     """Parse one --extra-volume specification; batch constraints belong to the installer.
 
     Supported formats:

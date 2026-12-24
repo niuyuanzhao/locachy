@@ -48,21 +48,11 @@ int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns,
         .flags = BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NETNS };
     const struct base_child_spec spec = { .path = EXTDISPLAY_DISCOVERY_PATH, .argv = args, .envp = env, .map = &map, .nmaps = 1,
         .sandbox = &sandbox, .flags = BASE_CHILD_CLOSE_FDS };
-    struct base_child process;
-    int started = base_child_start(&process, &spec);
-    close(pair[1]);
-    if (started < 0 || send(pair[0], offer, sizeof *offer, MSG_NOSIGNAL) != (ssize_t)sizeof *offer ||
-        fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) {
-        int error = errno;
-        close(pair[0]);
-        if (started == 0) base_child_close(&process);
-        errno = error;
-        return -1;
-    }
-    /* The status socket owns the lifetime; close the base child's exec report. */
-    struct pollfd fds[BASE_CHILD_POLL_MAX];
-    for (size_t i = base_child_pollfds(&process, fds, NULL); i > 0;) close(fds[--i].fd);
-    d->pid = process.pid;
+    /* The offer waits in the socket, which owns the child's lifetime. */
+    if (send(pair[0], offer, sizeof *offer, MSG_NOSIGNAL) == (ssize_t)sizeof *offer &&
+        fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0) d->pid = base_child_start_pid(&spec);
+    base_close(pair[1]);
+    if (d->pid < 0) { base_close(pair[0]); return -1; }
     d->status = pair[0];
     return 0;
 }

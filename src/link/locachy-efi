@@ -139,11 +139,6 @@ def parse_entries(text):
     return order, bootnext, found
 
 
-def entries(text):
-    order, _, found = parse_entries(text)
-    return order, [entry for entry in found if entry["label"] in (LABEL, PREV_LABEL)]
-
-
 def require_writable_efivars():
     if not EFI.is_dir():
         raise RuntimeError("not booted in UEFI mode")
@@ -247,7 +242,7 @@ def register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None, 
             wanted.insert(wanted.index(number) + 1, prev_number)
     if wanted != order:
         command(["efibootmgr", "--bootorder", ",".join(wanted)])
-    actual_order, actual = entries(command(["efibootmgr", "--verbose"]))
+    actual_order, _, actual = parse_entries(command(["efibootmgr", "--verbose"]))
     active = {(i["number"], *ENTRY_IDENTITY(i)) for i in actual if i["active"]}
     required = {(number, LABEL, partition, guid.lower(), LOADER.lower())}
     if prev_number:
@@ -275,8 +270,7 @@ def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOA
     with locachy_config.file_lock(EFI_LOCK_PATH):
         require_writable_efivars()
         if bootnext:
-            if esp is not None:
-                register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, locked=True)
+            register(esp, first=True, strip_winmaint=True, winmaint_guid=guid, locked=True)
             number, order, _ = _parse_and_ensure(target, label, prefer_ordered=False)
             if number in order and (cleaned := [n for n in order if n != number]):
                 command(["efibootmgr", "--bootorder", ",".join(cleaned)])
@@ -295,9 +289,6 @@ def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOA
                 raise RuntimeError(f"entry Boot{number} must not remain in BootOrder")
             print(f"locachy-efi: BootNext={number} ({label}, {disk} partition {partition} {loader}); BootOrder unchanged")
         return number
-
-
-set_bootnext_entry = partial(set_windows_first, esp=None, bootnext=True, label=WINMAINT_LABEL)
 
 
 def remove_entry(label=WINMAINT_LABEL, partuuid=None):
@@ -344,8 +335,6 @@ def main():
     parser.add_argument("--partuuid")
     parser.add_argument("--label", default=WINMAINT_LABEL)
     parser.add_argument("--loader", default=WINMAINT_LOADER)
-    parser.add_argument("--no-esp-check", action="store_true",
-                        help="with --bootnext-entry, skip re-checking LOCachy /efi entry")
     args = parser.parse_args()
     try:
         if os.geteuid() != 0:
@@ -354,12 +343,8 @@ def main():
             if not args.disk or args.part is None or not args.partuuid:
                 flag = "--bootnext-entry" if args.bootnext_entry else "--windows-first"
                 raise RuntimeError(f"{flag} requires --disk, --part and --partuuid")
-            target = (args.disk, args.part, args.partuuid)
-            if args.bootnext_entry:
-                set_bootnext_entry(*target, label=args.label, loader=args.loader,
-                                   esp=None if args.no_esp_check else args.esp)
-            else:
-                set_windows_first(*target, esp=args.esp, loader=args.loader)
+            set_windows_first(args.disk, args.part, args.partuuid, args.esp, args.loader, bootnext=args.bootnext_entry,
+                              label=args.label if args.bootnext_entry else WINFIRST_LABEL)
             return 0
         if args.remove_entry:
             return remove_entry(label=args.label, partuuid=args.partuuid or args.winmaint_guid)

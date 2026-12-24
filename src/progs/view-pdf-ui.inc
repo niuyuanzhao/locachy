@@ -49,12 +49,8 @@ static const char *user_name(void)
     for (int pass = 0; pass < 2 && !name[0]; pass++) {
         const char *src = !pw ? NULL : pass == 0 ? pw->pw_gecos : pw->pw_name;
         if (!src || !*src) continue;
-        size_t len = pass == 0 ? strcspn(src, ",") : strlen(src);
-        if (!base_utf8_valid(src, len)) continue;
-        size_t k = len < sizeof name - 1 ? len : sizeof name - 1;
-        if (k < len) while (k > 0 && ((unsigned char)src[k] & 0xC0) == 0x80) k--;
-        memcpy(name, src, k);
-        name[k] = '\0';
+        size_t len = pass == 0 ? strcspn(src, ",") : strlen(src), room = sizeof name - 1;
+        if (base_utf8_valid(src, len)) base_copy_z(name, ui_cut(src, INT_MAX, len < room ? len : room) + 1, src);
     }
     return name;
 }
@@ -748,7 +744,7 @@ static int annot_rows(int *loading)
         const struct page *pg = &doc.page[i];
         if (pg->annots != 2 && !pg->annot) *loading = 1;
         for (int k = -1; pg->nannot && k < pg->nannot; k++) {
-            if (!vec_grow(&arows, &arows_size, narows + 1, sizeof *arows)) return narows;
+            if (!base_grow(&arows, &arows_size, narows + 1, sizeof *arows)) return narows;
             arows[narows++] = (struct arow){ i, k };
         }
     }

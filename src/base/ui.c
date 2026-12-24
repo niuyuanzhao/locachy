@@ -46,13 +46,7 @@ void ui_hits_clear_rect(struct ui_rect area)
 void ui_hit(int col, int row, int ncols, int nrows, int id)
 {
     if (ncols <= 0 || nrows <= 0) return;
-    if (nhits == hits_size) {
-        int size = hits_size ? hits_size * 2 : 64;
-        struct hit *h = realloc(hits, (size_t)size * sizeof *h);
-        if (!h) return;
-        hits = h;
-        hits_size = size;
-    }
+    if (!base_grow(&hits, &hits_size, (size_t)nhits + 1, sizeof *hits)) return;
     hits[nhits++] = (struct hit){ col, row, ncols, nrows, id, screen_is_extended() ? screen_output_current() : -1 };
 }
 

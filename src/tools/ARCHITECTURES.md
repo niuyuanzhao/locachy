@@ -9,21 +9,29 @@ in one table, `ARCH_TABLE` in `link/locachy_sys.py`.
 
 ## Status
 
-This is what has been checked on ARM64 (23 December 2026), all of it in an
-emulated ARM64 virtual machine: QEMU's machine type `virt` with UEFI, a
-Cortex-A53 CPU and a 1200x1920 screen. Nothing has run on real ARM64 hardware
-yet.
+This is what has been checked on ARM64 (24 December 2026). On real hardware, only
+the installation medium has started so far, from a Ventoy stick on a Lenovo IdeaPad
+Duet Chromebook: it took the board's own kernel, and the full-screen installer came
+up on the screen. With `linux-aarch64` that screen stayed dark. Nothing has been
+installed on real hardware. Everything else was checked in an emulated ARM64
+virtual machine: QEMU's machine type `virt` with UEFI, a Cortex-A53 CPU and a
+1200x1920 screen.
 
-- The installation medium starts as a USB stick and shows the full-screen
-  installer. An installation from it onto a whole encrypted disk, with the
-  profile `lenovo-duet-krane` and 4 GB of memory, runs to its end. Rescue mode,
-  opened from the installer's menu, unlocks that disk and mounts it read-only.
+- The installation medium starts as a USB stick, and as an image file on a Ventoy
+  stick, with U-Boot's UEFI and with EDK2's. It takes the right kernel for each of
+  ten boards' names. Of its six board kernels five reach the live system; the
+  PinePhone Pro's has no driver for the emulator's disks.
+- An installation from a medium with `linux-aarch64` alone onto a whole encrypted
+  disk, with the profile `lenovo-duet-krane` and 4 GB of memory, runs to its end.
+  Rescue mode, opened from the installer's menu, unlocks that disk and mounts it
+  read-only.
+- An installation with that board's own kernel, `linux-board`, runs to its end,
+  and the system starts with it. An update replaces it with a newer version and
+  keeps the boot image that worked. The emulator's screen has no driver in this
+  kernel, so nothing was seen on it.
 - The installed system starts from the disk through UEFI and asks for the disk's
   passphrase. Home, the terminal, the network, Settings, the graphical desktop
   and the lock work, and so do rebooting and powering off from Home.
-- The two kernel drivers for the MT8183 tablet
-  ([GPU-HARDWARE.md](GPU-HARDWARE.md), `lenovo-duet-krane.conf`) build and
-  install with DKMS. What they do on the tablet has not been checked.
 
 The virtual machine has no 3D graphics. Mesa then draws the desktop on the CPU,
 in several threads, and parts of the top bar can be missing there; with
@@ -43,6 +51,7 @@ the camera, charging, and the TPM on the tablet.
 | Keyrings that sign them | `archlinux`, `cachyos`, `alhp` | `archlinuxarm` |
 | Mirrors that ranking keeps | HTTPS only | HTTPS and plain HTTP |
 | Kernel package unless `boot_kernel` names another | `linux-cachyos-bore` | `linux-aarch64` |
+| A board's own kernel | no | `linux-board`, for boards that have one |
 | Fallback boot file on the ESP | `EFI/BOOT/BOOTX64.EFI` | `EFI/BOOT/BOOTAA64.EFI` |
 | CPU microcode in the boot image | Intel's and AMD's | none |
 | DeviceTree in the boot image | no | for boards that need one |
@@ -129,11 +138,67 @@ cannot get a package of their own installed. They can still:
 - A kernel package that supports the machine. Settings → System → Boot → Boot
   kernel lists the kernels of the enabled repositories that have a headers
   package and can be installed beside the present one. Arch Linux ARM's kernels
-  exclude each other, so there the list has only the present one. The package
-  must have one kernel image: `vmlinuz` beside its modules, or `Image` or
-  `vmlinuz-*` in `/boot`.
+  exclude each other, so there the list has only the present one, and the
+  board's own ([below](#a-boards-own-kernel)). The package must have one kernel
+  image that is an EFI program: `vmlinuz` beside its modules, or `Image`,
+  `vmlinuz` or a compressed `Image.gz` in `/boot`.
 - A description of its hardware for that kernel: from the firmware (ACPI or a
   DeviceTree), or a DeviceTree in the boot image.
+
+## A board's own kernel
+
+Not every board starts with the kernel of the repositories, or all of its
+devices work with it. Another distribution may make a kernel for exactly that
+board. LOCachy can use it as the package `linux-board`, on boards that a
+DeviceTree describes. It comes from postmarketOS (now Nura), whose repository
+says itself which kernel is for which board; LOCachy has no list of its own.
+The address is `board_kernel_repo` in `rc.conf`, or Settings → Software &
+Updates → Software Sources → Board kernel from.
+
+### How it gets here
+
+`link/locachy_board.py` fetches the repository's signed index, finds this board
+in it by the DeviceTree's `compatible` strings, downloads the kernel, and makes
+a pacman package of it: image, modules and DeviceTrees, no script. The package
+is in a repository of its own on this machine, `[board]` in `pacman.conf`
+(`/var/cache/locachy-pkgs/board`), which no other package can come from, and
+`linux-board` comes from nowhere else.
+
+### Whose key is trusted
+
+The index is signed with that distribution's key. LOCachy brings the key along
+but does not trust it: the first time, the installer, Settings or
+`locachy-pkg kernel select linux-board` stops, shows the owner, the fingerprint
+and what trusting it allows, and changes nothing. **Whoever holds that key can
+replace this machine's kernel, and so controls the machine.** After
+
+```sh
+sudo locachy-build --trust-key FINGERPRINT
+```
+
+the same choice goes on. The accepted key is in `/etc/locachy/board-keys/`;
+without it no new kernel is taken.
+
+The signature on the index is RSA with SHA-1, as the format has it, which is
+weaker than what Arch uses; the package itself is checked with SHA-256. An
+index older than the last one seen is refused, so a mirror cannot bring back an
+old kernel.
+
+### Choosing it
+
+The installer takes the kernel its own session runs on, because that one has
+been seen to start this board. The row Kernel changes it. The kernel is
+fetched, checked and complete before anything is written to the disk: it must
+have every module the boot image needs. On an installed system it is Settings →
+System → Boot → Boot kernel, or `locachy-pkg kernel select linux-board`.
+
+Its distribution publishes no headers package, and LOCachy does not make one
+yet, so drivers built on this machine (`driver_packages`, DKMS packages) are not
+available with it for now. What a device needs has to be in that kernel.
+
+### Updates
+
+It is updated with the system ([UPDATES.md](UPDATES.md), Repository stack).
 
 ## DeviceTree in the boot image
 
@@ -219,7 +284,9 @@ Tegra's), neither page can be seen with that kernel.
 
    The file to use has the name as its first `compatible` string;
    `fdtget FILE / compatible` (package `dtc`) prints them in order. If no file
-   has it, this kernel package has no DeviceTree for the board.
+   has it, this kernel package has no DeviceTree for the board; it may have a
+   kernel of its own ([above](#a-boards-own-kernel)):
+   `python3 -I /usr/local/lib/locachy/locachy_board.py find NAME`.
 
 3. Write `machines/PROFILE.conf` with the file's name. When one model has
    several variants, name them all; the right one is chosen at boot. The profile
@@ -229,8 +296,12 @@ Tegra's), neither page can be seen with that kernel.
    brand="Lenovo"
    description="IdeaPad Duet Chromebook (krane)"
    arch="aarch64"
+   board="of:google,krane"
    boot_devicetree="mt8183-kukui-krane-*.dtb"
    ```
+
+   `board` is the board's name, or a pattern for several, by which the installer
+   recognises the machine.
 
    Other hardware defaults go in the same file
    ([GPU-HARDWARE.md](GPU-HARDWARE.md), Profile Keys).
@@ -248,8 +319,7 @@ Arch Linux ARM, that is an image for ARM64 machines with UEFI. It has the same
 live system, full-screen installer and rescue mode as the x86-64 medium, and
 archiso makes it as well. It holds no keys, passwords or accounts of yours.
 
-It has been started as a USB stick in QEMU, and not on a real machine yet
-([Status](#status)).
+[Status](#status) says where it has been started.
 
 It needs:
 
@@ -258,7 +328,7 @@ It needs:
 
   ```sh
   sudo pacman -S --needed arch-install-scripts dosfstools mtools libisoburn \
-      erofs-utils archlinuxarm-keyring git patch python
+      erofs-utils grub dtc apk-tools archlinuxarm-keyring git patch python
   ```
 
 - archiso itself, which Arch Linux ARM does not package. Take a release from its
@@ -271,6 +341,14 @@ It needs:
 
 - A checkout of the app presets, `locachy-apps`, here beside the source's.
 - At least one `Server` line in `/etc/pacman.d/mirrorlist`.
+- The key of the repository that has the boards' own kernels
+  ([Whose key is trusted](#whose-key-is-trusted)), accepted on this machine:
+  `sudo locachy-build --trust-key FINGERPRINT`, or, without LOCachy,
+  `sudo python3 -I link/locachy_board.py trust-key FINGERPRINT` in the source. The
+  build stops and shows the fingerprint when it is missing. It also stops when the
+  repository cannot be reached or one of the kernels cannot be used. With
+  `LOCACHY_BOARD_KERNELS=0` it makes a medium with the generic kernel alone. The
+  medium does not carry the accepted key: whoever installs from it decides anew.
 
 Then, in the source, with two directories that do not exist yet:
 
@@ -294,14 +372,35 @@ sudo dd if=/var/tmp/medium/locachy-installer-DATE-aarch64.iso of=/dev/sdX bs=4M 
 
 ### How it starts
 
-The firmware starts `EFI/BOOT/BOOTAA64.EFI` on the stick, which is systemd-boot.
-It starts the installer after three seconds, or the rescue mode if that is
-chosen. The kernel is Arch Linux ARM's `linux-aarch64`. While the medium is made,
-`locachy-boot --medium` puts systemd-stub in front of it, together with the
-DeviceTrees that the `boot_devicetree` of *any* machine profile names. So one
-medium serves every board that has a profile, and which DeviceTree is used is
-decided as described above. A board without a profile starts with what its
-firmware supplies.
+The firmware starts `EFI/BOOT/BOOTAA64.EFI` on the stick, which is the medium's
+own GRUB. GRUB reads the board's name, the first `compatible` string of the
+DeviceTree that the firmware supplies, and picks the kernel by it:
+
+| The board | Kernel | Description of the hardware |
+|---|---|---|
+| has a kernel of its own on the medium | that kernel | that kernel's DeviceTree for the board |
+| is known to the generic kernel | `linux-aarch64` | that kernel's DeviceTree for the board |
+| is in neither, or its name fits several different boards | `linux-aarch64` | the firmware's |
+| has no DeviceTree (ACPI) | `linux-aarch64` | the firmware's |
+
+The menu shows the board's name and the kernel, and starts the installer after
+five seconds; the second line is the rescue mode. A board with a kernel of its own
+has two more lines, which start the generic kernel instead.
+
+Which boards have a kernel of their own is not written down in LOCachy: each build
+reads it from the repository's signed data. A kernel goes on the medium when a
+board's device package asks for that one alone, is not installed by flashing from a
+computer, and starts through systemd-boot or a Chromebook's firmware. In December
+2026 these are 6 kernels for 116 boards. `build.json` beside the image lists them.
+The installation then takes the kernel that the live system runs on
+([Choosing it](#choosing-it)).
+
+The image can be written to a stick, or its file can lie on a Ventoy stick beside
+others. It finds itself by an ID that no other image has, so the file may have any
+name. It may be up to two folders deep, on an exFAT, NTFS, FAT or UDF partition; a
+copy that was not finished is not taken. File systems of other kinds, such as an
+installed system's, are never mounted by this search. The x86-64 medium searches in
+the same way.
 
 Packages come from this machine's mirrors while the medium is made. The live
 system uses the list in Arch Linux ARM's package `pacman-mirrorlist`.

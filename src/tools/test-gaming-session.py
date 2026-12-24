@@ -66,7 +66,7 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn("--ambient-caps=+sys_nice", text)
         self.assertIn("--ambient-caps=-sys_nice", text)
         self.assertIn("/run/locachy/gaming.log", text)
-        self.assertIn("/dev/kmsg", text)
+        self.assertIn("locachy_kmsg --stderr gaming-session", text)
         self.assertIn("LANG=", text)
         for required in (
             "STEAMOS_STEAM_SHUTDOWN_SENTINEL",
@@ -305,7 +305,7 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("ulimit -Hn 524288", app_script)
         self.assertIn("LOCACHY_APP_GIDS", app_script)
-        self.assertIn("sync_container_devices gamepad gamepad_nodes", app_script)
+        self.assertIn('sync_container_devices "${1%s}" "${1%s}_nodes" "$globs"', app_script)
         # Verify gamepad_nodes only selects ID_INPUT_JOYSTICK=1, never keyboards/mice.
         body = app_script[app_script.index("gamepad_nodes() {"):app_script.index("\n# Sync host device nodes")]
         probe = (
@@ -374,9 +374,8 @@ class GamingSessionStatic(unittest.TestCase):
     def test_stop_pid_leader_term_and_group_kill_runtime(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
         self.assertIn('wait -n "$steam_pid" "$gs_pid"', text)
-        is_zombie = text[text.index("is_zombie()"):text.index("# Parse raw")]
         stop_fn = text[text.index("    stop_pid() {"):text.index("    cleanup() {")]
-        probe = is_zombie + "\n" + stop_fn + r'''
+        probe = stop_fn + r'''
             tmp=$1
             # Leader catches SIGTERM, records order, stops its child cleanly, and exits.
             setsid bash -c '

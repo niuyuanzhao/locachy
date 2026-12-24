@@ -153,13 +153,12 @@ static void handle_call(GDBusConnection *conn, const gchar *sender, const gchar 
             }
             g_free(bytes);
             if (!ok) {
-                g_ptr_array_unref(paths);
                 g_dbus_method_invocation_return_dbus_error(inv, INVALID_ARGUMENT, "Invalid transfer");
             } else {
                 g_ptr_array_add(paths, NULL);
                 g_dbus_method_invocation_return_value(inv, g_variant_new("(^as)", (gchar **)paths->pdata));
-                g_ptr_array_unref(paths);
             }
+            g_ptr_array_unref(paths);
         } else if (g_strcmp0(method, "StopTransfer") == 0) {
             g_dbus_method_invocation_return_value(inv, NULL);
         } else {

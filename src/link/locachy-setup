@@ -17,7 +17,7 @@ config=$SCRIPT_DIR/locachy_config.py
 [ -f "$config" ] || config=/usr/local/lib/locachy/locachy_config.py
 
 rc_update() { python3 -IB "$config" change "$RC" "$@"; }
-rc_get() { python3 -IB "$config" get --path "$RC" --unlayered --default '' "$1"; }
+rc_get() { python3 -IB "$config" get "$RC" "$1"; }
 
 validate_ipv6_addr() {
     python3 -IB - "$1" <<'PY'

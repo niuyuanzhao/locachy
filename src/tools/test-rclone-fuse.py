@@ -167,6 +167,7 @@ def main():
           and (remote_data / "written.txt").read_text() == "through fuse\n")
 
     service.stopping = True
+    os.write(service._wakeup_w, b"\0")  # in place of the signal that stops the installed service
     thread.join(20)
     check("service stops", not thread.is_alive())
     check("no rclone FUSE mount remains", not any(t == "fuse.rclone" for t, _ in cloud.mounts().values()))

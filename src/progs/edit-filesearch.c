@@ -55,10 +55,10 @@ struct edit_filesearch_state {
     struct edit_filesearch search; /* public first member */
     struct base_child child;
     unsigned char input[FRAME_MAX + sizeof(struct frame_header)];
-    size_t used, capacity, bytes;
+    size_t used, bytes;
     struct search pattern;
     char *source_pattern;
-    int mode, match_case;
+    int mode, match_case, capacity;
 };
 struct worker {
     int fd, stopped, warned;
@@ -386,8 +386,7 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
 {
     if (!error) size = 0;
     base_copy_z(error, size, "");
-    if (!o || !o->pattern || !*o->pattern || o->mode < SEARCH_PLAIN || o->mode > SEARCH_REGEX ||
-        (o->mode == SEARCH_WORDS && !search_valid(o->pattern, o->mode))) {
+    if (!o || !o->pattern || o->mode < SEARCH_PLAIN || o->mode > SEARCH_REGEX || !search_valid(o->pattern, o->mode)) {
         base_copy_z(error, size, _("Invalid or empty search pattern")); return NULL;
     }
     int globs_ok = strlen(o->pattern) <= FRAME_MAX;
@@ -450,12 +449,7 @@ int edit_filesearch_read(struct edit_filesearch *s)
                     !record.line || record.line > FILE_MAX + 1 || !record.column || record.column > FILE_MAX + 1 ||
                     memchr(p, 0, pn + vn) || s->count == RESULTS_MAX ||
                     n + sizeof(struct edit_filematch) > RESULTS_BYTES - state->bytes) goto malformed;
-                if (s->count == state->capacity) {
-                    size_t cap = state->capacity ? state->capacity * 2 : 128;
-                    struct edit_filematch *more = realloc(s->matches, cap * sizeof *more);
-                    if (!more) goto no_memory;
-                    s->matches = more; state->capacity = cap;
-                }
+                if (!base_grow(&s->matches, &state->capacity, s->count + 1, sizeof *s->matches)) goto no_memory;
                 struct edit_filematch m = { .path = strndup((const char *)p, pn),
                     .preview = strndup((const char *)p + pn, vn), .start = record.start, .end = record.end,
                     .line = record.line, .column = record.column, .from_buffer = record.from_buffer, .checked = 1 };

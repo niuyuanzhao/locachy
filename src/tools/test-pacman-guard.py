@@ -26,13 +26,11 @@ spec = importlib.util.spec_from_loader("guard", loader)
 m = importlib.util.module_from_spec(spec)
 loader.exec_module(m)
 m.LOCK = sys.argv[2]
-real = m.jobs()
 mode = sys.argv[3]
-m.jobs = lambda: types.SimpleNamespace(execution_mode=lambda: mode, pacman_ancestor=real.pacman_ancestor)
+m.jobs = types.SimpleNamespace(execution_mode=lambda: mode, pacman_ancestor=m.jobs.pacman_ancestor)
 m.PACMAN_SYNC, m.PACMAN_CONF = sys.argv[4], sys.argv[5]
-stack = m.stack()
-stack.RECORD = sys.argv[6]
-m.stack = lambda: stack
+import locachy_stack  # the one the guard uses: its directory is on the path now
+locachy_stack.RECORD = sys.argv[6]
 sys.exit(m.pre())
 """
 STACK = SOURCE / "link/locachy_stack.py"

@@ -143,6 +143,7 @@ static int session_fd(const char *action)
     session_lists_io(state, NULL);
     json_object_object_add(state, "ime_name", json_object_new_string(nimes ? imes[c.ime].name : "off"));
     json_object_object_add(state, "machine_name", json_object_new_string(c.machine > 0 ? machines[c.machine].name : ""));
+    json_object_object_add(state, "kernel_name", json_object_new_string(nkernels ? kernels[c.kernel].name : ""));
     json_object_object_add(state, "level_name", json_object_new_string(c.level > 0 ? levels[c.level - 1] : "auto"));
     struct json_object *extras = json_object_new_array();
     for (int i = 0; i < c.nextra; i++) {
@@ -198,12 +199,14 @@ static int restore_session(int fd, char *action, size_t action_size)
     next.winmaint_gib = (int)winmaint_gib;
     ok &= session_lists_io(state, &next) == 0;
     const char *ime = jobj_str(state, "ime_name", ""), *machine = jobj_str(state, "machine_name", "");
-    const char *level = jobj_str(state, "level_name", "");
+    const char *level = jobj_str(state, "level_name", ""), *kernel = jobj_str(state, "kernel_name", "");
     int ime_i = base_text_index(imes, sizeof imes[0], nimes, ime), mach_i = base_text_index(machines, sizeof machines[0], nmachines, machine), lvl_i = base_text_index(levels, sizeof levels[0], nlevels, level);
+    int kernel_i = base_text_index(kernels, sizeof kernels[0], nkernels, kernel);
     next.ime = ime_i >= 0 ? ime_i : 0;
     next.machine = mach_i >= 0 ? mach_i : 0;
+    next.kernel = kernel_i >= 0 ? kernel_i : 0;
     next.level = lvl_i >= 0 ? lvl_i + 1 : 0;
-    ok &= (ime_i >= 0 || (!nimes && !strcmp(ime, "off"))) && (mach_i >= 0 || !machine[0]) &&
+    ok &= (ime_i >= 0 || (!nimes && !strcmp(ime, "off"))) && (mach_i >= 0 || !machine[0]) && (kernel_i >= 0 || !kernel[0]) &&
           (lvl_i >= 0 || !strcmp(level, "auto")) && jobj_str_strict(state, "ime_name") &&
           jobj_str_strict(state, "machine_name") && jobj_str_strict(state, "level_name");
     struct json_object *extras = jobj_get(state, "extra_disks");

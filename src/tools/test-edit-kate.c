@@ -199,10 +199,9 @@ static void test_quick_open(void)
     key('o', KEYS_CTRL | KEYS_ALT); /* back to main.c */
     CHECK(strcmp(path_of(), at_dir("qo/src/main.c")) == 0);
     /* A click on a row opens its file. */
-    struct qo_box b;
-    qo_geometry(&b);
+    struct ui_rect b = qo_geometry();
     push_text("index");
-    push_pointer(b.x + 3, b.y + 1, BTN_LEFT, 1, 1);
+    push_pointer(b.col + 3, b.row + 1, BTN_LEFT, 1, 1);
     key('o', KEYS_CTRL | KEYS_ALT);
     CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/doc/index.docbook")) == 0);
     /* From the menu: Alt+G, Go > Quick Open (kateui.rc: its first item). */
@@ -396,6 +395,42 @@ static void test_switcher(void)
     puts("PASS Ctrl+Tab document switcher (Kate's Document Switcher plugin): last used first, Tab and Shift+Tab "
          "round with Ctrl held, Ctrl+Shift+Tab, Up/Down/Home/End, a letter, Esc, Ctrl+W closes, Ctrl's release or "
          "a click switches");
+}
+
+/* A document closed in several splits: the one shown in the active split stays
+ * the last used, whichever split that is, so Ctrl+Tab goes to another one. */
+static void test_switcher_splits(void)
+{
+    for (int side = 0; side < 4; side++) {
+        reset();
+        struct doc *e = open_text("sp-e.txt", "e\n")->doc;
+        struct doc *other = open_text("sp-other.txt", "other\n")->doc;
+        editor_dispatch(EA_SPLIT_V, active, 0);
+        struct doc *d = open_text("sp-d.txt", "d\n")->doc;
+        CHECK(nspaces == 2 && active == 1);
+        show_doc(0, side & 1 ? e : d);
+        show_doc(0, other);
+        show_doc(1, side & 1 ? d : e);
+        show_doc(1, other);
+        active = side & 1;
+        show_doc(active, d);
+        if (side & 2) close_doc_views(other);
+        else {
+            snprintf(pick_result, sizeof pick_result, "%s", test_dir);
+            push_text("sp-other.txt");
+            push('\n', 0, NULL);
+            push(K_LEFT, 0, NULL); push('\n', 0, NULL); /* Close Other && Save */
+            key('s', KEYS_CTRL | KEYS_SHIFT);
+            CHECK(qhead == qtail && strcmp(d->path, at_dir("sp-other.txt")) == 0);
+        }
+        CHECK(ndocs == 2 && nspaces == 2 && cur_tab()->doc == d && tab_of(!active)->doc == e);
+        key('\t', KEYS_CTRL);
+        CHECK(doc_switcher.list[0] == d && doc_switcher.list[doc_switcher.rows.selected] == e);
+        release_ctrl();
+        CHECK(cur_tab()->doc == e);
+    }
+    puts("PASS a document closed in two splits (Save As over it, Close File) leaves the active split's document the "
+         "last used: Ctrl+Tab goes to the other one from either split");
 }
 
 static void test_scrollbar(void)
@@ -648,7 +683,6 @@ static void test_auto_brackets(void)
 static void test_remove_spaces(void)
 {
     reset();
-    CHECK(REMOVE_SPACES == 1); /* Remove Spaces: on modified lines, Kate's default */
     struct tab *t = open_text("spaces.txt", "keep   \nedit\nlast  \n");
     struct doc *d = t->doc;
     t->cursor = t->anchor = line_end(d, 1);
@@ -993,7 +1027,6 @@ static void test_icon_border(void)
 static void test_line_markers(void)
 {
     reset();
-    CHECK(LINE_MODIFICATION == 1);
     struct tab *t = open_text("marks.txt", "a0\na1\na2\na3\na4\na5\na6\na7\na8\na9\n");
     struct doc *d = t->doc;
     int y0, g = gutter(t);
@@ -1088,7 +1121,6 @@ static void hover(int col, int row, int y)
 static void test_scroll_preview(void)
 {
     reset();
-    CHECK(SCROLL_PREVIEW == 1);
     view_scrollbar_default = edit_defaults_scrollbar;
     view_minimap_default = edit_defaults_minimap;
     char text[64 * 301] = "";
@@ -1191,6 +1223,7 @@ int main(int argc, char **argv)
     test_quick_open();
     test_documents();
     test_switcher();
+    test_switcher_splits();
     test_scrollbar();
     test_wrapped_scrollbar();
     test_auto_brackets();

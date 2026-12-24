@@ -143,25 +143,20 @@ struct dir_entry {
 
 struct dir_list {
     struct dir_entry *v;
-    size_t n, cap;
+    size_t n;
+    int cap;
 };
 
 static struct dir_entry *dir_push(struct dir_list *l, const struct dir_entry *e)
 {
-    if (l->n == l->cap) {
-        size_t ncap = l->cap ? l->cap * 2 : 64;
-        struct dir_entry *v = realloc(l->v, ncap * sizeof *v);
-        if (!v) goto fail;
-        l->v = v; l->cap = ncap;
+    char *path = base_grow(&l->v, &l->cap, l->n + 1, sizeof *l->v) ? strdup(e->path) : NULL;
+    if (!path) {
+        say("locachy-searchd: cannot queue directory %s: %s", e->path, strerror(errno));
+        return NULL;
     }
-    char *path = strdup(e->path);
-    if (!path) goto fail;
     l->v[l->n] = *e;
     l->v[l->n].path = path;
     return &l->v[l->n++];
-fail:
-    say("locachy-searchd: cannot queue directory %s: %s", e->path, strerror(errno));
-    return NULL;
 }
 
 static struct dir_entry *dir_find(struct dir_list *l, int by_wd, int64_t key)
@@ -343,17 +338,25 @@ static int tx_step(struct daemon_state *ds, int flush)
     return 0;
 }
 
+/* A file, or a directory with all below it, out of the index; path is for the log. */
+static void drop_row(struct daemon_state *ds, int is_dir, int64_t id, const char *path)
+{
+    if (tx_step(ds, 0) == 0 && search_index_delete(ds->idx, is_dir, id) != SEARCH_OK)
+        say("locachy-searchd: cannot drop %s: %s", path, search_index_errmsg(ds->idx));
+}
+
 /* --- Crawl --- */
 
-/* The regular file name (stat st) in directory dir_id, at generation gen. */
-static void index_file(struct daemon_state *ds, int64_t dir_id, const char *name, const struct stat *st, int64_t gen)
+/* The regular file name (stat st) in directory dir_id, at the current generation. */
+static void index_file(struct daemon_state *ds, int64_t dir_id, const char *name, const struct stat *st)
 {
     int kind = search_file_kind(name, NULL);
     int64_t size = (int64_t)st->st_size;
     int text_state = (kind == SEARCH_KIND_DOC || kind == SEARCH_KIND_TEXT) && size > 0 && size <= SEARCH_DOCSCAN_MAX_FILE
                      ? SEARCH_TEXT_PENDING : SEARCH_TEXT_SKIPPED;
     if (tx_step(ds, 0) != 0) return;
-    int64_t id = search_index_upsert_file(ds->idx, dir_id, name, size, (int64_t)st->st_mtime, kind, gen, text_state);
+    int64_t id = search_index_upsert_file(ds->idx, dir_id, name, size, (int64_t)st->st_mtime, kind,
+                                          search_index_current_gen(ds->idx), text_state);
     if (id <= 0) say("locachy-searchd: cannot index %s: %s", name, search_index_errmsg(ds->idx));
     else if (text_state == SEARCH_TEXT_PENDING && ds->doc_count < 0) ds->doc_count = 0;
 }
@@ -364,8 +367,7 @@ static void index_file(struct daemon_state *ds, int64_t dir_id, const char *name
  * subdirectory already indexed keeps its rows and is not crawled again. The
  * directory's mtime, or -1 when it cannot be opened or read, or is no longer
  * on root_dev. */
-static int64_t scan_dir(struct daemon_state *ds, const char *path, dev_t root_dev, int64_t dir_id, int64_t gen,
-                        int reconcile)
+static int64_t scan_dir(struct daemon_state *ds, const char *path, dev_t root_dev, int64_t dir_id, int reconcile)
 {
     int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat dst = { 0 };
@@ -387,13 +389,13 @@ static int64_t scan_dir(struct daemon_state *ds, const char *path, dev_t root_de
             st.st_dev != root_dev)
             continue; /* hidden, gone, or across a mount boundary */
         if (S_ISREG(st.st_mode)) {
-            index_file(ds, dir_id, e->d_name, &st, gen);
+            index_file(ds, dir_id, e->d_name, &st);
         } else if (S_ISDIR(st.st_mode) && !skip_name(&ds->cfg, path, e->d_name, 1) &&
                    base_path_join(child, sizeof child, path, e->d_name) == 0 &&
                    !blocked_mount(&ds->mounts, child, 0)) {
             int64_t mtime = 0;
             if (reconcile && search_index_find(ds->idx, 1, dir_id, e->d_name, &mtime) > 0)
-                (void)search_index_upsert_dir(ds->idx, dir_id, e->d_name, mtime, gen);
+                (void)search_index_upsert_dir(ds->idx, dir_id, e->d_name, mtime, search_index_current_gen(ds->idx));
             else
                 (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .dir_id = dir_id,
                                                                     .root_dev = root_dev, .path = child });
@@ -447,15 +449,10 @@ static void finish_move(struct daemon_state *ds, size_t i, int64_t dir_id, const
 {
     struct pending_move pm = ds->moves[i];
     ds->moves[i] = ds->moves[--ds->move_count];
-    if (tx_step(ds, 0) == 0) {
-        const char *slash = path ? strrchr(path, '/') : NULL, *name = slash ? slash + 1 : path;
-        int rc = path ? search_index_move(ds->idx, pm.is_dir, pm.item_id, dir_id, name)
-                      : search_index_delete(ds->idx, pm.is_dir, pm.item_id);
-        if (rc != SEARCH_OK) {
-            if (path) say("locachy-searchd: cannot move %s to %s: %s", pm.old_path, path, search_index_errmsg(ds->idx));
-            else say("locachy-searchd: cannot drop %s: %s", pm.old_path, search_index_errmsg(ds->idx));
-        }
-    }
+    if (!path) drop_row(ds, pm.is_dir, pm.item_id, pm.old_path);
+    else if (tx_step(ds, 0) == 0 &&
+             search_index_move(ds->idx, pm.is_dir, pm.item_id, dir_id, base_path_name(path)) != SEARCH_OK)
+        say("locachy-searchd: cannot move %s to %s: %s", pm.old_path, path, search_index_errmsg(ds->idx));
     if (pm.is_dir) watch_move_prefix(&ds->ws, pm.old_path, path);
 }
 
@@ -478,8 +475,7 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
         dir_drop(&ds->ws.watched, (size_t)(w - ds->ws.watched.v), ev->mask & IN_IGNORED ? -1 : ds->ws.inotify_fd);
         if (!(ev->mask & IN_DELETE_SELF)) return;
         watch_move_prefix(&ds->ws, dir_path, NULL);
-        if (tx_step(ds, 0) == 0 && search_index_delete(ds->idx, 1, dir_id) != SEARCH_OK)
-            say("locachy-searchd: cannot drop %s: %s", dir_path, search_index_errmsg(ds->idx));
+        drop_row(ds, 1, dir_id, dir_path);
         return;
     }
 
@@ -487,8 +483,6 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
     const char *name = ev->name;
     int is_dir = (ev->mask & IN_ISDIR) != 0;
     uint32_t mask = ev->mask;
-    int64_t gen = search_index_current_gen(ds->idx);
-    if (gen <= 0) gen = 1;
 
     if (mask & (IN_MOVED_FROM | IN_DELETE)) {
         int64_t id = search_index_find(ds->idx, is_dir, dir_id, name, NULL);
@@ -505,9 +499,8 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
             *pm = (struct pending_move){ .cookie = ev->cookie, .is_dir = is_dir,
                                          .item_id = id, .ts_ms = base_monotonic_ms() };
             snprintf(pm->old_path, sizeof pm->old_path, "%s", full);
-        } else if (id > 0 && tx_step(ds, 0) == 0 &&
-                   search_index_delete(ds->idx, is_dir, id) != SEARCH_OK) {
-            say("locachy-searchd: cannot drop %s: %s", full, search_index_errmsg(ds->idx));
+        } else if (id > 0) {
+            drop_row(ds, is_dir, id, full);
         }
         if (is_dir && (mask & IN_DELETE)) watch_move_prefix(&ds->ws, full, NULL);
         return;
@@ -530,7 +523,7 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
             (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .dir_id = dir_id,
                                                                 .root_dev = root_dev, .path = full });
     } else if (lstat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_dev == root_dev)
-        index_file(ds, dir_id, name, &st, gen);
+        index_file(ds, dir_id, name, &st);
 }
 
 /* --- Document text extraction (locachy-docscan, one file at a time) --- */
@@ -739,9 +732,8 @@ int main(void)
                 if (!blocked_mount(&ds.mounts, item.path, 0) && lstat(item.path, &st) == 0 && S_ISDIR(st.st_mode) &&
                     st.st_dev == item.root_dev && !blocked_mount(&ds.mounts, NULL, st.st_dev) && tx_step(&ds, 0) == 0) {
                     const char *name = item.dir_id == 0 ? item.path : strrchr(item.path, '/') + 1;
-                    int64_t gen = search_index_current_gen(ds.idx);
-                    if (gen <= 0) gen = 1;
-                    int64_t dir_id = search_index_upsert_dir(ds.idx, item.dir_id, name, (int64_t)st.st_mtime, gen);
+                    int64_t dir_id = search_index_upsert_dir(ds.idx, item.dir_id, name, (int64_t)st.st_mtime,
+                                                             search_index_current_gen(ds.idx));
                     if (dir_id <= 0) {
                         say("locachy-searchd: cannot index %s: %s", item.path, search_index_errmsg(ds.idx));
                     } else {
@@ -767,7 +759,7 @@ int main(void)
                             char *dup = strdup(item.path);
                             if (dup) { free(w->path); w->path = dup; }
                         }
-                        (void)scan_dir(&ds, item.path, item.root_dev, dir_id, gen, 0);
+                        (void)scan_dir(&ds, item.path, item.root_dev, dir_id, 0);
                     }
                 }
                 free(item.path);
@@ -904,20 +896,17 @@ int main(void)
         if (ds.sweep_at_ms && base_monotonic_ms() >= ds.sweep_at_ms) {
             /* 10-minute check of directories beyond the watch budget. */
             blocked_mount(&ds.mounts, NULL, 0);
-            int64_t gen = search_index_current_gen(ds.idx);
-            if (gen <= 0) gen = 1;
             for (size_t i = 0; i < ds.ws.unwatched.n;) {
                 struct dir_entry *ue = &ds.ws.unwatched.v[i];
                 struct stat st;
                 if (blocked_mount(&ds.mounts, ue->path, 0) || lstat(ue->path, &st) != 0 ||
                     !S_ISDIR(st.st_mode) || st.st_dev != ue->root_dev) {
-                    if (tx_step(&ds, 0) == 0 && search_index_delete(ds.idx, 1, ue->dir_id) != SEARCH_OK)
-                        say("locachy-searchd: cannot drop %s: %s", ue->path, search_index_errmsg(ds.idx));
+                    drop_row(&ds, 1, ue->dir_id, ue->path);
                     dir_drop(&ds.ws.unwatched, i, -1);
                     continue;
                 }
                 if ((int64_t)st.st_mtime != ue->mtime && tx_step(&ds, 0) == 0) {
-                    int64_t mtime = scan_dir(&ds, ue->path, ue->root_dev, ue->dir_id, gen, 1);
+                    int64_t mtime = scan_dir(&ds, ue->path, ue->root_dev, ue->dir_id, 1);
                     if (mtime >= 0) ue->mtime = mtime;
                 }
                 i++;

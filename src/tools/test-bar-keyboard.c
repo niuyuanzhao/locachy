@@ -739,14 +739,19 @@ static void launcher_keys(void)
         fake_bar.nbuttons = 1;
         fake_bar.buttons[0] = (struct bar_button){ .kind = BUTTON_SCROLL, .step = 1, .x0 = 1000, .x1 = 1080, .y0 = 27, .y1 = 54 };
         bar_tablet_on = 1;
-        int h_two = right_panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
-        int h_two_scaled = right_panel_max_h(fake_bar.output, 180, 720, quick_ovl.margin);
+        int h_two = panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
+        int h_two_scaled = panel_max_h(fake_bar.output, 180, 720, quick_ovl.margin);
         bar_tablet_on = 0;
-        int h_one = right_panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
+        int h_one = panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
         assert(h_one == 720 - (int)bar_height(120) - 2 * quick_ovl.margin);
         assert(h_two == 720 - 2 * (int)bar_height(120) - 2 * quick_ovl.margin);
         assert(h_two < h_one);
         assert(h_two_scaled == wl_scale_pixels(720 - 2 * (int)bar_height(180) - 2 * quick_ovl.margin, 180));
+        /* A panel or launcher of the greatest height, rounded up to a pixel and to a logical row, still ends
+         * above the screen's lower edge: at most one logical pixel of its margin is lost. */
+        for (uint32_t s = 120; s <= 480; s += 5)
+            for (int sh = 600; sh <= 2160; sh += 7)
+                assert((int)bar_height(s) + 4 + (int)logical_ceil((uint32_t)panel_max_h(fake_bar.output, s, sh, 4), s) <= sh - 3);
         /* Leaving tablet mode requests 1-row height, but until render_bars draws
          * the reconfigured 1-row frame, rendered two_row stays 1 so Row 2 clicks
          * still hit Row 2 buttons instead of Row 1 status blocks at the same x. */

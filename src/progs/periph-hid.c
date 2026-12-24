@@ -144,17 +144,10 @@ int periph_hid_scan(const char *sysfs_input, const char *dev_root,
             base_read_attr(sysfs_input, name, "dev", line, sizeof line) < 0 ||
             base_path_join(s->part.path, sizeof s->part.path, dev_root, name) < 0)
             goto next;
-        /* The node's MAJOR:MINOR, as sysfs "dev" spells it. */
-        char *end, *minor_text;
-        errno = 0;
-        unsigned long ma = strtoul(line, &end, 10), mi;
-        if (errno || *end != ':' || end != line + strspn(line, digits) || !ma || ma > UINT32_MAX) goto next;
-        minor_text = end + 1;
-        mi = strtoul(minor_text, &end, 10);
-        if (errno || end == minor_text || *end || end != minor_text + strspn(minor_text, digits) || mi > UINT32_MAX)
+        /* The node's MAJOR:MINOR, as sysfs "dev" spells it; same_node() holds the opened node to it. */
+        char tail;
+        if (sscanf(line, "%u:%u%c", &s->part.rdev_major, &s->part.rdev_minor, &tail) != 2 || !s->part.rdev_major)
             goto next;
-        s->part.rdev_major = (uint32_t)ma;
-        s->part.rdev_minor = (uint32_t)mi;
         int fd = open(s->part.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) goto next;
         if (same_node(fd, &s->part) == 0 && read_part(fd, &s->part, &s->eligible, &s->id) == 0) {

@@ -169,6 +169,13 @@ class Merge(unittest.TestCase):
         self.assertEqual(got["top"], [("libfoo", "1-1.1")])
         self.assertEqual(got["bottom"], [("libbar", "2-1")])
 
+    def test_the_boards_kernel_comes_from_its_layer_alone_and_nothing_else_does(self):
+        self.layers(core=[("linux-board", "99-1"), ("linux", "7-1")], board=[("linux-board", "7.3-0"), ("linux", "8-1")])
+        for order in (["core", "board"], ["board", "core"]):
+            got, _ = self.merged(order)
+            self.assertEqual(got, {"core": [("linux", "7-1")], "board": [("linux-board", "7.3-0")]})
+        self.assertEqual(self.merged(["core"])[0], {"core": [("linux", "7-1")]})  # nor while the layer is not there
+
     def test_each_name_is_in_exactly_one_layer_afterwards(self):
         self.layers(a=[("p", "2-1"), ("q", "1-1.1")], b=[("p", "1-1"), ("q", "1-1"), ("r", "5-1")],
                     c=[("p", "2-1"), ("r", "4-1")])

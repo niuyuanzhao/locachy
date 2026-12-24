@@ -292,9 +292,17 @@ static const char *fake_model_status; /* locachy-battery-model status --json (NU
 static int duress_clears, duress_term_calls;
 static char periph_commands[64];
 
+static const char *fake_kernel_list; /* locachy-pkg kernel list's output */
+static char key_term_args[128];      /* locachy-build in term */
+static int fake_devicetree;          /* the firmware gives one */
 static void fake_stdout(char *const argv[], char *buf, size_t size)
 {
     buf[0] = '\0';
+    if (fake_kernel_list && !strcmp(argv[0], "/usr/local/bin/locachy-pkg") && argv[1] && !strcmp(argv[1], "kernel")) {
+        assert(argv[2] && !strcmp(argv[2], "list") && !argv[3]);
+        snprintf(buf, size, "%s", fake_kernel_list);
+        return;
+    }
     if (strcmp(argv[0], FACE_CAMERA_TOOL) == 0) {
         assert(argv[1] && !strcmp(argv[1], "list") && argv[2] == NULL);
         camera_commands++;
@@ -522,6 +530,8 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/sys%s", root, path + 4);
     else if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) /* the programs told */
         snprintf(out, size, "%s/proc%s", root, path + 5);
+    else if (strncmp(path, root, strlen(root)) == 0 && path[strlen(root)] == '/') /* a job's log, given by a test */
+        snprintf(out, size, "%s", path);
     else { fprintf(stderr, "Unexpected file access: %s\n", path); abort(); }
     return out;
 }
@@ -737,6 +747,7 @@ static int fixture_kill(pid_t pid, int signal)
 static int fixture_access(const char *path, int mode)
 {
     if (!strcmp(path, "/usr/bin/nmtui")) return fake_nmtui ? 0 : -1;
+    if (!strcmp(path, "/sys/firmware/devicetree/base/compatible")) return fake_devicetree ? 0 : -1;
     if (!strcmp(path, FACE_CAMERA_TOOL)) return fake_howdy ? 0 : -1;
     if (!strncmp(path, "/sys/class/input/", 17)) { /* the input devices are the fixture's */
         char mapped[1400];
@@ -1082,6 +1093,11 @@ int base_call(char *const argv[])
     if (!strcmp(argv[1], "/usr/bin/tailscale")) {
         assert(!strcmp(argv[2], "up") && !strcmp(argv[3], "--qr") && argv[4] == NULL);
         tailscale_term_calls++;
+        return term_status;
+    }
+    if (!strcmp(argv[1], "/usr/local/bin/locachy-build")) {
+        assert(argv[2] && argv[3] && !argv[4]);
+        snprintf(key_term_args, sizeof key_term_args, "%s %s", argv[2], argv[3]);
         return term_status;
     }
     if (!strcmp(argv[1], "/usr/bin/nmtui")) {
@@ -2915,6 +2931,107 @@ static void type_answer(const char *text)
     press('\n', 0, NULL);
 }
 
+/* A board's own kernel: listed with its source, said to have no headers; its signing key is a person's
+ * decision, asked in the terminal, after which the same choice goes on. Its repository has a row where the
+ * firmware gives a DeviceTree. */
+static void test_board_kernel(void)
+{
+    static const char key[] = "2FDB7D2828407F888583F6CE11A67EBD04589257D7F091303FB301B33CFB034F";
+    char line[512], log[1400];
+    fake_kernel_list = "linux-board\tboard\t0\n" DEFAULT_BOOT_KERNEL "\tcore\t1\nodd;name\tx\t1\nlinux-lts\textra\t1\n";
+    load_kernel_choices();
+    assert(nkernel_choices == 3 && !strcmp(kernel_choices[0].name, DEFAULT_BOOT_KERNEL) && !strcmp(kernel_choices[0].source, "core"));
+    pkg_job = repos_job = 0;
+    selected = SR_BOOT_KERNEL;
+    settings_focus_to(SETTINGS_ROW, 0);
+    assert(setting_dispatch('\n') && setting_dispatch(K_RIGHT) && strstr(notice, "no headers package"));
+    setting_render(SR_BOOT_KERNEL, line, sizeof line);
+    assert(strstr(line, "< linux-board (board) >") && strstr(line, "Enter: apply"));
+    assert(setting_dispatch('\n') && pkg_job && !strcmp(jobs_double_last, "kernel-select linux-board"));
+
+    /* The job stopped for the key: the choice stays, and says what its Enter does. */
+    struct jobs_row stopped = { .id = pkg_job, .status = 3 };
+    snprintf(stopped.state, sizeof stopped.state, "keys");
+    snprintf(log, sizeof log, "%s/kernel.log", root);
+    snprintf(line, sizeof line, "Source key to trust: linux-board %s\nTrust them: locachy-build --trust-key %s\n", key, key);
+    file_text("kernel.log", line);
+    pkg_job = 0;
+    pkg_done(&stopped, log, -1);
+    assert(strstr(notice, "not trusted yet") && kernel_choice == 1 && !strcmp(kernel_key, key));
+    setting_render(SR_BOOT_KERNEL, line, sizeof line);
+    assert(strstr(line, "< linux-board (board) >") && strstr(line, "Enter: its signing key"));
+    jobs_double_last[0] = '\0';
+    term_status = 1; /* the answer is no */
+    assert(setting_dispatch('\n') && setting_dispatch('\n') && !pkg_job && !jobs_double_last[0]);
+    assert(strstr(notice, "the kernel stays as it is"));
+    snprintf(line, sizeof line, "--trust-key %s", key);
+    assert(!strcmp(key_term_args, line));
+    term_status = 0; /* yes */
+    assert(setting_dispatch('\n') && setting_dispatch('\n') && !kernel_key[0]);
+    assert(pkg_job && !strcmp(jobs_double_last, "kernel-select linux-board"));
+    pkg_job = 0;
+    puts("PASS board kernel: its source and missing headers shown, the key asked for in term, then the same choice again");
+
+    /* Chosen: no headers to switch on. */
+    base_copy_z(boot_kernel, sizeof boot_kernel, "linux-board");
+    load_kernel_choices();
+    setting_render(SR_BOOT_HEADERS, line, sizeof line);
+    assert(strstr(line, "none for this kernel"));
+    jobs_double_last[0] = '\0';
+    selected = SR_BOOT_HEADERS;
+    fixture_commit(+1);
+    assert(!pkg_job && !jobs_double_last[0] && strstr(notice, "no headers package"));
+
+    /* Another profile's kernel is installed before its image is made: one job, which does both. */
+    static const char *const none[] = { NULL }, *const theirs[] = { "boot_kernel", "linux-lts", "boot_devicetree", "b-*.dtb", NULL };
+    const char *const *policy_before = rc_policy;
+    find_machines();
+    base_copy_z(boot_kernel, sizeof boot_kernel, DEFAULT_BOOT_KERNEL);
+    for (int same = 0; same < 2; same++) {
+        rc_policy = same ? theirs : none;
+        machine_policy = theirs;
+        pkg_job = gpu_power_job = boot_job = 0;
+        jobs_double_last[0] = '\0';
+        int jobs_count = jobs_double_count;
+        choose_machine(0);
+        assert(!strcmp(boot_kernel, "linux-lts") && !boot_job && jobs_double_count == jobs_count + !same);
+        assert(!strcmp(jobs_double_last, same ? "" : "kernel-select linux-lts"));
+        assert(!!strstr(notice, "Installing its kernel") == !same);
+    }
+    /* A package job still runs: the profile waits, its packages could not be queued. */
+    rc_log[0] = '\0';
+    pkg_job = 7001;
+    jobs_double_ended = 0;
+    choose_machine(0);
+    assert(!rc_log[0] && strstr(notice, "a package job is still running"));
+    jobs_double_ended = 1;
+    pkg_job = 0;
+    machine_policy = NULL;
+    rc_policy = policy_before;
+    base_copy_z(boot_kernel, sizeof boot_kernel, DEFAULT_BOOT_KERNEL);
+    active_machine[0] = rc_log[0] = '\0';
+    puts("PASS machine switch: another profile's kernel is one kernel-select job, the same kernel none");
+
+    assert(setting_category(SR_KERNEL_REPO) == CAT_SOFTWARE);
+    on_rc("board_kernel_repo", "https://mirror.example.org/main", NULL);
+    for (fake_devicetree = 1; fake_devicetree >= 0; fake_devicetree--) {
+        assert(setting_row_shown(setting_row_at(SR_KERNEL_REPO)) == fake_devicetree);
+        selected = fake_devicetree ? SR_KERNEL_REPO : SR_KEYRING;
+        entries_dirty = 1;
+        draw();
+        assert(canvas_has("Board kernel from") == fake_devicetree);
+        assert(canvas_has("https://mirror.example.org/main") == fake_devicetree);
+    }
+    fake_devicetree = 0;
+    assert(valid_kernel_repo("https://mirror.example.org/main") && !valid_kernel_repo("http://mirror.example.org/main") &&
+           !valid_kernel_repo("off") && !valid_kernel_repo("git@example.org:x") && !valid_kernel_repo("https://x\"y"));
+    board_kernel_repo[0] = '\0';
+    fake_kernel_list = NULL;
+    nkernel_choices = kernel_choice = 0;
+    selected = SR_BOOT_KERNEL;
+    puts("PASS board kernel's repository: a Software Sources row on a machine with a DeviceTree only, https only");
+}
+
 /* The app presets' rows under Software Update: their repository and branch,
  * edited as the source's (rc.conf apps_repo, apps_branch), and the catalog
  * installed, as its CATALOG says (none without one). */
@@ -3580,10 +3697,9 @@ static void test_bluetooth(void)
     load_kernel_state();
     assert(!kernel_headers_declared && !kernel_headers_installed);
     puts("PASS kernel headers reads each whitespace-separated manifest name, not comments");
-    nkernel_choices = 2;
-    kernel_choice = 0;
-    snprintf(kernel_choices[0], sizeof kernel_choices[0], DEFAULT_BOOT_KERNEL);
-    snprintf(kernel_choices[1], sizeof kernel_choices[1], "linux-lts");
+    fake_kernel_list = DEFAULT_BOOT_KERNEL "\tcachyos\t1\nlinux-lts\n"; /* the second as an older updater prints it */
+    load_kernel_choices();
+    assert(nkernel_choices == 2 && kernel_choice == 0 && !strcmp(kernel_choices[0].source, "cachyos"));
     selected = SR_BOOT_HEADERS;
     draw();
     assert(canvas_has("Kernel headers") && canvas_has("[OFF]"));
@@ -3601,10 +3717,11 @@ static void test_bluetooth(void)
     pkg_job = 0;
     selected = SR_BOOT_KERNEL;
     fixture_commit(+1);
-    assert(kernel_choice == 1 && !strcmp(kernel_choices[kernel_choice], "linux-lts"));
+    assert(kernel_choice == 1 && !strcmp(kernel_choices[kernel_choice].name, "linux-lts") && strstr(notice, "stays available"));
     assert(setting_opens(setting_row_at(selected)));
     file_text("packages", "base\n" DEFAULT_BOOT_KERNEL "\n");
     puts("PASS kernel headers ON/OFF follows manifest, jobs use normal package control; kernel choice is separate");
+    test_board_kernel();
 
     char machine_dir[1400];
     snprintf(machine_dir, sizeof machine_dir, "%s/machines", root);
@@ -3614,9 +3731,9 @@ static void test_bluetooth(void)
     file_text("machines/hp-omen-17-ck1.conf", "brand=\"HP\"\ndescription=\"HP OMEN 17-ck1xxx (8A1A)\"\narch=\"x86_64\"\n");
     file_text("machines/arm-test.conf", "brand=\"Acme\"\ndescription=\"another architecture's\"\narch=\"aarch64\"\n");
     find_machines();
-    assert(nmachines == 4 && !machine_profiles[0][0] && !strcmp(machine_brands[0], "Generic"));
-    assert(!strcmp(machine_brands[1], "HP") && !strcmp(machine_labels[1], "HP OMEN 17-ck1xxx (8A1A)"));
-    assert(!strcmp(machine_brands[2], "Lenovo") && !strcmp(machine_labels[2], "ThinkPad fixture"));
+    assert(nmachines == 4 && !machines[0].profile[0] && !strcmp(machines[0].brand, "Generic"));
+    assert(!strcmp(machines[1].brand, "HP") && !strcmp(machines[1].label, "HP OMEN 17-ck1xxx (8A1A)"));
+    assert(!strcmp(machines[2].brand, "Lenovo") && !strcmp(machines[2].label, "ThinkPad fixture"));
     selected = SR_MACH; rc_log[0] = '\0';
     fixture_commit(+1);
     assert(!rc_log[0] && setting_opens(setting_row_at(selected)));
@@ -3663,7 +3780,7 @@ static void test_bluetooth(void)
         jobs_double_last[0] = '\0';
         int jobs_count = jobs_double_count;
         choose_machine(2);
-        assert(!strcmp(active_machine, machine_profiles[2]));
+        assert(!strcmp(active_machine, machines[2].profile));
         assert(!strcmp(gpu_power_method, switches[c].new_keys ? "module" : ""));
         if (switches[c].queued) {
             assert(gpu_power_job != 0 && jobs_double_count == jobs_count + 1 &&

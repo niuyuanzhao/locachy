@@ -395,14 +395,8 @@ static void sync_app(struct ui_app *app, void *arg)
     } else if (mic_test_active) {
         const struct audio_node *n = audio_find_node(&au, mic_test_id);
         int lit = base_clamp((int)lround((double)(n ? n->peak : 0.0f) * 10.0), 0, 10);
-        char meter[31];
-        size_t pos = 0;
-        for (int i = 0; i < 10; i++) {
-            int len = i < lit ? 3 : 2;
-            memcpy(meter + pos, i < lit ? "\xe2\x96\x88" : "\xc2\xb7", len);
-            pos += len;
-        }
-        meter[pos] = '\0';
+        char meter[64]; /* full blocks of 3 bytes, then middle dots of 2 */
+        snprintf(meter, sizeof meter, "%.*s%.*s", 3 * lit, "██████████", 2 * (10 - lit), "··········");
         ui_notice_set(&notice, THEME_SUCCESS, _("Listening to %s  [%s]  (press t or Esc to stop)"), n ? n->label : _("microphone"), meter);
     }
 
@@ -543,11 +537,7 @@ static int mixer_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
     case UI_APP_EV_BUTTON:
         switch (index) {
         case BTN_ACTIVATE: {
-            if (tabs[cur_tab].columns != COL_DEVICE) {
-                int r = pick_audio_option(app, 0);
-                if (r == UI_APP_QUIT) return UI_APP_QUIT;
-                break;
-            }
+            if (tabs[cur_tab].columns != COL_DEVICE) return pick_audio_option(app, 0);
             if (!n) break;
             int output = n->kind == AUDIO_NODE_SINK;
             if (audio_set_default(&au, n->kind, n->name) < 0) {

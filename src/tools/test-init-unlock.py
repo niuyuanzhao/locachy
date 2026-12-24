@@ -39,6 +39,13 @@ PREFIX = r'''
 static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16], winmaint_luks_pass[256];
 static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered, coldplug_settled = -1;
+/* The clock, and when (ms, -1: never) the TPM's devices are there and the
+ * initramfs's drivers have settled (coldplug_settled's end). */
+#define SETTLED_FD 4321
+static int64_t clock_ms, tpm_at, settled_at, page_at;
+static int dumps, no_screen;
+static const char *asked_why, *stopped;
+static int tpm_there(void) { return tpm_at >= 0 && clock_ms >= tpm_at; }
 static int root_found, swap_found, root_token_ok, swap_token_ok, pass_ok, image;
 static int root_tokens, swap_tokens, root_passphrases, swap_passphrases, prompts, resume_writes;
 static const char *metadata;
@@ -49,7 +56,7 @@ static void each_block_dev(int (*fn)(const char *)) {
     if (root_found) strcpy(luks_root_dev, "/fixture/root");
     if (swap_found) strcpy(luks_swap_dev, "/fixture/swap");
 }
-static int fixture_access(const char *path, int mode) { (void)path; (void)mode; return 0; }
+static int fixture_access(const char *path, int mode) { (void)mode; return strncmp(path, "/dev/tpm", 8) || tpm_there() ? 0 : -1; }
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
 static void dm_control_open(void) {}
 static void ensure_char_node_from_sysfs(const char *dev, const char *sys) { (void)dev; (void)sys; }
@@ -64,8 +71,8 @@ static int run_cryptsetup(const char *cs, const char *dev, const char *mapper, c
     }
     assert(strlen(order) + 2 < sizeof order);
     strcat(order, swap ? "S" : "R");
-    if (swap) { swap_tokens++; return swap_token_ok ? 0 : -1; }
-    root_tokens++; return root_token_ok ? 0 : -1;
+    if (swap) { swap_tokens++; return swap_token_ok && tpm_there() ? 0 : -1; }
+    root_tokens++; return root_token_ok && tpm_there() ? 0 : -1;
 }
 static int block_matches(const char *dev, off_t offset, const char *sig, int label) {
     (void)dev; (void)offset;
@@ -79,16 +86,16 @@ static int fixture_stat(const char *dev, struct stat *st) {
 int base_write_file(int dirfd, const char *path, const char *value) {
     assert(dirfd == AT_FDCWD); (void)value; assert(!strcmp(path, "/sys/power/resume")); resume_writes++; return 0;
 }
-static int screen_open(const char *font) { (void)font; return 1; }
+static int screen_open(const char *font) { (void)font; page_at = clock_ms; return !no_screen; }
+static const char *boot_failed(const char *why) { stopped = why; return ""; }
 static void console_graphics(void) {}
 static void screen_extended(int on) { (void)on; }
 static void keys_leds(int on) { (void)on; }
-static int keys_open(void) { return 1; }
 static void keys_release(void) {}
 static void screen_release(void) {}
 static const char *typed = "fixture passphrase";
 static void ask_secret(const char *title, const char *label, const char *why, char *out, size_t size) {
-    (void)title; (void)label; (void)why; prompts++; snprintf(out, size, "%s", typed);
+    (void)title; (void)label; if (!prompts++) asked_why = why; snprintf(out, size, "%s", typed);
 }
 /* duress.h, doubled: the verifier is there when armed, and "fixture duress"
  * matches it. The real wipe powers off and never returns; this one records
@@ -99,21 +106,34 @@ static int duress_matches(const char *pw) { return !strcmp(pw, "fixture duress")
 static void duress_wipe(void) {
     if (!duress_wipes++) wipe_after_passphrases = root_passphrases + swap_passphrases;
 }
-/* The boot policy's lock_mode, read via base_read_text in unlock_luks. */
+/* The boot policy's lock_mode (boot_policy_high). */
 ssize_t base_read_text(const char *path, char *out, size_t size) {
     (void)path;
     return high ? snprintf(out, size, "lock_mode=high\n") : 0;
 }
-int64_t base_monotonic_ms(void) { return 0; }
-int base_deadline_left_ms(const struct base_deadline *d) { (void)d; return 0; }
-/* has_tpm_token reads this metadata via base_child_run. It cannot authorize
+int64_t base_monotonic_ms(void) { return clock_ms; }
+int base_deadline_left_ms(const struct base_deadline *d) { return d->at_ms > clock_ms ? (int)(d->at_ms - clock_ms) : 0; }
+static int fixture_poll(struct pollfd *p, nfds_t n, int timeout) {
+    assert(n == 1 && p->fd == SETTLED_FD && timeout >= 0);
+    if (settled_at >= 0 && settled_at <= clock_ms + timeout) {
+        if (settled_at > clock_ms) clock_ms = settled_at;
+        return 1;
+    }
+    clock_ms += timeout;
+    return 0;
+}
+static int fixture_close(int fd) { assert(fd == SETTLED_FD); return 0; }
+/* tpm_token_device reads this metadata via base_child_run. It cannot authorize
  * the cryptsetup fixture, whose root token result is independent. */
 int base_child_run(const struct base_child_spec *s) {
+    dumps++;
     if (s->out.buf && s->out.cap) snprintf(s->out.buf, s->out.cap, "%s", metadata ? metadata : "");
     return 0;
 }
 #define access fixture_access
 #define mkdir fixture_mkdir
+#define poll fixture_poll
+#define close fixture_close
 #define stat(dev, st) fixture_stat(dev, st)
 '''
 
@@ -126,7 +146,14 @@ static void reset(const char *json) {
     luks_root_dev[0] = luks_swap_dev[0] = order[0] = winmaint_luks_pass[0] = '\0';
     cryptsetup_path = NULL; metadata = json;
     boot_duress_enabled = duress_armed = duress_wipes = wipe_after_passphrases = high = 0;
+    clock_ms = tpm_at = page_at = dumps = no_screen = 0;
+    settled_at = coldplug_settled = -1;
+    asked_why = stopped = NULL;
     typed = "fixture passphrase";
+}
+/* Process 1 has found the disk, and the other drivers are still loading. */
+static void drivers_loading(int64_t tpm, int64_t settled) {
+    tpm_at = tpm; settled_at = settled; coldplug_settled = SETTLED_FD;
 }
 static void try_resume(void) {
     luks_only = luks_root_dev[0] != '\0';
@@ -210,6 +237,41 @@ int main(void) {
     assert(!root_tokens && !swap_tokens && !order[0] && prompts == 1);
     assert(root_open && swap_open && root_passphrases == 1 && swap_passphrases == 1 && luks_passphrase_entered);
     puts("PASS high mode: no TPM token is tried even when it would open the disk; the passphrase opens both");
+
+    for (size_t i = 1; i < sizeof forged / sizeof forged[0]; i++) {
+        reset(forged[i]); root_token_ok = pass_ok = 1; image = 0; drivers_loading(1200, 3000);
+        unlock_luks();
+        if (prompts) { puts("FAIL the TPM's driver was still loading, and the passphrase was asked at once"); return 1; }
+        assert(root_open && swap_open && clock_ms >= 1200 && clock_ms <= 1250);
+    }
+    puts("PASS a TPM token waits for the TPM's device, whose driver is still loading, and no longer");
+
+    reset(forged[2]); root_token_ok = pass_ok = 1; drivers_loading(-1, 2000);
+    unlock_luks();
+    assert(prompts == 1 && page_at == 2000 && asked_why && strstr(asked_why, "no TPM") && coldplug_settled == -1);
+    reset(forged[2]); root_token_ok = pass_ok = 1; drivers_loading(-1, -1);
+    unlock_luks();
+    assert(prompts == 1 && page_at == 5000);
+    puts("PASS a TPM that does not come: the passphrase once the drivers have settled, after 5 s at the latest");
+
+    reset(forged[0]); pass_ok = 1; drivers_loading(-1, 4000);
+    unlock_luks();
+    assert(prompts == 1 && page_at == 0 && !asked_why && clock_ms == 4000);
+    reset(forged[1]); high = pass_ok = 1; drivers_loading(1200, 4000);
+    unlock_luks();
+    assert(prompts == 1 && page_at == 0 && !dumps && !root_tokens);
+    reset(forged[1]); root_token_ok = 1; image = 0; drivers_loading(0, 4000);
+    unlock_luks();
+    assert(!prompts && !clock_ms && !dumps);
+    puts("PASS no wait before the page without a token or in high mode, and none with the TPM already there");
+
+    reset(forged[0]); pass_ok = no_screen = 1;
+    unlock_luks();
+    assert(prompts == 1 && root_open && stopped && !strcmp(stopped, "no screen for the passphrase"));
+    reset(forged[0]); pass_ok = 1;
+    unlock_luks();
+    assert(prompts == 1 && !stopped);
+    puts("PASS without a screen the reason is kept, and the passphrase can still be typed");
     return 0;
 }
 '''
@@ -300,8 +362,9 @@ int main(int argc, char **argv) {
 '''
 
 source = (SOURCE / "init/init.c").read_text()
-functions = ["static int has_tpm_token(", "static void unlock_with_passphrase(",
-             "static const char *unlock_with_tpm(", "static void unlock_luks(", "static int check_resume_dev("]
+functions = ["static void boot_drivers_wait(", "static const char *tpm_token_device(", "static void unlock_with_passphrase(",
+             "static const char *unlock_with_tpm(", "static int boot_policy_high(", "static void unlock_luks(",
+             "static int check_resume_dev("]
 inc = [f"-I{SOURCE / 'base/include'}", f"-I{SOURCE / 'base'}"]
 base_lib = os.environ.get("LOCACHY_BASE_LIB")
 if base_lib and (Path(base_lib) / "liblocachy.a").is_file():

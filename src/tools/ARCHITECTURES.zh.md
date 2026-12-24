@@ -6,11 +6,12 @@ LOCachy 可以运行在 x86-64 和 64 位 ARM（`aarch64`，下文称 ARM64）�
 
 ## 当前状态
 
-下面是在 ARM64 上检查过的内容（2026 年 12 月 23 日），全部在模拟的 ARM64 虚拟机里进行：QEMU 的 `virt` 机器类型，UEFI 启动，Cortex-A53 CPU，1200x1920 屏幕。目前还没有在真实的 ARM64 硬件上运行过。
+下面是在 ARM64 上检查过的内容（2026 年 12 月 24 日）。真机上目前只启动过安装介质，机器是联想 IdeaPad Duet Chromebook，从 Ventoy U 盘启动：介质选中了这块主板的专用内核，屏幕上出现了全屏安装器；用 `linux-aarch64`，屏幕一直是黑的。真机上还没有安装过。其余各项都是在模拟的 ARM64 虚拟机里检查的：QEMU 的 `virt` 机器类型，UEFI 启动，Cortex-A53 CPU，1200x1920 屏幕。
 
-- 安装介质可以作为 U 盘启动，并显示全屏安装器。用它安装到整块加密的磁盘上，选机型配置 `lenovo-duet-krane`，内存 4 GB，可以走完全程。从安装器菜单进入的救援模式能解锁这块磁盘，并以只读方式挂载。
+- 安装介质可以作为 U 盘启动，也可以作为镜像文件放在 Ventoy U 盘上启动，U-Boot 和 EDK2 两种 UEFI 固件都行。用十块主板的名字试过，每次选的内核都对。介质里有六个专用内核，其中五个能进入临时系统；PinePhone Pro 的那个没有模拟器磁盘的驱动，进不去。
+- 用只带 `linux-aarch64` 的介质安装到整块加密的磁盘上，选机型配置 `lenovo-duet-krane`，内存 4 GB，可以走完全程。从安装器菜单进入的救援模式能解锁这块磁盘，并以只读方式挂载。
+- 改用这块主板的专用内核 `linux-board` 安装，也能走完全程，装好的系统用它启动。更新能把它换成新版本，并保留之前能启动的那个启动镜像。这个内核没有模拟器屏幕的驱动，所以看不到画面。
 - 装好的系统通过 UEFI 从磁盘启动，并询问磁盘口令。主页、终端、网络、设置、图形桌面和锁屏都正常，从主页重启和关机也正常。
-- MT8183 平板的两个内核驱动（见 [GPU-HARDWARE.zh.md](GPU-HARDWARE.zh.md) 的 `lenovo-duet-krane.conf`）可以用 DKMS 编译并安装。它们在平板上的实际效果还没有检查。
 
 这台虚拟机没有 3D 图形加速，这时 Mesa 用 CPU 多线程绘制桌面，顶栏可能缺掉几块；在 `/etc/locachy/labwc/environment` 里加上 `LP_NUM_THREADS=0` 就不会缺。
 
@@ -27,6 +28,7 @@ LOCachy 可以运行在 x86-64 和 64 位 ARM（`aarch64`，下文称 ARM64）�
 | 用来验证签名的密钥环 | `archlinux`、`cachyos`、`alhp` | `archlinuxarm` |
 | 镜像排序保留哪些镜像 | 只保留 HTTPS | HTTPS 和普通 HTTP |
 | 内核包（`boot_kernel` 没有另外指定时） | `linux-cachyos-bore` | `linux-aarch64` |
+| 主板专用内核 | 无 | `linux-board`，有这种内核的主板才有 |
 | ESP 上的后备启动文件 | `EFI/BOOT/BOOTX64.EFI` | `EFI/BOOT/BOOTAA64.EFI` |
 | 启动镜像里的 CPU 微码 | Intel 和 AMD 的 | 无 |
 | 启动镜像里的设备树 | 无 | 需要它的机器才有 |
@@ -78,8 +80,38 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
 
 - 64 位 ARM CPU，ARMv8-A 或更新。
 - UEFI 固件，能从 EFI 系统分区启动 `EFI/BOOT/BOOTAA64.EFI` 或 UEFI 启动项。LOCachy 没有引导加载程序，也没有别的启动方式。
-- 支持这台机器的内核包。“设置 → 系统 → 启动 → 启动内核”列出已启用的软件源中带有对应 headers 包、并且能与当前内核并存的内核。Arch Linux ARM 的各个内核互相冲突，所以在 ARM64 上只列出当前这一个。内核包里必须恰好有一个内核映像：要么是和模块放在一起的 `vmlinuz`，要么是 `/boot` 里的 `Image` 或 `vmlinuz-*`。
+- 支持这台机器的内核包。“设置 → 系统 → 启动 → 启动内核”列出已启用的软件源中带有对应 headers 包、并且能与当前内核并存的内核。Arch Linux ARM 的各个内核互相冲突，所以在 ARM64 上只列出当前这一个，以及主板专用内核（见[下文](#主板专用内核)）。内核包里必须恰好有一个内核映像，而且它必须是 EFI 程序：要么是和模块放在一起的 `vmlinuz`，要么是 `/boot` 里的 `Image`、`vmlinuz` 或压缩过的 `Image.gz`。
 - 供内核使用的硬件描述：由固件提供（ACPI 或设备树），或者使用启动镜像里的设备树。
+
+## 主板专用内核
+
+软件源里的内核不一定能启动每一块主板，也不一定能让它的所有设备工作。别的发行版可能专门为这块主板做了内核。在由设备树描述的主板上，LOCachy 可以把它作为软件包 `linux-board` 使用。它来自 postmarketOS（现名 Nura），哪个内核适合哪块主板，由那边的软件源自己说明，LOCachy 不另外维护清单。地址是 `rc.conf` 里的 `board_kernel_repo`，也可以在“设置 → 软件与更新 → 软件源 → 主板内核来源”里修改。
+
+### 它怎样来到这台机器
+
+`link/locachy_board.py` 下载那个软件源带签名的索引，按设备树的 `compatible` 字符串在里面找到这块主板，下载内核，并做成一个 pacman 软件包：只有内核映像、模块和设备树，不含任何脚本。这个软件包放在本机一个单独的软件源里，也就是 `pacman.conf` 里的 `[board]`（`/var/cache/locachy-pkgs/board`）。别的软件包不会从这里来，`linux-board` 也不会从别处来。
+
+### 信任谁的密钥
+
+索引由那个发行版的密钥签名。LOCachy 自带这把密钥的公钥，但不会自动信任它：第一次用到时，安装器、设置或 `locachy-pkg kernel select linux-board` 会停下来，显示密钥的持有者、指纹和信任它意味着什么，不做任何改动。**持有这把密钥的人可以更换这台机器的内核，也就等于控制这台机器。**运行
+
+```sh
+sudo locachy-build --trust-key 指纹
+```
+
+之后，刚才的选择会接着进行。接受过的密钥保存在 `/etc/locachy/board-keys/`；没有它，就不会取用新的内核。
+
+索引的签名是 RSA 加 SHA-1，这是它的格式规定的，比 Arch 用的弱；内核包本身用 SHA-256 核对。索引比上次见过的旧时会被拒绝，所以镜像没法把旧内核再送回来。
+
+### 选用它
+
+安装器默认选它自己正在用的内核，因为已经亲眼看到这个内核能启动这块主板；“内核”一行可以改。在写入磁盘之前，内核必须已经下载、验证完毕并且完整，启动镜像需要的模块一个都不能少。装好的系统上，在“设置 → 系统 → 启动 → 启动内核”里选，或者运行 `locachy-pkg kernel select linux-board`。
+
+它的发行版没有提供头文件包，LOCachy 目前也还不会自己生成，所以暂时不能配合它使用在本机编译的驱动（`driver_packages`、DKMS 软件包）；设备需要的驱动必须已经在那个内核里。
+
+### 更新
+
+它随系统一起更新（见 [UPDATES.zh.md](UPDATES.zh.md) 的“软件源分层”）。
 
 ## 启动镜像里的设备树
 
@@ -128,7 +160,7 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
    pacman -Qlq linux-aarch64 | grep '\.dtb$' | xargs grep -laF -- '名称'
    ```
 
-   应当使用的，是第一个 `compatible` 字符串就是这个名称的文件；`fdtget 文件 / compatible`（软件包 `dtc`）按顺序列出这些字符串。如果没有这样的文件，说明这个内核包没有这块主板的设备树。
+   应当使用的，是第一个 `compatible` 字符串就是这个名称的文件；`fdtget 文件 / compatible`（软件包 `dtc`）按顺序列出这些字符串。如果没有这样的文件，说明这个内核包没有这块主板的设备树；它可能有专用内核（见[上文](#主板专用内核)），可以这样查：`python3 -I /usr/local/lib/locachy/locachy_board.py find 名称`。
 
 3. 新建 `machines/PROFILE.conf`，写入文件名。同一机型有多种版本时，把它们都写上，启动时会选出对的那一个。例如机型配置 `lenovo-duet-krane` 的内容有：
 
@@ -136,8 +168,11 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
    brand="Lenovo"
    description="IdeaPad Duet Chromebook (krane)"
    arch="aarch64"
+   board="of:google,krane"
    boot_devicetree="mt8183-kukui-krane-*.dtb"
    ```
+
+   `board` 是主板的名称，或匹配多个名称的模式，安装器据此认出这台机器。
 
    其他硬件默认值也写在这个文件里（见 [GPU-HARDWARE.zh.md](GPU-HARDWARE.zh.md) 的“机型配置键”）。
 
@@ -147,7 +182,7 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
 
 `make-installer.sh` 在什么架构的机器上运行，就制作什么架构的安装介质。在装有 pacman 的 ARM64 机器上（例如一台运行 Arch Linux ARM 的虚拟机），做出来的就是给带 UEFI 的 ARM64 机器用的镜像。它的临时系统、全屏安装器和救援模式都与 x86-64 的相同，也同样由 archiso 制作。镜像里没有你的任何密钥、密码或账户。
 
-它在 QEMU 里作为 U 盘启动过，还没有在真机上启动过（见[当前状态](#当前状态)）。
+在哪些机器上启动过，见[当前状态](#当前状态)。
 
 需要准备：
 
@@ -155,7 +190,7 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
 
   ```sh
   sudo pacman -S --needed arch-install-scripts dosfstools mtools libisoburn \
-      erofs-utils archlinuxarm-keyring git patch python
+      erofs-utils grub dtc apk-tools archlinuxarm-keyring git patch python
   ```
 
 - archiso 本身。Arch Linux ARM 没有打包它，要从它的仓库取一个发行版本。`installer/archiso-readonly-seed.patch` 必须能打到这个版本上，否则构建会停止。v92 可以：
@@ -166,6 +201,7 @@ x86-64 上，Arch 的密钥来自软件包 `archlinux-keyring`，CachyOS 的来�
 
 - 应用预设 `locachy-apps` 的一份检出，这里假定它和源码的检出放在同一个目录下。
 - `/etc/pacman.d/mirrorlist` 里至少有一行 `Server`。
+- 主板专用内核所在软件源的密钥（见[信任谁的密钥](#信任谁的密钥-1)），要先在这台机器上接受：运行 `sudo locachy-build --trust-key 指纹`；机器上没有 LOCachy 时，在源码目录里运行 `sudo python3 -I link/locachy_board.py trust-key 指纹`。没有接受过，构建会停下来并显示指纹。连不上软件源，或者其中某个内核不能用，构建同样会停止。设置 `LOCACHY_BOARD_KERNELS=0`，就只用通用内核制作。做好的介质里不带这个“已接受”的决定，用它安装的人要自己重新决定。
 
 然后在源码目录里运行下面的命令，最后两个目录必须还不存在：
 
@@ -186,7 +222,20 @@ sudo dd if=/var/tmp/medium/locachy-installer-日期-aarch64.iso of=/dev/sdX bs=4
 
 ### 它怎样启动
 
-固件启动 U 盘上的 `EFI/BOOT/BOOTAA64.EFI`，也就是 systemd-boot。三秒后它会启动安装器；选了救援模式，就启动救援模式。内核是 Arch Linux ARM 的 `linux-aarch64`。制作介质时，`locachy-boot --medium` 在内核前面加上 systemd-stub，并放进**所有**机型配置的 `boot_devicetree` 指定的设备树。所以一个安装介质就能用于每一种有机型配置的主板，启动时用哪个设备树，规则与上文相同。没有机型配置的主板，用的是固件提供的硬件描述。
+固件启动 U 盘上的 `EFI/BOOT/BOOTAA64.EFI`，也就是介质自带的 GRUB。GRUB 读取主板的名字，即固件提供的设备树里第一个 `compatible` 字符串，再按名字选内核：
+
+| 主板 | 内核 | 硬件描述 |
+|---|---|---|
+| 介质上有它的专用内核 | 那个专用内核 | 该内核里这块主板的设备树 |
+| 通用内核认识它 | `linux-aarch64` | 该内核里这块主板的设备树 |
+| 两边都没有，或者同一个名字对应几种不同的主板 | `linux-aarch64` | 固件提供的 |
+| 没有设备树（ACPI） | `linux-aarch64` | 固件提供的 |
+
+菜单会显示主板名和所用的内核，五秒后启动安装器；第二行是救援模式。有专用内核的主板还会多出两行，用来改用通用内核启动。
+
+哪些主板有专用内核，LOCachy 里没有写死，每次制作时都从那个软件源带签名的数据里读取。放进介质的条件是：这块主板的设备软件包只要求这一个内核，不需要用电脑刷机安装，并且通过 systemd-boot 或 Chromebook 的固件启动。2026 年 12 月符合条件的有 6 个内核、116 块主板，清单在镜像旁边的 `build.json` 里。安装时默认采用临时系统正在使用的内核（见[选用它](#选用它)）。
+
+镜像可以写入 U 盘，也可以作为文件和别的镜像一起放在 Ventoy U 盘上。每个镜像都有自己独有的编号，靠它找到自己，所以文件叫什么名字都行。它最多可以放在两层文件夹里，所在分区要是 exFAT、NTFS、FAT 或 UDF；没有复制完的镜像不会被选中。查找时不会挂载其他类型的文件系统，比如已经装好的系统所在的分区。x86-64 的安装介质也用同样的办法查找。
 
 制作介质时，软件包从制作它的机器所用的镜像下载。临时系统则使用 Arch Linux ARM 的软件包 `pacman-mirrorlist` 里的列表。
 

@@ -26,6 +26,7 @@
 # [cachyos] (the kernel), Arch's; on aarch64, Arch Linux ARM's alone.
 # WITH_REPOS (all of the architecture's by default: core,extra,multilib or
 # core,extra,alarm,aur) chooses the sections.
+# WITH_KERNEL names the kernel package (the architecture's default without it).
 # CPU, what the system's own builds are for (gcc's -march: the CPU model, as
 # the installer finds it on the machine itself; LEVEL by default): makepkg's
 # local and AUR packages, and LOCachy's programs.
@@ -295,7 +296,10 @@ else python3 -I "$repos" alhp-mirrors >"$work/mirrors/alhp-mirrorlist"; fi
 for s in $repo_sections; do
     case ",${WITH_REPOS:-${repo_sections// /,}}," in *",$s,"*) ;; *) printf 'repo_%s="0"\n' "$s" ;; esac
 done >"$work/repos.rc"
-python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors "$work/mirrors" --rc "$work/repos.rc" \
+# This board's own kernel, if chosen, as the installer's preflight made it
+# ready here: its repository layer, which the configurations below then name.
+python3 -I "$here/link/locachy_install_keys.py" board-layer "$root" "${WITH_KERNEL:-}" || die "the board's kernel was not copied"
+python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors "$work/mirrors" --rc "$work/repos.rc" --root "$root" \
     >"$work/pacman.conf" || die "locachy-repos failed"
 
 echo "== keys: ${keyrings// /, }${alhp:+, alhp}"
@@ -416,7 +420,7 @@ if [ "$march" != "$baseline_march" ]; then
 fi
 
 echo "== the system's repositories and keyring"
-python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors /etc/pacman.d --rc "$work/repos.rc" \
+python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors /etc/pacman.d --rc "$work/repos.rc" --root "$root" \
     >"$root/etc/pacman.conf" || die "locachy-repos failed"
 cp /etc/pacman.d/mirrorlist "$root/etc/pacman.d/mirrorlist"
 [ -z "$alhp" ] || cp "$work/mirrors/alhp-mirrorlist" "$root/etc/pacman.d/alhp-mirrorlist"
@@ -470,14 +474,14 @@ cp -r "$here/base" "$here/init" "$here/progs" "$here/edit" "$here/link" "$here/t
 [ ! -d "$here/machines" ] || cp -r "$here/machines" "$s/"
 # Select the input method and any required modules from the same metadata as preflight.
 python3 -I -B - "$s" "${LOCACHY_INSTALLER:-0}" "${WITH_FEATURES-__DEFAULT__}" "${WITH_EXTRA_PACKAGES:-}" \
-    "${WITH_IME-}" "${WITH_REPOS:-}" "$cachy" "${target_arch:-}" <<'PY'
+    "${WITH_IME-}" "$cachy" "${target_arch:-}" "${WITH_KERNEL:-}" <<'PY'
 import sys
 from pathlib import Path
 
 src = Path(sys.argv[1])
 from_installer = sys.argv[2] == "1"
 raw_features, raw_extra, raw_ime = sys.argv[3], sys.argv[4], sys.argv[5]
-raw_repos, cachy_levels, target_arch = (sys.argv[6:] + [""] * 3)[:3]
+cachy_levels, target_arch, kernel = (sys.argv[6:] + [""] * 3)[:3]
 
 sys.path.insert(0, str(src / "link"))
 import locachy_config as cfg
@@ -503,7 +507,7 @@ if not from_installer and raw_features == "__DEFAULT__" and "desktop" in roots:
 pkg_file = src / "packages"
 # The base list as this architecture has it (no change where the list is written for it).
 names = cfg.manifest_names(pkg_file.read_text(encoding="utf-8"))
-own = lsys.filter_base_packages(names, arch["arch"])
+own = lsys.filter_base_packages(names, arch["arch"], kernel)
 cfg.update_package_manifest(pkg_file, remove=set(names) - set(own), add=own,
                             header=f"This architecture's ({arch['arch']})")
 if raw_ime == "0":
@@ -512,10 +516,6 @@ cfg.update_package_manifest(pkg_file, add=packages, header="Selected optional mo
 cfg.update_package_manifest(pkg_file, add=[f"cachyos-{lv}-mirrorlist" for lv in cachy_levels.split()],
                             header="Mirror lists of the CachyOS levels used")
 
-enabled_repos = {x.strip() for x in raw_repos.split(",") if x.strip()} or set(arch["repo_sections"])
-for section in arch["repo_sections"]:
-    if section not in enabled_repos:
-        rc_updates[f"repo_{section}"] = "0"
 if rc_updates:
     cfg.update(src / "rc.conf", rc_updates)
 PY
@@ -527,6 +527,20 @@ fi
 python3 -I "$state" complete "$stage_dir" sources "$source_input"
 else
     echo "Installer stage sources: unchanged successful inputs, reused"
+fi
+# The kernel chosen and the repositories left out, for the package tools and the
+# first boot image: in the target's own rc.conf, which make.sh makes only later.
+# Not in the source's: make.sh would take them for defaults of that source, and
+# take them out again with the next source, which has none.
+target_rc=$root/etc/locachy/rc.conf
+changes="boot_kernel${WITH_KERNEL:+=$WITH_KERNEL}"
+for section in $repo_sections; do
+    changes+=" repo_$section"
+    ! grep -q "^repo_$section=" "$work/repos.rc" || changes+="=0"
+done
+if [[ $changes == *=* ]] || [ -e "$target_rc" ]; then
+    [ -e "$target_rc" ] || install -D -m 644 "$s/rc.conf" "$target_rc"
+    python3 -I "$here/link/locachy_config.py" change "$target_rc" $changes
 fi
 # makepkg reads these drop-ins after the packaged flags. Replace only the
 # architecture choice (CPU: a CPU model, or the level, then tuned generic),

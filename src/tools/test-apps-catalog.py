@@ -270,11 +270,11 @@ class Catalog(Base):
         c2 = self.commit({"apps/edge.conf": EDGE.replace('camera="1"', 'camera="0"'), "apps/mpv.conf": None},
                          "Edge without the cameras, no mpv")
         apps.fetch(str(self.apps_dir), self.url, "main")
-        real = apps._exchange
+        real = apps.cfg.exchange_paths
 
         def stopped(new, current):
             raise OSError("stopped before the switch")
-        with mock.patch.object(apps, "_exchange", stopped), self.assertRaises(OSError):
+        with mock.patch.object(apps.cfg, "exchange_paths", stopped), self.assertRaises(OSError):
             apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
         self.assertEqual({p.name: p.read_bytes() for p in self.catalog().iterdir()}, before)
         self.assertEqual(sorted(apps.read_catalog(str(self.catalog()))), ["edge", "gimp", "mpv"])
@@ -282,7 +282,7 @@ class Catalog(Base):
         def after(new, current):
             real(new, current)
             raise OSError("stopped after the switch")
-        with mock.patch.object(apps, "_exchange", after), self.assertRaises(OSError):
+        with mock.patch.object(apps.cfg, "exchange_paths", after), self.assertRaises(OSError):
             apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
         self.assertEqual(sorted(apps.read_catalog(str(self.catalog()))), ["edge", "gimp"])
         self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], c2)
@@ -354,7 +354,7 @@ class Catalog(Base):
         self.assertIn('arguments="--ozone-platform=wayland --incognito"', edge_now)  # changed: kept
         self.assertNotIn("directories=", edge_now)  # untouched and gone from the preset: removed
         self.assertTrue(edge_now.endswith('x11="1"\n'))  # new in the preset: added
-        self.assertEqual(apps.conf_values(edge_now)["camera"], "1")
+        self.assertEqual(apps.cfg.parse_conf_text(edge_now)["camera"], "1")
         self.assertEqual((self.conf / "gimp.conf").read_text(), GIMP.replace('extras=""', 'extras="gimp-help-en"'))
         for name in ("mpv.conf", "mine.conf", "firefox.conf", "foot.conf"):  # left as they are
             self.assertEqual((self.conf / name).read_text(), configurations[name], name)
@@ -367,7 +367,7 @@ class Catalog(Base):
         self.assertEqual(apps.apply(str(self.apps_dir), apps.fetch(str(self.apps_dir), self.url, "main"),
                                     str(self.conf), str(self.signers), self.url, "main"), [("edge", ["camera"])])
         self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], c3)
-        values = apps.conf_values((self.conf / "edge.conf").read_text())
+        values = apps.cfg.parse_conf_text((self.conf / "edge.conf").read_text())
         self.assertEqual((values["camera"], values["x11"]), ("0", "0"))
 
     def test_apply_only_canonicalizes_edited_lines(self):
@@ -406,7 +406,7 @@ class Catalog(Base):
         with mock.patch.object(apps, "switch", revoke_then_switch):
             changed = apps.apply(str(self.apps_dir), commit, str(self.conf), str(self.signers),
                                  self.url, "main")
-        values = apps.conf_values((self.conf / "edge.conf").read_text())
+        values = apps.cfg.parse_conf_text((self.conf / "edge.conf").read_text())
         self.assertEqual(values["host"], "0")
         self.assertEqual(values["arguments"], "--ozone-platform=wayland --incognito")
         self.assertEqual(changed, [])
@@ -438,7 +438,7 @@ class Catalog(Base):
         found = apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
         self.assertEqual(found["reviews"], [])
         self.install()
-        self.assertEqual(apps.conf_values((self.conf / "edge.conf").read_text())["host"], "1")
+        self.assertEqual(apps.cfg.parse_conf_text((self.conf / "edge.conf").read_text())["host"], "1")
         self.assertIn("--last", (self.conf / "edge.conf").read_text())
         # Removing host from a later recipe must not revoke the existing grant.
         self.commit({"apps/edge.conf": EDGE}, "Request isolated access")
@@ -447,7 +447,7 @@ class Catalog(Base):
         self.install()
         self.assertIn('host="1"', (self.conf / "edge.conf").read_text())
         for current_host in ('host="0"\n', 'host="1"\n', ""):
-            current = apps.conf_values(EDGE + current_host)
+            current = apps.cfg.parse_conf_text(EDGE + current_host)
             self.assertEqual(apps.merge_changes(current, {"host": "1"}, {}), {})
 
     def test_copy_into_a_new_system(self):
@@ -530,7 +530,7 @@ class Catalog(Base):
                     "Retired app in store")
         _, changed = self.install()
         self.assertEqual(changed, [("retiredapp", ["arguments"])])
-        values = apps.conf_values((self.conf / "retiredapp.conf").read_text())
+        values = apps.cfg.parse_conf_text((self.conf / "retiredapp.conf").read_text())
         self.assertEqual(values["command"], "/usr/bin/custom-retiredapp")
         self.assertEqual(values["host"], "1")
         self.assertEqual(values["arguments"], "--ozone-platform=wayland")
@@ -705,7 +705,7 @@ class Updater(Base):
         with self.quiet()[0]:
             self.assertEqual(pkg.cmd_apply([]), 0)
         self.assertEqual(built, [["/usr/local/bin/locachy-app", "build", "hosty"]])
-        values = apps.conf_values((self.conf / "hosty.conf").read_text())
+        values = apps.cfg.parse_conf_text((self.conf / "hosty.conf").read_text())
         self.assertEqual((values["host"], values["extras"]), ("1", "git"))
 
     def test_requested_access_change_is_visible_in_the_update_plan(self):
@@ -815,8 +815,8 @@ class Updater(Base):
         seen = []
         self.patch("plan", lambda check_source=True, apps_commit=None:
                    seen.append((check_source, apps_commit)) or pkg.Plan(inputs=pkg.plan_inputs()))
-        with self.quiet()[0], self.assertRaises(SystemExit):
-            pkg.cmd_apply([], after_source=True)  # that plan is empty: nothing to apply
+        with self.quiet()[0]:
+            self.assertEqual(pkg.cmd_apply([], after_source=True), 0)  # that plan is empty: nothing to apply
         self.assertEqual(seen, [(False, c2)])
 
     def test_search_offers_real_system_recipes_from_the_catalog(self):
@@ -826,9 +826,11 @@ class Updater(Base):
         (catalog / "foot.conf").write_text(FOOT)
         (catalog / "CATALOG").write_text('format="2"\norigin="medium"\n')
         nothing = lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", "")
+        no_answer = pkg.locachy_network.TransferError("offline")
         stack, out, _ = self.quiet()
         with stack, mock.patch.dict(os.environ, {"LOCACHY_APPS_CATALOG": str(catalog)}), \
-                mock.patch.object(pkg.subprocess, "run", nothing):
+                mock.patch.object(pkg.subprocess, "run", nothing), \
+                mock.patch.object(pkg.locachy_network, "fetch_https", side_effect=no_answer):
             self.assertEqual(pkg.cmd_search(["edge"]), 0)
             self.assertEqual(pkg.cmd_search(["foot"]), 0)
         self.assertEqual(out.getvalue().splitlines(), [

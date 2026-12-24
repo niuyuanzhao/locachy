@@ -487,8 +487,7 @@ static int comic_count(fz_context *c, fz_document *doc_, int chapter) { (void)c;
 static fz_rect comic_bound(fz_context *c, fz_page *page_, fz_box_type box)
 {
     (void)box;
-    fz_image *image = ((comic_page *)page_)->image;
-    if (!image) fz_throw(c, FZ_ERROR_FORMAT, "comic book page cannot be decoded");
+    fz_image *image = ((comic_page *)page_)->image; /* a page comic_load returns has one */
     int xres, yres;
     fz_image_resolution(image, &xres, &yres);
     float w = image->w * 72.0f / xres, h = image->h * 72.0f / yres;
@@ -500,7 +499,6 @@ static void comic_run(fz_context *c, fz_page *page_, fz_device *dev, fz_matrix c
 {
     (void)ck;
     fz_image *image = ((comic_page *)page_)->image;
-    if (!image) fz_throw(c, FZ_ERROR_FORMAT, "comic book page cannot be decoded");
     fz_rect b = comic_bound(c, page_, FZ_MEDIA_BOX);
     fz_matrix m = fz_post_scale(fz_image_orientation_matrix(c, image), b.x1, b.y1);
     fz_fill_image(c, dev, image, fz_concat(m, ctm), 1, fz_default_color_params);
@@ -1157,12 +1155,20 @@ static int select_text(fz_stext_page *t, const struct view_request *q, int mode,
 /* Page queries (SEARCH, SELECT, WORDS, LINKS, OUTLINE): MuPDF and DjVu; PS returns no payload. */
 static void query_page(const struct view_request *q, struct view_reply *r, struct out *o)
 {
-    if (q->op == VIEW_WORDS) {
-        if (kind != DJVU && kind != MUPDF) return;
-        fz_buffer *texts = fz_new_buffer(ctx, 256), *word = NULL;
-        fz_var(word);
-        fz_try(ctx) {
-            o->buf = fz_new_buffer(ctx, 256);
+    if (kind == PS) return;
+    fz_buffer *texts = NULL, *word = NULL;
+    miniexp_t expr = miniexp_nil, *areas = NULL;
+    struct runes s = { 0 };
+    fz_outline *outline = NULL;
+    fz_link *links = NULL;
+    fz_quad *quads = NULL;
+    char *text = NULL;
+    fz_var(texts); fz_var(word); fz_var(expr); fz_var(areas); fz_var(s);
+    fz_var(outline); fz_var(links); fz_var(quads); fz_var(text);
+    o->buf = fz_new_buffer(ctx, 256);
+    fz_try(ctx) {
+        if (q->op == VIEW_WORDS) {
+            texts = fz_new_buffer(ctx, 256);
             fz_rect clip = { fminf(q->ax, q->bx), fminf(q->ay, q->by), fmaxf(q->ax, q->bx), fmaxf(q->ay, q->by) };
             if (kind == DJVU) {
                 djvu_text(q->page);
@@ -1201,69 +1207,47 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
             unsigned char *data;
             size_t n = fz_buffer_storage(ctx, texts, &data);
             query_trailer(o->buf, r, fz_buffer_storage(ctx, o->buf, NULL), data, n);
-        }
-        fz_always(ctx) { fz_drop_buffer(ctx, texts); fz_drop_buffer(ctx, word); }
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    if (kind == DJVU) {
-        if (q->op == VIEW_OUTLINE) {
-            miniexp_t e = djvu_expr(VIEW_OUTLINE, 0);
-            fz_try(ctx) {
-                o->buf = fz_new_buffer(ctx, 256);
-                if (miniexp_consp(e) && miniexp_symbolp(miniexp_car(e)) && !strcmp(miniexp_to_name(miniexp_car(e)), "bookmarks"))
-                    djvu_outline_walk(o->buf, miniexp_cdr(e), 0);
-            }
-            fz_always(ctx) ddjvu_miniexp_release(djvu_doc, e);
-            fz_catch(ctx) fz_rethrow(ctx);
-            return;
-        }
-        if (q->op == VIEW_LINKS) {
+        } else if (kind == DJVU && q->op == VIEW_OUTLINE) {
+            expr = djvu_expr(VIEW_OUTLINE, 0);
+            if (miniexp_consp(expr) && miniexp_symbolp(miniexp_car(expr)) &&
+                !strcmp(miniexp_to_name(miniexp_car(expr)), "bookmarks"))
+                djvu_outline_walk(o->buf, miniexp_cdr(expr), 0);
+        } else if (kind == DJVU && q->op == VIEW_LINKS) {
             ddjvu_pageinfo_t info = djvu_info(q->page);
-            miniexp_t anno = djvu_expr(VIEW_LINKS, q->page);
-            miniexp_t *links = ddjvu_anno_get_hyperlinks(anno);
-            fz_try(ctx) {
-                o->buf = fz_new_buffer(ctx, 256);
-                for (int i = 0; links && links[i]; i++) {
-                    /* (maparea URL COMMENT AREA ...); URL is "href" or (url "href" "target"). */
-                    miniexp_t url = miniexp_nth(1, links[i]), area = miniexp_nth(3, links[i]);
-                    if (miniexp_consp(url)) url = miniexp_nth(1, url);
-                    if (!miniexp_stringp(url) || !miniexp_consp(area)) continue;
-                    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN, k = 0, v[64];
-                    const char *shape = miniexp_symbolp(miniexp_car(area)) ? miniexp_to_name(miniexp_car(area)) : "";
-                    for (miniexp_t p = miniexp_cdr(area); miniexp_consp(p) && k < 64; p = miniexp_cdr(p))
-                        if (miniexp_numberp(miniexp_car(p))) v[k++] = miniexp_to_int(miniexp_car(p));
-                    if (!strcmp(shape, "poly") || !strcmp(shape, "line")) {
-                        for (int j = 0; j + 1 < k; j += 2) {
-                            x0 = v[j] < x0 ? v[j] : x0; x1 = v[j] > x1 ? v[j] : x1;
-                            y0 = v[j + 1] < y0 ? v[j + 1] : y0; y1 = v[j + 1] > y1 ? v[j + 1] : y1;
-                        }
-                    } else if (k >= 4) { x0 = v[0], y0 = v[1], x1 = v[0] + v[2], y1 = v[1] + v[3]; }
-                    if (x0 > x1 || y0 > y1) continue;
-                    float s = 72.0f / info.dpi;
-                    fz_rect b = { x0 * s, (info.height - y1) * s, x1 * s, (info.height - y0) * s };
-                    struct view_link l = { b.x0, b.y0, b.x1, b.y1, -1, 0, 0, "" };
-                    const char *href = miniexp_to_str(url);
-                    base_copy_z(l.uri, sizeof l.uri, href);
-                    if (href[0] == '#' && (l.page = djvu_target(href, q->page)) < 0) continue;
-                    fz_append_data(ctx, o->buf, &l, sizeof l);
-                }
+            expr = djvu_expr(VIEW_LINKS, q->page);
+            areas = ddjvu_anno_get_hyperlinks(expr);
+            for (int i = 0; areas && areas[i]; i++) {
+                /* (maparea URL COMMENT AREA ...); URL is "href" or (url "href" "target"). */
+                miniexp_t url = miniexp_nth(1, areas[i]), area = miniexp_nth(3, areas[i]);
+                if (miniexp_consp(url)) url = miniexp_nth(1, url);
+                if (!miniexp_stringp(url) || !miniexp_consp(area)) continue;
+                int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN, k = 0, v[64];
+                const char *shape = miniexp_symbolp(miniexp_car(area)) ? miniexp_to_name(miniexp_car(area)) : "";
+                for (miniexp_t p = miniexp_cdr(area); miniexp_consp(p) && k < 64; p = miniexp_cdr(p))
+                    if (miniexp_numberp(miniexp_car(p))) v[k++] = miniexp_to_int(miniexp_car(p));
+                if (!strcmp(shape, "poly") || !strcmp(shape, "line")) {
+                    for (int j = 0; j + 1 < k; j += 2) {
+                        x0 = v[j] < x0 ? v[j] : x0; x1 = v[j] > x1 ? v[j] : x1;
+                        y0 = v[j + 1] < y0 ? v[j + 1] : y0; y1 = v[j + 1] > y1 ? v[j + 1] : y1;
+                    }
+                } else if (k >= 4) { x0 = v[0], y0 = v[1], x1 = v[0] + v[2], y1 = v[1] + v[3]; }
+                if (x0 > x1 || y0 > y1) continue;
+                float scale = 72.0f / info.dpi;
+                fz_rect b = { x0 * scale, (info.height - y1) * scale, x1 * scale, (info.height - y0) * scale };
+                struct view_link l = { b.x0, b.y0, b.x1, b.y1, -1, 0, 0, "" };
+                const char *href = miniexp_to_str(url);
+                base_copy_z(l.uri, sizeof l.uri, href);
+                if (href[0] == '#' && (l.page = djvu_target(href, q->page)) < 0) continue;
+                fz_append_data(ctx, o->buf, &l, sizeof l);
             }
-            fz_always(ctx) { free(links); ddjvu_miniexp_release(djvu_doc, anno); }
-            fz_catch(ctx) fz_rethrow(ctx);
-            return;
-        }
-        djvu_text(q->page);
-        int needle[VIEW_TEXT], m = 0, a = -1, b = -1;
-        if (q->op == VIEW_SEARCH) {
-            int c;
-            for (const char *t = q->text; *t && m < VIEW_TEXT;) {
+        } else if (kind == DJVU) {
+            djvu_text(q->page);
+            int needle[VIEW_TEXT], m = 0, a = -1, b = -1, c; /* SEARCH's characters, SELECT's first and last word */
+            for (const char *t = q->op == VIEW_SEARCH ? q->text : ""; *t && m < VIEW_TEXT;) {
                 t += fz_chartorune(&c, t);
                 needle[m++] = c <= UCHAR_MAX && isspace(c) ? ' ' : fz_tolower(c);
             }
-            if (!m) return;
-        } else {
-            for (int k = 0; k < 2; k++) {
+            for (int k = 0; q->op == VIEW_SELECT && k < 2; k++) {
                 float x = k ? q->bx : q->ax, y = k ? q->by : q->ay, bd = INFINITY;
                 int *end = k ? &b : &a;
                 for (int i = 0; i < dtext.count; i++) {
@@ -1274,17 +1258,7 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                     if (d < bd) { bd = d; *end = i; }
                 }
             }
-            if (a < 0 || b < 0) return;
             if (a > b) { int t = a; a = b; b = t; }
-            if (q->mode == VIEW_SELECT_LINES) {
-                while (a > 0 && dtext.words[a - 1].line == dtext.words[a].line) a--;
-                while (b + 1 < dtext.count && dtext.words[b + 1].line == dtext.words[b].line) b++;
-            }
-        }
-        struct runes s = { 0 };
-        fz_var(s);
-        o->buf = fz_new_buffer(ctx, 256);
-        fz_try(ctx) {
             size_t cap = 16;
             for (int i = 0; i < dtext.count; i++) {
                 size_t len = strlen(dtext.words[i].text);
@@ -1294,19 +1268,22 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
             s.cp = fz_malloc_array(ctx, cap, int); s.word = fz_malloc_array(ctx, cap, int); s.index = fz_malloc_array(ctx, cap, int);
             for (int i = 0; i < dtext.count; i++) {
                 if (i > 0) { s.cp[s.n] = ' '; s.word[s.n] = -1; s.index[s.n++] = 0; }
-                int k = 0, c;
+                int k = 0;
                 for (const char *t = dtext.words[i].text; *t; k++) {
                     t += fz_chartorune(&c, t);
                     s.cp[s.n] = fz_tolower(c); s.word[s.n] = i; s.index[s.n++] = k;
                 }
             }
-            if (q->op == VIEW_SEARCH) {
-                for (int i = 0, hit = 0; i <= s.n - m; i++) {
-                    if (memcmp(&s.cp[i], needle, (size_t)m * sizeof *needle)) continue;
-                    djvu_boxes(o->buf, &s, i, i + m, hit++);
-                    i += m - 1;
+            for (int i = 0, hit = 0; m && i <= s.n - m; i++) {
+                if (memcmp(&s.cp[i], needle, (size_t)m * sizeof *needle)) continue;
+                djvu_boxes(o->buf, &s, i, i + m, hit++);
+                i += m - 1;
+            }
+            if (a >= 0) {
+                if (q->mode == VIEW_SELECT_LINES) {
+                    while (a > 0 && dtext.words[a - 1].line == dtext.words[a].line) a--;
+                    while (b + 1 < dtext.count && dtext.words[b + 1].line == dtext.words[b].line) b++;
                 }
-            } else {
                 int from = 0;
                 while (from < s.n && s.word[from] != a) from++;
                 int to = from;
@@ -1316,24 +1293,12 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                 djvu_join(o->buf, a, b);
                 query_trailer(o->buf, r, end, NULL, fz_buffer_storage(ctx, o->buf, NULL) - end);
             }
-        }
-        fz_always(ctx) { fz_free(ctx, s.cp); fz_free(ctx, s.word); fz_free(ctx, s.index); }
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    if (kind != MUPDF) return;
-    if (q->op == VIEW_OUTLINE) {
-        fz_outline *ol = fz_load_outline(ctx, doc);
-        fz_try(ctx) { o->buf = fz_new_buffer(ctx, 256); outline_walk(o->buf, ol, 0); }
-        fz_always(ctx) fz_drop_outline(ctx, ol);
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    if (q->op == VIEW_LINKS) {
-        load_page(q->page);
-        fz_link *links = fz_load_links(ctx, page);
-        fz_try(ctx) {
-            o->buf = fz_new_buffer(ctx, 256);
+        } else if (q->op == VIEW_OUTLINE) {
+            outline = fz_load_outline(ctx, doc);
+            outline_walk(o->buf, outline, 0);
+        } else if (q->op == VIEW_LINKS) {
+            load_page(q->page);
+            links = fz_load_links(ctx, page);
             for (fz_link *l = links; l; l = l->next) {
                 if (!l->uri) continue;
                 struct view_link v = { l->rect.x0 - page_box.x0, l->rect.y0 - page_box.y0,
@@ -1342,36 +1307,31 @@ static void query_page(const struct view_request *q, struct view_reply *r, struc
                 if (!fz_is_external_link(ctx, l->uri) && (v.page = resolve(l->uri, NULL, &v.x, &v.y)) < 0) continue;
                 fz_append_data(ctx, o->buf, &v, sizeof v);
             }
-        }
-        fz_always(ctx) fz_drop_link(ctx, links);
-        fz_catch(ctx) fz_rethrow(ctx);
-        return;
-    }
-    fz_stext_page *t = load_text(q->page);
-    if (q->op == VIEW_SEARCH) {
-        o->buf = fz_new_buffer(ctx, 256);
-        struct hits h = { o->buf, { page_box.x0, page_box.y0 }, 0 };
-        if (q->text[0]) fz_search_stext_page_cb(ctx, t, q->text, on_hit, &h);
-        return;
-    }
-    if (q->op == VIEW_SELECT) {
-        static const int modes[] = { FZ_SELECT_CHARS, FZ_SELECT_WORDS, FZ_SELECT_LINES };
-        fz_point a, b;
-        fz_quad *quads = NULL;
-        char *text = NULL;
-        fz_var(quads); fz_var(text);
-        fz_try(ctx) {
-            int mode = q->mode >= 0 && q->mode <= VIEW_SELECT_LINES ? modes[q->mode] : FZ_SELECT_CHARS;
-            int n = select_text(t, q, mode, &a, &b, &quads);
-            o->buf = fz_new_buffer(ctx, (size_t)n * sizeof(struct view_rect) + 256);
+        } else {
+            fz_stext_page *t = load_text(q->page);
             struct hits h = { o->buf, { page_box.x0, page_box.y0 }, 0 };
-            on_hit(ctx, &h, n, quads);
-            text = fz_copy_selection(ctx, t, a, b, 0);
-            query_trailer(o->buf, r, (size_t)n * sizeof(struct view_rect), text, strlen(text));
+            if (q->op == VIEW_SEARCH) {
+                if (q->text[0]) fz_search_stext_page_cb(ctx, t, q->text, on_hit, &h);
+            } else {
+                static const int modes[] = { FZ_SELECT_CHARS, FZ_SELECT_WORDS, FZ_SELECT_LINES };
+                int mode = q->mode >= 0 && q->mode <= VIEW_SELECT_LINES ? modes[q->mode] : FZ_SELECT_CHARS;
+                fz_point a, b;
+                int n = select_text(t, q, mode, &a, &b, &quads);
+                on_hit(ctx, &h, n, quads);
+                text = fz_copy_selection(ctx, t, a, b, 0);
+                query_trailer(o->buf, r, (size_t)n * sizeof(struct view_rect), text, strlen(text));
+            }
         }
-        fz_always(ctx) { fz_free(ctx, quads); fz_free(ctx, text); }
-        fz_catch(ctx) fz_rethrow(ctx);
     }
+    fz_always(ctx) {
+        fz_drop_buffer(ctx, texts); fz_drop_buffer(ctx, word);
+        free(areas);
+        if (kind == DJVU) ddjvu_miniexp_release(djvu_doc, expr);
+        fz_free(ctx, s.cp); fz_free(ctx, s.word); fz_free(ctx, s.index);
+        fz_drop_outline(ctx, outline); fz_drop_link(ctx, links);
+        fz_free(ctx, quads); fz_free(ctx, text);
+    }
+    fz_catch(ctx) fz_rethrow(ctx);
 }
 
 /* PDF fonts, as Okular's Properties > Fonts lists them (poppler's
@@ -1460,10 +1420,9 @@ static pdf_obj *embedded(int index, int *count, fz_buffer *list)
                     size = (long long)fz_buffer_storage(ctx, c, NULL);
                     fz_drop_buffer(ctx, c);
                 }
-                char name[512], line[600];
-                copy_text(name, sizeof name, p.filename ? p.filename : "", 1);
-                snprintf(line, sizeof line, "%d\t%s\t%lld\n", *count, name, size);
-                fz_append_string(ctx, list, line);
+                char name[512];
+                copy_text(name, sizeof name, p.filename, 1);
+                fz_append_printf(ctx, list, "%d\t%s\t%ld\n", *count, name, (int64_t)size); /* %l: MuPDF's int64_t */
             }
             if (*count == index) found = pdf_keep_obj(ctx, fs);
             (*count)++;
@@ -2965,7 +2924,6 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             fz_always(ctx) pdf_drop_mark_bits(ctx, seen);
             fz_catch(ctx) fz_rethrow(ctx);
         }
-        r->count = 0;
         break;
     }
     case VIEW_META: {
@@ -2986,7 +2944,7 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             fz_try(ctx) { load_page(q->page); w = (int)lroundf((page_box.x1 - page_box.x0) * 96 / 72); h = (int)lroundf((page_box.y1 - page_box.y0) * 96 / 72); }
             fz_catch(ctx) fz_report_error(ctx);
         }
-        if (comic && page && page_no == q->page && ((comic_page *)page)->image) {
+        if (comic && page && page_no == q->page) {
             fz_image *image = ((comic_page *)page)->image;
             uint8_t turn = fz_image_orientation(ctx, image);
             w = turn > 4 ? image->h : image->w; h = turn > 4 ? image->w : image->h;
@@ -3069,7 +3027,6 @@ static void op_misc(const struct view_request *q, struct view_reply *r, struct o
             if (fd < 0) throw_errno(errno, q->text);
             if (base_write_all(fd, data, n, 0) < 0) { int err = errno; close(fd); throw_errno(err, q->text); }
             if (close(fd) < 0) throw_errno(errno, q->text);
-            r->size = 0;
         }
         fz_always(ctx) { fz_drop_buffer(ctx, c); pdf_drop_obj(ctx, fs); }
         fz_catch(ctx) fz_rethrow(ctx);

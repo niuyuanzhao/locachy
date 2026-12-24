@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Source-key preflight with the target's repositories and no target writes.
+"""Source-key and board-kernel preflight with the target's repositories and no target writes.
 
 Only metadata is fetched into a disposable database. locachy-build performs the
 same AUR recipe/key lookup as a build, ignoring the live system's installed
-packages. No recipe is executed and no source key is fetched or trusted.
+packages. No recipe is executed and no source key is fetched or trusted. A
+board's own kernel is made ready in the live session, and carried to the target.
 """
 import hashlib
 import os
@@ -19,11 +20,13 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_aur  # noqa: E402
+import locachy_board as board  # noqa: E402
 import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
-from locachy_transaction import FINGERPRINT, KEYS_REFUSED, PROVIDERS_NEEDED, print_source_key_report, source_key_report
+from locachy_transaction import (FINGERPRINT, KEYS_REFUSED, PROVIDERS_NEEDED, package_outputs, print_source_key_report,
+                                 refuse_board_key, source_key_report)
 PACKAGE = lsys.PACKAGE_NAME_RE
 BUILDER = "locachy-builder"
 HOME = Path("/var/lib/locachy/builder/home")
@@ -48,12 +51,10 @@ def _chmod_tree(path):
         path.chmod(0o644)
 
 
-def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
+def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> None:
     """Download, verify (BLAKE2b), and atomically install ALHP keyring files into keyrings_dir."""
     dest = Path(keyrings_dir)
     dest.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if work_dir is not None:
-        Path(work_dir).mkdir(mode=0o755, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="locachy-alhp-keyring-", dir=work_dir) as tmp:
         tmp_path = Path(tmp)
         tarball = tmp_path / f"{ALHP_KEYRING_NAME}.tar.gz"
@@ -82,7 +83,6 @@ def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
             if src.is_symlink() or not src.is_file():
                 raise RuntimeError(f"ALHP keyring archive is missing regular file {name}")
             locachy_config.atomic_write_bytes(dest / name, src.read_bytes(), mode=0o644)
-    return True
 
 
 def prepare_preflight_keyring(directory, level):
@@ -95,19 +95,14 @@ def prepare_preflight_keyring(directory, level):
         ["pacman-key", "--gpgdir", str(gnupg), *args], check=True, capture_output=True, text=True, timeout=timeout)
     try:
         run_pk(["--init"])
-        if not info["has_cachyos"]:
-            for name in info["keyrings"]:
-                keyring = Path(f"/usr/share/pacman/keyrings/{name}.gpg")
-                if not keyring.is_file():
-                    raise RuntimeError(f"{keyring} is missing; install it with: sudo pacman -S {name}-keyring")
+        for name in info["keyrings"]:
+            keyring = Path(f"/usr/share/pacman/keyrings/{name}.gpg")
+            if keyring.is_file() and (name != "cachyos" or keyring.stat().st_size > 0):
                 run_pk(["--populate", name], timeout=180)
-            return gnupg
-        run_pk(["--populate", "archlinux"], timeout=180)
-        cachyos_gpg = Path("/usr/share/pacman/keyrings/cachyos.gpg")
-        if cachyos_gpg.is_file() and cachyos_gpg.stat().st_size > 0:
-            run_pk(["--populate", "cachyos"])
-        else:
-            last_err = ""
+                continue
+            if name != "cachyos":
+                raise RuntimeError(f"{keyring} is missing; install it with: sudo pacman -S {name}-keyring")
+            last_err = ""  # no CachyOS keyring in this live system: its key alone, checked
             for ks in CACHYOS_KEYSERVERS:
                 r = subprocess.run(lsys.in_net(["pacman-key", "--gpgdir", str(gnupg), "--keyserver", ks, "--recv-keys", CACHYOS_SIGNING_KEY]),
                                    capture_output=True, text=True, timeout=120)
@@ -234,7 +229,35 @@ def recipe_view(source, directory):
     return view
 
 
-def check(source, packages, level, cpu, repos, target=None):
+def board_kernel(source, encrypt):
+    """This board's own kernel made ready in the live session: fetched, verified, and with what every boot image
+    must have (of an encrypted root with encrypt). KEYS_REFUSED, its key shown, until a person trusts that."""
+    tool = lambda *command: subprocess.run([*map(str, command)], check=True, capture_output=True, text=True, timeout=300).stdout
+    try:
+        if note := board.refresh():
+            print(f"{board.PACKAGE}: {note}", flush=True)
+        package, _ = package_outputs([board.LAYER_DIR], newest=True, names=[board.PACKAGE])[board.PACKAGE]
+        files = tool("bsdtar", "-tf", package).split()
+        built_in = tool("bsdtar", "-xOf", package, "usr/lib/modules/*/modules.builtin").split()
+        there = {Path(name).name.partition(".ko")[0].replace("-", "_") for name in (*files, *built_in) if ".ko" in name}
+        required = tool("bash", Path(source) / "link/locachy-boot", "--required-modules", *(["--luks"] if encrypt else [])).split()
+        if missing := [name for name in required if name.replace("-", "_") not in there]:
+            raise RuntimeError(f"{board.PACKAGE} has no {', '.join(missing)}, which the boot image needs")
+        if not required:
+            raise RuntimeError("locachy-boot does not say which modules the boot image needs")
+    except board.KeyNeeded as key:
+        return refuse_board_key(key, "locachy-install")
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+        why = (getattr(error, "stderr", "") or str(error)).strip()
+        raise RuntimeError(f"this board's kernel is not ready: {why}. Try again, or choose another one with --kernel") from error
+    release = next(name.split("/")[3] for name in files if name.endswith("/modules.builtin"))
+    print(f"{board.PACKAGE}: kernel {release} is complete; " + ("this session runs on it" if release == os.uname().release
+          else f"this session runs on {os.uname().release}, so it was not tried on this computer"), flush=True)
+    return 0
+
+
+def check(source, packages, level, cpu, repos, target=None, kernel=""):
+    """kernel: a chosen one, which an enabled repository must have (the AUR's are not built here)."""
     packages = sorted(set(packages))
     if not packages or any(not PACKAGE.fullmatch(p) for p in packages):
         raise ValueError("invalid package roots for source-key preflight")
@@ -242,6 +265,9 @@ def check(source, packages, level, cpu, repos, target=None):
     with tempfile.TemporaryDirectory(prefix="locachy-install-keys-") as temporary:
         directory = Path(temporary)
         config, database = query_view(source, directory, level, cpu, repos)
+        if kernel and subprocess.run(["pacman", "--config", str(config), "--dbpath", str(database), "-Si", "--", kernel],
+                                     capture_output=True).returncode:
+            raise ValueError(f"no enabled repository has the kernel {kernel}")
         recipes = recipe_view(source, directory)
         result = subprocess.run([str(Path(source) / "link/locachy-build"), "--check-keys", "--key-root", str(root),
                                  "--installation-db", str(config), str(database), str(recipes), *packages],
@@ -289,6 +315,15 @@ def trust(source, fingerprints, target=None):
     return subprocess.run([str(Path(source) / "link/locachy-build"), "--trust-key", *extra, *keys]).returncode
 
 
+def carry_board_layer(target, kernel):
+    """The board's kernel, when it is the one chosen, and its accepted key into the target: not fetched or asked
+    about again there."""
+    for source in (board.KEYS_DIR, board.LAYER_DIR) if kernel == board.PACKAGE else ():
+        copy = Path(target) / source.relative_to("/")
+        shutil.rmtree(copy, ignore_errors=True)  # an earlier attempt's
+        shutil.copytree(source, copy, symlinks=True)
+
+
 def preserve(target):
     """Transfer approved public keys and AUR provider choices after target bootstrap, before builds."""
     target = Path(target)
@@ -313,15 +348,18 @@ def preserve(target):
         existing = locachy_aur.read_providers(dest)
         missing = {cap: pkg for cap, pkg in live_providers.items() if cap not in existing}
         if missing:
-            locachy_config.set_kv_file(dest, missing)
+            locachy_config.update(dest, missing, plain=True)
 
 
 USAGE = ("usage: locachy_install_keys.py preserve TARGET\n"
+         "       locachy_install_keys.py board-layer TARGET KERNEL\n"
          "       locachy_install_keys.py bootstrap-keyring DIRECTORY LEVEL")
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "preserve":
         preserve(Path(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "board-layer":
+        carry_board_layer(*sys.argv[2:])
     elif len(sys.argv) == 4 and sys.argv[1] == "bootstrap-keyring":
         try:
             print(prepare_preflight_keyring(Path(sys.argv[2]), sys.argv[3]))

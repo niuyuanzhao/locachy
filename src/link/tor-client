@@ -27,10 +27,8 @@
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
 # shellcheck source=locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$SELF_DIR/locachy_rc.sh" || exit 1
 
 STATE=${LOCACHY_TOR_STATE:-/var/lib/locachy/tor}
 RUN=${LOCACHY_TOR_RUN:-/run/locachy/tor}
@@ -41,11 +39,6 @@ ENFORCE=${LOCACHY_TOR_ENFORCE:-/usr/local/lib/locachy/tor-enforce}
 export LOCACHY_TOR_NETNS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT} LOCACHY_TOR_USER=${LOCACHY_TOR_USER:-tor}
 NS=$LOCACHY_TOR_NETNS
 USER_=$LOCACHY_TOR_USER
-# Shared port numbers from locachy_rc.sh (matching tor-enforce and clash-client).
-TRANS=127.0.0.1:$LOCACHY_TOR_TRANS_PORT
-DNS=127.0.0.1:$LOCACHY_TOR_DNS_PORT
-SOCKS=127.0.0.1:$LOCACHY_TOR_SOCKS_PORT
-MIHOMO_TOR=127.0.0.1:$LOCACHY_CLASH_TOR_PORT
 
 # The network layers in rc.conf (rc_tor_on, rc_clash_on, rc_tor_front,
 # rc_clash_mode). When they cannot be read (said), what was read last stays:
@@ -72,13 +65,13 @@ TruncateLogFile 1
 # Every program's TCP comes transparently (tor-enforce), DNS to the DNSPort.
 # The SocksPort is for Tor Browser, which keeps its circuits apart by the SOCKS
 # username and password it sends (IsolateSOCKSAuth, its TorDomainIsolator).
-SocksPort $SOCKS IsolateSOCKSAuth KeepAliveIsolateSOCKSAuth
-TransPort $TRANS IsolateDestAddr IsolateDestPort
-DNSPort $DNS
+SocksPort 127.0.0.1:$LOCACHY_TOR_SOCKS_PORT IsolateSOCKSAuth KeepAliveIsolateSOCKSAuth
+TransPort 127.0.0.1:$LOCACHY_TOR_TRANS_PORT IsolateDestAddr IsolateDestPort
+DNSPort 127.0.0.1:$LOCACHY_TOR_DNS_PORT
 AutomapHostsOnResolve 1
 EOF
     if [ "$front" = mihomo ]; then
-        echo "Socks5Proxy $MIHOMO_TOR"
+        echo "Socks5Proxy 127.0.0.1:$LOCACHY_CLASH_TOR_PORT"
     elif [ "$front" = bridges ]; then
         echo "UseBridges 1"
         echo "ClientTransportPlugin obfs4,webtunnel exec $LYREBIRD"
@@ -161,8 +154,6 @@ front=$rc_tor_front
 
 # What it waits for, saying so (RUN/state): tor, its front, locachy-net.
 ready() {
-    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
-    locachy_read_rc_state
     if [ ! -x "$TOR" ] || ! id -u "$USER_" >/dev/null 2>&1; then
         echo "waiting for tor to be installed"
     elif [ "$front" = none ]; then
@@ -210,8 +201,7 @@ state "starting tor"
 ip netns exec "$NS" setpriv --reuid="$USER_" --regid="$USER_" --init-groups --no-new-privs --inh-caps=-all \
     --bounding-set=-all --pdeathsig KILL "$TOR" -f "$RUN/torrc" 8<&- >/dev/null 2>&1 &
 pid=$!
-printf '<6>tor-client: tor running in %s through %s (pid %d)\n' "$NS" "$front" "$pid" 2>/dev/null >/dev/kmsg
-echo "tor-client: tor running in $NS through $front (pid $pid)"
+locachy_kmsg --stderr tor-client 6 "tor running in $NS through $front (pid $pid)"
 
 routes() {
     ip netns exec "$NS" ip -4 -o route show table main proto kernel scope link 2>/dev/null
@@ -224,7 +214,6 @@ routes() {
 exec 7< <(exec ip netns exec "$NS" setpriv --pdeathsig KILL -- ip -4 -o monitor route 9>&- 8<&- 2>/dev/null)
 route_mon_pid=$!
 seen=$(routes)
-lan_dirty=0
 while kill -0 "$pid" 2>/dev/null; do
     route_event=0
     if [ -n "$route_mon_pid" ]; then
@@ -252,16 +241,15 @@ while kill -0 "$pid" 2>/dev/null; do
         restarting=1
         exit 0
     fi
-    if [ "$route_event" = 1 ] || [ "$lan_dirty" = 1 ]; then
+    if [ "$route_event" = 1 ] || [ "$seen" = retry ]; then
         now=$(routes)
-        if [ "$now" != "$seen" ] || [ "$lan_dirty" = 1 ]; then
+        if [ "$now" != "$seen" ]; then
             # The light refresh under policy.lock: only Tor's set of local
             # networks, never a whole-policy transition (locachy_network.py lan).
             if layer_policy lan; then
                 seen=$now
-                lan_dirty=0
             else
-                lan_dirty=1
+                seen=retry
                 echo "tor-client: failed to refresh LAN nftables rules; will retry" >&2
             fi
         fi
@@ -272,6 +260,5 @@ release=(--failed "tor ended (status $?)")
 pid=
 on_exit
 state "${release[1]}"
-printf '<4>tor-client: %s; nothing goes out until it is back\n' "${release[1]}" 2>/dev/null >/dev/kmsg
-echo "tor-client: ${release[1]}" >&2
+locachy_kmsg --stderr tor-client 4 "${release[1]}; nothing goes out until it is back"
 exit 1

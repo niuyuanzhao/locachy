@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import types
 import unittest
 from unittest import mock
 
@@ -72,7 +71,9 @@ class SecurityTest(unittest.TestCase):
         self.calls = root / "calls"
         self.calls.write_text("")
         self.tpm = FakeTpm()
-        self.jobs = types.SimpleNamespace(execution_mode=lambda: "offline", submit=None)
+        mode = mock.patch.object(security.locachy_jobs, "execution_mode", return_value="offline")
+        self.mode = mode.start()
+        self.addCleanup(mode.stop)
         names = ("RC_CONF", "SUDO_PAM", "LOCK", "MARKER", "BOOT", "DURESS", "helper")
         saved = {name: getattr(security, name) for name in names}
         self.addCleanup(lambda: [setattr(security, n, v) for n, v in saved.items()])
@@ -88,8 +89,7 @@ class SecurityTest(unittest.TestCase):
                                       'if [ "$1" = status ]; then echo "$DURESS_STATUS"; fi')
         security.RC_CONF.write_text('keymap="us"\n')
         security.SUDO_PAM.write_text(PAM)
-        modules = {"locachy-tpm": self.tpm, "locachy_jobs": self.jobs}
-        security.helper = lambda name: modules[name]
+        security.helper = {"locachy-tpm": self.tpm}.__getitem__
 
     def script(self, path, name, body=""):
         path.write_text(f'#!/bin/sh\necho "{name} $*" >>"{self.calls}"\n{body}\n')
@@ -241,9 +241,9 @@ class SecurityTest(unittest.TestCase):
 
     def test_queue_mode_submits_the_fixed_job_only(self):
         submitted = []
-        self.jobs.execution_mode = lambda: "queue"
-        self.jobs.submit = lambda kind, args: submitted.append((kind, args)) or 0
-        with mock.patch.object(security.os, "geteuid", lambda: 0):
+        self.mode.return_value = "queue"
+        with mock.patch.object(security.os, "geteuid", lambda: 0), \
+             mock.patch.object(security.locachy_jobs, "submit", lambda kind, args, **_: submitted.append((kind, args)) or 0):
             self.assertEqual(security.main(["set", "lock-mode", "high"]), 0)
             self.assertEqual(security.main(["remove-duress"]), 0)
         self.assertEqual(submitted, [("security-policy", ["set", "lock-mode", "high"]),

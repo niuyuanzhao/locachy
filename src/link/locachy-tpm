@@ -36,11 +36,11 @@ TPM_CLASS = Path("/sys/class/tpm")
 
 
 def find_luks_targets():
-    targets = {}
+    found = []
     for label in ("locachy-crypt", "locachy-swap-crypt"):
-        result = subprocess.run(["blkid", "-t", f"LABEL={label}", "-o", "device"], capture_output=True, text=True)
-        targets.update((dev, None) for line in result.stdout.splitlines() if (dev := line.strip()))
-    return list(targets)
+        found += subprocess.run(["blkid", "-t", f"LABEL={label}", "-o", "device"],
+                                capture_output=True, text=True).stdout.split()
+    return list(dict.fromkeys(found))
 
 
 def tpm_info():
@@ -71,23 +71,15 @@ def require_measured(pcrs):
         raise RuntimeError(why)
 
 
-def tpm12_sysfs_flags(dev="tpm0"):
-    name = Path(dev).name if dev else "tpm0"
-    roots = (TPM_CLASS / name, TPM_CLASS / name / "device")
-    vals = []
-    for attr, default in (("enabled", 0), ("active", 0), ("temp_deactivated", 1), ("owned", 0)):
-        val = default
-        for base in roots:
-            raw = lsys.read_text_or(base / attr)
-            if raw:
-                try:
-                    val = int(raw)
-                    break
-                except ValueError:
-                    pass
-        vals.append(val)
+def tpm12_sysfs_flags(dev):
+    """Whether a TPM 1.2 is enabled, active and owned."""
+    tpm = TPM_CLASS / Path(dev).name
     # Fail closed if enabled/active/temp_deactivated attributes cannot be read.
-    return bool(vals[0]), bool(vals[1]) and not bool(vals[2]), bool(vals[3])
+    enabled, active, deactivated, owned = (
+        int(next((raw for base in (tpm, tpm / "device") if (raw := lsys.read_text_or(base / attr)).isdecimal()),
+                 default)) != 0
+        for attr, default in (("enabled", 0), ("active", 0), ("temp_deactivated", 1), ("owned", 0)))
+    return enabled, active and not deactivated, owned
 
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
@@ -115,10 +107,10 @@ def efi_variable(name, guid):
         return None
 
 
-def secure_boot():
-    """Whether the firmware enforces Secure Boot; None without EFI variables."""
-    data = efi_variable("SecureBoot", EFI_GLOBAL)
-    return None if data is None else (len(data) >= 1 and data[0] == 1)
+def efi_flag(name):
+    """Whether SecureBoot (the firmware enforces it) or SetupMode is on; None without the EFI variable."""
+    data = efi_variable(name, EFI_GLOBAL)
+    return None if data is None else data[:1] == b"\x01"
 
 
 def db_certificates():
@@ -139,8 +131,7 @@ def db_certificates():
 
 def secure_boot_own(*, db_member_only=False):
     """Check this machine's db key outside setup mode, normally with enforcement on."""
-    sm = efi_variable("SetupMode", EFI_GLOBAL)
-    if (sm and sm[0] == 1) or (not db_member_only and not secure_boot()):
+    if efi_flag("SetupMode") or (not db_member_only and not efi_flag("SecureBoot")):
         return False
     try:
         body = SB_DB_CERT.read_text().split("-----BEGIN CERTIFICATE-----", 1)[-1].split("-----END CERTIFICATE-----", 1)[0]
@@ -313,13 +304,10 @@ def enroll_tpm2(dev, unlock, pcrs=None):
 
 def pending_request():
     try:
-        missing = object()
-        request = locachy_config.read_json_record(PENDING / "request.json", default=missing)
-        if request is missing:
-            return None
+        request = locachy_config.read_json_record(PENDING / "request.json", default=None, expect_dict=True)
     except (OSError, ValueError, RecursionError) as e:
         raise RuntimeError(f"invalid {PENDING / 'request.json'}: left untouched") from e
-    if not isinstance(request, dict) or not isinstance(request.get("devices"), dict):
+    if request is not None and not isinstance(request.get("devices"), dict):
         raise RuntimeError(f"invalid {PENDING / 'request.json'}: left untouched")
     return request
 
@@ -396,8 +384,7 @@ def cmd_status(args):
         for d in targets
     }
     active = (all(tpm12_sysfs_flags(tdev)[:2]) if ver == 1 else bool(ver))
-    sb, sm_raw = secure_boot(), efi_variable("SetupMode", EFI_GLOBAL)
-    sm = bool(sm_raw) and sm_raw[0] == 1
+    sb, sm = efi_flag("SecureBoot"), bool(efi_flag("SetupMode"))
     in_db = secure_boot_own(db_member_only=True)
     data = {
         "tpm_version": ver, "tpm_device": tdev, "tpm_active": active, "secure_boot": sb, "setup_mode": sm,
@@ -477,8 +464,7 @@ def cmd_secure_boot(args):
                 path.chmod(mode)
     if not args.enroll:
         return 1 if rebuild_boot() else 0
-    sm_raw = efi_variable("SetupMode", EFI_GLOBAL)
-    if not (bool(sm_raw) and sm_raw[0] == 1):
+    if not efi_flag("SetupMode"):
         print("locachy-tpm: the firmware is not in setup mode: in its settings, clear the Secure Boot keys (setup mode), then run this again", file=sys.stderr)
         return 1
     if rebuild_boot() or not image_on_esp():

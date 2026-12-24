@@ -10,7 +10,6 @@ from functools import partial
 import hashlib
 import http.client
 import json
-from operator import attrgetter
 import os
 from pathlib import Path
 import pwd
@@ -21,7 +20,6 @@ import socket
 import struct
 import subprocess
 import sys
-import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -186,11 +184,6 @@ def pending_writes(stats):
     return any(int(disk.get(key, 0)) > 0 for key in ("uploadsInProgress", "uploadsQueued", "erroredFiles"))
 
 
-def public_row(remote):
-    return {"name": remote.name, "path": str(remote.point), "state": remote.state,
-            "last_success": remote.last_success, "reason": remote.reason}
-
-
 class Remote:
     def __init__(self, name, point, directory):
         self.name, self.point, self.directory = name, point, directory
@@ -216,10 +209,7 @@ class Service:
         self.config = Path(self.user.pw_dir) / ".config/rclone/rclone.conf"
         self.remotes = {}
         self.selector = selectors.DefaultSelector()
-        self._stopping = False
-        self._wakeup_r = None
-        self._wakeup_w = None
-        self._prev_wakeup = None
+        self.stopping = False
         self.inotify_fd = None
         self._libc = None
         self._config_watch = None
@@ -230,18 +220,6 @@ class Service:
         self.next_jobs = 0
         self.config_changed = None
         self.config_sig = None
-
-    # Assignment from either the signal handler or another thread must wake select().
-    stopping = property(attrgetter("_stopping"))
-
-    @stopping.setter
-    def stopping(self, value):
-        self._stopping = bool(value)
-        if self._stopping and self._wakeup_w is not None:
-            with suppress(OSError):
-                os.write(self._wakeup_w, b"\x00")
-
-    _drain_fd = staticmethod(locachy_network.drain_fd)
 
     def _update_config_watch(self):
         if self.inotify_fd is None or self._libc is None:
@@ -259,9 +237,9 @@ class Service:
             self._config_watch = target, wd
 
     def write_status(self):
-        # public_row's insertion order is the on-disk column order.
-        text = "".join("\t".join(map(str, public_row(self.remotes[name]).values())) + "\n"
-                       for name in sorted(self.remotes))
+        # Settings reads the columns in this order.
+        text = "".join("\t".join(map(str, (name, r.point, r.state, r.last_success, r.reason))) + "\n"
+                       for name, r in sorted(self.remotes.items()))
         locachy_config.atomic_write_bytes(STATUS, text.encode("utf-8"), 0o644, dir_fsync=False)
 
     def notify(self, remote):
@@ -561,9 +539,8 @@ class Service:
         self.selector.register(self.server, selectors.EVENT_READ, "server")
         self._wakeup_r, self._wakeup_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
         self.selector.register(self._wakeup_r, selectors.EVENT_READ, "wakeup")
-        if threading.current_thread() is threading.main_thread():
-            with suppress(ValueError):
-                self._prev_wakeup = signal.set_wakeup_fd(self._wakeup_w, warn_on_full_buffer=False)
+        with suppress(ValueError):  # Signals wake select(); only the main thread may ask for it.
+            signal.set_wakeup_fd(self._wakeup_w, warn_on_full_buffer=False)
         self.inotify_fd = locachy_sys.inotify_open((), CONFIG_WATCH_MASK)
         if self.inotify_fd is not None:
             self._libc = ctypes.CDLL(None, use_errno=True)
@@ -595,9 +572,9 @@ class Service:
                     if key.data == "server":
                         self.request()
                     elif key.data == "wakeup":
-                        self._drain_fd(self._wakeup_r)
+                        locachy_network.drain_fd(self._wakeup_r)
                     elif key.data == "inotify" and self.inotify_fd is not None:
-                        self._drain_fd(self.inotify_fd)
+                        locachy_network.drain_fd(self.inotify_fd)
                         self._update_config_watch()  # tick checks the config signature before rediscovery.
         finally:
             for remote in self.remotes.values():
@@ -624,18 +601,13 @@ class Service:
                         remote.process.kill()
             self.write_status()
             CONTROL.unlink(missing_ok=True)
-            if self._prev_wakeup is not None:
-                with suppress(ValueError):
-                    signal.set_wakeup_fd(self._prev_wakeup)
-                self._prev_wakeup = None
+            with suppress(ValueError):
+                signal.set_wakeup_fd(-1)
+            self.selector.close()
             for fd in (self.inotify_fd, self._wakeup_r, self._wakeup_w):
                 if fd is not None:
-                    with suppress(KeyError, ValueError):
-                        self.selector.unregister(fd)
                     with suppress(OSError):
                         os.close(fd)
-            self.inotify_fd = self._wakeup_r = self._wakeup_w = None
-            self.selector.close()
             self.server.close()
             self.lock.close()
 

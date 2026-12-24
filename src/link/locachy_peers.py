@@ -37,8 +37,8 @@ HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[\x20-\x7e]{1,64}$")
 # What a client directory is made from (locachy-pair export-client).
-_BUNDLE_KEYS = ("host_id", "host_cert_sha256", "peer_id", "name", "scopes", "extdisplay_identity",
-                "extdisplay_psk_hex", "extdisplay_code")
+BUNDLE_KEYS = ("host_id", "host_cert_sha256", "peer_id", "name", "scopes", "extdisplay_identity",
+               "extdisplay_psk_hex", "extdisplay_code")
 
 
 class PeerStoreError(RuntimeError):
@@ -58,17 +58,14 @@ def _store_path(base: str | os.PathLike[str] | None) -> Path:
     return Path(raw)
 
 
-def _run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
-    proc = lsys.capture_tool(["openssl", *args], input_data=stdin_bytes, timeout=30, check=False, err_cls=PeerStoreError)
-    if proc.returncode:
-        raise PeerStoreError(f"openssl {' '.join(args[:2])} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
-    return proc.stdout
+_openssl = partial(lsys.capture_tool, timeout=30, err_cls=PeerStoreError)
 
 
 def cert_fingerprint_sha256(cert_pem: str | bytes) -> str:
     """Return lowercase 64-char SHA-256 hex digest of an X.509 certificate DER."""
     raw = cert_pem.encode("utf-8") if isinstance(cert_pem, str) else cert_pem
-    return hashlib.sha256(_run_openssl(["x509", "-inform", "PEM", "-outform", "DER"], stdin_bytes=raw)).hexdigest()
+    der = _openssl(["openssl", "x509", "-inform", "PEM", "-outform", "DER"], input_data=raw).stdout
+    return hashlib.sha256(der).hexdigest()
 
 
 def _generate_cert(common_name: str, days: int = 7300) -> tuple[str, str, str]:
@@ -77,9 +74,8 @@ def _generate_cert(common_name: str, days: int = 7300) -> tuple[str, str, str]:
     with tempfile.TemporaryDirectory(prefix="locachy-cert-") as tmp:
         os.chmod(tmp, 0o700)
         key_path, cert_path = Path(tmp) / "key.pem", Path(tmp) / "cert.pem"
-        _run_openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                      "-days", str(days), "-subj", f"/CN={common_name}",
-                      "-keyout", str(key_path), "-out", str(cert_path)])
+        _openssl(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                  "-days", str(days), "-subj", f"/CN={common_name}", "-keyout", str(key_path), "-out", str(cert_path)])
         cert_pem = cert_path.read_text(encoding="utf-8")
         return cert_pem, key_path.read_text(encoding="utf-8"), cert_fingerprint_sha256(cert_pem)
 
@@ -147,10 +143,8 @@ def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = N
 def get_peer(peer_id_or_name: str, base: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
     """Find a peer by exact peer_id or unique name."""
     peers = list_peers(base)
-    for rec in peers:
-        if rec["peer_id"] == peer_id_or_name:
-            return rec
-    matches = [rec for rec in peers if rec["name"] == peer_id_or_name]
+    matches = ([rec for rec in peers if rec["peer_id"] == peer_id_or_name][:1]
+               or [rec for rec in peers if rec["name"] == peer_id_or_name])
     if len(matches) > 1:
         raise PeerStoreError(f"peer name {peer_id_or_name!r} is ambiguous; specify peer_id")
     return matches[0] if matches else None
@@ -254,18 +248,13 @@ revoke_peer = lambda peer_id_or_name, base=None: _mutate_peer(peer_id_or_name, b
 
 
 def _extdisplay_code(psk_hex):
-    raw = bytes.fromhex(psk_hex)
-    if len(raw) != 16:
-        raise ValueError("extdisplay PSK must be exactly 16 bytes")
-    syms = base64.b32encode(raw).decode("ascii").rstrip("=")
+    syms = base64.b32encode(bytes.fromhex(psk_hex)).decode("ascii").rstrip("=")
     return "-".join(syms[i:i + 4] for i in range(0, len(syms), 4))
 
 
 def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:
     """Encode a compact ``locachy-pair://v1?...`` URI for an extended-display sender."""
     host_id, identity, code = (str(bundle.get(k, "")) for k in ("host_id", "extdisplay_identity", "extdisplay_code"))
-    if not code and bundle.get("extdisplay_psk_hex"):
-        code = _extdisplay_code(str(bundle["extdisplay_psk_hex"]))
     if not (host_id and identity and code):
         raise PeerStoreError("bundle is missing extdisplay pairing fields")
     params = [("host", host_id), ("id", identity), ("code", code)]
@@ -294,7 +283,7 @@ def decode_bundle_token(token: str) -> dict[str, Any]:
         raise PeerStoreError(f"cannot decode pairing token: {exc}") from exc
     if not isinstance(parsed, dict) or parsed.get("version") != 1:
         raise PeerStoreError("unsupported pairing token version")
-    if missing := [key for key in _BUNDLE_KEYS if key not in parsed]:
+    if missing := [key for key in BUNDLE_KEYS if key not in parsed]:
         raise PeerStoreError(f"pairing token lacks {', '.join(missing)}")
     if not PEER_ID_RE.match(str(parsed["peer_id"])):  # it names the client directory
         raise PeerStoreError("pairing token has an invalid peer ID")

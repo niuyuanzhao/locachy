@@ -18,8 +18,8 @@ struct mc_history {
 };
 struct edit_multicursor {
     struct mc_caret *carets;
-    size_t n, capacity, current;
-    int busy, block, rectangle, acol, ccol;
+    size_t n, current;
+    int capacity, busy, block, rectangle, acol, ccol;
     size_t aline, cline;
     struct mc_history *history;
     size_t nhistory;
@@ -28,17 +28,6 @@ struct edit_multicursor {
     int skip;
 };
 
-static int mc_reserve(struct edit_multicursor *m, size_t n)
-{
-    if (n <= m->capacity) return 1;
-    size_t cap = m->capacity ? m->capacity : 4;
-    while (cap < n && cap <= SIZE_MAX / 2) cap *= 2;
-    if (cap < n || cap > SIZE_MAX / sizeof *m->carets) return 0;
-    struct mc_caret *p = realloc(m->carets, cap * sizeof *p);
-    if (!p) return 0;
-    m->carets = p; m->capacity = cap;
-    return 1;
-}
 /* Existing or appended index, or SIZE_MAX if allocation failed.
  * Distinct selections compare by range, regardless of their direction. */
 static size_t mc_append_caret(struct edit_multicursor *m, struct mc_caret c, int distinct)
@@ -48,7 +37,7 @@ static size_t mc_append_caret(struct edit_multicursor *m, struct mc_caret c, int
         if ((c.cursor == p->cursor && c.anchor == p->anchor) ||
             (c.cursor == p->anchor && c.anchor == p->cursor)) return i;
     }
-    if (!mc_reserve(m, m->n + 1)) return SIZE_MAX;
+    if (!base_grow(&m->carets, &m->capacity, m->n + 1, sizeof *m->carets)) return SIZE_MAX;
     m->carets[m->n] = c;
     return m->n++;
 }
@@ -73,22 +62,17 @@ static void mc_promote(struct tab *t, struct edit_multicursor *m, size_t i)
     if (i) { struct mc_caret old = m->carets[0]; m->carets[0] = m->carets[i]; m->carets[i] = old; }
     t->cursor = m->carets[0].cursor; t->anchor = m->carets[0].anchor; t->goal = m->carets[0].goal;
 }
-static void mc_history_drop(struct edit_multicursor *m, size_t from, int all)
+static void mc_history_drop(struct edit_multicursor *m, size_t i)
 {
-    if (all) {
-        for (size_t i = 0; i < m->nhistory; i++) { free(m->history[i].before.carets); free(m->history[i].after.carets); }
-        free(m->history); m->history = NULL; m->nhistory = 0;
-        return;
-    }
-    free(m->history[from].before.carets); free(m->history[from].after.carets);
-    memmove(m->history + from, m->history + from + 1, (--m->nhistory - from) * sizeof *m->history);
+    free(m->history[i].before.carets); free(m->history[i].after.carets);
+    memmove(m->history + i, m->history + i + 1, (--m->nhistory - i) * sizeof *m->history);
 }
 static void mc_free(struct tab *t)
 {
     struct edit_multicursor *m = t->mc;
     if (!m) return;
-    mc_history_drop(m, 0, 1);
-    free(m->needle); free(m->carets); free(m);
+    while (m->nhistory) mc_history_drop(m, m->nhistory - 1);
+    free(m->history); free(m->needle); free(m->carets); free(m);
     t->mc = NULL;
 }
 static void mc_clear(struct tab *t)
@@ -136,9 +120,8 @@ static void mc_moved(struct tab *t, size_t at, size_t removed, size_t inserted)
     if (!m) return;
     if (!t->doc->open && !t->doc->done && !t->doc->count) {
         /* Loading/reloading replaces the buffer and clears document undo. */
-        mc_history_drop(m, 0, 1); m->n = 1; m->rectangle = 0;
-        m->carets[0].column = m->carets[0].anchor_column = -1;
-        free(m->needle); m->needle = NULL; m->needle_len = 0; m->skip = 0;
+        while (m->nhistory) mc_history_drop(m, m->nhistory - 1);
+        mc_clear(t);
     }
     for (size_t i = m->busy ? 0 : 1; i < m->n; i++) {
         if (m->busy && i == m->current) continue;
@@ -173,7 +156,7 @@ static void mc_rectangle(struct tab *t)
     struct edit_multicursor *m = mc_state(t);
     if (!m) return;
     size_t first = MIN(m->aline, m->cline), last = MAX(m->aline, m->cline);
-    if (!mc_reserve(m, last - first + 1)) return;
+    if (!base_grow(&m->carets, &m->capacity, last - first + 1, sizeof *m->carets)) return;
     m->n = 0;
     for (size_t line = first; line <= last; line++)
         mc_append_caret(m, (struct mc_caret){ line_at_cell(t->doc, line, m->ccol), line_at_cell(t->doc, line, m->acol),
@@ -293,13 +276,18 @@ static void mc_caret_apply(struct tab *t, const struct mc_request *r)
             show_edit(r->s, t);
         }
         break;
-    case MC_CUT:
+    case MC_CUT: {
+        struct doc *d = t->doc;
+        if (d->readonly) break;
+        mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
+        size_t line = line_of(d, t->cursor), a = line_start(d, line);
         if (has_sel(t)) remove_selection(t);
-        else {
-            size_t line = line_of(t->doc, t->cursor), a = line_start(t->doc, line);
-            doc_remove(t->doc, a, line_next_start(t->doc, line) - a); t->anchor = t->cursor;
-        }
+        else doc_remove(d, a, line_next_start(d, line) - a);
+        t->anchor = t->cursor;
+        mc_transaction(d, t->cursor, t->anchor, MC_END);
+        if (!d->path[0]) update_name(d);
         break;
+    }
     case MC_MOVE: view_key(r->s, t, r->key, r->mods); break;
     case MC_BRACKET: {
         size_t a, b;
@@ -354,7 +342,7 @@ static void mc_transaction(struct doc *d, size_t c, size_t a, enum mc_phase phas
             struct edit_multicursor *m = mc_state(v);
             if (!m) continue;
             for (size_t j = 0; j < m->nhistory;)
-                if (m->history[j].group >= mc_edit.group) mc_history_drop(m, j, 0); else j++;
+                if (m->history[j].group >= mc_edit.group) mc_history_drop(m, j); else j++;
             struct mc_history *h = reallocarray(m->history, m->nhistory + 1, sizeof *h);
             if (!h) continue;
             m->history = h;
@@ -367,12 +355,12 @@ static void mc_transaction(struct doc *d, size_t c, size_t a, enum mc_phase phas
             struct mc_history *h = &m->history[m->nhistory - 1];
             if (h->group != mc_edit.group) continue;
             if (d->done > h->group) { h->token = d->groups[h->group].items; mc_snapshot_take(v, &h->after); }
-            else mc_history_drop(m, m->nhistory - 1, 0);
+            else mc_history_drop(m, m->nhistory - 1);
         } else {
             struct edit_multicursor *m = v->mc;
             for (size_t j = 0; m && j < m->nhistory;) {
                 struct mc_history *h = &m->history[j];
-                if (h->group >= d->count || d->groups[h->group].items != h->token) mc_history_drop(m, j, 0);
+                if (h->group >= d->count || d->groups[h->group].items != h->token) mc_history_drop(m, j);
                 else j++;
             }
         }
@@ -540,7 +528,7 @@ static void undo_redo(int s, struct tab *t, int redo)
             if (h->group == group && h->token == token) {
                 const struct mc_snapshot *snap = redo ? &h->after : &h->before;
                 struct edit_multicursor *vm = mc_state(v);
-                if (vm && snap->n && mc_reserve(vm, snap->n)) {
+                if (vm && snap->n && base_grow(&vm->carets, &vm->capacity, snap->n, sizeof *vm->carets)) {
                     memcpy(vm->carets, snap->carets, snap->n * sizeof *vm->carets);
                     vm->n = snap->n; vm->block = snap->block; vm->rectangle = snap->rectangle;
                     vm->acol = snap->acol; vm->ccol = snap->ccol; vm->aline = snap->aline; vm->cline = snap->cline;
@@ -620,16 +608,8 @@ static void copy_selection(struct tab *t, int cut, int primary)
         free(order);
     }
     if (out.data) clipboard_set(primary, out.data, out.len);
-    if (cut && !primary) {
-        if (m) mc_apply(t, &(struct mc_request){ .operation = MC_CUT, .s = active });
-        else if (!d->readonly) {
-            mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
-            doc_remove(d, from, to - from);
-            t->anchor = t->cursor;
-            mc_transaction(d, t->cursor, t->anchor, MC_END);
-            if (!d->path[0]) update_name(d);
-        }
-    } else if (!m && smart && !primary) t->cursor = t->anchor = from;
+    if (cut && !primary) mc_apply(t, &(struct mc_request){ .operation = MC_CUT, .s = active });
+    else if (!m && smart && !primary) t->cursor = t->anchor = from;
 done:
     free(out.data);
 }
@@ -721,9 +701,8 @@ static int mc_click(int s, struct tab *t, const struct pointer_event *e, size_t 
 }
 static int mc_selected(const struct tab *t, size_t at)
 {
-    if (!t->mc) return at >= MIN(t->cursor, t->anchor) && at < MAX(t->cursor, t->anchor);
     const struct edit_multicursor *m = t->mc;
-    if (m->rectangle) {
+    if (m && m->rectangle) {
         size_t line = line_of(t->doc, at);
         if (line < MIN(m->aline, m->cline) || line > MAX(m->aline, m->cline) || at == line_end(t->doc, line)) return 0;
         int x = line_cells(t->doc, at), w; uint32_t cp;
@@ -733,7 +712,7 @@ static int mc_selected(const struct tab *t, size_t at)
         return cp == '\t' ? x >= lo && x + w <= hi : mc_rect_span(x, x + w, lo, hi, NULL, NULL);
     }
     if (at >= MIN(t->cursor, t->anchor) && at < MAX(t->cursor, t->anchor)) return 1;
-    for (size_t i = 1; i < m->n; i++) {
+    for (size_t i = 1; m && i < m->n; i++) {
         const struct mc_caret *c = &m->carets[i];
         if (at >= MIN(c->cursor, c->anchor) && at < MAX(c->cursor, c->anchor)) return 1;
     }
@@ -788,16 +767,14 @@ static void mc_draw_carets(const struct edit_paint_context *p, const struct edit
         if (focus && x >= 0 && x < p->w) {
             uint32_t bg = i || rectangle ? C_BG : C_LINE;
             if (i || rectangle ? mc_selected(t, at) : at < t->anchor) bg = p->selected;
-            char glyph[8] = " ";
-            if (d->overwrite || p->cw <= 0) {
-                size_t bytes;
-                uint32_t cp = buffer_char(&d->buf, at, &bytes);
-                if (bytes && cp >= 0x20 && cp != 0x7F && at < line_end(d, v->line)) glyph[base_utf8_encode(cp, glyph)] = '\0';
-            }
             if (!d->overwrite && p->cw > 0)
                 screen_fill_px(p->px + x * p->cw, p->py + (v->y - p->y) * p->ch,
                                MAX(2, p->cw / 6), p->ch, p->normal);
             else {
+                char glyph[8] = " ";
+                size_t bytes;
+                uint32_t cp = buffer_char(&d->buf, at, &bytes);
+                if (bytes && cp >= 0x20 && cp != 0x7F && at < line_end(d, v->line)) glyph[base_utf8_encode(cp, glyph)] = '\0';
                 content_fill(p, p->x + x, v->y, 1, 1, p->normal);
                 content_text(p, p->x + x, v->y, glyph, bg, p->normal, 0);
             }

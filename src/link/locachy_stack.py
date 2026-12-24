@@ -53,9 +53,7 @@ def pacman_conf_values(config, *args, check=True, split_words=False):
     Use check=False only when the caller has a meaningful fallback.
     """
     try:
-        result = subprocess.run(["pacman-conf", "--config", os.fspath(config), *args],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                env=dict(os.environ, LC_ALL="C"), check=check)
+        result = lsys.run_english(["pacman-conf", "--config", os.fspath(config), *args], check=check)
     except OSError:
         if check:
             raise
@@ -76,9 +74,7 @@ def sync_versions(config, dbpath, *, filter_names=None, compare=None):
     view's order. With filter_names, find the latest occurrences of those names
     even in a partial view containing multiple entries.
     """
-    result = subprocess.run(["pacman", "-Sl", "--dbpath", os.fspath(dbpath), "--config", os.fspath(config)],
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                            env=dict(os.environ, LC_ALL="C"))
+    result = lsys.run_english(["pacman", "-Sl", "--dbpath", os.fspath(dbpath), "--config", os.fspath(config)])
     if result.returncode:
         detail = "\n".join(x for x in (result.stdout, result.stderr) if x).strip()
         raise RuntimeError("repository listing failed" + (":\n" + detail if detail else f" (pacman exit {result.returncode})"))
@@ -286,16 +282,19 @@ def merge(source, target, repos):
         layers = [(repo, entries(db, os.path.join(work, repo))) for repo in repos
                   if os.path.isfile(db := os.path.join(source, repo + ".db"))]
         # Newest version across layers wins; exact ties stay in the higher (earlier) layer.
+        # The board's own kernel comes from its layer alone, and nothing else does.
         best = {}
         for repo, found in layers:
             for name, version in found.values():
+                if (name == lsys.BOARD_KERNEL) != (repo == os.path.basename(lsys.BOARD_LAYER)):
+                    continue
                 held = best.get(name)
                 if held is None or vercmp(version, held[1]) > 0:
                     best[name] = (repo, version)
         summary, written = {}, set()
         for repo, found in layers:
             db, out = os.path.join(source, repo + ".db"), os.path.join(target, repo + ".db")
-            losing = sorted(e for e, (name, _) in found.items() if best[name][0] != repo)
+            losing = sorted(e for e, (name, _) in found.items() if name not in best or best[name][0] != repo)
             summary[repo] = (len(found) - len(losing), len(losing))
             written.update((repo + ".db", repo + ".db.sig"))
             if losing:
@@ -329,11 +328,12 @@ def merge(source, target, repos):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def record(sync, path=RECORD):
-    """Note the sha256 of each repository database in sync, as LOCachy published it."""
+def record(sync, path=None):
+    """Note the sha256 of each repository database in sync, as LOCachy published
+    it, so locachy-pacman-guard can tell a plain pacman -Sy that replaced it since."""
     data = {name: locachy_config.sha256_file(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
             if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
-    locachy_config.write_json_atomic(path, data, indent=1, locked=False)
+    locachy_config.write_json_atomic(path or RECORD, data, indent=1, locked=False)
 
 
 def pacman_conf_sections(text):
@@ -391,7 +391,7 @@ def _fingerprints(directory):
 
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                  disable_sandbox_filesystem=False, repos=None,
-                 local_db=None, gpgdir=None, show_output=False, merge_view=None):
+                 local_db=None, gpgdir=None, show_output=False):
     """Refresh private raw databases in a fresh staging directory, then merge."""
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
@@ -449,8 +449,7 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                 "--dbpath", stage, "--logfile", "/dev/null", "--config", active_config
             ] + (["--gpgdir", os.fspath(gpgdir)] if gpgdir is not None else [])
             try:
-                p = subprocess.run(net(cmd) if net else cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                                   text=True, env=dict(os.environ, LC_ALL="C"), timeout=rem)
+                p = lsys.run_english(net(cmd) if net else cmd, timeout=rem)
             except subprocess.TimeoutExpired as e:
                 partial = "\n".join(x.decode(errors="replace") if isinstance(x, bytes) else x
                                     for x in (e.stdout, e.stderr) if x).strip()
@@ -530,9 +529,7 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
     if (linked and known.get("code") == code and known.get("repos") == order and known.get("inputs") == inputs
             and known.get("outputs") == _fingerprints(target)):
         return
-    if merge_view is not None:
-        merge_view()
-    elif local_db is not None:
+    if local_db is not None:
         merge_linked(raw_sync, dbpath, local_db, config, order)
     else:
         merge(raw_sync, target, order)
@@ -554,29 +551,28 @@ def merge_linked(raw_sync, dbpath, local_db, config, repos=None):
     return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
 
 
+def _keyring_files(keyrings_dir, pattern):
+    """The regular files of a keyring directory that pattern names, sorted; none without the directory."""
+    return sorted(p for p in Path(keyrings_dir).glob(pattern) if p.is_file() and not p.is_symlink())
+
+
 def keyring_packages(db_path="/var/lib/pacman", keyrings_dir="/usr/share/pacman/keyrings", *,
                      available=None) -> list[str]:
     """Find installed owners of regular *.gpg files, sorted and optionally filtered by available names."""
     names = None if available is None else set(available)
     if names is not None and not names:
         return []
-    kdir = Path(keyrings_dir)
-    if not kdir.is_dir():
-        return []
-    gpg_files = sorted(str(p) for p in kdir.glob("*.gpg") if p.is_file() and not p.is_symlink())
+    gpg_files = list(map(str, _keyring_files(keyrings_dir, "*.gpg")))
     if not gpg_files:
         return []
     try:
-        p = subprocess.run(["pacman", "--dbpath", os.fspath(db_path), "-Qoq", *gpg_files],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           env=dict(os.environ, LC_ALL="C"))
+        p = lsys.run_english(["pacman", "--dbpath", os.fspath(db_path), "-Qoq", *gpg_files])
     except FileNotFoundError:
         return []
     # When any queried file is unowned, pacman -Qoq exits 1 while still printing
     # the package names of owned files on stdout.
     return sorted({name for line in (getattr(p, "stdout", None) or "").splitlines()
-                   if lsys.PACKAGE_NAME_RE.fullmatch(name := line.strip())
-                   and name not in (".", "..") and (names is None or name in names)})
+                   if lsys.PACKAGE_NAME_RE.fullmatch(name := line.strip()) and (names is None or name in names)})
 
 
 def damaged_keyring_packages(packages, db_path="/var/lib/pacman",
@@ -585,9 +581,7 @@ def damaged_keyring_packages(packages, db_path="/var/lib/pacman",
     kdir = os.path.normpath(os.fspath(keyrings_dir))
     damaged = set()
     for pkg in sorted(set(packages)):
-        p = subprocess.run(["pacman", "--dbpath", os.fspath(db_path), "-Qkk", pkg],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           env=dict(os.environ, LC_ALL="C"))
+        p = lsys.run_english(["pacman", "--dbpath", os.fspath(db_path), "-Qkk", pkg])
         combined = "\n".join(x for x in (p.stdout, p.stderr) if x)
         if p.returncode != 0 or any(
             kdir in line and any(tok in line.lower() for tok in ("missing", "modified", "mismatch", "no such file"))
@@ -599,18 +593,10 @@ def damaged_keyring_packages(packages, db_path="/var/lib/pacman",
 
 def trusted_fingerprints(keyrings_dir="/usr/share/pacman/keyrings") -> list[str]:
     """Return deduplicated 40-hex uppercase fingerprints from regular *-trusted files in keyrings_dir."""
-    kdir = Path(keyrings_dir)
-    if not kdir.is_dir():
-        return []
     ordered = {}
-    for path in sorted(kdir.glob("*-trusted")):
-        if not path.is_file() or path.is_symlink():
-            continue
+    for path in _keyring_files(keyrings_dir, "*-trusted"):
         for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            fpr = line.split(":", 1)[0].strip()
+            fpr = raw_line.split(":", 1)[0].strip()
             if _FPR40_RE.fullmatch(fpr):
                 ordered[fpr.upper()] = None
     return list(ordered)
@@ -625,36 +611,32 @@ def kill_gpg_daemons(homedir):
 
 
 def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=None, refresh=True,
-                   lock_db="/var/lib/pacman", refresh_timeout=90) -> list[str]:
+                   lock_db="/var/lib/pacman") -> list[str]:
     """Build a fresh pacman gpgdir in a sibling staging directory and atomically swap it in."""
-    kdir = Path(keyrings_dir)
-    gpgs = sorted(p for p in kdir.glob("*.gpg") if p.is_file() and not p.is_symlink()) if kdir.is_dir() else []
-    if not gpgs:
-        raise RuntimeError(f"no keyring (*.gpg) files found in {kdir}")
-    keyring_names = [p.stem for p in gpgs]
+    keyring_names = [p.stem for p in _keyring_files(keyrings_dir, "*.gpg")]
+    if not keyring_names:
+        raise RuntimeError(f"no keyring (*.gpg) files found in {keyrings_dir}")
 
     target = os.path.abspath(os.fspath(gpgdir))
     parent = os.path.dirname(target)
     os.makedirs(parent, mode=0o755, exist_ok=True)
     stage = tempfile.mkdtemp(prefix=".gnupg.locachy-new-", dir=parent)
     os.chmod(stage, 0o755)
-    env = dict(os.environ, LC_ALL="C")
 
     try:
-        for pk_args, pk_timeout in ((["--init"], 120), (["--populate-from", os.fspath(kdir), "--populate"], 180)):
-            p = subprocess.run(["pacman-key", "--gpgdir", stage, *pk_args],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=pk_timeout)
+        for pk_args, pk_timeout in ((["--init"], 120),
+                                    (["--populate-from", os.fspath(keyrings_dir), "--populate"], 180)):
+            p = lsys.run_english(["pacman-key", "--gpgdir", stage, *pk_args], timeout=pk_timeout)
             if p.returncode != 0:
                 detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
                 raise RuntimeError(f"pacman-key {' '.join(pk_args)} failed (exit {p.returncode})" +
                                    (f":\n{detail[-1000:]}" if detail else ""))
         if refresh:
-            fprs = trusted_fingerprints(kdir)
+            fprs = trusted_fingerprints(keyrings_dir)
             if fprs:
                 cmd = (net or (lambda c: c))(["pacman-key", "--gpgdir", stage, "--refresh-keys", *fprs])
                 try:
-                    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                       env=env, timeout=refresh_timeout)
+                    p = lsys.run_english(cmd, timeout=90)
                     if p.returncode != 0:
                         detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
                         print(f"locachy-stack: key refresh failed (exit {p.returncode}); "

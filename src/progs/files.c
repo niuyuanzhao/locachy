@@ -899,13 +899,8 @@ static void pane_clear(struct pane *p, int whole)
 static struct file *new_entry(struct pane *p, const char *name, int dir, int link, mode_t mode,
                               uid_t uid, gid_t gid, long long size, time_t mtime, int exec)
 {
-    if (p->nlist == p->cap) {
-        int cap = p->cap ? p->cap * 2 : 256;
-        struct file *l = p->cap >= MAX_FILES ? NULL : realloc(p->list, (size_t)cap * sizeof *l);
-        if (!l) return NULL;
-        p->list = l;
-        p->cap = cap;
-    }
+    if (p->nlist == p->cap && (p->cap >= MAX_FILES ||
+                               !base_grow(&p->list, &p->cap, (size_t)p->nlist + 1, sizeof *p->list))) return NULL;
     struct file *f = &p->list[p->nlist++];
     *f = (struct file){ .dir = dir, .link = link, .mode = mode, .uid = uid, .gid = gid,
                         .size = size, .mtime = mtime, .exec = exec, .items = -1 };
@@ -1601,9 +1596,7 @@ static void rebuild_places(void)
             if (sp) *sp = '\0';
             char dec[PATH_MAX];
             if (strncmp(line, "file://", 7) != 0 || base_percent_path_decode(line + 7, dec, sizeof dec) < 0 || dec[0] != '/') continue;
-            int dup = 0;
-            for (int i = 0; i < nplaces; i++) if (strcmp(places[i], dec) == 0) { dup = 1; break; }
-            if (!dup) base_copy_z(places[nplaces++], PATH_MAX, dec);
+            if (base_text_index(places, sizeof *places, nplaces, dec) < 0) base_copy_z(places[nplaces++], PATH_MAX, dec);
         }
         if (bf) fclose(bf);
     }
@@ -2130,7 +2123,6 @@ static void draw_output(int output, int is_input, void *arg)
     }
     char line[256];
     int cols = screen_cols(), r = rows(), top_row = ntabs > 1 ? 3 : 2;
-    cell_w = cell_h = top_px = 0;
     screen_cells(&cell_w, &cell_h, &top_px);
     if (cell_w <= 0) cell_w = 8;
     if (cell_h <= 0) cell_h = 16;
@@ -2389,9 +2381,9 @@ static void open_file(const char *path, int pick, const char *with)
             snprintf(title, sizeof title, _("Open %s (%s) with:"), slash ? slash + 1 : path, type);
             for (;;) {
                 if (!choice.count) { report(1, _("There is no container to open it with.")); break; }
-                int current = -1, count = (int)choice.count, picked = -1;
-                for (int i = 0; choice.rule == OPEN_RULE_CONTAINER && choice.preferred && i < count; i++)
-                    if (strcmp(choice.items[i].name, choice.preferred) == 0) current = i;
+                int count = (int)choice.count, picked = -1;
+                int current = base_text_index(choice.items, sizeof *choice.items, count,
+                                              choice.rule == OPEN_RULE_CONTAINER ? choice.preferred : NULL);
                 ctx.action = CHOOSE_DEFAULT;
                 int r = ui_pick_run(&(struct ui_pick){
                     .bar_title = "files", .title = title,
@@ -2758,8 +2750,7 @@ static int file_menu(int col, int row, int on_file)
                 if (P->list[idx[k]].dir) continue;
                 char names[16][OPEN_NAME];
                 int nc = open_candidates(item_type(P, idx[k]), names, 16);
-                for (int c = 0; c < nc; c++)
-                    if (strcmp(names[c], OPEN_PROGRAM "archive") == 0) { archives++; break; }
+                archives += base_text_index(names, sizeof *names, nc, OPEN_PROGRAM "archive") >= 0;
             }
             if (nt && archives == nt) facts |= EXTRACT;
             if (!(nt == 1 && archives == 1)) facts |= COMPRESS; /* Ark #268163 */
@@ -2894,7 +2885,6 @@ static void docs_drag_ended(int finished, void *data)
  * rubberband anchors use the selected output's native pixels. */
 static void pointer_xy(const struct pointer_event *e, int *x, int *y)
 {
-    cell_w = cell_h = top_px = 0;
     screen_cells(&cell_w, &cell_h, &top_px);
     if (cell_w <= 0) cell_w = 8;
     if (cell_h <= 0) cell_h = 16;
@@ -3916,7 +3906,6 @@ static int files_session(const char *dir, const char *keep, const char *type,
             if (done < 0 && errno == ETIMEDOUT) {
                 cloud_cancel();
                 report(1, _("Cloud drive timed out; the previous list is kept."));
-                show = 1;
             } else if (done) {
                 int stage = cloud_job.stage, status = cloud_job.child.status;
                 struct pane *p = NULL;
@@ -3930,7 +3919,6 @@ static int files_session(const char *dir, const char *keep, const char *type,
                     if (ok && stage == CLOUD_REFRESH) {
                         cloud_cancel();
                         cloud_begin(p, p->cwd, CLOUD_READ);
-                        show = 1;
                     } else {
                         if (ok && stage == CLOUD_READ && hidden == cloud_job.hidden) {
                             int fd = cloud_job.fd;
@@ -3960,12 +3948,11 @@ static int files_session(const char *dir, const char *keep, const char *type,
                                 sort_pane(p, cloud_job.keep);
                                 p->top = cloud_job.top;
                                 if (!cloud_job.pass) report(0, _("Cloud drive list updated."));
-                                show = 1;
                             } else pane_clear(&next, 1);
                         }
-                        if (ok && stage == CLOUD_UNMOUNT) { cloud_discover(); report(0, _("Cloud drive unmounted.")); show = 1; }
+                        if (ok && stage == CLOUD_UNMOUNT) { cloud_discover(); report(0, _("Cloud drive unmounted.")); }
                         cloud_cancel();
-                        if (!ok) { report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives.")); show = 1; }
+                        if (!ok) report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives."));
                     }
                 }
             }

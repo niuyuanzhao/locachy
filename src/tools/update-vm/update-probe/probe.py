@@ -40,7 +40,6 @@ SOURCE = Path("/usr/local/src/locachy")    # make-root.sh's sources stage
 POWER_SOCK = "/run/locachy/power.sock"
 STATE = Path("/run/locachy/update-state")
 BOOT_TARGET = Path("/var/lib/locachy/boot-target")
-SWAP_MARK = Path("/var/lib/locachy/kernel-swap")
 RC_CONF = Path("/etc/locachy/rc.conf")
 CGROUP = Path("/sys/fs/cgroup")
 KEXEC = "/usr/bin/kexec"
@@ -487,7 +486,6 @@ def kernel_waits(k, running, fake, kexec_expected):
     time.sleep(5)
     later = read_state()
     problems += [] if later.get("state") == "waiting_restart" else [f"5 s later: {brief(later)}"]
-    problems += [f"{SWAP_MARK} was written"] if SWAP_MARK.exists() else []
     problems += [f"process 1 began a restart: {' | '.join(started)}"] if (started := k.seen(r"^init: update: nothing is open")) else []
     check("kernel-waits-for-program", problems, f"update_apply=all, still waiting 5 s later; {brief(state)}")
 
@@ -507,7 +505,6 @@ def kernel_manual(k):
     time.sleep(5)
     later = read_state()
     problems = [] if later.get("state") == "waiting_restart" and not later.get("blockers") else [f"5 s later: {brief(later)}"]
-    problems += [f"{SWAP_MARK} was written"] if SWAP_MARK.exists() else []
     swaps = k.seen(r"^init: update: (nothing is open|.*restarting by kexec|.*restarting through the firmware)")
     problems += [f"process 1 began a restart: {' | '.join(swaps)}"] if swaps else []
     check("kernel-manual-when-services", problems, f"the program closed, nothing restarts; {brief(state)}")

@@ -15,6 +15,9 @@ on:
       - 'src/link/locachy_upstream.py'
       - 'src/link/locachy_apps.py'
       - 'src/link/locachy_aur.py'
+      - 'src/link/locachy_board.py'
+      - 'src/link/board-keys/**'
+      - 'src/machines/*.conf'
       - 'src/containers/**'
       - 'src/tools/check-upstream-patches.py'
       - '.github/workflows/daily-upstream-check.yml'
@@ -26,6 +29,9 @@ on:
       - 'src/link/locachy_upstream.py'
       - 'src/link/locachy_apps.py'
       - 'src/link/locachy_aur.py'
+      - 'src/link/locachy_board.py'
+      - 'src/link/board-keys/**'
+      - 'src/machines/*.conf'
       - 'src/containers/**'
       - 'src/tools/check-upstream-patches.py'
       - '.github/workflows/daily-upstream-check.yml'
@@ -86,10 +92,11 @@ jobs:
             --security-opt apparmor=unconfined \
             --security-opt seccomp=unconfined \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v /tmp/ci-reports:/reports \
             "$ARCH_IMAGE" bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
-              pacman -Syu --noconfirm base-devel git python
+              pacman -Syu --noconfirm base-devel git python apk-tools
               mkdir -p -m 0700 "$HOME/recipe-tests"
               for suite in \
                 test-libinput.py \
@@ -106,14 +113,18 @@ jobs:
                 echo "=== $suite ==="
                 python3 -B "/repo/src/tools/$suite" "$HOME/recipe-tests"
               done
+              echo "=== test-board-kernel.py ===" # not below $HOME: its downloads run as nobody
+              python3 -B /repo/src/tools/test-board-kernel.py
+              echo "=== board kernels, live ==="
+              python3 -B /repo/src/tools/check-upstream-patches.py --board-kernels --report /reports/board-kernels.md
             '
 
-      - name: Upload audit report
+      - name: Upload audit reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: report-patch-audit
-          path: /tmp/ci-reports/patch-audit.md
+          path: /tmp/ci-reports
           if-no-files-found: ignore
           retention-days: 7
 

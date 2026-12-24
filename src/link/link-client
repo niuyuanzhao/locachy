@@ -22,11 +22,7 @@ fi
 # advertisements, which the defaults of the host's namespace would take,
 # when the host has no network.
 for key in accept_ra autoconf forwarding; do
-    if [[ "$dev" == *.* ]]; then
-        sysctl_key="net/ipv6/conf/$dev/$key"
-    else
-        sysctl_key="net.ipv6.conf.$dev.$key"
-    fi
+    sysctl_key="net/ipv6/conf/$dev/$key" # with slashes: a name may have dots
     if ! sysctl -q -w "$sysctl_key=0"; then
         echo "link-client: warning: cannot set $sysctl_key=0" >&2
         exit 1

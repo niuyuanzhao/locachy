@@ -577,15 +577,6 @@ def _sync_root_worker(old_id: str, new_id: str, mount_argv: list[str]) -> None:
             raise ComputeError(f"verification mismatch at {dst / bad}")
 
 
-def _argv_is_compute_serve(parts: list[str]) -> bool:
-    names = [os.path.basename(p) for p in parts[:2]]
-    if names[1:] == ["locachy-compute"] and (names[0] == "python" or names[0].startswith("python3")):
-        parts = parts[1:]
-    elif names[:1] != ["locachy-compute"]:
-        return False
-    return next((tok for tok in parts[1:] if tok == "--" or not tok.startswith("-")), "") == "serve"
-
-
 def _host_resources() -> tuple[int, int]:
     """Return (memory_bytes, online_cpus) for the host."""
     return max(0, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")), max(1, os.sysconf("SC_NPROCESSORS_ONLN"))
@@ -616,27 +607,15 @@ def node_status() -> dict:
             except (ComputeError, OSError, ValueError) as exc:
                 inventory_errors.append(f"{kind}s: {exc}")
     images, envs, vms = inventory.values()
-    gpu_info, paired_peers = gpu_probe(), -1
+    gpu_info, paired_peers, daemon_running = gpu_probe(), -1, False
     with suppress(OSError, peers_mod.PeerStoreError):
         paired_peers = len(peers_mod.list_peers(peers_mod.peers_dir_path(), scope="compute"))
-    pfile, me, candidates, daemon_running = compute_run() / "serve.pid", os.getpid(), [], False
     with suppress(OSError):
-        try:
-            with locachy_sys.flock_at(None, pfile, locachy_sys.LockSpec(create=False, writable=False), deadline=time.monotonic()):
-                pass
+        try:  # serve alone holds this lock exclusively, for its whole life; shared probes never meet
+            locachy_sys.flock_at(None, compute_run() / "serve.pid", locachy_sys.LockSpec(
+                shared=True, create=False, writable=False), deadline=time.monotonic()).close()
         except BlockingIOError:
-            if (pid := _read_runtime_record(pfile, single_link=True, as_pid=True)) is None:
-                daemon_running = True
-            else:
-                candidates.append(pid)
-    if not daemon_running:
-        with suppress(OSError):
-            candidates.extend(int(e) for e in os.listdir("/proc") if e.isdigit())
-        for pid in (p for p in candidates if p != me):
-            with suppress(OSError):
-                if _argv_is_compute_serve([p.decode("utf-8", errors="replace") for p in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00") if p]):
-                    daemon_running = True
-                    break
+            daemon_running = True
     mem_bytes, cpus = _host_resources()
     return {
         "service_enabled": bool(rc_vals.get("service_compute", "").strip()),
@@ -958,24 +937,16 @@ def _select_simplestreams_images_path(index_obj: dict) -> str:
 
 
 def parse_simplestreams_catalog(
-    base_url: str, index_json: dict | str | None, images_json: dict | str, *,
-    arch: str | None = None, variant: str = "default", all_variants: bool = False,
+    base_url: str, images: dict, *, arch: str | None = None, variant: str = "default", all_variants: bool = False,
 ) -> list[dict]:
-    """Parse Simplestreams v1 index.json + images.json into normalized rootfs catalog entries."""
-    clean_base = _validate_catalog_url(base_url)
-    if index_json is not None:
-        _select_simplestreams_images_path(json.loads(index_json) if isinstance(index_json, str) else index_json)
-    with _as_compute_error(ValueError, what="invalid Simplestreams images.json"):
-        imgs_obj = json.loads(images_json) if isinstance(images_json, str) else images_json
-    if not isinstance(imgs_obj, dict) or not isinstance(imgs_obj.get("products"), dict):
-        raise ComputeError("invalid Simplestreams images.json: missing 'products' map")
+    """The normalized rootfs entries of a Simplestreams v1 images document that fetch_catalog checked."""
     machine = os.uname().machine.lower()
     host_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
                  "armv7l": "armhf", "riscv64": "riscv64", "loongarch64": "loong64"}.get(machine, machine)
     want_arch = host_arch if arch is None else arch.strip().lower()
     want_variant = (variant or "default").strip().lower()
     entries: list[dict] = []
-    for product_key, prod in imgs_obj["products"].items():
+    for product_key, prod in images["products"].items():
         if not isinstance(product_key, str) or not isinstance(prod, dict):
             continue
         p_arch, p_variant = str(prod.get("arch") or "").strip().lower(), str(prod.get("variant") or "default").strip().lower()
@@ -989,22 +960,15 @@ def parse_simplestreams_catalog(
         items = ver_obj.get("items") if isinstance(ver_obj, dict) else None
         if not isinstance(items, dict):
             continue
-        artifacts = []
-        for item in (items.get("root.tar.xz") or items.get("rootfs.tar.xz"), items.get("disk.qcow2")):
-            path = _safe_stream_relpath(item.get("path")) if isinstance(item, dict) else None
-            if not path or not SHA256_RE.match(digest := str(item.get("sha256") or "").strip().lower()):
-                artifacts.append(None)
-                continue
-            size = 0
-            with suppress(TypeError, ValueError):
-                size = max(0, int(item.get("size") or 0))
-            artifacts.append((f"{clean_base}/{path}", digest, size))
-        rootfs, vm_disk = artifacts
-        if rootfs is None:
+        item = items.get("root.tar.xz") or items.get("rootfs.tar.xz")
+        path = _safe_stream_relpath(item.get("path")) if isinstance(item, dict) else None
+        if not path or not SHA256_RE.match(digest := str(item.get("sha256") or "").strip().lower()):
             continue
+        size = 0
+        with suppress(TypeError, ValueError):
+            size = max(0, int(item.get("size") or 0))
         aliases = [alias for raw in str(prod.get("aliases") or "").split(",") if (alias := raw.strip())]
         os_name, release = str(prod.get("os") or "").strip(), str(prod.get("release") or "").strip()
-        vm_url, vm_sha, vm_size = vm_disk or ("", "", 0)
         prefix = product_key.split(":", 1)[0].lower()
         rel_ver = release if release[:1].isdigit() else next(
             (p[1] for a in aliases if len(p := a.split("/")) >= 2 and p[0].lower() == prefix and p[1][:1].isdigit()), "")
@@ -1013,8 +977,7 @@ def parse_simplestreams_catalog(
             release_version=rel_ver, arch=p_arch, variant=p_variant, aliases=aliases,
             primary_alias=(min(aliases, key=lambda a: a.count("/")) if aliases
                            else (f"{os_name.lower()}/{release}" if os_name and release else product_key)),
-            version=latest_ver, url=rootfs[0], sha256=rootfs[1], size=rootfs[2], catalog_url=clean_base,
-            has_vm_disk=vm_disk is not None, vm_disk_url=vm_url, vm_disk_sha256=vm_sha, vm_disk_size=vm_size))
+            version=latest_ver, url=f"{base_url}/{path}", sha256=digest, size=size, catalog_url=base_url))
     entries.sort(key=lambda e: (
         e["os"].lower(), 0 if e["release_version"] else 1,
         (*(-int(n) for n in re.findall(r"\d+", e["release_version"])), 1) if e["release_version"] else (),
@@ -1063,7 +1026,7 @@ def fetch_catalog(
             with suppress(OSError):  # a user who may not write the store goes without a cache
                 config_mod.write_json_record(cpath, {"version": 1, "catalog_url": base_url,
                                                      "fetched_at": time.time(), "images": images_obj}, mode=0o644, locked=False)
-    entries = parse_simplestreams_catalog(base_url, None, images_obj, arch=arch, variant=variant, all_variants=all_variants)
+    entries = parse_simplestreams_catalog(base_url, images_obj, arch=arch, variant=variant, all_variants=all_variants)
     if not (q := search.strip().lower()):
         return entries
     return [e for e in entries if q in " ".join([*(e[k] for k in ("id", "os", "release", "release_title", "primary_alias")), *e["aliases"]]).lower()]
@@ -1110,16 +1073,13 @@ def _resolve_catalog_ref(ref: str, entries: list[dict]) -> dict:
     if not low:
         raise ComputeError("empty image reference")
     cand = low.replace("/", "-") if "/" in low else low.replace("-", "/", 1)
-    stages = [
+    os_release = lambda e: f"{e['os'].lower()}/{e['release'].lower()}"
+    for matches in (
         [e for e in entries if e["id"].lower() == low],
         [e for e in entries if any(a.lower() == low for a in e["aliases"])],
-        *([[e for e in entries if e["id"].lower() == cand or e["primary_alias"].lower() == cand
-            or any(a.lower() == cand for a in e["aliases"]) or f"{e['os'].lower()}/{e['release'].lower()}" == cand]]
-          if cand != low else []),
-        *([[e for e in entries if e["os"].lower() == low.split("/", 1)[0] and e["release"].lower() == low.split("/", 1)[1]]]
-          if "/" in low else []),
-    ]
-    for matches in stages:
+        [e for e in entries if cand in (e["id"].lower(), os_release(e), *(a.lower() for a in e["aliases"]))],
+        [e for e in entries if os_release(e) == low],
+    ):
         if len(matches) == 1:
             return matches[0]
         if matches:
@@ -1286,10 +1246,6 @@ def _load_record(kind: str, name: str, *, removal=False, dir_fd=None, expected=N
             rec = config_mod.read_json_record(f"{kind}.json", dir_fd=dir_fd, policy=_store_record_policy(),
                                               expected=expected)
     except (OSError, ValueError) as exc:
-        if kind == "image":
-            if dir_fd is None:
-                raise
-            raise ComputeError(f"cannot read image {name}: {exc}") from exc
         if isinstance(exc, FileNotFoundError):
             raise ComputeError(f"{what} not found: {name}") from None
         if isinstance(exc, OSError):
@@ -1516,13 +1472,11 @@ def _cgroup_enter(rel: str, pid: int) -> None:
     (_cgroup_root() / rel / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
 
 
-def _cgroup_set_limits(cg: Path, memory: str = "", cpu: str = "") -> None:
-    """Write the limits given to cg's memory.max and cpu.max. A limit that cannot be
+def _cgroup_set_limits(cg: Path, memory: str, cpu: str) -> None:
+    """Write cg's memory.max and cpu.max. A limit that cannot be
     applied is an error, never skipped: a missing file means the group lacks that
     controller (_cgroup_setup)."""
     for value, node, option in ((memory, "memory.max", "--memory"), (cpu, "cpu.max", "--cpu")):
-        if not value:
-            continue
         if not (cg / node).is_file():
             raise ComputeError(f"cannot apply {option} {value!r}: {cg} has no {node} (the {node.split('.')[0]} "
                                f"controller is not enabled on {_cgroup_root()}; the compute service enables it "
@@ -1583,56 +1537,52 @@ def _cgroup_may_be_gone():
             raise
 
 
-def _cgroup_tree_remove(cg: Path, timeout: float, *, comm: str | None = None) -> bool | None:
-    """Stop and reap a cgroup tree, or stop only the named processes without removing it."""
-    deadline, graceful = None, True
+def _cgroup_terminate(cg: Path, timeout: float, comm: str | None = None) -> bool:
+    """SIGTERM a cgroup tree's processes, or only those named comm, through pidfds; whether they ended in time."""
+    waiting, pending = select.poll(), set()
+    with ExitStack() as fds:
+        for top, _dirs, _files in os.walk(cg):
+            procs, opened = Path(top) / "cgroup.procs", {}
+            with _cgroup_may_be_gone(), ExitStack() as group_fds:  # a large tree has more processes than descriptors
+                for pid in [int(tok) for tok in procs.read_text(encoding="utf-8").split()]:
+                    with suppress(OSError):
+                        opened[pid] = fd = os.pidfd_open(pid)
+                        group_fds.callback(os.close, fd)
+                for pid in [int(tok) for tok in procs.read_text(encoding="utf-8").split()]:
+                    if (fd := opened.get(pid)) is None:
+                        continue
+                    with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
+                        if comm is not None:
+                            actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+                            if actual != comm[:15] or _pidfd_exited(fd):
+                                continue
+                        signal.pidfd_send_signal(fd, signal.SIGTERM)
+                        signal.pidfd_send_signal(fd, signal.SIGCONT)
+                        if timeout:
+                            fds.callback(os.close, kept := os.dup(fd))
+                            waiting.register(kept, select.POLLIN)
+                            pending.add(kept)
+        deadline = time.monotonic() + timeout
+        while pending and (left := deadline - time.monotonic()) > 0:
+            for fd, _ev in waiting.poll(int(left * 1000) + 1):
+                waiting.unregister(fd)
+                pending.remove(fd)
+        return not pending
+
+
+def _cgroup_tree_remove(cg: Path, timeout: float) -> None:
+    """Stop and reap a cgroup tree: SIGTERM and _CGROUP_STOP_GRACE to end, then cgroup.kill."""
+    deadline, grace = None, _CGROUP_STOP_GRACE
     while True:
-        if comm is not None or not _cgroup_wait_empty(cg, 0):
-            emptied = False
-            if comm is not None or graceful:
-                waiting, pending = (select.poll(), set()) if comm is not None else (None, None)
-                with ExitStack() as fds:
-                    for top, _dirs, _files in os.walk(cg):
-                        procs = Path(top) / "cgroup.procs"
-                        with _cgroup_may_be_gone(), ExitStack() as group_fds:
-                            current = [int(tok) for tok in procs.read_text(encoding="utf-8").split()]
-                            opened = {}
-                            for pid in current:
-                                with suppress(OSError):
-                                    opened[pid] = fd = os.pidfd_open(pid)
-                                    (fds if comm is not None else group_fds).callback(os.close, fd)
-                            for pid in [int(tok) for tok in procs.read_text(encoding="utf-8").split()]:
-                                if (fd := opened.get(pid)) is None:
-                                    continue
-                                if comm is not None:
-                                    try:
-                                        actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
-                                    except (ProcessLookupError, FileNotFoundError, PermissionError):
-                                        continue
-                                    if actual != comm[:15] or _pidfd_exited(fd):
-                                        continue
-                                with suppress(ProcessLookupError, PermissionError):
-                                    signal.pidfd_send_signal(fd, signal.SIGTERM)
-                                    signal.pidfd_send_signal(fd, signal.SIGCONT)
-                                    if pending is not None:
-                                        waiting.register(fd, select.POLLIN)
-                                        pending.add(fd)
-                    if comm is not None:
-                        wait_until = time.monotonic() + timeout
-                        while pending:
-                            if (left := wait_until - time.monotonic()) <= 0:
-                                return False
-                            for fd, _ev in waiting.poll(int(left * 1000) + 1):
-                                waiting.unregister(fd)
-                                pending.remove(fd)
-                        return True
-                emptied = _cgroup_wait_empty(cg, _CGROUP_STOP_GRACE)
-            if not emptied:
+        if not _cgroup_wait_empty(cg, 0):
+            if grace:
+                _cgroup_terminate(cg, 0)
+            if not _cgroup_wait_empty(cg, grace):
                 with _cgroup_may_be_gone():
                     (cg / "cgroup.kill").write_text("1\n", encoding="utf-8")
                 if not _cgroup_wait_empty(cg, timeout):  # a group that is gone counts as empty
                     raise OSError(errno.EBUSY, f"processes are still in {cg} {timeout:g} s after cgroup.kill")
-        graceful = False
+        grace = 0
         try:
             for child in sorted(p for p in cg.iterdir() if p.is_dir()):
                 _cgroup_tree_remove(child, timeout)
@@ -2553,11 +2503,10 @@ def vm_build_argv(meta: dict, *, kvm: bool | None = None, display: str = "none",
 
 
 @_store_operation
-def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground=False):
+def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", detach=True):
     with _acquire_state_lock("vm", name) as (vm_lock, fd, record):
         meta = _load_record("vm", name, dir_fd=fd, expected=record)
         _check_state_dir("vm", name, fd)
-        detach = not foreground
         if _vm_pidfd(name, check=True):
             raise ComputeError(f"VM {name} is already running")
         if not shutil.which(qemu := locachy_sys.arch_info()["qemu_bin"]):
@@ -2608,12 +2557,8 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground
                 log = stack.enter_context(open(os.open(
                     "qemu.log", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=rfd), "w+b")) if detach else None
             try:
-                with _as_compute_error(RuntimeError, ValueError):
-                    binary = vm_mod.find_virtiofsd(missing_msg="virtiofsd is required for VM shares; install the virtiofsd package") if shares else None
                 result = vm_mod.run_vm_session(
                     argv, shares=shares, share_sockets=[sock for _tag, sock in endpoints], run_fd=rfd, prefix=prefix,
-                    virtiofs_binary=binary,
-                    sandbox=os.environ.get("LOCACHY_VIRTIOFSD_SANDBOX", "namespace").strip() or "namespace",
                     helper_error=ComputeError,
                     on_helpers=lambda helpers: (
                         config_mod.atomic_write_bytes_at(
@@ -2627,7 +2572,7 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground
                     qemu_options=dict(stdin=subprocess.DEVNULL, **(
                         dict(stdout=log, stderr=subprocess.STDOUT, pass_fds=(vm_lock.fd,)) if detach else {})),
                     ready=_wait_ready if detach else None, detach=detach,
-                    helper_grace=2.0, signals_after_helpers=True)
+                    helper_grace=2.0, abort_on_signal=True)
                 if not detach:
                     return result
                 proc, helpers = result
@@ -2644,7 +2589,7 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", foreground
         return {"name": name, "pid": proc.pid, "serial_sock": str(rdir / "serial.sock"), "cgroup": str(cg or "")}
 
 
-vm_run = partial(vm_start, foreground=True)
+vm_run = partial(vm_start, detach=False)
 
 
 @_store_operation
@@ -2661,14 +2606,14 @@ def vm_stop(name: str) -> dict:
             vm_mod.qmp_shutdown(rdir / "qmp.sock", wait_s=qemu_wait, quit_after=True, timeout=2.0)
     if (cg / "cgroup.procs").is_file():
         with _as_compute_error(OSError, what=f"cannot stop VM {name} through its cgroup {cg}"):
-            if not (stopped := _cgroup_tree_remove(cg, qemu_wait, comm=locachy_sys.arch_info()["qemu_bin"])):
+            if not (stopped := _cgroup_terminate(cg, qemu_wait, locachy_sys.arch_info()["qemu_bin"])):
                 result["killed"] = (f"QEMU of VM {name} did not exit within {qemu_wait:g} s of SIGTERM: its cgroup "
                                     f"{cg} was killed (cgroup.kill), so guest writes it had not flushed are lost")
             else:
                 daemon = ""
                 with suppress(RuntimeError):
                     daemon = Path(vm_mod.find_virtiofsd()).name
-                stopped = not daemon or _cgroup_tree_remove(cg, _CGROUP_STOP_GRACE, comm=daemon)
+                stopped = not daemon or _cgroup_terminate(cg, _CGROUP_STOP_GRACE, daemon)
             if not stopped:
                 with _cgroup_may_be_gone():
                     (cg / "cgroup.kill").write_text("1\n", encoding="utf-8")

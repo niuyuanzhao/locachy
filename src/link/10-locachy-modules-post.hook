@@ -1,7 +1,8 @@
 # /etc/pacman.d/hooks/10-locachy-modules-post.hook (make.sh): after a
 # transaction, the running kernel's modules are back where they were if it
 # removed them (locachy-modules-preserve post, from the copy the pre hook
-# kept), and trees kept for a kernel that no longer runs are removed. Arch's
+# kept), and trees kept for a kernel that no longer runs and is not in the
+# previous boot image are removed. Arch's
 # kernel-modules-hook's 10-linux-modules-post.hook restores; its cleanup runs
 # at boot as a systemd unit and a tmpfiles rule, which LOCachy does not run,
 # so it is done here after every transaction (Target = *), not only a

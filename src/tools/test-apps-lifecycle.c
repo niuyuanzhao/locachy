@@ -261,16 +261,26 @@ static void gate(const char *name, const char *step)
     if (mkfifo(path, 0600) != 0) { perror(path); exit(2); }
 }
 
+/* A line to the FIFO's reader, which opens it only after it has said that it waits: ENXIO until then. */
+static int tell(const char *path)
+{
+    double until = fixture_uptime() + 2.0;
+    int fd;
+    while ((fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO && fixture_uptime() < until)
+        usleep(5000);
+    if (fd < 0) return 0;
+    int ok = write(fd, "\n", 1) == 1;
+    close(fd);
+    return ok;
+}
+
 /* Lets the one waiting at gate STEP of NAME go on; the gate goes. */
 static int release(const char *name, const char *step)
 {
     char path[512];
     snprintf(path, sizeof path, FX "/gate-%s-%s", name, step);
-    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    int ok = tell(path);
     unlink(path);
-    if (fd < 0) return 0;
-    int ok = write(fd, "\n", 1) == 1;
-    close(fd);
     return ok;
 }
 
@@ -278,13 +288,7 @@ static void app_exit(const char *name)
 {
     char path[512];
     snprintf(path, sizeof path, FX "/app-exit-%s", name);
-    /* The background app subshell opens the FIFO asynchronously after start;
-     * retry ENXIO briefly so an immediate exit request right after ready is not dropped. */
-    double until = fixture_uptime() + 2.0;
-    int fd;
-    while ((fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO && fixture_uptime() < until)
-        usleep(5000);
-    if (fd >= 0) { (void)!write(fd, "\n", 1); close(fd); }
+    tell(path);
 }
 
 static void app_setup_conf(const char *name, const char *conf_text)

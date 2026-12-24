@@ -11,12 +11,13 @@
 # Under full-system Tor (service_tor, tor-client), tor_front in rc.conf:
 #   mihomo    mihomo is Tor's front: a port for Tor only (127.0.0.1:7891),
 #             which sends Tor through the fastest of its proxies, never
-#             direct; its own connections (FRONT_MARK) go out (tor-enforce),
+#             direct; its own connections (marked) go out (tor-enforce),
 #             nobody else's reach it. The first fetch of a subscription is
 #             left to the daily one: it goes through Tor, which needs mihomo
-#   bridges   mihomo is above Tor: its own connections (OVER_TOR_MARK) take
-#             locachy-net's main routes, not its TUN or an interface, so they
-#             go through Tor as everyone's do (UDP is dropped there)
+#   bridges   mihomo is above Tor: its own connections (marked, for a rule
+#             before mihomo's) take locachy-net's main routes, not its TUN or
+#             an interface, so they go through Tor as everyone's do (UDP is
+#             dropped there)
 # and its TUN leaves the tor user's connections alone.
 # What it keeps is in STATE, which containers do not see (it has the
 # subscription's token):
@@ -34,28 +35,12 @@
 set -u
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
 # shellcheck source=locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$SELF_DIR/locachy_rc.sh" || exit 1
 
 STATE=${LOCACHY_CLASH_STATE:-/var/lib/locachy/clash}
 NS=${LOCACHY_CLASH_NETNS:-$LOCACHY_NETNS_DEFAULT}
 MIHOMO=${LOCACHY_MIHOMO:-/usr/bin/mihomo}
-# Shared numbers (locachy_rc.sh): mihomo's interface, routing table, its group
-# id for the firewall, its rules; under Tor, its port for Tor, the mark of its
-# connections as Tor's front, and of its connections above Tor, which a rule
-# before its own gives the main routes.
-DEVICE=$LOCACHY_CLASH_DEVICE
-TABLE=$LOCACHY_CLASH_TABLE
-CLASH_GID=$LOCACHY_CLASH_GID
-ENFORCE_TABLE="inet locachy-clash"
-RULE=$LOCACHY_CLASH_RULE
-MIXED_PORT=$LOCACHY_CLASH_PORT
-TOR_PORT=$LOCACHY_CLASH_TOR_PORT
-FRONT_MARK=$LOCACHY_CLASH_FRONT_MARK
-OVER_TOR_MARK=$LOCACHY_CLASH_OVER_TOR_MARK
-OVER_TOR_RULE=$LOCACHY_CLASH_OVER_TOR_RULE
 TOR_GROUP=LOCachy-Tor-front
 
 # Only these top-level sections of a Clash subscription are kept; every other
@@ -134,7 +119,7 @@ EOF
     fi
     cat <<EOF
 # ---- LOCachy (clash-client): these keys replace the subscription's ----
-mixed-port: $MIXED_PORT
+mixed-port: $LOCACHY_CLASH_PORT
 allow-lan: false
 external-controller: 127.0.0.1:9090
 external-controller-unix: $STATE/controller.sock
@@ -158,27 +143,27 @@ EOF
         cat <<EOF
 # Tor's front (tor-client): its port, through $TOR_GROUP only; its own
 # connections marked, which tor-enforce lets out.
-routing-mark: $FRONT_MARK
+routing-mark: $LOCACHY_CLASH_FRONT_MARK
 listeners:
-  - { name: locachy-tor, type: socks, listen: 127.0.0.1, port: $TOR_PORT, udp: false, users: [], proxy: $TOR_GROUP }
+  - { name: locachy-tor, type: socks, listen: 127.0.0.1, port: $LOCACHY_CLASH_TOR_PORT, udp: false, users: [], proxy: $TOR_GROUP }
 EOF
     elif [ "$tor" = bridges ]; then
         cat <<EOF
 # Above Tor (tor-client): its own connections marked, which the main routes
-# take (rule $OVER_TOR_RULE), and with them Tor's TransPort.
-routing-mark: $OVER_TOR_MARK
+# take (rule $LOCACHY_CLASH_OVER_TOR_RULE), and with them Tor's TransPort.
+routing-mark: $LOCACHY_CLASH_OVER_TOR_MARK
 EOF
     fi
     if [ "$mode" = tun ]; then
         cat <<EOF
 tun:
   enable: true
-  device: $DEVICE
+  device: $LOCACHY_CLASH_DEVICE
   stack: mixed
   auto-route: true
   auto-detect-interface: $([ "$tor" = bridges ] && echo false || echo true)
-  iproute2-table-index: $TABLE
-  iproute2-rule-index: $RULE
+  iproute2-table-index: $LOCACHY_CLASH_TABLE
+  iproute2-rule-index: $LOCACHY_CLASH_RULE
   dns-hijack: ['any:53']
   route-exclude-address: [$LOCACHY_TAILNET_V4, '$LOCACHY_TAILNET_V6']
 EOF
@@ -196,19 +181,19 @@ fi
 
 if [ "${1:-}" = --rules ]; then
     cat <<EOF
-table $ENFORCE_TABLE
-delete table $ENFORCE_TABLE
-table $ENFORCE_TABLE {
+table inet locachy-clash
+delete table inet locachy-clash
+table inet locachy-clash {
     chain output {
         type filter hook output priority filter; policy drop;
-        oifname { "lo", "$DEVICE", "tailscale0" } accept
+        oifname { "lo", "$LOCACHY_CLASH_DEVICE", "tailscale0" } accept
         fib daddr type local accept
         ip daddr $LOCACHY_TAILNET_V4 accept
         ip6 daddr { $LOCACHY_TAILNET_V6, fe80::/10 } accept
         meta l4proto ipv6-icmp accept
         udp sport 68 udp dport 67 accept
         udp sport 546 udp dport 547 accept
-        meta skgid $CLASH_GID accept
+        meta skgid $LOCACHY_CLASH_GID accept
         meta skuid 0 udp dport { 53, 123 } accept
         meta skuid 0 tcp dport { 53, 123 } accept
         meta l4proto tcp reject with tcp reset
@@ -222,7 +207,7 @@ fi
 # The subscription, asked as a Clash client (which most give their
 # configuration to), into subscription.yaml.
 fetch() {
-    locachy_netns_run "$NS" setpriv --regid="$CLASH_GID" --clear-groups -- \
+    locachy_netns_run "$NS" setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups -- \
         curl -fsSL --max-time 60 -A "clash.meta" -o "$STATE/subscription.yaml.new" "$(cat "$STATE/subscription")" &&
         [ -s "$STATE/subscription.yaml.new" ] && mv "$STATE/subscription.yaml.new" "$STATE/subscription.yaml"
 }
@@ -231,10 +216,7 @@ pid= release=()
 layer_claim clash 'layer_exit "$pid" "${release[@]}"' || exit 1
 
 until locachy_wait_netns "$NS" 5 1; do :; done
-layer_policy reconcile || exit 1
-locachy_read_rc_state active-front
-wait_policy="$rc_clash_mode:$rc_tor_front"
-
+wait_policy=
 until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
     locachy_read_rc_state active-front
     if [ "$rc_clash_mode:$rc_tor_front" != "$wait_policy" ]; then
@@ -259,7 +241,7 @@ while :; do
         why='the subscription gave nothing'
     elif ! make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$candidate"; then
         why="failed to generate configuration for $mode/$tor"
-    elif ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
+    elif ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs -- \
         "$MIHOMO" -t -d "$STATE" -f "$candidate" >"$STATE/test.log" 2>&1; then
         prev_policy=
         [ ! -r "$STATE/config.policy" ] || IFS= read -r prev_policy <"$STATE/config.policy" || true
@@ -287,8 +269,9 @@ done
 
 layer_policy reconcile || exit 1
 if [ "$tor" = bridges ] && [ "$mode" = tun ] &&
-   ! locachy_netns_run "$NS" ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
-    release=(--failed "failed to add policy rule $OVER_TOR_RULE in $NS")
+   ! locachy_netns_run "$NS" ip -4 rule add fwmark "$LOCACHY_CLASH_OVER_TOR_MARK" lookup main \
+       priority "$LOCACHY_CLASH_OVER_TOR_RULE"; then
+    release=(--failed "failed to add policy rule $LOCACHY_CLASH_OVER_TOR_RULE in $NS")
     echo "clash-client: ${release[1]}" >&2
     exit 1
 fi
@@ -296,7 +279,7 @@ fi
 # $! would be that shell, not mihomo (ip netns exec and setpriv become mihomo).
 # --pdeathsig: mihomo dies with this shell, even when it is SIGKILLed. It
 # inherits the lifecycle lock (fd 9), so no next generation starts while it lives.
-ip netns exec "$NS" setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs --pdeathsig KILL \
+ip netns exec "$NS" setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs --pdeathsig KILL \
     --bounding-set=-mknod,-sys_rawio,-sys_module,-sys_boot -- \
     "$MIHOMO" -d "$STATE" -f "$STATE/config.yaml" 8<&- &
 pid=$!

@@ -80,6 +80,7 @@ locachy-gpu-unlock remove
 | `gpu_power_driver="PKG"` | 该模块所在的驱动包，即目录 `machines/PKG/`（见下文）。 |
 | `driver_packages="PKG ..."` | 与 GPU 无关：这台机器需要的其他驱动包，即 `machines/PKG/` 目录，用空格分隔（见下文）。 |
 | `arch="ARCH"` | 与 GPU 无关：这台机器的架构，`x86_64` 或 `aarch64`（即 `uname -m` 的输出）。安装器和「设置」只在这种架构上列出这个机型配置；没有写这个键的，到处都会列出。 |
+| `board="PATTERN ..."` | 与 GPU 无关：固件怎样称呼这台机器，安装器据此认出它。写匹配模式，用空格分隔，`*` 代表任意字符，匹配的是 `python3 -I /usr/local/lib/locachy/locachy_sys.py board-aliases` 打印的名称之一：设备树的每个 `compatible` 字符串对应一个 `of:NAME`，最具体的在前；还有 `dmi:...`（`/sys/class/dmi/id/modalias`）。由能对上唯一一个机型配置的最具体名称决定。没有写这个键的机型配置只能手动选择。 |
 | `gpu_power_modes="A B ..."` | 该机型提供的模式，按顺序排列。名称只能由 `a-z`、`0-9` 和 `_` 组成，以字母开头，最多 32 个字符，不能是 `auto`。`auto` 总会额外提供。 |
 | `gpu_power_params_MODE="k=v ..."` | 每个模式的模块参数（必填）。每一项都是 `name=value`：名称须为 C 标识符，值只能含字母、数字和 `_ . , : + -`；同一名称出现两次会被拒绝。 |
 | `gpu_power_label_MODE="..."` | 可选的英文模式说明，须为可打印 ASCII，最多 80 个字符。「设置」把它原样显示在模式名旁边（与 `description=` 一样属于机型数据，不翻译）。 |
@@ -144,15 +145,6 @@ locachy-gpu-unlock remove
 | `eco` | `ctgp=0 ppab=0 dstate=2` | 出厂 TGP，D2 50% |
 
 按 `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`，`power_profile="performance"` 时 `auto` 为 `full`，`balanced` 时为 `ctgp`，`power` 时为 `eco`，其余情况插电为 `ctgp`、电池供电为 `stock`。
-
-### 示例：联想 IdeaPad Duet Chromebook（`lenovo-duet-krane.conf`）
-
-`driver_packages="mt8183-uart mtk-auxadc-thermal"`，两者都只用于这块主板上的联发科 MT8183，且只用于 `aarch64`。两者都可以用 DKMS 编译并安装，在平板上的实际效果还没有检查。
-
-- `mt8183-uart` 用于蓝牙。内核自带的串口驱动（`8250_mtk`）使用的流控寄存器地址与这颗芯片不符，蓝牙需要的流控因此不起作用。这个驱动包就是改正了地址的同一个驱动，不使用 DMA，只接管上面接有设备的那个串口。内核自带的驱动支持 MT8183 的地址之后，就可以去掉它。
-- `mtk-auxadc-thermal` 用于读取 CPU 温度，内核要靠它在 CPU 过热时降频。它是内核自带的驱动，但 `linux-aarch64` 软件包没有编译它。内核已有该驱动（`CONFIG_MTK_SOC_THERMAL`）时，DKMS 会跳过它。
-
-启动平板不需要它们：编译失败时，受影响的只有蓝牙或 CPU 温度。`dkms status` 会列出为各个内核编译了哪些模块。
 
 ### 「设置」与命令行
 

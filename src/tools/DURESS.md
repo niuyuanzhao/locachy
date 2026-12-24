@@ -87,10 +87,10 @@ duress off), or `locachy-duress clear`.
   duress password at a `sudo` prompt is a wipe. If that is too sharp, remove the line
   from `/etc/pam.d/sudo`; the power-on and lock-screen checks stay.
 - **The previous boot image keeps the policy it was made with.** The firmware's
-  "LOCachy (Previous)" entry starts the image from before the last rebuild: after
+  "LOCachy (Previous)" entry starts the last image that started before the present one: after
   duress is armed, its password changed or the threat level switched, that image
-  keeps the old policy until the next rebuild, and its power-on prompt checks no
-  duress password, or the old one. It opens nothing the current one would not: the
+  keeps the old policy until the new one has been started and an image is made
+  again, and its power-on prompt checks no duress password, or the old one. It opens nothing the current one would not: the
   passphrase still has to be typed, and at high threat level no TPM key slot is left.
 - The wipe is irreversible. Nothing in LOCachy keeps a copy of the headers.
 - The lock screen wipes from a root process; the power-off uses the kernel's reboot

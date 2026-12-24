@@ -297,13 +297,13 @@ class ConfigTransactions(unittest.TestCase):
                 not Path("/usr/local/share").is_dir() or subprocess.run(
                     ["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
             self.skipTest("needs unprivileged user and mount namespaces")
-        profiles = {"box": 'description="a test box"\nmachine="other"\na="prof"\ne="prof"\np="prof"\n'}
+        profiles = {"box": 'description="a test box"\nboard="of:acme,box"\nmachine="other"\na="prof"\ne="prof"\np="prof"\n'}
         rc_text = ('# comment\nmachine="box"\na="rc"\n  e="" # explicit empty\nu=unquoted # trailing\n'
                    'bad line\nlast="1"\nlast="2"\n')
-        got = self.rc_get(rc_text, profiles, "a", "e", "p", "u", "last", "description", "missing")
+        got = self.rc_get(rc_text, profiles, "a", "e", "p", "u", "last", "description", "board", "missing")
         self.assertEqual(got.returncode, 0, got.stderr)
         # rc.conf over the profile, key="" included; the profile's own
-        # description and machine never; the last line wins; absent names left out.
+        # description, board and machine never; the last line wins; absent names left out.
         self.assertEqual(got.stdout, "a=rc\ne=\np=prof\nu=unquoted\nlast=2\n")
         self.assertEqual(self.rc_get(rc_text, profiles, "machine").stdout, "machine=box\n")
         one = self.rc_get(rc_text, profiles, "missing")
@@ -450,9 +450,8 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(layered["middle_button_scroll"], "on")
         self.assertEqual(layered["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
         self.assertEqual(layered["device_firmware"], "gpd-pocket3-touchpad")
-        self.assertNotIn("brand", layered)
-        self.assertNotIn("description", layered)
-        self.assertNotIn("arch", layered)
+        self.assertIn("board", gpd)
+        self.assertFalse({"brand", "description", "arch", "board"} & set(layered))
         rc_override = self.root / "gpd-override.conf"
         rc_override.write_text(
             'machine="gpd-pocket-3"\nboot_cmdline="custom=1"\nmiddle_button_scroll="off"\ndevice_firmware=""\n',

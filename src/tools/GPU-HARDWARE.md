@@ -80,6 +80,7 @@ Machine-specific discrete GPU power control is data in the machine profile, alon
 | `gpu_power_driver="PKG"` | The module's driver package, the directory `machines/PKG/` (below). |
 | `driver_packages="PKG ..."` | Not a GPU key: the other driver packages this machine needs, directories `machines/PKG/` separated by spaces (below). |
 | `arch="ARCH"` | Not a GPU key: the architecture the machine has, `x86_64` or `aarch64` (as `uname -m` prints it). The installer and Settings offer the profile only there; a profile without the key is offered everywhere. |
+| `board="PATTERN ..."` | Not a GPU key: what the firmware calls this machine, by which the installer recognises it. Patterns separated by spaces, `*` for any characters, for one of the names that `python3 -I /usr/local/lib/locachy/locachy_sys.py board-aliases` prints: `of:NAME` for each `compatible` string of the DeviceTree, the most exact first, and `dmi:...` (`/sys/class/dmi/id/modalias`). The most exact name that matches one profile decides. No key: the profile is only chosen by hand. |
 | `gpu_power_modes="A B ..."` | The modes the machine offers, in order. Names: `a-z`, `0-9` and `_`, starting with a letter, at most 32 characters, never `auto`. `auto` is always offered in addition. |
 | `gpu_power_params_MODE="k=v ..."` | The module parameters of each mode (required). Each token is `name=value`: the name a C identifier, the value only letters, digits and `_ . , : + -`; a name given twice is refused. |
 | `gpu_power_label_MODE="..."` | Optional English description of a mode: printable ASCII, at most 80 characters. Settings shows it next to the mode name as it is (machine data like `description=`, not translated). |
@@ -144,15 +145,6 @@ The modes this profile declares (`gpu_power_modes="full ctgp stock eco"`):
 | `eco` | `ctgp=0 ppab=0 dstate=2` | factory TGP, D2 50% |
 
 With `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`, `auto` is `full` under `power_profile="performance"`, `ctgp` under `balanced`, `eco` under `power`, and otherwise `ctgp` on AC and `stock` on battery.
-
-### Example: Lenovo IdeaPad Duet Chromebook (`lenovo-duet-krane.conf`)
-
-`driver_packages="mt8183-uart mtk-auxadc-thermal"`, both for this board's MediaTek MT8183 on `aarch64` only. Both build and install with DKMS; what they do on the tablet itself has not been checked yet.
-
-- `mt8183-uart` is for Bluetooth. The kernel's own UART driver (`8250_mtk`) has the flow control registers at addresses this chip does not use, so the flow control Bluetooth needs does not work. The package is that driver with the right addresses, without DMA, and takes over only the UART that has a device on it. It can go once the kernel's driver has the MT8183's addresses.
-- `mtk-auxadc-thermal` is for the CPU temperature, which the kernel needs to slow a hot CPU down. It is the kernel's own driver, which the `linux-aarch64` package leaves out. DKMS skips it for a kernel that has the driver (`CONFIG_MTK_SOC_THERMAL`).
-
-Starting the tablet needs neither: when a build fails, only Bluetooth or the CPU temperature is affected. `dkms status` lists what is built for which kernel.
 
 ### Settings and CLI
 

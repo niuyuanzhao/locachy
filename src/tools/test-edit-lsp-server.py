@@ -250,7 +250,6 @@ def main():
                 reply(request, [{"range": rng(), "kind": 3}])
             elif method == "textDocument/codeAction":
                 assert params["context"]["diagnostics"][0]["data"] == {"fix": 1}
-                assert params["context"]["only"] == ["quickfix"]
                 reply(request, [{"title": "Fix", "kind": "quickfix", "isPreferred": True, "edit": edit(uri, d["version"]), "data": {"fix": 1}, "command": {"command": "fix", "arguments": [1]}}])
             elif method == "textDocument/rename":
                 assert params["newName"] == "renamed"

@@ -132,6 +132,13 @@ int base_tsv_next(char **cursor, char **fields, int cap);
 /* Copy at most size-1 bytes, NUL-terminate if size > 0, and return bytes copied.
  * NULL src means an empty string. */
 size_t base_copy_z(char *dst, size_t size, const char *src);
+/* Add to the text in out, cut to its size: sep first when there is some text already. */
+void base_append(char *out, size_t size, const char *sep, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+/* Room for need elements in the heap array that *array (a pointer of any type)
+ * points to and *cap counts, at least doubled when it grows: 1; or 0 with
+ * errno set and the array as it was. */
+int base_grow(void *array, int *cap, size_t need, size_t element);
 /* v limited to lo..hi; callers keep lo <= hi (if hi < lo: lo when v < lo, else hi). */
 int base_clamp(int v, int lo, int hi);
 /* Path bytes only (no scheme/authority). Encode all but RFC 3986 unreserved

@@ -5,10 +5,7 @@
 # wait for it rather than failing every 5 s.
 set -eu
 
-SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
 until command -v tailscaled >/dev/null 2>&1; do
     sleep 2

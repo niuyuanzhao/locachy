@@ -66,14 +66,14 @@ def capture_device(path):
         os.close(fd)
 
 
-def video_nodes():
-    paths = (p for p in glob.glob("/dev/video*") if re.fullmatch(r"/dev/video[0-9]+", p))
-    return sorted(paths, key=lambda p: int(p[10:]))
+def nodes(kind):
+    paths = (p for p in glob.glob(f"/dev/{kind}*") if re.fullmatch(rf"/dev/{kind}[0-9]+", p))
+    return sorted(paths, key=lambda p: int(p.removeprefix("/dev/" + kind)))
 
 
 def devices():
     found = []
-    for path in video_nodes():
+    for path in nodes("video"):
         with suppress(OSError):
             if device := capture_device(path):
                 found.append(device)
@@ -117,8 +117,8 @@ def ordinary_nodes():
     with suppress(OSError, ValueError), open(EMITTER_CONF, "rb") as config:
         reserved.update(tomllib.load(config))
     withheld = {os.path.realpath(path) for path in reserved if path and path != "none"}
-    passed, parents, closed = [], [], set()
-    for path in video_nodes():
+    passed, opened, closed = [], set(), set()
+    for path in nodes("video"):
         try:
             device = capture_device(path)
         except OSError:
@@ -132,14 +132,11 @@ def ordinary_nodes():
         link = os.path.join(SYS_CLASS, "video4linux", os.path.basename(path), "device")
         if allow:
             passed.append(path)
-            parents.append(link)
-        elif os.path.exists(link):
-            closed.add(os.path.realpath(link))
-    opened = {os.path.realpath(link) for link in parents if os.path.exists(link)} - closed
-    medias = (p for p in glob.glob("/dev/media*") if re.fullmatch(r"/dev/media[0-9]+", p))
-    return passed + [p for p in sorted(medias, key=lambda p: int(p[10:]))
-                     if os.path.exists(link := os.path.join(SYS_CLASS, "media", os.path.basename(p), "device"))
-                     and os.path.realpath(link) in opened]
+        if os.path.exists(link):
+            (opened if allow else closed).add(os.path.realpath(link))
+    opened -= closed
+    return passed + [p for p in nodes("media")
+                     if os.path.realpath(os.path.join(SYS_CLASS, "media", os.path.basename(p), "device")) in opened]
 
 
 def probe_frame(path):
@@ -192,46 +189,42 @@ def probe_child(path):
             capture.release()
 
 
-def _probe_candidates(found, *, selected=None):
-    """Probe an explicit choice, or select an infrared candidate automatically."""
-    if selected is None:
-        # Grey-family formats indicate candidacy, not verified IR sensitivity.
-        candidates = [d for d in found if d["candidate"]]
-        print(f"Infrared candidates: {len(candidates)}", flush=True)
-        current = resolve_device(configured_device(), candidates)
-        ordered = [current] + [d for d in candidates if d != current] if current else candidates
-    else:
-        current, ordered = selected, (selected,)
+def works(device):
+    """Whether a test frame of this camera is usable; the result is printed."""
+    result = probe_frame(device["path"])
+    status = result["status"]
+    detail = (f'{result["width"]}x{result["height"]}, mean {result["mean"]:.1f}, '
+              f'contrast {result["std"]:.1f}, dark pixels {result["darkness"]:.1f}%, {status}'
+              if status in ("ok", "dark") else f'{status}: {result["detail"]}')
+    print(f'{device["path"]}  {device["name"]}: {detail}', flush=True)
+    if status == "dark":
+        print("The frame is dark or uniform. Check the privacy shutter and configure the infrared emitter.", flush=True)
+    return status == "ok"
+
+
+def automatic(found):
+    """The infrared candidate that works: the configured one, tried first, or the only one."""
+    # Grey-family formats indicate candidacy, not verified IR sensitivity.
+    candidates = [d for d in found if d["candidate"]]
+    print(f"Infrared candidates: {len(candidates)}", flush=True)
+    current = resolve_device(configured_device(), candidates)
     good = []
-    for device in ordered:
-        result = probe_frame(device["path"])
-        status = result["status"]
-        detail = (f'{result["width"]}x{result["height"]}, mean {result["mean"]:.1f}, '
-                  f'contrast {result["std"]:.1f}, dark pixels {result["darkness"]:.1f}%, {status}'
-                  if status in ("ok", "dark") else f'{status}: {result["detail"]}')
-        print(f'{device["path"]}  {device["name"]}: {detail}', flush=True)
-        if status == "dark":
-            print("The frame is dark or uniform. Check the privacy shutter and configure the infrared emitter.", flush=True)
-        if selected is not None or (status == "ok" and device == current):
-            return device if status == "ok" else None
-        if status == "ok":
+    for device in sorted(candidates, key=lambda d: d != current):
+        if works(device):
             good.append(device)
+            if device == current:
+                break
     if len(good) == 1:
         return good[0]
-    if len(good) > 1:
+    if good:
         raise RuntimeError("More than one infrared candidate works. Select a camera and test it explicitly.")
     raise RuntimeError("No usable infrared candidate. Configure the emitter or select and test a camera; no colour fallback was selected.")
-
-
-automatic = _probe_candidates
 
 
 def apply_device(device, user):
     """Saved by its stable path (an old /dev/videoN value is read as before
     and replaced here); then the running containers with cameras are made
     again (locachy-app cameras), so that none keeps the face camera."""
-    if not user:
-        raise ValueError("--user is required to apply the camera choice")
     path = stable_path(device["path"])
     subprocess.run([HOWDY, "-U", user, "set", "device_path", path], check=True, timeout=10)
     if configured_device() != path or os.path.realpath(path) != device["path"]:
@@ -260,7 +253,7 @@ def run(args):
     if test and not device:
         raise ValueError("Not an available V4L2 video capture device")
     if device:
-        if _probe_candidates(found, selected=device) is None:
+        if not works(device):
             if add:
                 raise RuntimeError("The configured camera failed. Test a different camera or configure the emitter before enrolling.")
             return 1
@@ -280,8 +273,6 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--probe":
         probe_child(sys.argv[2])
         return 0
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("list", "ordinary", "auto", "test", "add"))
     parser.add_argument("device", nargs="?")

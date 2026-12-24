@@ -26,6 +26,7 @@ DKMS_KEYS = {
     "BUILT_MODULE_NAME[0]": re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,54}$"),
 }
 RECORD = "var/lib/locachy/driver-packages"  # what is registered here: NAME/VERSION and its machines/ directory
+BARE = RECORD + ".no-headers"  # the kernels said to have no headers
 STATUS_RE = re.compile(r"^([^/,\s]+/[^,:\s]+)(?:, ([^,\s]+), [^:]+)?: (\w+)", re.M)  # NAME/VERSION[, KERNEL, ARCH]: STATE
 UNFINISHED = Path(".building")  # in a /usr/src copy whose sources not every kernel's module is made from yet
 
@@ -110,8 +111,9 @@ def update(root, gpu):
     trees = sorted(p.parent for p in (root / "usr/lib/modules").glob("*/modules.order")
                    if not (p.parent / ".locachy-preserved").exists())
     bare = {tree.name for tree in trees if not (tree / "build").is_dir()}
-    if bare and wanted:
-        print(f"locachy-drivers: no headers, so nothing is built for kernel {' '.join(sorted(bare))}", file=sys.stderr, flush=True)
+    if wanted and (new := bare - set(lsys.read_text_or(root / BARE).split())):
+        print(f"locachy-drivers: no headers, so nothing is built for kernel {' '.join(sorted(new))}", file=sys.stderr, flush=True)
+    locachy_config.write_dropin(root / BARE, "".join(f"{kernel}\n" for kernel in sorted(bare)) if wanted and bare else None)
     current = {pkg["ref"] for pkg in wanted.values()}
     for ref in sorted(known, key=lambda ref: (ref not in current, ref)):  # old versions last: in use until then
         package, copy = ref.split("/")[0], copy_of(ref)

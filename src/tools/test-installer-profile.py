@@ -26,28 +26,11 @@ def copy_helpers(dest):
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
-# Minimal unused upstream context (archiso v92 mkarchiso) so command doubles
-# exercise the same patch.
-ARCHISO_PATCH_CONTEXT = '''
-    # Copy systemd-boot configuration files
-    cp -r --remove-destination -- "${work_dir}/loader" "${isofs_dir}/"
-
-    # Copy EFI binaries and related files
-    _make_common_bootmode_uefi.systemd-boot_copy_files "${uefi_arch[$arch]}"
-    # Set up mixed mode booting for x86_64 systems with IA32 UEFI
-    if [[ "$arch" == 'x86_64' && -e "${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-bootia32.efi" ]]; then
-        _msg_info "Setting up systemd-boot for mixed mode booting..."
-        _make_common_bootmode_uefi.systemd-boot_copy_files 'IA32'
-    fi
-
-    if compgen -G "${isofs_dir}/shell"*'.efi' >/dev/null; then
-        efiboot_rootdir_files+=("${isofs_dir}/shell"*'.efi')
-    fi
-    mcopy -s -i "${efibootimg}" "${efiboot_rootdir_files[@]}" '::/'
-    if compgen -G "${isofs_dir}/boot/memtest86+/memtest"*'.efi' >/dev/null; then
-        mmd -i "${efibootimg}" '::/boot' '::/boot/memtest86+'
-        mcopy -i "${efibootimg}" \\
-'''
+# What the tracked patch changes in archiso's mkarchiso (v92), from the patch itself, so
+# that command doubles exercise the same patch. Never run: a double exits before it.
+ARCHISO_PATCH_CONTEXT = "\n" + "".join(
+    line[1:] + "\n" for line in (SOURCE / "installer/archiso-readonly-seed.patch").read_text().splitlines()
+    if line[:1] in (" ", "-") and not line.startswith("---") or not line)
 # What a mkarchiso double (-w BUILD -o OUT PROFILE) leaves of a medium: a program
 # its root's hook built there, and the image.
 MEDIUM_MADE = '''bin=$2/x86_64/airootfs/usr/local/bin
@@ -194,8 +177,11 @@ class InstallerProfile(unittest.TestCase):
         self.assertNotIn("grub", packages)  # UEFI through systemd-boot, from the live system's systemd
         self.assertNotIn("linux-cachyos-bore", packages)
         self.assertTrue({"openssh", "cloud-init"} <= set(packages))  # Do not trim the packaged baseline.
-        self.assertEqual((profile / "airootfs/etc/mkinitcpio.conf.d/archiso.conf").read_text(),
-                         (self.baseline / "airootfs/etc/mkinitcpio.conf.d/archiso.conf").read_text())
+        # The initramfs finds the medium with LOCachy's hook, after archiso's own, which it calls.
+        self.assertEqual((live / "etc/mkinitcpio.conf.d/archiso.conf").read_text(),
+                         "HOOKS=(base udev modconf archiso locachy_medium block filesystems)\n")
+        for name in ("hooks/locachy_medium", "install/locachy_medium", "install/archiso"):
+            self.assertEqual((live / "etc/initcpio" / name).read_bytes(), (SOURCE / "installer/initcpio" / name).read_bytes())
         definition = (profile / "profiledef.sh").read_text()
         # The baseline's line is kept; LOCachy's override after it wins when sourced.
         self.assertIn("bootmodes=('bios.syslinux' 'uefi.grub')", definition)
@@ -208,12 +194,12 @@ class InstallerProfile(unittest.TestCase):
         self.assertEqual(definition.count((self.src / "installer/profiledef.append").read_text()), 1)
         self.assertEqual((live / "etc/issue").read_bytes(), (self.src / "installer/issue").read_bytes())
         self.assertEqual([p.name for p in (live / "etc/pacman.d/hooks").iterdir()], ["95-locachy-medium-programs.hook"])
-        self.assertNotIn("systemd-ukify", packages)
+        self.assertNotIn("apk-tools", packages)  # there are no board kernels here
+        self.assertFalse((profile / "grub-embed.cfg").exists())
 
     def test_arm64_medium_has_its_architectures_packages_repositories_and_kernel(self):
         """The same profile from the same files, on an ARM64 machine: Arch Linux ARM's repositories and
-        package names, its mirror list package's list, and a pacman hook that makes the kernel the boot
-        entries name (its Exec is what test-boot-kernel.py runs)."""
+        package names, its mirror list package's list, and GRUB, whose menu chooses the kernel by the board."""
         self.machine("aarch64")
         shutil.copyfile(SOURCE / "link/locachy-repos", self.src / "link/locachy-repos")
         (self.baseline / "packages.x86_64").write_text(
@@ -235,19 +221,68 @@ class InstallerProfile(unittest.TestCase):
         packages = (profile / "packages.aarch64").read_text().splitlines()
         self.assertEqual(len(packages), len(set(packages)))
         self.assertLessEqual({"base", "openssh", "linux-aarch64", "linux-firmware", "archlinuxarm-keyring",
-                              "systemd-ukify", "rate-mirrors", "networkmanager"}, set(packages))
+                              "apk-tools", "rate-mirrors", "networkmanager"}, set(packages))
         self.assertFalse({"linux", "hyperv", "open-vm-tools", "syslinux", "virtualbox-guest-utils-nox",
                           "intel-ucode", "amd-ucode", "reflector"} & set(packages))
         definition = (profile / "profiledef.sh").read_text()
         self.assertIn('\narch="aarch64"\n', definition)
         self.assertNotIn("x86", definition)
         self.assertNotIn("x86", (live / "etc/issue").read_text())
-        hook = (live / "etc/pacman.d/hooks/90-locachy-medium-kernel.hook").read_text()
-        self.assertIn("\nTarget = boot/Image\n", hook)
-        command = hook.split("\nExec = ", 1)[1].split()
-        self.assertEqual(command[-2:], ["--medium", "/boot/vmlinuz-linux"])  # as the baseline's entry has it
-        self.assertIn("/vmlinuz-linux\n", (profile / "efiboot/loader/entries/01-archiso-linux.conf").read_text())
-        self.assertIn("locachy.mode=rescue", (profile / "efiboot/loader/entries/02-locachy-rescue.conf").read_text())
+        self.assertEqual(definition.rindex("bootmodes=("), definition.index("bootmodes=('uefi.grub')\n"))
+        self.assertEqual({path.name for path in (profile / "grub").iterdir()}, {"grub.cfg", "loopback.cfg"})  # nothing of archiso's
+        menu = (profile / "grub/grub.cfg").read_text()
+        self.assertIn(" archisosearchuuid=%ARCHISO_UUID% ", menu)  # the image's own ID
+        self.assertIn(" locachy.mode=rescue ", menu)
+        self.assertIn("'%ARCHISO_SEARCH_FILENAME%'", (profile / "grub-embed.cfg").read_text())
+        self.assertFalse((profile / "efiboot/loader/entries/02-locachy-rescue.conf").exists())
+
+    def arm64_build(self, **environment):
+        """A whole run on an ARM64 machine, with medium-boards as a double; where it was called."""
+        self.machine("aarch64")
+        shutil.copyfile(SOURCE / "link/locachy-repos", self.src / "link/locachy-repos")
+        del self.env["LOCACHY_ISO_SB"]
+        self.env.update(environment, TEST_LOG=str(self.root / "log"))
+        (self.bin / "grub-mkstandalone").write_text("#!/bin/sh\n")
+        (self.bin / "grub-mkstandalone").chmod(0o755)
+        (self.src / "installer/medium-boards").write_text(
+            "import json, os, sys\nopen(os.environ['TEST_LOG'], 'a').write(' '.join(sys.argv[1:2]) + '\\n')\n"
+            "if os.environ.get('TEST_FAIL'):\n    sys.exit(int(os.environ['TEST_FAIL']))\n"
+            "json.dump({'kernels': {'slate': {'boards': ['acme,slate']}}}, open(sys.argv[3], 'w'))\n")
+        (self.bin / "mkarchiso").write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$LOCACHY_ISO_BOARDS" "$LOCACHY_MEDIUM_ID" >>"$TEST_LOG"\n'
+            + MEDIUM_MADE.replace("x86_64", "aarch64") + ARCHISO_PATCH_CONTEXT)
+        result = self.run_builder(self.work, self.out)
+        log = self.root / "log"
+        return result, log.read_text().splitlines() if log.exists() else []
+
+    @unittest.skipUnless(importlib.util.find_spec("libfdt") and Path("/etc/pacman.d/mirrorlist").is_file(), "needs libfdt (dtc) and a mirror list")
+    def test_arm64_boards_own_kernels_are_on_the_medium_and_in_its_record(self):
+        result, log = self.arm64_build()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log[:2], ["kernels", str(self.work / "profile/airootfs/usr/local/src/locachy/installer/medium-boards")])
+        self.assertRegex(log[2], r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        self.assertEqual(json.loads((self.out / "build.json").read_text())["board_kernels"], {"kernels": {"slate": {"boards": ["acme,slate"]}}})
+
+    @unittest.skipUnless(importlib.util.find_spec("libfdt") and Path("/etc/pacman.d/mirrorlist").is_file(), "needs libfdt (dtc) and a mirror list")
+    def test_arm64_a_medium_without_boards_kernels_only_when_asked_for(self):
+        result, log = self.arm64_build(TEST_FAIL="3")  # the key is not accepted
+        self.assertEqual((result.returncode, log), (3, ["kernels"]))
+        self.assertIn("LOCACHY_BOARD_KERNELS=0 makes a medium without them", result.stderr)
+        self.assertFalse(list(self.out.iterdir()))
+        shutil.rmtree(self.work)
+        shutil.rmtree(self.out)
+        (self.root / "log").unlink()
+        self.env["LOCACHY_ISO_SB"] = "0"
+        result, log = self.arm64_build(LOCACHY_BOARD_KERNELS="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(log[0].endswith("/medium-boards"))  # the generic kernel's boards all the same
+        self.assertEqual(json.loads((self.out / "build.json").read_text())["board_kernels"], {})
+
+    def test_archiso_s_hooks_have_changed(self):
+        (self.baseline / "airootfs/etc/mkinitcpio.conf.d/archiso.conf").write_text("HOOKS=(base systemd medium)\n")
+        result = self.run_builder("--profile-only", self.work, self.out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("archiso's hooks changed", result.stderr)
 
     def test_the_signed_boot_chain_is_refused_for_arm64(self):
         self.machine("aarch64")

@@ -107,8 +107,8 @@ install the `winmaint` module in Settings).
   minimum size). For a LUKS root, the LUKS2 data payload offset is queried from
   `cryptsetup luksDump --dump-json-metadata` (with text `cryptsetup luksDump`
   fallback only for LUKS1, failing closed if the offset cannot be determined),
-  and the active dm-crypt mapper name is discovered dynamically from the root
-  device path, `/sys/block/dm-*/dm/name`, or `dmsetup`. It then writes a plain
+  and the active dm-crypt mapper name is the one `lsblk` gives the root's
+  device. It then writes a plain
   `key=value` shrink plan to `/var/lib/locachy/winmaint/shrink-plan.conf`
   inside the root filesystem (encrypted inside LUKS2 when full-disk encryption
   is active, never on unencrypted `/efi`). `locachy-boot` detects the armed plan

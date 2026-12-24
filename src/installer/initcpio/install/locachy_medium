@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+# What a board's USB ports, disks, keys and screen hang on: the modules for the devices in its kernel's DeviceTrees.
+# One that asks for a firmware file waits for the live system, which has it.
+_medium_board_modules() {
+    local tree=/usr/lib/modules/$KERNELVERSION trees=/boot/dtbs name about
+    [[ ! -e $tree/pkgbase ]] || trees=/boot/dtb-$(<"$tree/pkgbase")
+    [[ -d $trees ]] || return 0
+    # The byte before a name is its property's: a printable one is taken for the name's first letter.
+    awk 'NR == FNR { named[$0]; named[substr($0, 2)]; next }
+         $1 == "alias" && sub(/^of:N[^T]*T[^C]*C/, "", $2) && $2 in named { print $3 }' \
+        <(find "$trees" -name '*.dtb*' -exec gzip -cdf {} + | strings) "$tree/modules.alias" | sort -u |
+        while read -r name; do
+            about=$(modinfo -k "$KERNELVERSION" "$name")
+            [[ $about == *$'\nfirmware:'* || ${about%%$'\n'*} =~ /(sound|media|net|bluetooth|nfc|iio)/ ]] || echo "$name"
+        done
+}
+
+build() {
+    # shellcheck disable=SC2046
+    map add_module $(_medium_board_modules) 'nls_utf8?' 'nls_iso8859_1?' 'evdev?' 'hid_generic?'
+    map add_binary blkid losetup lsblk
+    add_runscript
+}

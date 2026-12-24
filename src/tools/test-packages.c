@@ -809,6 +809,7 @@ int main(int argc, char **argv)
      * With keys-wanted, apply and build stop as locachy-build does for
      * source signing keys not trusted yet (its lines, its untrusted-keys). */
     const char *lyre = "40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C", *obfs = "07948FFA64160A425BCD27EAC732B1D1C28F4E2F";
+    const char *board = "2FDB7D2828407F888583F6CE11A67EBD04589257D7F091303FB301B33CFB034F"; /* a SHA-256, not OpenPGP */
     char script_text[8192];
     snprintf(script_text, sizeof script_text,
              "#!/bin/sh\necho \"pkg $*\" >>%s/calls\n"
@@ -847,6 +848,11 @@ int main(int argc, char **argv)
              "    echo \"pkg${i} ${fpr}\" >>%s/untrusted-keys\n"
              "    i=$((i + 1))\n"
              "  done; exit 3\nfi\n"
+             "if [ \"$1\" = build ] && [ -e %s/keys-board ]; then\n" /* as refuse_board_key writes them */
+             "  echo 'Source key to trust: linux-board %s'\n"
+             "  echo '  owner:        Acme Linux, https://acme.example'\n"
+             "  echo '  fingerprint:  %s'; echo 'Trust them: locachy-build --trust-key %s'\n"
+             "  echo 'linux-board %s' >%s/untrusted-keys; exit 3\nfi\n"
              "if [ \"$1\" = build ] && [ -e %s/choices-wanted ]; then\n"
              "  echo 'AUR provider to choose: electron34 electron34>=34.0'\n"
              "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
@@ -865,7 +871,7 @@ int main(int argc, char **argv)
              "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
              "  exit 4\nfi\n"
              "echo done\n",
-             dir, dir, obfs, obfs, obfs, dir, dir, dir, dir, dir, dir, dir);
+             dir, dir, obfs, obfs, obfs, dir, dir, dir, dir, dir, board, board, board, board, dir, dir, dir, dir);
     put("app", script_text);
     chmod(D("pkg"), 0755);
     chmod(D("app"), 0755);
@@ -1143,6 +1149,27 @@ int main(int argc, char **argv)
     unlink(D("keys-many"));
     unlink(D("untrusted-keys"));
     puts("PASS many source keys (>32) in short pane: all 35 kept, trust command preserved and uncut");
+
+    /* The board's kernel comes with a key that is not OpenPGP: whose it is and
+     * what it allows instead of a recipe, its 64 digits whole, one command. */
+    put("keys-board", "");
+    run("stopped for the board kernel's key: its owner, what it allows, the whole fingerprint",
+        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, KEY('c' & 0x1F, KEYS_CTRL), NARROW, SNAP, END });
+    assert(nwanted == 1);
+    snprintf(expect, sizeof expect, "%-24s %s", "linux-board",
+             "2FDB 7D28 2840 7F88 8583 F6CE 11A6 7EBD  0458 9257 D7F0 9130 3FB3 01B3 3CFB 034F");
+    assert(snap_has(0, expect));
+    assert(snap_has(0, "Key of Acme Linux, https://acme.example; its owner can replace the kernel"));
+    assert(!snap_has(0, "validpgpkeys"));
+    snprintf(command, sizeof command, "sudo locachy-build --trust-key %s", board);
+    assert(snap_has(0, command) && strcmp(copied[0], command) == 0);
+    assert(snap_has(1, board)); /* narrow: the command has it whole */
+    put("untrusted-keys", "");
+    unlink(D("keys-board"));
+    run("the board kernel's key trusted in a terminal", (const int[]){ SNAP, END });
+    assert(snap_has(0, "034F   trusted now") && snap_has(0, "All of them are trusted now: g continues where it stopped."));
+    unlink(D("untrusted-keys"));
+    puts("PASS the board kernel's key: owner, what it allows and the whole fingerprint shown; trusted now once accepted");
 
     /* A container's build stops to choose an AUR dependency provider (exit 4 /
      * state "choices"): live transition auto-opens the shared picker so Enter

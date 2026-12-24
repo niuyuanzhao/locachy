@@ -14,9 +14,9 @@
 #   - the tor user's connections: with bridges, TCP anywhere and DNS
 #     (lyrebird's WebTunnel finds its host); via mihomo, only mihomo's port for
 #     Tor (127.0.0.1:7891), which sends them through one of its proxies
-#   - via mihomo, mihomo's own connections (MIHOMO_FRONT_MARK) go out: it is
-#     Tor's front. Its ports are closed to every other program: it carries
-#     Tor only
+#   - via mihomo, mihomo's own connections (LOCACHY_CLASH_FRONT_MARK) go out:
+#     it is Tor's front. Its ports are closed to every other program: it
+#     carries Tor only
 #   - with bridges, what goes into mihomo's TUN is mihomo's (it is above Tor);
 #     mihomo's own connections then go through Tor as everyone's do
 #   - DNS (port 53, UDP and TCP), wherever it is sent, to Tor's DNSPort
@@ -38,22 +38,11 @@
 # switch). Root in locachy-net could change them, as root could on Tails.
 set -u
 
-SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-_rc_sh=$SELF_DIR/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
-. "$_rc_sh" || exit 1
+. "$(dirname "$0")/locachy_rc.sh" || exit 1
 
 NS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT}
 TOR_USER=${LOCACHY_TOR_USER:-tor}
 TABLE="inet locachy-tor"
-# Shared numbers (locachy_rc.sh), as tor-client and clash-client use them.
-TRANS_PORT=$LOCACHY_TOR_TRANS_PORT
-DNS_PORT=$LOCACHY_TOR_DNS_PORT
-SOCKS_PORT=$LOCACHY_TOR_SOCKS_PORT          # on 127.0.0.1 (tor-client)
-MIHOMO_PORT=$LOCACHY_CLASH_PORT             # mihomo's own (clash-client)
-MIHOMO_TOR_PORT=$LOCACHY_CLASH_TOR_PORT     # its port for Tor (clash-client)
-MIHOMO_FRONT_MARK=$LOCACHY_CLASH_FRONT_MARK # its connections as Tor's front (clash-client)
-TUN=$LOCACHY_CLASH_DEVICE                   # its TUN (clash-client)
 
 # Private or link-local IPv4 CIDR (RFC 1918, RFC 6598, RFC 3927) only: a rogue
 # DHCP server naming public address space as a link subnet never bypasses Tor.
@@ -122,15 +111,15 @@ EOF
         meta nfproto ipv6 return
 EOF
     [ "$front" = none ] || echo "        meta skuid $uid return"
-    [ "$front" != mihomo ] || echo "        meta mark $MIHOMO_FRONT_MARK return"
-    [ "$front" != bridges ] || echo "        oifname \"$TUN\" return"
+    [ "$front" != mihomo ] || echo "        meta mark $LOCACHY_CLASH_FRONT_MARK return"
+    [ "$front" != bridges ] || echo "        oifname \"$LOCACHY_CLASH_DEVICE\" return"
     cat <<EOF
-        ip daddr 127.192.0.0/10 meta l4proto tcp counter name onion redirect to :$TRANS_PORT
-        udp dport 53 counter name dns redirect to :$DNS_PORT
-        tcp dport 53 counter name dns redirect to :$DNS_PORT
+        ip daddr 127.192.0.0/10 meta l4proto tcp counter name onion redirect to :$LOCACHY_TOR_TRANS_PORT
+        udp dport 53 counter name dns redirect to :$LOCACHY_TOR_DNS_PORT
+        tcp dport 53 counter name dns redirect to :$LOCACHY_TOR_DNS_PORT
         fib daddr type local return
         ip daddr @lan return
-        meta l4proto tcp counter name redirected redirect to :$TRANS_PORT
+        meta l4proto tcp counter name redirected redirect to :$LOCACHY_TOR_TRANS_PORT
     }
 
     chain output {
@@ -140,15 +129,15 @@ EOF
 EOF
     if [ "$front" = mihomo ]; then
         cat <<EOF
-        fib daddr type local tcp dport $MIHOMO_PORT counter name dropped reject with tcp reset
-        fib daddr type local tcp dport $MIHOMO_TOR_PORT meta skuid != $uid counter name dropped reject with tcp reset
+        fib daddr type local tcp dport $LOCACHY_CLASH_PORT counter name dropped reject with tcp reset
+        fib daddr type local tcp dport $LOCACHY_CLASH_TOR_PORT meta skuid != $uid counter name dropped reject with tcp reset
 EOF
     fi
-    echo "        ip daddr 127.0.0.1 tcp dport $SOCKS_PORT counter name socks accept"
+    echo "        ip daddr 127.0.0.1 tcp dport $LOCACHY_TOR_SOCKS_PORT counter name socks accept"
     echo "        fib daddr type local accept"
     [ "$front" = none ] || echo "        meta skuid $uid jump tor"
-    [ "$front" != mihomo ] || echo "        meta mark $MIHOMO_FRONT_MARK counter name front accept"
-    [ "$front" != bridges ] || echo "        oifname \"$TUN\" accept"
+    [ "$front" != mihomo ] || echo "        meta mark $LOCACHY_CLASH_FRONT_MARK counter name front accept"
+    [ "$front" != bridges ] || echo "        oifname \"$LOCACHY_CLASH_DEVICE\" accept"
     cat <<EOF
         ip daddr @lan udp dport 137 counter name dropped reject
         ip daddr @lan counter name lan accept
@@ -220,7 +209,7 @@ table inet $table {
         socket cgroupv2 level $level "$path" jump tor_only
     }
     chain tor_only {
-        ip daddr 127.0.0.1 tcp dport $SOCKS_PORT counter name socks accept
+        ip daddr 127.0.0.1 tcp dport $LOCACHY_TOR_SOCKS_PORT counter name socks accept
         meta l4proto tcp counter name dropped reject with tcp reset
         counter name dropped reject
     }

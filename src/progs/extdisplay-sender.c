@@ -298,8 +298,7 @@ static int queue_frame(struct sender *s, const void *data, size_t len, int video
     return 0;
 }
 
-static int queue_json(struct sender *s, const char *format, ...) __attribute__((format(printf, 2, 3)));
-static int queue_json(struct sender *s, const char *format, ...)
+__attribute__((format(printf, 2, 3))) static int queue_json(struct sender *s, const char *format, ...)
 {
     char text[192];
     va_list args;

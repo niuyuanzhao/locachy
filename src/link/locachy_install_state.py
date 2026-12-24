@@ -10,7 +10,6 @@ from functools import partial, partialmethod
 import hashlib
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import time
@@ -37,7 +36,7 @@ DEPENDENTS = {
     "extra-volumes": (),
     "winmaint": (),
 }
-PACKAGE_INPUTS = ("packages", "link/locachy_sys.py", "link/modules.json", "link/declare-packages", "link/declared-packages-baseline.json",
+PACKAGE_INPUTS = ("packages", "link/locachy_sys.py", "link/locachy_board.py", "link/modules.json", "link/declare-packages", "link/declared-packages-baseline.json",
                   "link/install-pkg-tools", "link/locachy-build", "link/locachy-pkg", "link/locachy-repos",
                   "link/locachy_upstream.py", "link/locachy_transaction.py", "link/locachy_stack.py",
                   "link/local-package-gate", "pkgbuilds", "aur-patches", "make-root.sh")
@@ -45,7 +44,7 @@ PACKAGE_INPUTS = ("packages", "link/locachy_sys.py", "link/modules.json", "link/
 SYSTEM_INPUTS = ("base", "init", "progs", "edit", "link", "po", "machines", "containers", "make.sh", "packages", "rc.conf",
                  "tools/base-library.sh", "tools/gen_init_cpio.c", "pkgbuilds/labwc-locachy/locachy-vout.h")
 SOURCE_INPUTS = SYSTEM_INPUTS + ("tools", "pkgbuilds", "aur-patches", "make-root.sh")
-BUILD_ENV = ("WITH_IME", "WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS", "LOCACHY_INSTALLER")
+BUILD_ENV = ("WITH_IME", "WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS", "WITH_KERNEL", "LOCACHY_INSTALLER")
 
 
 def digest(value):
@@ -81,14 +80,10 @@ write_text = lambda path, value: locachy_config.atomic_write_bytes(
 class Stages:
     def __init__(self, directory):
         self.path = Path(directory) / "stages.json"
-        self.stages = {}
-        if self.path.exists():
-            if self.path.is_symlink() or not stat.S_ISREG(self.path.stat().st_mode):
-                raise ValueError("installation stage record is not a regular file")
-            data = locachy_config.read_json_record(self.path)
-            if data.get("schema") != SCHEMA or not isinstance(data.get("stages"), dict):
-                raise ValueError("unsupported installation stage record")
-            self.stages = data["stages"]
+        data = locachy_config.read_json_record(self.path, default={"schema": SCHEMA, "stages": {}}, expect_dict=True)
+        if data.get("schema") != SCHEMA or not isinstance(data.get("stages"), dict):
+            raise ValueError("unsupported installation stage record")
+        self.stages = data["stages"]
 
     def needed(self, stage, fingerprint):
         entry = self.stages.get(stage, {})
@@ -126,11 +121,7 @@ def rebuild_patches(source, root):
     """A changed installer overlay is not satisfied by an old same-version AUR package."""
     source, root = Path(source), Path(root)
     path = root / ".locachy-installer/aur-patches.json"
-    if path.is_symlink():
-        raise ValueError("AUR patch record must not be a symlink")
-    before = locachy_config.read_json_record(path, default={})
-    if not isinstance(before, dict):
-        raise ValueError("invalid AUR patch record")
+    before = locachy_config.read_json_record(path, default={}, expect_dict=True)
     current = {p.stem: files_digest(source, (str(p.relative_to(source)),))
                for p in sorted((source / "aur-patches").glob("*.sed"))}
     changed = []
@@ -153,35 +144,33 @@ def rebuild_patches(source, root):
     return 0
 
 
+COMMANDS = {"fingerprint": "SOURCE STAGE TARGET LEVEL CPU", "needed": "DIRECTORY STAGE FINGERPRINT",
+            "begin": "DIRECTORY STAGE", "complete": "DIRECTORY STAGE FINGERPRINT",
+            "rebuild-patches": "SOURCE packages TARGET"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("fingerprint", "needed", "begin", "complete", "rebuild-patches"))
+    parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("directory")
     parser.add_argument("stage")
     parser.add_argument("extra", nargs="*")
     args = parser.parse_args()
+    if (len(args.extra) != len(COMMANDS[args.command].split()) - 2
+            or args.command == "rebuild-patches" and args.stage != "packages"):
+        parser.error(f"{args.command} {COMMANDS[args.command]}")
     if args.command == "fingerprint":
-        if len(args.extra) != 3:
-            parser.error("fingerprint SOURCE STAGE TARGET LEVEL CPU")
         print(build_input(args.directory, args.extra[0], args.stage, args.extra[1], args.extra[2]))
         return 0
     if args.command == "rebuild-patches":
-        if len(args.extra) != 1 or args.stage != "packages":
-            parser.error("rebuild-patches SOURCE packages TARGET")
         return rebuild_patches(args.directory, args.extra[0])
     state = Stages(args.directory)
     if args.command == "needed":
-        if len(args.extra) != 1:
-            parser.error("needed DIRECTORY STAGE FINGERPRINT")
         # A known reusable success has its own code: parse/read errors must
         # never look like a successful stage that can be skipped.
         return 0 if state.needed(args.stage, args.extra[0]) else 10
-    if args.command == "begin":
-        state.begin(args.stage)
-    else:
-        if len(args.extra) != 1:
-            parser.error("complete DIRECTORY STAGE FINGERPRINT")
-        state.complete(args.stage, args.extra[0])
+    # begin takes no fingerprint, complete one.
+    getattr(state, args.command)(args.stage, *args.extra)
     return 0
 
 

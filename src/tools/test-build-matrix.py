@@ -149,7 +149,7 @@ class BuildMatrix(unittest.TestCase):
 
     def test_manifest_of_every_level_is_its_architectures_without_ime(self):
         """The base list as the level's architecture has it, the IME packages out and what follows them kept,
-        the mirror lists the level uses added; the sections left out written into rc.conf."""
+        the mirror lists the level uses added."""
         text = (SOURCE / "make-root.sh").read_text()
         marker = 'python3 -I -B - "$s" '
         self.assertIn(marker, text)
@@ -166,29 +166,25 @@ class BuildMatrix(unittest.TestCase):
                 (root / "packages").write_text(original)
                 shutil.copyfile(SOURCE / "rc.conf", root / "rc.conf")
                 env = dict(os.environ, s=str(root), cachy=" ".join(mirrors), target_arch=arch, LOCACHY_INSTALLER="1",
-                           **dict(dict.fromkeys(("WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS"), ""), WITH_IME="0",
+                           **dict(dict.fromkeys(("WITH_FEATURES", "WITH_EXTRA_PACKAGES"), ""), WITH_IME="0",
                                   **choices))
                 result = subprocess.run(["bash", "-euc", block], env=env, text=True, capture_output=True)
-                off = {key for key, value in cfg.read_conf_file(root / "rc.conf").items()
-                       if key.startswith("repo_") and value == "0"}
-                return result, cfg.manifest_names((root / "packages").read_text()), off
+                return result, cfg.manifest_names((root / "packages").read_text())
 
             for level, arch in ((level, arch) for arch, entry in lsys.ARCH_TABLE.items() for level in entry["levels"]):
                 with self.subTest(level=level):
                     mirrors = subprocess.run([sys.executable, "-IB", str(root / "link/locachy-repos"),
                                               "cachyos-levels", "--level", level, "--cpu", level],
                                              check=True, capture_output=True, text=True).stdout.split()
-                    result, leaves, off = select(arch, mirrors, WITH_REPOS="core,extra")
+                    result, leaves = select(arch, mirrors)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     lists = [f"cachyos-{lv}-mirrorlist" for lv in mirrors]
                     self.assertEqual(sorted(leaves), sorted([*lsys.filter_base_packages(BASE, arch), "later-feature", *lists]))
                     if arch == "x86_64":  # the list as it is written
                         self.assertEqual(leaves, [*BASE, "later-feature", *lists])
-                    self.assertEqual(off, {f"repo_{s}" for s in lsys.arch_info(arch)["repo_sections"][2:]})
             for arch in lsys.ARCH_TABLE:
                 with self.subTest(arch=arch):
-                    self.assertEqual(select(arch, [])[2], set())  # no choice: every section
-                    result, leaves, _ = select(arch, [], WITH_FEATURES="gaming")
+                    result, leaves = select(arch, [], WITH_FEATURES="gaming")
                     if arch == "x86_64":
                         self.assertIn("steam", leaves)
                     else:

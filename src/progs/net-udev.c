@@ -20,6 +20,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "file-io.h"
+
 enum {
     UEVENT_GROUP_KERNEL = 1u,
     UEVENT_GROUP_UDEV = 2u,
@@ -45,25 +47,14 @@ static int open_raw_uevent(unsigned int groups, int rcvbuf, int cloexec)
     int fd = socket(AF_NETLINK, type, NETLINK_KOBJECT_UEVENT);
     if (fd < 0) return -1;
     int one = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0) goto fail;
     if (rcvbuf > 0 && setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof rcvbuf) < 0)
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof sa);
-    sa.nl_family = AF_NETLINK;
-    sa.nl_groups = groups;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
+    const struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
+    if (bind(fd, (const struct sockaddr *)&sa, sizeof sa) == 0) return fd;
+fail:
+    base_close(fd);
+    return -1;
 }
 
 static int in_initial_userns(void)
@@ -114,9 +105,7 @@ static int attach_net_filter(int fd)
     int pfd = (int)syscall(__NR_bpf, BPF_PROG_LOAD, &attr, sizeof attr);
     if (pfd < 0) return -1;
     int rc = setsockopt(fd, SOL_SOCKET, SO_ATTACH_BPF, &pfd, sizeof pfd);
-    int saved = errno;
-    close(pfd);
-    errno = saved;
+    base_close(pfd);
     return rc;
 }
 
@@ -133,14 +122,12 @@ static int exec_net_udevd(char **argv)
             fprintf(stderr, "locachy-net-udev: non-initial user namespace cannot load BPF filter; continuing unfiltered\n");
         } else {
             fprintf(stderr, "locachy-net-udev: cannot attach SUBSYSTEM=net BPF filter: %s\n", strerror(err));
-            close(s);
             return 1;
         }
     }
     if (s != UDEV_LISTEN_FD) {
         if (dup2(s, UDEV_LISTEN_FD) < 0) {
             fprintf(stderr, "locachy-net-udev: dup2(%d, %d): %s\n", s, UDEV_LISTEN_FD, strerror(errno));
-            close(s);
             return 1;
         }
         close(s);
@@ -183,12 +170,10 @@ static int udev_packet_is_net(const char *buf, size_t len)
     return 0;
 }
 
+/* Until SIGTERM or SIGINT. main() returns its result: the sockets go with the process. */
 static int relay_host_udev(int host_ns_fd)
 {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_stop_signal;
-    sigemptyset(&sa.sa_mask);
+    const struct sigaction sa = { .sa_handler = on_stop_signal };
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
@@ -199,7 +184,6 @@ static int relay_host_udev(int host_ns_fd)
     }
     if (setns(host_ns_fd, CLONE_NEWNET) < 0) {
         fprintf(stderr, "locachy-net-udev: cannot enter host netns (fd %d): %s\n", host_ns_fd, strerror(errno));
-        close(ns_tx);
         return 1;
     }
     close(host_ns_fd);
@@ -207,7 +191,6 @@ static int relay_host_udev(int host_ns_fd)
     int host_rx = open_raw_uevent(UEVENT_GROUP_UDEV, RELAY_RCVBUF, 1);
     if (host_rx < 0) {
         fprintf(stderr, "locachy-net-udev: cannot open host udev monitor socket: %s\n", strerror(errno));
-        close(ns_tx);
         return 1;
     }
 
@@ -216,23 +199,13 @@ static int relay_host_udev(int host_ns_fd)
         char raw[CMSG_SPACE(sizeof(struct ucred))];
         struct cmsghdr align;
     } cbuf;
-    struct sockaddr_nl dst;
-    memset(&dst, 0, sizeof dst);
-    dst.nl_family = AF_NETLINK;
-    dst.nl_groups = UEVENT_GROUP_UDEV;
+    const struct sockaddr_nl dst = { .nl_family = AF_NETLINK, .nl_groups = UEVENT_GROUP_UDEV };
 
     while (!relay_stop) {
-        struct sockaddr_nl src;
-        memset(&src, 0, sizeof src);
+        struct sockaddr_nl src = { 0 };
         struct iovec iov = { .iov_base = buf, .iov_len = sizeof buf };
-        struct msghdr msg;
-        memset(&msg, 0, sizeof msg);
-        msg.msg_name = &src;
-        msg.msg_namelen = sizeof src;
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.raw;
-        msg.msg_controllen = sizeof cbuf.raw;
+        struct msghdr msg = { .msg_name = &src, .msg_namelen = sizeof src, .msg_iov = &iov, .msg_iovlen = 1,
+                              .msg_control = cbuf.raw, .msg_controllen = sizeof cbuf.raw };
 
         ssize_t n = recvmsg(host_rx, &msg, MSG_TRUNC);
         if (n < 0) {
@@ -242,8 +215,6 @@ static int relay_host_udev(int host_ns_fd)
                 continue;
             }
             fprintf(stderr, "locachy-net-udev: recvmsg failed: %s\n", strerror(errno));
-            close(host_rx);
-            close(ns_tx);
             return 1;
         }
         if ((size_t)n > sizeof buf || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
@@ -261,14 +232,12 @@ static int relay_host_udev(int host_ns_fd)
         }
         if (!root_sender) continue;
         if (udev_packet_is_net(buf, (size_t)n) != 0) continue;
-        if (sendto(ns_tx, buf, (size_t)n, 0, (struct sockaddr *)&dst, sizeof dst) < 0 &&
+        if (sendto(ns_tx, buf, (size_t)n, 0, (const struct sockaddr *)&dst, sizeof dst) < 0 &&
             errno != ESRCH && errno != ENOBUFS && errno != ECONNREFUSED && errno != EINTR) {
             fprintf(stderr, "locachy-net-udev: sendto netns failed: %s\n", strerror(errno));
         }
     }
 
-    close(host_rx);
-    close(ns_tx);
     return 0;
 }
 

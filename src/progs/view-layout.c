@@ -133,44 +133,16 @@ void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const flo
 
 void vl_point_to_item(int rotate, float pw, float ph, double z, double px, double py, double *x, double *y)
 {
-    switch (rotate) {
-    case 90:
-        *x = (ph - py) * z;
-        *y = px * z;
-        break;
-    case 180:
-        *x = (pw - px) * z;
-        *y = (ph - py) * z;
-        break;
-    case 270:
-        *x = py * z;
-        *y = (pw - px) * z;
-        break;
-    default:
-        *x = px * z;
-        *y = py * z;
-    }
+    *x = (rotate == 90 ? ph - py : rotate == 180 ? pw - px : rotate == 270 ? py : px) * z;
+    *y = (rotate == 90 ? px : rotate == 180 ? ph - py : rotate == 270 ? pw - px : py) * z;
 }
 
 void vl_item_to_point(int rotate, float pw, float ph, double z, double x, double y, double *px, double *py)
 {
-    switch (rotate) {
-    case 90:
-        *px = y / z;
-        *py = ph - x / z;
-        break;
-    case 180:
-        *px = pw - x / z;
-        *py = ph - y / z;
-        break;
-    case 270:
-        *px = pw - y / z;
-        *py = x / z;
-        break;
-    default:
-        *px = x / z;
-        *py = y / z;
-    }
+    x /= z;
+    y /= z;
+    *px = rotate == 90 ? y : rotate == 180 ? pw - x : rotate == 270 ? pw - y : x;
+    *py = rotate == 90 ? ph - x : rotate == 180 ? ph - y : rotate == 270 ? x : y;
 }
 
 int vl_item_at(int n, const struct vl_item *items, int x, int y, int nearest)

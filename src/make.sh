@@ -588,11 +588,11 @@ for script in "$src"/link/*; do
     fi
 done
 # Scripts installed into $lib (same basename) and /usr/local/bin (same basename).
-# (The package and input method hooks' scripts and the hooks: install-pkg-tools.)
+# (The package, input method and kernel module hooks' scripts and the hooks: install-pkg-tools.)
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss locachy-steam compute-client \
-    locachy-pacman-guard locachy-modules-preserve gestures gaming-session; do
+    locachy-pacman-guard gestures gaming-session; do
     install_file 755 "$src/link/$f" "$lib/$f"
 done
 for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
@@ -635,8 +635,6 @@ for spec in \
     "644:90-locachy-boot.hook:/etc/pacman.d/hooks/90-locachy-boot.hook" \
     "644:91-locachy-rebuild.hook:/etc/pacman.d/hooks/91-locachy-rebuild.hook" \
     "644:89-locachy-pacman-guard.hook:/etc/pacman.d/hooks/89-locachy-pacman-guard.hook" \
-    "644:10-locachy-modules-pre.hook:/etc/pacman.d/hooks/10-locachy-modules-pre.hook" \
-    "644:10-locachy-modules-post.hook:/etc/pacman.d/hooks/10-locachy-modules-post.hook" \
     "644:pam.d/locachy-lock:/etc/pam.d/locachy-lock" \
     "644:pam.d/locachy-lock-fingerprint:/etc/pam.d/locachy-lock-fingerprint" \
     "644:pam.d/locachy-lock-face:/etc/pam.d/locachy-lock-face" \

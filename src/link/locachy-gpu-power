@@ -228,9 +228,7 @@ def cmd_apply(args):
 def cmd_remove(_args):
     root = root_path()
     remove_managed_dropins()
-    rc = root / "etc/locachy/rc.conf"
-    rc.parent.mkdir(parents=True, exist_ok=True)
-    locachy_config.update(rc.absolute(), {"service_nvidia_powerd": None, "nvidia_powerd": "0"})
+    sync_nvidia_powerd_service(False)
     errors = []
     try:
         if (prev := read_applied_state()) is not None:

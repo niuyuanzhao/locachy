@@ -433,7 +433,7 @@ class WinmaintTests(unittest.TestCase):
             self.assertNotIn("0005", order)
 
             # 2) Layer-3 BootNext-only creates entry without touching BootOrder and sets BootNext.
-            num = efi.set_bootnext_entry("/dev/nvme0n1", 4, p4_guid, esp=esp)
+            num = efi.set_windows_first("/dev/nvme0n1", 4, p4_guid, esp=esp, bootnext=True, label=efi.WINMAINT_LABEL)
             self.assertEqual(bootnext, num)
             self.assertEqual(order, ["0001", "0002", "0004"])
             self.assertNotIn(num, order)
@@ -700,16 +700,16 @@ class WinmaintTests(unittest.TestCase):
             argv = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", qmp_sock="/tmp/q.sock")
             # window-close=off: closing the window never pulls Windows' power.
             self.assertEqual(argv[argv.index("-display") + 1], "gtk,gl=off,window-close=off")
-            argv_gtk = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="gtk,zoom-to-fit=on")
+            argv_gtk = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display="gtk,zoom-to-fit=on")
             self.assertEqual(argv_gtk[argv_gtk.index("-display") + 1], "gtk,zoom-to-fit=on,window-close=off")
             self.assertEqual(wm.locachy_vm.qemu_gtk_display("gtk,window-close=on"), "gtk,window-close=on")
             self.assertEqual(wm.locachy_vm.qemu_gtk_display("none"), "none")
             self.assertEqual(argv[argv.index("-qmp") + 1], "unix:/tmp/q.sock,server=on,wait=off")
             argv_no_qmp = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars")
             self.assertNotIn("-qmp", argv_no_qmp)
-            argv_sdl = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="sdl")
+            argv_sdl = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display="sdl")
             self.assertEqual(argv_sdl[argv_sdl.index("-display") + 1], "sdl,window-close=off")
-            argv_sdl_opt = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="sdl,grab-mod=rctrl")
+            argv_sdl_opt = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display="sdl,grab-mod=rctrl")
             self.assertEqual(argv_sdl_opt[argv_sdl_opt.index("-display") + 1], "sdl,grab-mod=rctrl,window-close=off")
 
         # vm-stop talks QMP: greeting -> qmp_capabilities -> system_powerdown (and quit when still alive).
@@ -788,10 +788,10 @@ class WinmaintTests(unittest.TestCase):
         print("PASS managed winmaint.conf lifecycle and cmd_vm SIGTERM forwarding/cleanup")
 
     def test_16_vm_argv_defaults_hyperv_nvme_io_uring_e1000e_std_gpu(self):
-        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1")
+        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc="127.0.0.1:1")
         s = " ".join(argv)
         cpu = argv[argv.index("-cpu") + 1]
-        self.assertEqual(cpu, wm.HYPERV_CPU)
+        self.assertEqual(cpu, wm.locachy_vm.HYPERV_CPU)
         flags = cpu.split(",")
         for need in ("host", "hv-relaxed", "hv-vapic", "hv-spinlocks=0x1fff", "hv-time", "hv-vpindex", "hv-synic",
                      "hv-stimer", "hv-stimer-direct", "hv-reset", "hv-frequencies", "hv-tlbflush", "hv-ipi"):
@@ -816,9 +816,9 @@ class WinmaintTests(unittest.TestCase):
               "nvme, e1000e, user netdev, virtio-rng, std GPU (virtio-vga only when asked)")
 
     def test_17_vm_argv_virtio_bus_virtio_nic_passt_virtio_iso_std_gpu(self):
-        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1",
-                                  iso_path="/iso/win11.iso",
-                                  disk_bus="virtio", nic="virtio", netdev="passt",
+        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc="127.0.0.1:1",
+                                  iso="/iso/win11.iso",
+                                  disk_bus="virtio", nic="virtio", net="passt",
                                   passt_sock="/run/x/passt.sock",
                                   virtio_iso="/iso/virtio-win.iso", gpu="std")
         s = " ".join(argv)
@@ -835,17 +835,17 @@ class WinmaintTests(unittest.TestCase):
         self.assertIn("ide-cd,drive=cd1,bus=ide.1", s)
         self.assertNotIn("virtio-vga", s)
         self.assertNotIn("-vga", argv)
-        argv_nonet = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1", netdev="none")
+        argv_nonet = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc="127.0.0.1:1", net="none")
         self.assertEqual(argv_nonet[argv_nonet.index("-nic") + 1], "none")
         self.assertNotIn("-netdev", argv_nonet)
-        for bad in (dict(disk_bus="scsi"), dict(nic="rtl8139"), dict(netdev="bridge"), dict(gpu="qxl")):
+        for bad in (dict(disk_bus="scsi"), dict(nic="rtl8139"), dict(net="bridge"), dict(gpu="qxl")):
             with self.assertRaises(ValueError):
                 wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", **bad)
         print("PASS vm argv: --disk-bus virtio (iothread, discard), --nic virtio, sibling passt stream netdev "
               "(spawn=deny), --no-net, virtio-win CD, std GPU; unknown choices refused")
 
     def test_18_share_dir_virtiofs_argv_and_parsing(self):
-        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1",
+        argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc="127.0.0.1:1",
                                   memory_mib=4096, share_sockets=[("datasets", "/run/x/virtiofs-0.sock")])
         s = " ".join(argv)
         self.assertIn("-object memory-backend-memfd,id=mem,size=4096M,share=on", s)
@@ -967,7 +967,7 @@ class WinmaintTests(unittest.TestCase):
         vars_a = TMP / "qemu-parse-vars-a.fd"
         shutil.copyfile(vars_tpl, vars_a)
         argv_a = wm.build_qemu_argv(str(disk), code, str(vars_a), memory_mib=512, cpus=2,
-                                    display_spec="none", gpu="std")
+                                    display="none", gpu="std")
         exited_a, err_a = parse_run(argv_a)
         self.assertFalse(exited_a, f"default VM argv rejected by QEMU: {err_a}")
         print("PASS real QEMU accepts the default VM argv: hv-* CPU, aio=io_uring nvme, e1000e, virtio-rng")
@@ -990,8 +990,8 @@ class WinmaintTests(unittest.TestCase):
         threading.Thread(target=accept_forever, daemon=True).start()
         vars_b = TMP / "qemu-parse-vars-b.fd"
         shutil.copyfile(vars_tpl, vars_b)
-        argv_b = wm.build_qemu_argv(str(disk), code, str(vars_b), memory_mib=512, cpus=2, display_spec="none",
-                                    gpu="std", disk_bus="virtio", nic="virtio", netdev="user",
+        argv_b = wm.build_qemu_argv(str(disk), code, str(vars_b), memory_mib=512, cpus=2, display="none",
+                                    gpu="std", disk_bus="virtio", nic="virtio", net="user",
                                     virtio_iso=str(iso), share_sockets=[("work", str(vfs_sock))])
         try:
             exited_b, err_b = parse_run(argv_b)
@@ -1420,10 +1420,8 @@ class WinmaintTests(unittest.TestCase):
             # Duplicate Disk GUID still fails closed under lsblk fallback.
             dup_tree = json.loads(json.dumps(lsblk_tree))
             dup_tree["blockdevices"][0]["ptuuid"] = nvme1_guid
-            with mock.patch.object(wm, "_lsblk_gpt_map", return_value={
-                "/dev/nvme0n1": wm._gpt_from_lsblk_node(dup_tree["blockdevices"][0], dup_tree["blockdevices"][0]["children"]),
-                "/dev/nvme1n1": wm._gpt_from_lsblk_node(dup_tree["blockdevices"][1], dup_tree["blockdevices"][1]["children"]),
-            }):
+            with mock.patch.object(wm.locachy_sys, "lsblk_devices", side_effect=lambda _cols, *disks, **_kw: [
+                    d for d in dup_tree["blockdevices"] if not disks or d["path"] in disks]):
                 with self.assertRaisesRegex(RuntimeError, "Ambiguous disk GUID"):
                     wm.resolve_state_disk(state, allow_lsblk_fallback=True)
         print("PASS unprivileged lsblk GPT fallback populates candidate_disks, root is_root, resolved_disk and "
@@ -2517,10 +2515,10 @@ Bezeichner {wf_id}
         self.assertEqual(os.lstat(paths["OVMF_VARS_STATE"]).st_uid, uid)
         self.assertFalse((paths["RUN_DIR"] / "swtpm.sock").exists())
         self.assertFalse((paths["RUN_DIR"] / "passt.sock").exists())
-        passt_sibling = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt",
-                                           passt_sock="/run/x/passt.sock", display_spec="none")
+        passt_sibling = wm.build_qemu_argv("/dev/x", "/c", "/v", net="passt",
+                                           passt_sock="/run/x/passt.sock", display="none")
         self.assertIn("spawn=deny", passt_sibling[passt_sibling.index("-sandbox") + 1])
-        passt_legacy = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt", display_spec="none")
+        passt_legacy = wm.build_qemu_argv("/dev/x", "/c", "/v", net="passt", display="none")
         self.assertIn("spawn=allow", passt_legacy[passt_legacy.index("-sandbox") + 1])
         print("PASS vm: refuses root, unattached disk, and missing ISO when Windows is not installed; swtpm, sibling "
               "passt and QEMU run as the VM uid on the attached disk, QEMU under -sandbox with spawn=deny, "

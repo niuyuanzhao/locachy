@@ -108,8 +108,8 @@ struct named {
 };
 static struct disk disks[MAX_DISKS];
 static int ndisks;
-static struct named modules[MAX_ITEMS], containers[MAX_ITEMS], machines[16], imes[8];
-static int nmodules, ncontainers, nmachines, nimes;
+static struct named modules[MAX_ITEMS], containers[MAX_ITEMS], machines[16], imes[8], kernels[8]; /* kernels: text is the source, flag the running one */
+static int nmodules, ncontainers, nmachines, nimes, nkernels;
 static char keymaps[MAX_LIST][48], zones[MAX_LIST][48];
 static int nkeymaps, nzones;
 static char levels[8][16], level_auto[16], cpu_model[48], repo_names[4][16];
@@ -151,7 +151,7 @@ struct extra_disk {
 };
 static struct choices {
     int lang; /* 0 English, 1 Chinese: the system's */
-    int disk_mode, swap_gib, encrypt, boot_lock, ntp, ime, machine, level, rank, copy_network, hibernate;
+    int disk_mode, swap_gib, encrypt, boot_lock, ntp, ime, machine, kernel, level, rank, copy_network, hibernate;
     int secure_boot, secure_boot_microsoft; /* own Secure Boot keys (firmware in setup mode) */
     char disk[64], esp[64], root[64], swap[64];
     struct extra_disk extra[MAX_DISKS];
@@ -344,6 +344,12 @@ static int load_description(void)
     for (int i = 0; i < ncontainers; i++)
         containers[i].def[0] = (unsigned char)jhas(jobj_get(d, "container_defaults"), containers[i].name);
     nmachines = load_named(jobj_get(d, "machines"), machines, 16, "description");
+    defaults.machine = base_text_index(machines, sizeof machines[0], nmachines, jobj_str(d, "machine_detected", ""));
+    if (defaults.machine < 0) defaults.machine = 0; /* the generic one */
+    a = jobj_get(d, "kernels");
+    nkernels = load_named(a, kernels, 8, "source");
+    for (int i = 0; i < nkernels; i++)
+        kernels[i].flag = json_object_get_boolean(jobj_get(json_object_array_get_idx(a, (size_t)i), "running"));
     nkeymaps = load_texts(jobj_get(d, "keymaps"), (keymaps)[0], sizeof (keymaps)[0], MAX_LIST, NULL);
     base_copy_z(zones[0], sizeof zones[0], "auto"); /* first: from the network */
     nzones = 1 + load_texts(jobj_get(d, "timezones"), (zones + 1)[0], sizeof (zones + 1)[0], MAX_LIST - 1, NULL);
@@ -396,10 +402,7 @@ static int load_description(void)
             };
             jobj_decode_fields(p, pf, sizeof pf / sizeof pf[0]);
             q->size = jobj_int64(p, "size", 0);
-            for (int i = 0; i < jlen(m); i++) {
-                size_t n = strlen(q->mounts);
-                snprintf(q->mounts + n, sizeof q->mounts - n, "%s%s", n ? "," : "", jtext(m, i));
-            }
+            for (int i = 0; i < jlen(m); i++) base_append(q->mounts, sizeof q->mounts, ",", "%s", jtext(m, i));
         }
     }
     json_object_put(d);
@@ -471,6 +474,7 @@ static void set_defaults(void)
     c.secure_boot = tpm_setup_mode;
     c.boot_lock = c.ntp = c.rank = 1;
     c.copy_network = defaults.copy_network;
+    c.machine = defaults.machine;
     c.hibernate = -1;
     c.nextra = 0;
     memset(c.extra, 0, sizeof c.extra);
@@ -526,10 +530,7 @@ static void part_text(const struct part *p, char *out, size_t size)
     text_human_size(p->size, sz, sizeof sz);
     snprintf(out, size, "%-16s %10s  %-12s %s%s%s%s", p->path, sz, p->fstype[0] ? p->fstype : "-", p->type,
              p->label[0] ? "  \"" : "", p->label, p->label[0] ? "\"" : "");
-    if (p->mounts[0]) {
-        size_t n = strlen(out);
-        snprintf(out + n, size - n, _("  in use: %s"), p->mounts);
-    }
+    if (p->mounts[0]) base_append(out, size, "", _("  in use: %s"), p->mounts);
 }
 
 /* The steps, and what still keeps each from being right (locachy-install
@@ -573,7 +574,7 @@ enum {
     R_ENC, R_PASS, R_SB, R_SB_MICROSOFT,
     R_USER, R_FULL_NAME, R_PASSWORD, R_HOST, R_LOCK,
     R_LANG, R_TZ, R_NTP, R_IME,
-    R_MACHINE, R_LEVEL, R_CPU, R_RANK, R_UPD_REPO, R_UPD_BRANCH, R_APPS_REPO, R_APPS_BRANCH, R_HIBERNATE,
+    R_MACHINE, R_KERNEL, R_LEVEL, R_CPU, R_RANK, R_UPD_REPO, R_UPD_BRANCH, R_APPS_REPO, R_APPS_BRANCH, R_HIBERNATE,
     R_INSTALL,
     R_DISK = 1000, R_EXTRA_DISK = 1500, R_MODULE = 2000, R_CONTAINER = 3000, R_REPO = 4000, R_PROBLEM = 5000,
 };
@@ -602,10 +603,7 @@ static int array_members(char *out, size_t size, const char *sep)
     if (out) out[0] = '\0';
     for (int i = 0; i < c.nextra; i++) {
         if (c.extra[i].action != EXTRA_ARRAY) continue;
-        if (out) {
-            size_t used = strlen(out);
-            snprintf(out + used, size - used, "%s%s", used ? sep : "", c.extra[i].disk);
-        }
+        if (out) base_append(out, size, sep, "%s", c.extra[i].disk);
         n++;
     }
     return n;
@@ -785,8 +783,7 @@ struct entry {
 static struct entry entries[MAX_ENTRIES];
 static int nentries;
 
-static void add(int id, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void add(int id, const char *fmt, ...)
+__attribute__((format(printf, 2, 3))) static void add(int id, const char *fmt, ...)
 {
     if (nentries == MAX_ENTRIES) return;
     va_list ap;
@@ -797,8 +794,7 @@ static void add(int id, const char *fmt, ...)
 }
 
 /* An item: its label, padded to the column of the values, and its value. */
-static void add_value(int id, const char *label, int adjust, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
-static void add_value(int id, const char *label, int adjust, const char *fmt, ...)
+__attribute__((format(printf, 4, 5))) static void add_value(int id, const char *label, int adjust, const char *fmt, ...)
 {
     char pad[160], value[1024];
     va_list ap;
@@ -829,6 +825,20 @@ static const char *auto_label(int is_auto, const char *val, const char *detected
     slot ^= 1;
     snprintf(buf[slot], sizeof buf[slot], _("auto (%s)"), detected);
     return buf[slot];
+}
+
+static const char *machine_label(void)
+{
+    const struct named *m = &machines[c.machine];
+    return !nmachines ? "-" : m->text[0] ? m->text : m->name;
+}
+
+static const char *kernel_label(void)
+{
+    static char buf[160];
+    snprintf(buf, sizeof buf, kernels[c.kernel].flag ? _("%s (this session runs on it)") : _("%s (not tried on this computer)"),
+             kernels[c.kernel].name);
+    return buf;
 }
 
 /* A choice row declares its storage and kind once; rows with external effects
@@ -864,6 +874,7 @@ static const struct ui_field_spec wizard_fields[R_INSTALL] = {
     [R_ARR_ENC] = { .id = R_ARR_ENC, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct choices, array_encrypt), .size = sizeof c.array_encrypt, .label = N_("Array encryption"), .options = volume_encryption, .noptions = sizeof volume_encryption / sizeof *volume_encryption },
     [R_IME] = { .id = R_IME, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct choices, ime), .size = sizeof c.ime, .label = N_("Input method") },
     [R_MACHINE] = { .id = R_MACHINE, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct choices, machine), .size = sizeof c.machine, .label = N_("Machine profile") },
+    [R_KERNEL] = { .id = R_KERNEL, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct choices, kernel), .size = sizeof c.kernel, .label = N_("Kernel") },
     [R_LEVEL] = { .id = R_LEVEL, .kind = UI_FIELD_CHOICE, .offset = offsetof(struct choices, level), .size = sizeof c.level, .label = N_("Packages' CPU level") },
     [R_ARR_COMPUTE] = { .id = R_ARR_COMPUTE, .kind = UI_FIELD_TOGGLE, .offset = offsetof(struct choices, array_compute_storage), .size = sizeof c.array_compute_storage, .label = N_("Array as Compute storage") },
     [R_START_LANG] = { .kind = UI_FIELD_CHOICE },
@@ -902,7 +913,11 @@ static void add_fields(int first, int last)
             case R_ARR_RAID: value = vocab_word(&storage_raids, i); break;
             case R_ARR_ROLE: value = vocab_word(&storage_roles, i); break;
             case R_IME: value = nimes ? imes[i].text : "-"; break;
-            case R_MACHINE: value = !nmachines ? "-" : machines[i].text[0] ? machines[i].text : machines[i].name; break;
+            case R_MACHINE:
+                value = machine_label();
+                if (i && i == defaults.machine) { snprintf(text, sizeof text, _("%s, recognised"), value); value = text; }
+                break;
+            case R_KERNEL: value = kernel_label(); break;
             case R_LEVEL: value = auto_label(!i, i ? levels[i - 1] : "", level_auto); break;
             default: value = ""; break;
             }
@@ -954,11 +969,8 @@ static void join_chosen(char *out, size_t size, int which, const char *sep, cons
     const struct session_list *list = &session_lists[which];
     const unsigned char *on = (const unsigned char *)&c + list->offset;
     out[0] = '\0';
-    for (int i = 0; i < *list->count; i++) {
-        size_t len = strlen(out);
-        if (on[i]) snprintf(out + len, size - len, "%s%s", len ? sep : "",
-                            (const char *)list->rows + (size_t)i * list->stride);
-    }
+    for (int i = 0; i < *list->count; i++)
+        if (on[i]) base_append(out, size, sep, "%s", (const char *)list->rows + (size_t)i * list->stride);
     if (!out[0] && empty) snprintf(out, size, "%s", empty);
 }
 
@@ -1028,15 +1040,11 @@ static void build_step(int step, int width)
             add_value(R_START_ROTATION, _("Screen rotation"), 1, "%s", rot);
         }
         add(E_GAP, " ");
-        static const struct { int id; const char *label; } start_rows[] = {
-            { R_START_INSTALL, N_("Install LOCachy") },
-            { R_START_TERM, N_("Terminal (a root shell, for repairs)") },
-            { R_START_RESCUE, N_("Rescue mode") },
-            { R_START_REBOOT, N_("Reboot") },
-            { R_START_OFF, N_("Power off") },
-        };
-        for (size_t i = 0; i < sizeof start_rows / sizeof start_rows[0]; i++)
-            add(start_rows[i].id, "%s", _(start_rows[i].label));
+        add(R_START_INSTALL, "%s", _("Install LOCachy"));
+        add(R_START_TERM, "%s", _("Terminal (a root shell, for repairs)"));
+        add(R_START_RESCUE, "%s", _("Rescue mode"));
+        add(R_START_REBOOT, "%s", _("Reboot"));
+        add(R_START_OFF, "%s", _("Power off"));
         add(E_GAP, " ");
         add_wrapped(E_NOTE, _("The terminal is a root shell on this live system: nmtui, cryptsetup, arch-chroot, "
                               "locachy-install --help. exit comes back here."), width);
@@ -1162,7 +1170,13 @@ static void build_step(int step, int width)
                 containers[i].flag ? _("a host program") : _("in a container"));
         break;
     case S_SYSTEM:
-        add_fields(R_MACHINE, R_LEVEL);
+        add_fields(R_MACHINE, nkernels > 1 ? R_KERNEL : R_MACHINE);
+        if (nkernels > 1) {
+            const char *source = kernels[c.kernel].text;
+            snprintf(line, sizeof line, _("The kernel comes from %s."), source[0] ? source : _("the distribution's repositories"));
+            add_wrapped(E_NOTE, line, width);
+        }
+        add_fields(R_LEVEL, R_LEVEL);
         add_value(R_CPU, _("Own builds for the CPU"), 0, "%s", auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
         add_fields(R_REPO, R_REPO + nrepos - 1);
         add_fields(R_RANK, R_APPS_BRANCH);
@@ -1217,9 +1231,10 @@ static void build_step(int step, int width)
             add_value(E_NOTE, _(session_lists[i].label), 0, "%s", list);
         }
         add_value(E_NOTE, _("System"), 0, _("%s; packages for %s; own builds for %s"),
-                  !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name,
+                  machine_label(),
                   auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
                   auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
+        if (nkernels > 1) add_value(E_NOTE, _("Kernel"), 0, "%s", kernel_label());
         char rconn[32];
         int rt = -1;
         if (c.screen_rotation[0] && parse_rotation_choice(c.screen_rotation, rconn, sizeof rconn, &rt))
@@ -1382,8 +1397,7 @@ struct args {
     size_t used;
 };
 
-static void arg(struct args *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void arg(struct args *a, const char *fmt, ...)
+__attribute__((format(printf, 2, 3))) static void arg(struct args *a, const char *fmt, ...)
 {
     va_list ap;
     if (a->n + 1 >= (int)(sizeof a->v / sizeof a->v[0])) {
@@ -1472,7 +1486,8 @@ static int install_args(struct args *a, int check)
         join_chosen(list, sizeof list, i, ",", NULL);
         arg(a, "%s=%s", session_lists[i].flag, list);
     }
-    if (c.machine > 0) arg(a, "--machine=%s", machines[c.machine].name);
+    if (nmachines) arg(a, "--machine=%s", machines[c.machine].name);
+    if (nkernels > 1) arg(a, "--kernel=%s", kernels[c.kernel].name);
     arg(a, "--level=%s", c.level == 0 ? "auto" : levels[c.level - 1]);
     append_text_args(a, CPU_OPT, CPU_OPT);
     join_chosen(list, sizeof list, REPO_LIST, ",", NULL);
@@ -1533,6 +1548,7 @@ static int run_source_not_newest;
  * names a program of the target only) and whatever that shell's PATH. */
 static struct aur_key *wanted;
 static int nwanted, wanted_cap, resumable, resumed_run, key_feed_failed;
+static int untouched; /* it stopped before anything was written: the choices can still change */
 static char *trust_command;
 static struct aur_prov_list pending_prov;
 static int prov_sel, prov_prompted;
@@ -1546,7 +1562,7 @@ static struct base_lines progress = {
 
 static void reset_wanted(void)
 {
-    nwanted = key_feed_failed = 0;
+    nwanted = key_feed_failed = untouched = 0;
     free(trust_command);
     trust_command = NULL;
 }
@@ -1581,6 +1597,7 @@ static int progress_line(const char *s, size_t len, void *arg)
             trust_command = NULL;
         }
     } else if (!strncmp(s, "Continue with: ", 15)) resumable = 1;
+    else if (!strcmp(s, "Nothing was written to a disk.")) untouched = 1;
     else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") installing ")) { pkg_done = n; pkg_total = m; }
     else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") downloading ")) { pkg_fetched = n; pkg_total = m; }
 check_err:
@@ -1780,14 +1797,19 @@ static const struct {
     { IC_PROV_MOVE, K_UP, K_DOWN, I_PROVIDERS, NULL, {0} },
     { IC_PROV_OPEN, '\n', ' ', I_PROVIDERS, NULL, {0} },
     { IBTN_CONTINUE, 'c', 0, I_RESUME, N_("c: continue"), { "c", N_("Continue where the installation stopped") } },
-    { IBTN_BACK_SUM, 'b', 0, I_FAILED, N_("b: back to the summary"), { "b", N_("Back to the summary after a failure") } },
+    { IBTN_BACK_SUM, 'b', 0, I_FAILED | I_RESUME, N_("b: back to the summary"), { "b", N_("Back to the summary after a failure") } },
     { IBTN_HELP, 0, 0, I_ALL, N_("F1: help"), {0} },
 };
+
+static int command_offered(size_t i)
+{
+    return (commands[i].modes & (1u << mode)) && (commands[i].id != IBTN_BACK_SUM || mode == M_FAILED || untouched);
+}
 
 static int command_key(int key)
 {
     for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
-        if ((commands[i].modes & (1u << mode)) && (commands[i].key == key || commands[i].alternate == key))
+        if (command_offered(i) && (commands[i].key == key || commands[i].alternate == key))
             return key ? commands[i].id : 0;
     return 0;
 }
@@ -1798,7 +1820,7 @@ static void help_screen(void *arg)
     struct ui_help_line lines[sizeof commands / sizeof *commands + 1];
     size_t n = 0;
     for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
-        if (commands[i].help.keys && (commands[i].modes & (1u << mode))) lines[n++] = commands[i].help;
+        if (commands[i].help.keys && command_offered(i)) lines[n++] = commands[i].help;
     lines[n] = (struct ui_help_line){0};
     if (ui_help(_("Installer keys"), lines) == ACT_QUIT) {
         if (confirmation_open) key_close_kept(); /* no recursive quit from a confirmation */
@@ -1939,6 +1961,9 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
         if (cmd[0] && r + 1 < bottom)
             textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
     }
+    /* TRANSLATORS: b is the b key; keep it. */
+    if (untouched && r + 1 < bottom)
+        textsel_put(2, ++r, _("Nothing was written to a disk: b goes back to the choices."), ACCENT_TEXT, BG);
     if (run_source[0] && r + 1 < bottom) {
         snprintf(line, sizeof line, _("LOCachy source: %s"), run_source);
         textsel_put(4, ++r, line, run_source_not_newest ? WARN : DIM, BG);
@@ -1976,13 +2001,13 @@ static void draw_selection(struct ui_app *a, void *arg)
 static void installer_sync(struct ui_app *a, void *arg)
 {
     (void)arg;
-    static const uint16_t order[][9] = {
+    static const uint16_t order[][10] = {
         [M_START] = { IBTN_CHOOSE, IBTN_HELP, IBTN_QUIT },
         [M_STEPS] = { IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START, IBTN_HELP, IBTN_QUIT },
         [M_RUN] = { IBTN_TERM, IBTN_COPY, IBTN_HELP },
         [M_DONE] = { IBTN_REBOOT, IBTN_POWEROFF, IBTN_TERM, IBTN_COPY, IBTN_HELP, IBTN_QUIT },
-        [M_PROVIDERS] = { IBTN_PROVIDERS, IBTN_CONTINUE, IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
-        [M_RESUMABLE] = { IBTN_TERM, IBTN_CONTINUE, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
+        [M_PROVIDERS] = { IBTN_PROVIDERS, IBTN_CONTINUE, IBTN_BACK_SUM, IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
+        [M_RESUMABLE] = { IBTN_TERM, IBTN_CONTINUE, IBTN_BACK_SUM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
         [M_FAILED] = { IBTN_TERM, IBTN_BACK_SUM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_HELP, IBTN_QUIT },
     };
     static struct ui_app_button footer_btns[sizeof order[0] / sizeof **order];
@@ -1990,7 +2015,7 @@ static void installer_sync(struct ui_app *a, void *arg)
     const uint16_t *src = order[mode == M_TRUST ? M_RESUMABLE : mode];
     for (int k = 0; src[k]; k++) {
         for (size_t i = 0; i < sizeof commands / sizeof *commands; i++) {
-            if (commands[i].id != src[k] || !commands[i].label || !(commands[i].modes & (1u << mode))) continue;
+            if (commands[i].id != src[k] || !commands[i].label || !command_offered(i)) continue;
             footer_btns[nb++] = (struct ui_app_button){ src[k], commands[i].label, 0 };
             break;
         }
@@ -2048,7 +2073,7 @@ static void installer_sync(struct ui_app *a, void *arg)
         pause.unresolved = mode == M_PROVIDERS ? aur_prov_unresolved(&pending_prov) : 0;
         if (pause.unresolved) aur_prov_command(&pending_prov, INSTALL_CMD, pause.provider_cmd, sizeof pause.provider_cmd);
         pause.command = mode == M_TRUST && trust_command ? trust_command : pause.unresolved ? pause.provider_cmd : "";
-        pause.tail = (mode == M_TRUST || pause.unresolved ? 2 : 1) +
+        pause.tail = (mode == M_TRUST || pause.unresolved ? 2 : 1) + untouched +
                      textsel_put_command(4, 6, 0, -1, cols, pause.command, 0, 0);
         a->arg = &pause;
         int need_body = (mode == M_TRUST || mode == M_PROVIDERS)
@@ -2155,9 +2180,7 @@ static void begin_install_current(void)
     add_erased();
     add(E_GAP, " ");
     add_wrapped(E_NOTE, _("This cannot be undone. Y erases and installs; N goes back to the summary."), width);
-    size_t used = 0;
-    for (int i = 0; i < nentries && used + 2 < sizeof body; i++)
-        used += (size_t)snprintf(body + used, sizeof body - used, "%s%s", i ? "\n" : "", entries[i].text);
+    for (int i = 0; i < nentries; i++) base_append(body, sizeof body, "\n", "%s", entries[i].text);
     if (!ask_explicit(_("installer"), title, body, _("Erase and install?"))) {
         remove_secrets();
         ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("Nothing was written."));
@@ -2304,6 +2327,7 @@ static void act(int id, int key)
         case R_ARR_ROLE: field.nchoices = storage_roles.n; break;
         case R_IME: field.nchoices = nimes; break;
         case R_MACHINE: field.nchoices = nmachines; break;
+        case R_KERNEL: field.nchoices = nkernels; break;
         case R_LEVEL: field.nchoices = nlevels + 1; break;
         case R_LOCK: if (c.encrypt == ENC_TPM) return; break;
         case R_ARR_COMPUTE: if (!strcmp(vocab_word(&storage_roles, c.array_role), "data")) return; break;
@@ -2853,10 +2877,5 @@ int main(int argc, char **argv)
         }
     }
     ui_app_run(&app);
-    ui_log_dispose(&install_log);
-    free(wanted);
-    wanted = NULL;
-    wanted_cap = 0;
-    reset_wanted();
     return 0;
 }

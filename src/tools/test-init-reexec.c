@@ -19,11 +19,11 @@
 
 /* Everything in the scratch directory (the test changes into it). The state
  * file's path is absolute, as conf_write_atomic takes only those. */
-static char state_path[4096];
+static char state_path[4096], mark_path[4096];
 #define CGROUP "cg"
 #define PROC_ROOT "proc"
 #define UPDATE_STATE state_path
-#define KERNEL_SWAP_MARK "kernel-swap"
+#define KERNEL_SWAP_MARK mark_path
 #define LOCACHY_BOOT_TARGET "boot-target"
 #define JOBS_CGROUP "jobs-cg"
 #define JOBS_DIR "jobs"
@@ -463,7 +463,7 @@ static void scan_test(void)
     snprintf(upd.child_out, sizeof upd.child_out, "kernel 1 0 6.1 6.2\ninit 1 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_WAITING_RESTART && !strcmp(upd.restart_why, "kernel") && !strcmp(upd.kernel, "6.1 6.2") &&
-          !strcmp(upd.installed, "6.2") && !upd.restarted[0]);
+          !upd.restarted[0]);
     snprintf(upd.child_out, sizeof upd.child_out, "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-bus /usr/bin/dbus-daemon\nend 1 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_WAITING_RESTART && !strcmp(upd.restart_why, "service:bus") && !upd.kernel[0]);
@@ -488,9 +488,6 @@ static void scan_test(void)
 static void method_test(void)
 {
     int before = failed;
-    struct utsname u;
-    char text[256];
-    uname(&u);
     snprintf(kernel_swap, sizeof kernel_swap, "kexec");
     put(LOCACHY_BOOT_TARGET, "release=9.9.9-test\nuki=" LOCACHY_BOOT_TARGET "\ncmdline=root=LABEL=x quiet\nkexec=1\nkexec_reason=\n");
     update_method();
@@ -506,20 +503,54 @@ static void method_test(void)
     update_method();
     CHECK(!strcmp(upd.method_reason, "kernel_swap is reboot"));
     snprintf(kernel_swap, sizeof kernel_swap, "kexec");
+    verdict(before, "method: kexec with the boot target's command line, else the firmware with the reason");
+}
 
-    put(KERNEL_SWAP_MARK, "release=9.9.9-test\n");
-    snprintf(text, sizeof text, "started %s instead of 9.9.9-test", u.release);
-    CHECK(update_swap_guard("9.9.9-test") == 1 && !strcmp(upd.error, text) && access(KERNEL_SWAP_MARK, F_OK) == 0);
-    CHECK(update_swap_guard("9.9.10-test") == 0 && access(KERNEL_SWAP_MARK, F_OK) != 0); /* another boot target */
-    snprintf(text, sizeof text, "release=%s\n", u.release);
-    put(KERNEL_SWAP_MARK, text);
-    CHECK(update_swap_guard("9.9.9-test") == 0 && access(KERNEL_SWAP_MARK, F_OK) != 0); /* landed */
-    put(KERNEL_SWAP_MARK, "release=9.9.9-test\n");
-    snprintf(upd.child_out, sizeof upd.child_out, "kernel 1 0 %s 9.9.9-test\ninit 0 0\nend 0 0\n", u.release);
-    update_scan_done(1, "status 0", base_monotonic_ms());
-    CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "instead of 9.9.9-test"));
+/* A system started from the previous image stays on it: neither the kernel nor process 1 goes over to the
+ * installed one by itself, before another update. */
+static void previous_test(void)
+{
+#define TARGET(name) "release=9.9.9-test\nuki=" LOCACHY_BOOT_TARGET "\ncmdline=quiet " name "\nkexec=1\nkexec_reason=\n"
+    int before = failed;
+    static const char *const scans[] = { "kernel 1 0 6.1 9.9.9-test\ninit 0 0\nend 0 0\n", "kernel 0 0 6.1 6.1\ninit 1 0\nend 0 0\n" };
+    static const enum update_step steps[] = { UPDATE_WAITING_RESTART, UPDATE_WAITING_INIT };
+    static const struct { const char *running, *target, *newer; int held, mark; } cases[] = {
+        { "quiet locachy.image=a-1\n", TARGET("locachy.image=b-2"), TARGET("locachy.image=c-3"), 1, 0 }, /* went back */
+        { "quiet locachy.image=b-2\n", TARGET("locachy.image=b-2"), TARGET("locachy.image=c-3"), 0, 1 }, /* the installed one */
+        { "quiet\n", TARGET("locachy.image=b-2"), TARGET("locachy.image=c-3"), 1, 0 }, /* the last release's: no name */
+        { "quiet\n", TARGET(""), TARGET("locachy.image=c-3"), 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        unlink(KERNEL_SWAP_MARK);
+        put(PROC_ROOT "/cmdline", cases[i].running);
+        put(LOCACHY_BOOT_TARGET, cases[i].target);
+        upd.state = UPDATE_IDLE;
+        upd.error[0] = '\0';
+        update_start();
+        CHECK((upd.state == UPDATE_FAILED) == cases[i].held && (upd.error[0] != '\0') == cases[i].held);
+        CHECK((access(KERNEL_SWAP_MARK, F_OK) == 0) == cases[i].mark);
+        for (int newer = 0; newer < 2; newer++) {
+            if (newer) put(LOCACHY_BOOT_TARGET, cases[i].newer);
+            for (size_t k = 0; k < 2; k++) {
+                snprintf(upd.child_out, sizeof upd.child_out, "%s", scans[k]);
+                update_scan_done(1, "status 0", base_monotonic_ms());
+                CHECK(upd.state == (cases[i].held && !newer ? UPDATE_FAILED : steps[k]));
+            }
+        }
+    }
+    /* What the last release's process 1 asks the new one: no when the installed image is older than this start. */
+    put(PROC_ROOT "/cmdline", "quiet\n");
+    put(LOCACHY_BOOT_TARGET, TARGET("locachy.image=b-2"));
+    CHECK(check_reexec() == 0);
+    struct timespec old[2] = { { .tv_sec = 1000 }, { .tv_sec = 1000 } };
+    CHECK(utimensat(AT_FDCWD, LOCACHY_BOOT_TARGET, old, 0) == 0 && check_reexec() == 1);
+    put(PROC_ROOT "/cmdline", "quiet locachy.image=a-1\n");
+    CHECK(check_reexec() == 0); /* this release's decides for itself */
+    unlink(PROC_ROOT "/cmdline");
     unlink(KERNEL_SWAP_MARK);
-    verdict(before, "method: kexec with the boot target's command line, else the firmware with the reason; a restart that did not land is not repeated");
+    upd.avoided[0] = upd.error[0] = '\0';
+    upd.state = UPDATE_IDLE;
+    verdict(before, "previous: a system started from another image than the installed one stays on it until the next update");
 }
 
 static void same_file_test(void)
@@ -543,6 +574,7 @@ int main(int argc, char **argv)
         return 1;
     }
     snprintf(state_path, sizeof state_path, "%s/update-state", cwd);
+    snprintf(mark_path, sizeof mark_path, "%s/kernel-swap", cwd);
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0 || pipe2(kb, O_CLOEXEC) < 0 ||
         (pt = open("/dev/null", O_RDONLY | O_CLOEXEC)) < 0 || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pw) < 0) {
         printf("FAIL init-reexec: descriptors: %s\n", strerror(errno));
@@ -557,6 +589,7 @@ int main(int argc, char **argv)
     blockers_test();
     scan_test();
     method_test();
+    previous_test();
     same_file_test();
     return failed;
 }

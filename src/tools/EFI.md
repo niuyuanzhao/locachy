@@ -9,10 +9,25 @@ still offers the previous UKI in its boot menu). `EFI/BOOT/BOOTX64.EFI`, on
 ARM64 `EFI/BOOT/BOOTAA64.EFI` ([ARCHITECTURES.md](ARCHITECTURES.md)), remains
 the removable-media fallback, not the only normal boot route.
 
-The previous image is copied unchanged from the old current image. It is not
+The previous image is the last one that started. An update copies the image it
+replaces there only if the running system was started from that image (each
+image has its own name, `locachy.image=`, on its command line), so several
+updates without a restart, or an update after a start from Previous, leave the
+previous image as it is. A system started from Previous stays on it
+([UPDATES.md](UPDATES.md), When an update takes effect). An image of a release that gave no names counts as the
+running one if it is older than this start and the firmware says that it started
+it. It is copied unchanged, not
 rebuilt or re-signed with newly created keys. In particular, after first enabling
 own-key Secure Boot, an older unsigned previous image cannot boot with Secure
 Boot enabled.
+
+A start that stops before the root is mounted (no root found, the encrypted root
+not opened, no screen or no keyboard for the passphrase) leaves the kernel's log
+in `EFI/locachy/boot-failed.txt` on LOCachy's own EFI partition, and the screen
+says so; the last lines of the file say why. That partition is not encrypted,
+and the log holds hardware names, addresses and serial numbers, but no passphrase
+or key. The next good start removes the file. At the high threat level
+([DURESS.md](DURESS.md)) it is not written.
 
 After writing the images, the installer runs the installed source's
 `locachy-efi --esp TARGET --first`. It registers the selected ESP and puts
@@ -84,6 +99,9 @@ On the Linux development server, the isolated real test is:
 ```sh
 bash tools/test-efi-vm.sh RUNTIME_ROOT PACKAGE_CACHE NEW_OUTPUT
 ```
+
+RUNTIME_ROOT is a root that `make.sh --boot` has installed LOCachy in, with its
+`boot_kernel`; PACKAGE_CACHE has the packages `systemd-ukify` and `python-pefile`.
 
 It boots a diskless 2-vCPU/2-GiB OVMF guest with private NVRAM and a disposable
 128-MiB GPT ESP. Runtime/source/cache are read-only; cached ukify/pefile packages

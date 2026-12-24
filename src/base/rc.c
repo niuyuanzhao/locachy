@@ -144,17 +144,18 @@ struct machine_pass {
     void *arg;
 };
 
-/* A machine profile's own description (description, brand, arch, machine), not a
- * setting it lends rc.conf. */
+/* What a machine profile says about itself (description, brand, arch, board,
+ * machine), not a setting it lends rc.conf; locachy_config.py's PROFILE_ONLY. */
 static void forward_machine_kv(const char *name, const char *value, void *arg)
 {
     struct machine_pass *mp = arg;
-    if (strcmp(name, "description") && strcmp(name, "brand") && strcmp(name, "arch") && strcmp(name, "machine"))
+    if (strcmp(name, "description") && strcmp(name, "brand") && strcmp(name, "arch") && strcmp(name, "board") &&
+        strcmp(name, "machine"))
         mp->fn(name, value, mp->arg);
 }
 
 struct rc_kv { char *name, *value; };
-struct rc_kv_list { struct rc_kv *items; size_t count, cap; int oom; };
+struct rc_kv_list { struct rc_kv *items; size_t count; int cap, oom; };
 
 static struct {
     int valid, iterating, pending_invalidate, has_mach;
@@ -194,13 +195,7 @@ static void rc_list_append(const char *name, const char *value, void *arg)
 {
     struct rc_kv_list *list = arg;
     if (list->oom) return;
-    if (list->count == list->cap) {
-        size_t ncap = list->cap ? list->cap * 2 : 64;
-        struct rc_kv *p = realloc(list->items, ncap * sizeof *p);
-        if (!p) { list->oom = 1; return; }
-        list->items = p;
-        list->cap = ncap;
-    }
+    if (!base_grow(&list->items, &list->cap, list->count + 1, sizeof *list->items)) { list->oom = 1; return; }
     char *kn = strdup(name), *kv = strdup(value);
     if (!kn || !kv) { free(kn); free(kv); list->oom = 1; return; }
     list->items[list->count++] = (struct rc_kv){ kn, kv };
@@ -854,17 +849,7 @@ int aur_key_feed(struct aur_key **keys, int *count, int *capacity, const char *l
     for (size_t i = 0; i < len; i++) key.fpr[i] = (char)toupper((unsigned char)key.fpr[i]);
     for (int i = 0; i < *count; i++)
         if (!strcmp((*keys)[i].name, key.name) && !strcmp((*keys)[i].fpr, key.fpr)) return 0;
-    if (*count == *capacity) {
-        if (*capacity > INT_MAX / 2 || (size_t)*capacity > SIZE_MAX / 2 / sizeof **keys) {
-            errno = EOVERFLOW;
-            return -1;
-        }
-        int next = *capacity ? *capacity * 2 : 32;
-        struct aur_key *grown = realloc(*keys, (size_t)next * sizeof *grown);
-        if (!grown) return -1;
-        *keys = grown;
-        *capacity = next;
-    }
+    if (!base_grow(keys, capacity, (size_t)*count + 1, sizeof **keys)) return -1;
     (*keys)[(*count)++] = key;
     return 1;
 }

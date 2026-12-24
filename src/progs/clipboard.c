@@ -691,8 +691,8 @@ int main(int argc, char **argv)
     int listener = base_unix_listen(path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
     if (listener < 0) { perror("clipboard: listen"); close(sigfd); return 1; }
     signal(SIGPIPE, SIG_IGN);
-    struct pollfd stack_p[32], *heap_p = NULL;
-    size_t heap_cap = 0;
+    struct pollfd *p = NULL;
+    size_t p_cap = 0;
     int status = 0;
     for (;;) {
         if (!display) {
@@ -740,13 +740,10 @@ int main(int argc, char **argv)
         size_t n = 4 + CLIPBOARD_SELECTIONS;
         for (struct client *c = clients; c; c = c->next) n++;
         for (struct sending *s = sends; s; s = s->next) n++;
-        struct pollfd *p = stack_p;
-        if (n > sizeof stack_p / sizeof *stack_p) {
-            if (n > heap_cap) {
-                p = reallocarray(heap_p, n, sizeof *p);
-                if (!p) { if (display) wl_poll_finish(display, 0, 0); break; }
-                heap_p = p; heap_cap = n;
-            } else p = heap_p;
+        if (n > p_cap) {
+            struct pollfd *more = reallocarray(p, n, sizeof *p);
+            if (!more) { if (display) wl_poll_finish(display, 0, 0); break; }
+            p = more; p_cap = n;
         }
         p[0] = (struct pollfd){ .fd = listener, .events = POLLIN };
         p[1] = display ? display_poll : (struct pollfd){ .fd = -1 };
@@ -881,10 +878,8 @@ int main(int argc, char **argv)
                     const char *const *mimes = png ? image_mimes : clipboard_text_mimes;
                     int added = 0;
                     for (; *mimes && added == 0; mimes++) added = add_format(&next_c, *mimes, b);
-                    if (added < 0) {
-                        blob_drop(b); contents_replace(&next_c, NULL); status = CLIPBOARD_FAILED; break;
-                    }
-                    blob_drop(b);
+                    blob_drop(b); /* each format holds its own reference */
+                    if (added < 0) { contents_replace(&next_c, NULL); status = CLIPBOARD_FAILED; break; }
                     selection_commit((int)c->message.selection, &next_c, 1, SELECTION_LOCAL);
                     break;
                 }
@@ -935,7 +930,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    free(heap_p);
+    free(p);
     drop_display();
     display_watch(NULL, 0);
     while (clients) { struct client *c = clients; clients = c->next; if (c->fd >= 0) close(c->fd); free(c); }
