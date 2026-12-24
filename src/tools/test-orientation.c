@@ -3,17 +3,23 @@
  * lookup precedence (udev ACCEL_MOUNT_MATRIX -> mount_matrix ->
  * in_accel_mount_matrix -> in_mount_matrix -> identity), ACCEL_LOCATION
  * display vs base selection, scale fallback, policy activation (auto_rotate +
- * TABLET_STATE), and MONITOR_RUNTIME_CONF atomic updates. No hardware or root. */
+ * TABLET_STATE), and MONITOR_RUNTIME_CONF atomic updates; the service itself,
+ * started before udev has described the sensor. No hardware or root. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static char fx_root[1024];
@@ -32,9 +38,15 @@ static char fx_run_dir[1100];
 #define ORIENTATION_TABLET_STATE fx_tablet
 #define ORIENTATION_RC_DIR fx_rc_dir
 #define ORIENTATION_RUN_DIR fx_run_dir
+/* udev's events: [0] is udev's end, the service subscribes to [1]. */
+static int fx_events[2];
+static int fx_subscribe(unsigned int groups) { assert(groups == 2); return fcntl(fx_events[1], F_DUPFD_CLOEXEC, 0); }
+#include "../base/include/base.h"
+#define open_uevent_socket_groups fx_subscribe
 #define main orientation_main
 #include "../progs/orientation.c"
 #undef main
+#undef open_uevent_socket_groups
 /* Use the shared base/monitors.c reader against this test's fixture path. */
 #undef MONITOR_RUNTIME_CONF
 #define MONITOR_RUNTIME_CONF fx_runtime
@@ -388,6 +400,64 @@ static void test_discovery_and_runtime_conf(void)
     puts("PASS accelerometer discovery, location/scale lookup, runtime conf writes and active policy");
 }
 
+/* The runtime rotation within a time, or what it is at its end. */
+static int transform_within(int want, int ms)
+{
+    int got = monitor_runtime_transform("DSI-1");
+    for (; got != want && ms > 0; ms -= 50, got = monitor_runtime_transform("DSI-1"))
+        nanosleep(&(struct timespec){ .tv_nsec = 50000000 }, NULL);
+    return got;
+}
+
+static void udev_event(const char *subsystem)
+{
+    char msg[64] = "libudev";
+    int n = 8 + snprintf(msg + 8, sizeof msg - 8, "SUBSYSTEM=%s", subsystem) + 1;
+    assert(send(fx_events[0], msg, (size_t)n, 0) == n);
+}
+
+/* A tablet whose sensor has its Y axis up in the casing and whose panel is
+ * mounted left side up. At the start of the system the service runs before udev
+ * has described the sensor: it waits for udev's event of it, however long. */
+static void test_service_follows_udev(void)
+{
+    char dev[1400], db[1400];
+    snprintf(dev, sizeof dev, "%s/iio:device1", fx_iio);
+    snprintf(db, sizeof db, "%s/c245:1", fx_udev);
+    unlink(db);
+    unlink(fx_runtime);
+    write_attr(dev, "in_accel_x_raw", "0\n");
+    write_attr(dev, "in_accel_y_raw", "1024\n");
+    write_attr(dev, "in_accel_z_raw", "0\n");
+    write_text(RC_CONF, "auto_rotate=\"tablet\"\n");
+    write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fx_events) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) _exit(orientation_main());
+
+    udev_event("iio"); /* of another device: no record of this one yet */
+    assert(transform_within(-2, 1500) == -1);
+    write_text(db, "I:7394308\nE:ACCEL_MOUNT_MATRIX=0, 1, 0; -1, 0, 0; 0, 0, -1\n");
+    assert(transform_within(-2, 1500) == -1); /* it does not look by itself: udev says when */
+    udev_event("iio");
+    assert(transform_within(ORIENT_LEFT_UP, 4000) == ORIENT_LEFT_UP);
+    write_attr(dev, "in_accel_x_raw", "1024\n"); /* a quarter turn to the left */
+    write_attr(dev, "in_accel_y_raw", "0\n");
+    assert(transform_within(ORIENT_NORMAL, 4000) == ORIENT_NORMAL);
+
+    /* Out of tablet mode and into it again: the record is there, and read anew. */
+    write_text(fx_tablet, "tablet=\"0\"\ncapable=\"1\"\n");
+    assert(transform_within(-1, 2000) == -1);
+    write_text(db, "I:7394308\nE:ACCEL_MOUNT_MATRIX=-1, 0, 0; 0, -1, 0; 0, 0, -1\n");
+    write_text(fx_tablet, "tablet=\"1\"\ncapable=\"1\"\n");
+    assert(transform_within(ORIENT_RIGHT_UP, 4000) == ORIENT_RIGHT_UP);
+
+    int status;
+    assert(kill(pid, SIGTERM) == 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("PASS the service turns nothing until udev says it has described the sensor, and reads the record each time turning starts");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -412,5 +482,6 @@ int main(int argc, char **argv)
     test_filter_and_settle();
     test_mount_matrix_parsing_and_order();
     test_discovery_and_runtime_conf();
+    test_service_follows_udev();
     return 0;
 }

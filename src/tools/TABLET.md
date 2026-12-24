@@ -33,6 +33,11 @@ The orientation service (`/usr/local/lib/locachy/orientation`, started via
 `service_orientation` in `/etc/locachy/rc.conf`) reads the IIO accelerometer
 and writes the resolved run-time orientation of the built-in screen to
 `/run/locachy/monitor-runtime` (`CONNECTOR="normal"|"90"|"180"|"270"`).
+How the sensor is mounted comes from udev's record of it (`ACCEL_MOUNT_MATRIX`,
+systemd's hardware database or a machine profile's `.hwdb`). It is read each
+time turning starts. At the start of the system the service is there before
+that record: it then waits for udev's event of the sensor, and turns nothing
+until it comes.
 
 Automatic rotation is independent of tablet mode by default and can be toggled
 at any time from **Control Center** (**Rotate on** / **Rotate lock**) or

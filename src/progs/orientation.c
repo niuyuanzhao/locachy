@@ -97,6 +97,7 @@ struct accel_device {
     char name[64];
     struct accel_vec3 matrix[3];
     struct accel_vec3 scale;
+    int described; /* udev has a record of it: matrix is what it says */
 };
 
 static const struct accel_vec3 id_matrix[3] = {
@@ -182,12 +183,12 @@ static void apply_mount_matrix(const struct accel_vec3 m[3], struct accel_vec3 *
 /*
  * Read a property from systemd-udevd's runtime database (/run/udev/data/cM:N
  * or +iio:iio:deviceN). Each property line is "E:KEY=VALUE".
- * Returns 1 if found, 0 if absent/unreadable.
+ * Returns 1 if found, 0 if absent/unreadable. No key: 1 if there is a record.
  */
 static int read_udev_property(const char *dev_path, const char *dev_name, const char *key,
                               char *out, size_t size)
 {
-    size_t klen = strlen(key);
+    size_t klen = key ? strlen(key) : 0;
     for (int pass = 0; pass < 2; pass++) {
         char db[PATH_MAX];
         if (pass == 0) {
@@ -205,8 +206,8 @@ static int read_udev_property(const char *dev_path, const char *dev_name, const 
         FILE *f = fopen(db, "re");
         if (!f) continue;
         char line[512];
-        int found = 0;
-        while (fgets(line, sizeof line, f)) {
+        int found = !key;
+        while (key && fgets(line, sizeof line, f)) {
             if (strncmp(line, "E:", 2) != 0 || strncmp(line + 2, key, klen) != 0 || line[2 + klen] != '=')
                 continue;
             char *val = line + 2 + klen + 1;
@@ -312,6 +313,7 @@ static int discover_accelerometer(struct accel_device *out)
     if (!found) return 0;
 
     setup_mount_matrix(best.path, best.name, best.matrix);
+    best.described = read_udev_property(best.path, best.name, NULL, NULL, 0);
 
     static const char *const scales[] = {
         "in_accel_x_scale", "in_accel_y_scale", "in_accel_z_scale", "in_accel_scale", "scale",
@@ -465,8 +467,8 @@ int main(void)
         }
     }
 
-    struct accel_device accel;
-    int has_accel = discover_accelerometer(&accel);
+    struct accel_device accel = { 0 };
+    int udev = -1; /* udev's events, only while it has not described the sensor yet */
     char connector[64] = "";
     int active = 0;
     int applied_transform = ORIENT_UNDEFINED;
@@ -485,8 +487,20 @@ int main(void)
         if (check_policy) {
             check_policy = 0;
             enum orient_policy policy = orientation_policy();
-            if (policy == ORIENT_SAMPLING && !has_accel) has_accel = discover_accelerometer(&accel);
-            if (policy == ORIENT_SAMPLING && has_accel && !active) {
+            int ready = 0;
+            if (policy == ORIENT_SAMPLING && !active) {
+                /* How the sensor is mounted is in udev's record of it, which at the start of the system
+                 * this service is there before. Its events are subscribed to first and the record looked
+                 * for then: udev writes the record before it sends the event, so one of the two is seen. */
+                int first = udev < 0;
+                if (first && (udev = open_uevent_socket_groups(2u)) < 0)
+                    fprintf(stderr, "orientation: cannot receive udev's events: %s\n", strerror(errno));
+                int found = discover_accelerometer(&accel);
+                ready = found && accel.described;
+                if (!found || ready) { base_close(udev); udev = -1; }
+                else if (first) fprintf(stderr, "orientation: %s: waiting for udev to describe it\n", accel.name);
+            }
+            if (ready) {
                 if (!monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector)) {
                     fprintf(stderr, "orientation: no connected internal screen found under %s\n",
                             ORIENTATION_DRM_SYSFS);
@@ -498,6 +512,8 @@ int main(void)
                     next_sample_ms = base_monotonic_ms();
                 }
             } else if (policy != ORIENT_SAMPLING) {
+                base_close(udev);
+                udev = -1;
                 int clear = policy == ORIENT_WAIT_TABLET &&
                             (active ? connector[0] != '\0' :
                              monitor_internal_connected(ORIENTATION_DRM_SYSFS, connector, sizeof connector));
@@ -537,8 +553,8 @@ int main(void)
             timeout_ms = left > 0 ? (int)left : 0;
         }
 
-        struct pollfd p[] = { { sigfd, POLLIN, 0 }, { watch, POLLIN, 0 } };
-        if (poll(p, 2, timeout_ms) < 0) {
+        struct pollfd p[] = { { sigfd, POLLIN, 0 }, { watch, POLLIN, 0 }, { udev, POLLIN, 0 } };
+        if (poll(p, 3, timeout_ms) < 0) {
             if (errno == EINTR) continue;
             perror("orientation: poll failed");
             status = 1;
@@ -553,10 +569,16 @@ int main(void)
         }
         if ((p[1].revents & POLLIN) && base_inotify_drain(watch, 8, on_watch_event, &check_policy) < 0)
             fprintf(stderr, "orientation: inotify read error: %s\n", strerror(errno));
+        if (p[2].revents) {
+            int lost = 0, seen = base_drain_uevents(udev, "iio", &lost);
+            if (seen < 0) fprintf(stderr, "orientation: cannot read udev's events: %s\n", strerror(errno));
+            if (seen > 0 || lost) check_policy = 1;
+        }
     }
 
     if (applied_transform >= 0 && connector[0] && orientation_policy() != ORIENT_LOCKED)
         write_runtime_transform(connector, ORIENT_UNDEFINED);
+    base_close(udev);
     if (watch >= 0) close(watch);
     close(sigfd);
     return status;

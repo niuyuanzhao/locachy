@@ -26,6 +26,9 @@
 方向服务（`/usr/local/lib/locachy/orientation`，由 `/etc/locachy/rc.conf` 中的
 `service_orientation` 启动）读取 IIO 加速度计，并将内屏的运行时旋转方向写入
 `/run/locachy/monitor-runtime`（`CONNECTOR="normal"|"90"|"180"|"270"`）。
+传感器怎么安装的，取自 udev 对它的记录（`ACCEL_MOUNT_MATRIX`，来自 systemd 的硬件数据库或
+机型配置的 `.hwdb`）。每次开始自动旋转时都重新读取。开机时这个服务先于这份记录就绪：
+它会等 udev 发出该传感器的事件，在此之前不做任何旋转。
 
 自动旋转默认与平板模式解耦，可在**控制中心**随时点击**自动旋转 / 旋转锁定**切换，也可
 在**设置 → 输入与输出 → 平板模式 → 自动旋转**中调整 `/etc/locachy/rc.conf` 的
