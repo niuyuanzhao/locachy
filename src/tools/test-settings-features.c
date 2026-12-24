@@ -22,10 +22,8 @@ static char fake_vm_run_dir[256] = "/tmp/nonexistent-vm-run";
 #define VM_APPS_RUN_DIR fake_vm_run_dir
 int settings_access(const char *path, int mode);
 int settings_kill(pid_t pid, int sig);
-struct passwd *settings_getpwuid(uid_t uid);
 #define access settings_access
 #define kill settings_kill
-#define getpwuid settings_getpwuid
 #define main settings_main
 static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
 #define base_signal_programs settings_signal_programs
@@ -41,7 +39,6 @@ static int fake_rc_fields(struct conf_field *fields, size_t count) { (void)field
 #undef rc_read_fields
 #undef base_signal_programs
 #undef main
-#undef getpwuid
 #undef kill
 #undef access
 #include "settings-modules-double.h"
@@ -233,16 +230,22 @@ int keys_modifiers(void)
 }
 void say(const char *fmt, ...) { (void)fmt; }
 
-struct passwd *settings_getpwuid(uid_t uid)
+/* As libc's: every lookup writes over the last one's result. */
+struct passwd *getpwuid(uid_t uid)
 {
-    static struct passwd pw = { .pw_name = "testuser", .pw_uid = 1000, .pw_gid = 1000 };
-    return uid == 1000 ? &pw : NULL;
+    static char name[16];
+    static struct passwd pw = { .pw_name = name };
+    if (uid != 0 && uid != 1000) return NULL;
+    snprintf(name, sizeof name, "%s", uid ? "testuser" : "root");
+    pw.pw_uid = pw.pw_gid = uid;
+    return &pw;
 }
 
 static int fake_ssh_admin(char *const argv[], const char *stdin_text, char *out, size_t out_size)
 {
     if (out && out_size > 0) out[0] = '\0';
     assert(argv[0] && strcmp(argv[0], SSH_ADMIN_CMD) == 0 && argv[1]);
+    (void)getpwuid(0); /* somebody looks up root while the list is open: the user stays the user */
     if (ssh_admin_fail_next) {
         ssh_admin_fail_next = 0;
         if (out && out_size > 0) snprintf(out, out_size, "simulated ssh admin error");

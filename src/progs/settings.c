@@ -1802,10 +1802,12 @@ static const char *const finger_labels[] = {
     N_("right little finger"), N_("left little finger"),
 };
 
+/* The user's name (uid 1000), a copy of our own: what getpwuid returns is
+ * libc's, and the next lookup, of root for one, writes over it. */
 static const char *user_name(void)
 {
-    struct passwd *pw = getpwuid(1000);
-    return pw ? pw->pw_name : NULL;
+    static struct base_user user;
+    return base_user(1000, &user) == 0 ? user.name : NULL;
 }
 
 static void load_fingers(void)

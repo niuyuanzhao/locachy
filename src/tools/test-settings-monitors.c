@@ -32,8 +32,6 @@ static int fixture_fclose(FILE *);
 static int make_keymap_table_at(const char *, const char *);
 static int fixture_kill(pid_t, int);
 static int fixture_sethostname(const char *, size_t);
-static struct passwd *fixture_getpwuid(uid_t);
-#define getpwuid fixture_getpwuid
 #define fopen fixture_fopen
 #define opendir fixture_opendir
 #define rename fixture_rename
@@ -182,7 +180,6 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef rename
 #undef opendir
 #undef fopen
-#undef getpwuid
 
 /* Keep rc_read/rc_set doubles for other settings; fixture-file mode uses
  * the real parser and machine-profile layering, redirected below. */
@@ -248,7 +245,7 @@ int theme_apply_desktop(void)
     return 0;
 }
 
-static struct passwd *fixture_getpwuid(uid_t uid)
+struct passwd *getpwuid(uid_t uid)
 {
     static struct passwd user = { .pw_name = "testuser", .pw_uid = 1000, .pw_gid = 1000, .pw_dir = "/home/testuser" };
     return uid == 1000 ? &user : NULL;
