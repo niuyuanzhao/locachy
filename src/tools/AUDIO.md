@@ -41,6 +41,18 @@ clean environment):
   connect through the symlink `/run/user/0/pulse/native → /run/pulse/host/native`,
   where libpulse looks for the server.
 
+### A card is set up before it is used
+
+The kernel leaves some cards with every route switched off: no output or input
+of such a card can be opened, and WirePlumber then has only `Dummy Output`.
+The sequence that switches the routes on is in the card's ALSA profile (UCM,
+`alsa-ucm-conf`, `BootSequence`), and PipeWire does not run it. `alsa-utils`
+does, as in other distributions: its udev rule (`90-alsa-restore.rules`) runs
+`alsactl restore` for each card that appears, at the start and when it is
+plugged in, before WirePlumber hears of the card. LOCachy saves no mixer state
+of its own (`alsactl store`), so this sets the profile's, or ALSA's, default
+values each time; WirePlumber then applies the volumes it has saved.
+
 ### Host vs. container audio boundary
 
 `/run/pipewire` and `/run/pulse` are `0700` owned by `pipewire:pipewire`, so

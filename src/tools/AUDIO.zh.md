@@ -16,6 +16,15 @@ LOCachy 的可选宿主音频栈由 PipeWire、WirePlumber 与 `pipewire-pulse` 
 - **WirePlumber**（`/usr/bin/wireplumber -p main-systemwide`，状态目录 `/var/lib/locachy/audio/wireplumber`）：等待 `udevd` 完成声卡枚举，管理设备配置文件与默认输入/输出节点，并执行 `/etc/wireplumber/wireplumber.conf.d/50-locachy-access.conf` 中的权限规则。
 - **pipewire-pulse**（`/usr/bin/pipewire-pulse`，`PULSE_RUNTIME_PATH=/run/pulse`，配置位于 `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`）：提供 `/run/pulse/host/native` 与 `/run/pulse/restricted/native`（受限端口标记为 `client.access = "restricted"`，并禁用 `pulse.allow-module-loading`）。root 的 PulseAudio 客户端（如播放音量提示音的 libcanberra）通过符号链接 `/run/user/0/pulse/native → /run/pulse/host/native` 连接，这正是 libpulse 默认查找服务器的位置。
 
+### 声卡先设置好，再使用
+
+有些声卡，内核加载后所有线路都是断开的：输入输出都打不开，WirePlumber 就只剩 `Dummy Output`。
+接通线路的步骤写在该声卡的 ALSA 配置里（UCM，`alsa-ucm-conf` 的 `BootSequence`），PipeWire 不会执行它。
+与其他发行版一样，由 `alsa-utils` 执行：每出现一块声卡（开机时，或插上时），它的 udev 规则
+（`90-alsa-restore.rules`）就运行 `alsactl restore`，这发生在 WirePlumber 得知该声卡之前。
+LOCachy 自己不保存混音器状态（`alsactl store`），所以每次设成的是该配置的或 ALSA 的默认值；
+之后 WirePlumber 再设成它保存的音量。
+
 ### 宿主与容器的音频边界
 
 `/run/pipewire` 与 `/run/pulse` 的目录权限均为 `0700`、属主为 `pipewire:pipewire`，只有音频守护进程与 root 可以进入。应用容器看不到原始 ALSA 设备，也接触不到宿主套接字或管理套接字：`locachy-app` 仅把 `restricted/` 目录绑定挂载到容器中（挂载目录而非单个套接字文件，这样即使音频服务重启并重建套接字，运行中的容器依然能重新连上）。

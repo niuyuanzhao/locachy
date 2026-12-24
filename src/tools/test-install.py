@@ -1560,7 +1560,8 @@ with backend.installation_lock(private=True) as inherited:
     def test_customization_recognizes_multiple_manifest_names_without_duplicates(self):
         conf = self.root / "etc/locachy"
         conf.mkdir(parents=True, exist_ok=True)
-        original = "base cryptsetup\npipewire pipewire-alsa\tpipewire-pulse # audio\nwireplumber wiremix libcanberra sof-firmware\n"
+        first, second, third, *rest = json.loads((SOURCE / "link/modules.json").read_text())["audio"]["packages"]
+        original = f"base cryptsetup\n{first} {second}\t{third} # audio\n{' '.join(rest)}\n"
         (conf / "packages").write_text(original)
         (conf / "rc.conf").write_text('hibernate_after="30"\n')
         args = type("Args", (), {"encrypt": True, "features": "audio", "containers": ""})()
