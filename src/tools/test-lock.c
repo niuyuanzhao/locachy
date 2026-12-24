@@ -35,6 +35,8 @@ static struct spwd *fixture_getspnam(const char *name);
 #define screen_osk_height test_screen_osk_height
 #define screen_osk_set test_screen_osk_set
 #define screen_osk_toggle test_screen_osk_toggle
+#define cc_rotation test_cc_rotation
+#define open_uevent_socket test_open_uevent_socket
 #define ui_hits_clear test_ui_hits_clear
 #define ui_hit test_ui_hit
 #define ui_hit_at test_ui_hit_at
@@ -80,8 +82,8 @@ static void set_devices(void)
 #define ROWS 30
 static char grid[ROWS][COLS + 1];
 static int fake_ext, fake_out, fake_osk_state, fake_osk_out, fake_osk_toggles, fake_osk_sets;
-static struct { int col, row, ncols, nrows, id; } fake_hits[2];
-static struct pointer_event fake_ptr[8], fake_ptr_cur;
+static struct fake_hit { int col, row, ncols, nrows, id; } fake_hits[2][3]; /* by HIT_* */
+static struct pointer_event fake_ptr[16], fake_ptr_cur;
 static int fake_ptr_head, fake_ptr_tail;
 int screen_open(const char *font) { (void)font; return 1; }
 int screen_extended(int on) { (void)on; return fake_ext; }
@@ -140,18 +142,36 @@ void screen_osk_toggle(void)
     fake_osk_out = fake_out;
     fake_osk_toggles++;
 }
-void ui_hits_clear(void) { memset(&fake_hits[fake_out], 0, sizeof fake_hits[fake_out]); }
+void ui_hits_clear(void) { memset(fake_hits[fake_out], 0, sizeof fake_hits[fake_out]); }
 void ui_hit(int col, int row, int ncols, int nrows, int id)
 {
-    fake_hits[fake_out] = (typeof(fake_hits[0])){ col, row, ncols, nrows, id };
+    fake_hits[fake_out][id] = (struct fake_hit){ col, row, ncols, nrows, id };
 }
 int ui_hit_at(int col, int row)
 {
-    int i = fake_out;
-    if (fake_hits[i].id && col >= fake_hits[i].col && col < fake_hits[i].col + fake_hits[i].ncols &&
-        row >= fake_hits[i].row && row < fake_hits[i].row + fake_hits[i].nrows)
-        return fake_hits[i].id;
+    for (const struct fake_hit *h = fake_hits[fake_out]; h < fake_hits[fake_out] + 3; h++)
+        if (h->id && col >= h->col && col < h->col + h->ncols && row >= h->row && row < h->row + h->nrows) return h->id;
     return -1;
+}
+
+/* The accelerometer (cc_rotation) and the kernel's events of it. */
+static int accelerometer, fake_rotate, rotate_fails, fake_rotations, kernel = -1;
+int cc_rotation(int tablet_on, int *on, int toggle)
+{
+    (void)tablet_on;
+    if (!accelerometer) return 0;
+    if (toggle && rotate_fails) { errno = EROFS; return 0; }
+    if (toggle) { fake_rotate = !fake_rotate; fake_rotations++; }
+    *on = fake_rotate;
+    return 1;
+}
+int open_uevent_socket(void)
+{
+    int fd[2];
+    if (kernel >= 0) close(kernel);
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fd) == 0);
+    kernel = fd[1];
+    return fd[0];
 }
 
 static int shown(const char *text)
@@ -278,22 +298,47 @@ static void again(void) { assert(!ways[dev].idle && runs_of_dev() == dev_runs + 
 static void click_blank(void) { push_click(0, 0, 0); }
 static void click_osk_top_edge(void)
 {
-    assert(fake_osk_state == OSK_HIDDEN && fake_hits[0].id == HIT_OSK &&
-           fake_hits[0].nrows == 3 && fake_hits[0].ncols >= 24);
-    push_click(0, fake_hits[0].col + fake_hits[0].ncols - 1, fake_hits[0].row);
+    const struct fake_hit *h = &fake_hits[0][HIT_OSK];
+    assert(fake_osk_state == OSK_HIDDEN && h->id && h->nrows == 3 && h->ncols >= 24);
+    push_click(0, h->col + h->ncols - 1, h->row);
 }
 static void click_osk_other_output(void)
 {
-    assert(fake_osk_state == OSK_FULL && fake_osk_out == 0 && fake_hits[1].id == HIT_OSK);
-    push_click(1, fake_hits[1].col, fake_hits[1].row + fake_hits[1].nrows - 1);
+    const struct fake_hit *h = &fake_hits[1][HIT_OSK];
+    assert(fake_osk_state == OSK_FULL && fake_osk_out == 0 && h->id);
+    push_click(1, h->col, h->row + h->nrows - 1);
 }
 static void click_osk_same_output(void)
 {
-    assert(fake_osk_state == OSK_FULL && fake_osk_out == 1 && fake_out == 1 && fake_hits[1].id == HIT_OSK);
-    push_click(1, fake_hits[1].col + fake_hits[1].ncols / 2, fake_hits[1].row + 1);
+    const struct fake_hit *h = &fake_hits[1][HIT_OSK];
+    assert(fake_osk_state == OSK_FULL && fake_osk_out == 1 && fake_out == 1 && h->id);
+    push_click(1, h->col + h->ncols / 2, h->row + 1);
 }
 static void assert_osk_hidden(void) { assert(fake_osk_state == OSK_HIDDEN && fake_out == 1); }
-static void assert_osk_off_hidden(void) { assert(!shown("On-screen keyboard") && fake_hits[0].id == 0); }
+static void assert_osk_off_hidden(void) { assert(!shown("On-screen keyboard") && fake_hits[0][HIT_OSK].id == 0); }
+
+static void sensor_comes(void)
+{
+    static const char event[] = "add@/devices/platform/accel/iio:device0\0ACTION=add\0SUBSYSTEM=iio";
+    assert(!shown("Rotate") && fake_hits[0][HIT_ROTATE].id == 0);
+    accelerometer = 1;
+    assert(send(kernel, event, sizeof event, 0) == sizeof event);
+}
+static void click_rotate(void)
+{
+    const struct fake_hit *h = &fake_hits[fake_ext][HIT_ROTATE];
+    assert(h->id && fake_out == 0);
+    push_click(fake_ext, h->col + h->ncols / 2, h->row + h->nrows / 2);
+}
+static void click_rotate_refused(void) { rotate_fails = 1; click_rotate(); }
+static void click_rotate_again(void) { rotate_fails = 0; click_rotate(); }
+static void sensor_goes(void)
+{
+    assert(shown("Rotate on") && !shown("Cannot write"));
+    click_rotate();
+    accelerometer = 0;
+}
+static void assert_no_rotate(void) { assert(!shown("Rotate") && !shown("Cannot write")); }
 
 /* Run the lock from the start with this script; it must exit 0. */
 static void run(void)
@@ -489,6 +534,24 @@ int main(int argc, char **argv)
     assert(rc_set("osk", "tablet") == 0);
     memset(script, 0, sizeof script);
     puts("PASS login screen's own large On-screen keyboard button toggles, moves across outputs, and hides when osk=off");
+
+    /* The rotation button: there once the accelerometer is (at boot it can come
+     * after the lock), it turns automatic rotation on and off from any screen,
+     * leaves the keyboard on its own, and says when that cannot be saved. */
+    fake_ext = 1;
+    script[0] = (typeof(script[0])){ "Password:", "", sensor_comes, 0 };
+    script[1] = (typeof(script[0])){ "Rotate lock", "", click_rotate, 0 };
+    script[2] = (typeof(script[0])){ "Rotate on", "", click_rotate, 0 };
+    script[3] = (typeof(script[0])){ "Rotate lock", "", click_rotate_refused, 0 };
+    script[4] = (typeof(script[0])){ "Read-only file system", "", click_rotate_again, 0 };
+    script[5] = (typeof(script[0])){ "Rotate on", "", sensor_goes, 0 };
+    script[6] = (typeof(script[0])){ "On-screen keyboard", "secret\n", assert_no_rotate, 100 };
+    script[7].keys = NULL;
+    run();
+    assert(fake_rotations == 3 && !fake_osk_toggles && !fake_osk_sets && fake_out == 0);
+    fake_ext = 0;
+    memset(script, 0, sizeof script);
+    puts("PASS the lock's rotation button comes with the accelerometer, toggles from any screen, says why a write failed, and goes with it");
 
     /* No usable password: one is set first (passwd), then it unlocks. */
     strcpy(shadow_pw, "!");

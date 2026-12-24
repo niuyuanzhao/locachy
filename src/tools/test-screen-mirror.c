@@ -27,12 +27,18 @@ static int mock_open(const char *path, int flags, ...);
 #define open mock_open
 #define monitor_conf(n, o) test_monitor_conf(n, o)
 #define monitor_internal test_monitor_internal
+#define keys_inject test_keys_inject
+#include "base.h"
+#undef TABLET_STATE
+#define TABLET_STATE tablet_state
+static char tablet_state[64] = "/run/locachy/tablet";
 #define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
 #include "../base/screen.c"
 #include "../base/psf.c" /* screen.c's font reads, through the same mocks */
 #include "../base/monitor-modes.c"
 #undef monitor_profiles_select_sysfs
 #undef monitor_internal
+#undef keys_inject
 #undef monitor_conf
 #undef ioctl
 #undef mmap
@@ -144,7 +150,7 @@ const struct panel_font *panel_font(int h, int bold)
     return NULL;
 }
 /* The bar's status (test_live_bar): its text is the status's version. */
-static int status_version, status_events, snapshot_draws, audio_held = -1;
+static int status_version, status_events, snapshot_draws, audio_held = -1, tablet_mode, repaints;
 static char sent[4][64];
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
 {
@@ -152,6 +158,12 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
     memset(s, 0, sizeof *s);
     snprintf(s->title, sizeof s->title, "%s", title);
     snprintf(s->compact, sizeof s->compact, "status %d", status_version);
+    s->tablet_on = tablet_mode;
+}
+void test_keys_inject(int key, int value, const char *text)
+{
+    (void)value; (void)text;
+    repaints += key == K_REPAINT;
 }
 void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
                          int reserve, struct panel_layout *layout)
@@ -1206,6 +1218,44 @@ static void test_live_bar(void)
     puts("PASS direct bar: status events and the 5 s clock redraw and flush it between frames, blocks open their programs");
 }
 
+/* A program that shows something of tablet mode itself (the lock) is asked to
+ * draw again when the mode changes: by the file's event, and for a change from
+ * before the file was watched, at once. */
+static void test_tablet_repaint(void)
+{
+    char dir[] = "/tmp/test-screen-tablet-XXXXXX";
+    assert(mkdtemp(dir));
+    snprintf(tablet_state, sizeof tablet_state, "%s/tablet", dir);
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    assert(screen_take(8));
+    screen_bar("files", NULL);
+    struct pollfd p[SCREEN_BAR_POLL_MAX];
+    int ms, n;
+    repaints = 0;
+    tablet_mode = 1;
+    n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
+    assert(ms == 0);
+    for (int i = 0; i < n; i++) p[i].revents = 0;
+    screen_bar_poll_dispatch(p, n, 0);
+    assert(repaints == 1);
+    n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
+    assert(direct_poll_tablet_idx >= 0 && direct_poll_tablet_idx < n);
+    struct pollfd *watch = &p[direct_poll_tablet_idx];
+    for (int i = 0; i < n; i++) p[i].revents = 0;
+    FILE *f = fopen(tablet_state, "w");
+    assert(f && fputs("tablet=\"0\"\n", f) >= 0 && fclose(f) == 0);
+    tablet_mode = 0;
+    assert(poll(watch, 1, 5000) == 1 && (watch->revents & POLLIN));
+    screen_bar_poll_dispatch(p, n, 1);
+    assert(repaints == 2);
+    screen_release();
+    assert(unlink(tablet_state) == 0 && rmdir(dir) == 0);
+    unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
+    drop_presented(drawing_surface);
+    puts("PASS tablet mode: a change asks the program to draw again, also one from before the watch");
+}
+
 /* Process 1 (fd 7) and a program (fd 8) in one test: what a process has of
  * its own in screen.c, for the other side. */
 static struct side {
@@ -1443,6 +1493,7 @@ int main(void)
     puts("PASS a page no mode takes leaves the screen off, not with a program's picture, until the outputs are set up again");
     test_pictures();
     test_live_bar();
+    test_tablet_repaint();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");
     return 0;

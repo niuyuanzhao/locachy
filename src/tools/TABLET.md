@@ -174,7 +174,10 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   keyboard's top row. Because the lock and login screen has no Control Center,
   it draws its own large **On-screen keyboard** button below the password line
   whenever `osk` is not `"off"`, so a touchscreen or pointer can open and close
-  the keyboard without entering tablet mode first.
+  the keyboard without entering tablet mode first. On a machine with an
+  accelerometer a **Rotate on** / **Rotate lock** button stands beside it: the
+  same toggle of `auto_rotate` as Control Center's, so the screen can be
+  turned, or held as it is, before anyone has logged in.
 
 ## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 

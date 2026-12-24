@@ -520,7 +520,7 @@ struct panel_hit {
 #define K_DEL   0x108 /* Delete */
 #define K_CTRL_SPACE 0x109 /* IME toggle */
 #define K_INS   0x10A /* Insert */
-#define K_REPAINT 0x10B /* The palette changed; redraw without handling a key or a resize. */
+#define K_REPAINT 0x10B /* Redraw what is shown (the palette, the on-screen keyboard or tablet mode changed): no key, no resize. */
 #define K_F1    0x120 /* K_F1 + (0..11) for F1..F12 */
 #define K_CTRL_0     0x110 /* K_CTRL_0 + (0..9) for Ctrl+0..Ctrl+9 */
 #define K_VOL_UP     0x1F0

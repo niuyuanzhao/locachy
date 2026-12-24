@@ -3261,6 +3261,8 @@ static int bar_show(int idx, const char *title, const char *ime)
     snap.cc_open = direct_cc_open;
     if (tbar->valid && !memcmp(&tbar->snap, &snap, sizeof snap)) /* a new size ends valid (layout) */
         return 0;
+    /* What the program itself shows of tablet mode changes with the bar. */
+    if (title == kept_title && snap.tablet_on != tbar->snap.tablet_on && keys_inject) keys_inject(K_REPAINT, 0, NULL);
     tbar->snap = snap;
     panel_snapshot_draw(&snap, c->pixels, (int)c->width, (int)c->bar_h, (int)c->width, 0, &tbar->layout);
     tbar->valid = 1;
@@ -3395,6 +3397,7 @@ int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
         struct base_watch_spec spec = { dir, IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE | IN_MOVED_FROM };
         direct_tablet_fd = base_path_parent(TABLET_STATE, dir, sizeof dir) == 0 ? base_inotify_open(&spec, 1, NULL) : -2;
         if (direct_tablet_fd < 0) direct_tablet_fd = -2;
+        direct_bar_tick = -1; /* what is shown was read before this watch: look again */
     }
     if (direct_tablet_fd >= 0 && n < max) {
         direct_poll_tablet_idx = n;

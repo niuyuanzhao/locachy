@@ -39,6 +39,7 @@
 #include "duress.h"
 #include "auth.h"
 #include "config.h"
+#include "control-center.h"
 #include "file-io.h"
 #include "osk.h"
 #include "session.h"
@@ -64,7 +65,7 @@ static struct way {
 static const char *system_bus = "/run/dbus/system_bus_socket"; /* D-Bus's default */
 static int64_t idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
 #define NWAYS ((int)(sizeof ways / sizeof ways[0]))
-enum { HIT_OSK = 1 };
+enum { HIT_OSK = 1, HIT_ROTATE };
 
 static char user[64];
 static int setting;          /* no usable password: setting one first */
@@ -106,6 +107,14 @@ static void centered(int row, const char *text, uint32_t fg)
     screen_text(col > 0 ? col : 0, row, text, fg, BG);
 }
 
+/* As the bar's Rotate elsewhere: 1 where there is an accelerometer; *on: the screen turns with it. */
+static int rotation(int *on, int toggle)
+{
+    int tablet = 0;
+    (void)base_tablet_state(TABLET_STATE, NULL, &tablet);
+    return cc_rotation(tablet, on, toggle);
+}
+
 /* Every output lays out the same authentication state in its own cells. */
 static void draw_output(int output, int is_input, void *arg)
 {
@@ -113,6 +122,9 @@ static void draw_output(int output, int is_input, void *arg)
     char line[512], when[64];
     int rows = screen_rows(), width, height, devices = 0;
     screen_pixels(&width, &height);
+    ui_hits_clear();
+    screen_fill_px(0, 0, width, height, BG);
+    screen_bar(_("locked"), NULL);
     int osk_h = is_input && height > 0 ? screen_osk_height() : 0;
     if (osk_h > 0 && rows > 2) {
         int cw = 0, ch = 0, top = 0;
@@ -122,15 +134,21 @@ static void draw_output(int output, int is_input, void *arg)
         rows = base_clamp(fit_rows, 2, rows);
     }
     for (int i = 1; i < NWAYS; i++) devices += ways[i].on != 0;
-    /* Keep the password, device messages, error and keyboard button above the
+    /* What the bar's Kbd and Rotate do elsewhere: the lock's bar offers no controls. */
+    struct { const char *label; int id, on; } buttons[2];
+    int nbuttons = 0, button_w = 24, cols = screen_cols(), turns = 0;
+    if (strcmp(osk_setting, "off") != 0)
+        buttons[nbuttons++] = (typeof(buttons[0])){ _("On-screen keyboard"), HIT_OSK, osk_h > 0 };
+    if (rotation(&turns, 0)) /* after the bar has looked at the mode: it asks for a repaint when that changes */
+        buttons[nbuttons++] = (typeof(buttons[0])){ turns ? _("Rotate on") : _("Rotate lock"), HIT_ROTATE, turns };
+    /* Keep the password, device messages, error and buttons above the
      * footer even on a short screen at a large text scale. Gaps are decoration. */
-    int show_osk = strcmp(osk_setting, "off") != 0;
-    int osk_rows = !show_osk ? 0 : rows >= 16 + devices ? 3 : 1;
-    int spacious = rows >= 18 + devices + osk_rows;
-    int show_user = rows >= 6 + devices + osk_rows;
-    int show_clock = rows >= 7 + devices + osk_rows;
-    int show_date = rows >= 8 + devices + osk_rows;
-    int body = 2 + devices + osk_rows + show_user + show_clock + show_date + (spacious ? 3 + show_osk : 0);
+    int button_rows = !nbuttons ? 0 : rows >= 16 + devices ? 3 : 1;
+    int spacious = rows >= 18 + devices + button_rows;
+    int show_user = rows >= 6 + devices + button_rows;
+    int show_clock = rows >= 7 + devices + button_rows;
+    int show_date = rows >= 8 + devices + button_rows;
+    int body = 2 + devices + button_rows + show_user + show_clock + show_date + (spacious ? 3 + !!nbuttons : 0);
     int footer = rows > 1 ? rows - 2 : 0;
     int r = rows / 3;
     if (r + body > footer) r = footer - body;
@@ -138,9 +156,6 @@ static void draw_output(int output, int is_input, void *arg)
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
-    ui_hits_clear();
-    screen_fill_px(0, 0, width, height, BG);
-    screen_bar(_("locked"), NULL);
     for (int i = 0; i < show_clock + show_date; i++) {
         strftime(when, sizeof when, i == 0 ? "%H:%M" : "%A %Y-%m-%d", &tm);
         centered(r++, when, FG);
@@ -170,18 +185,16 @@ static void draw_output(int output, int is_input, void *arg)
     if (spacious) r++;
     centered(r < footer ? r++ : footer - 1, status_line, ERROR);
     if (spacious) r++;
-    if (osk_rows && r + osk_rows <= footer) {
-        const char *lbl = _("On-screen keyboard");
-        int cols = screen_cols(), tw = ui_cells(lbl);
-        int bw = tw + 6;
-        if (bw < 24) bw = 24;
-        if (bw > cols) bw = cols;
-        int col = (cols - bw) / 2, on = is_input && screen_osk_height() > 0;
-        uint32_t bg = on ? theme_rgb(THEME_ACCENT, 0x46669A) : theme_rgb(THEME_CONTROL, 0x304860);
-        uint32_t fg = on ? theme_rgb(THEME_ON_ACCENT, 0xFFFFFF) : FG;
-        screen_fill(col, r, bw, osk_rows, bg);
-        screen_text(col + (bw > tw ? (bw - tw) / 2 : 0), r + osk_rows / 2, lbl, fg, bg);
-        ui_hit(col, r, bw, osk_rows, HIT_OSK);
+    for (int i = 0; i < nbuttons; i++) button_w = base_clamp(ui_cells(buttons[i].label) + 6, button_w, cols);
+    if (nbuttons * (button_w + 2) - 2 > cols) button_w = (cols + 2) / nbuttons - 2;
+    for (int i = 0; i < nbuttons && r + button_rows <= footer; i++) {
+        ui_fit(line, sizeof line, buttons[i].label, button_w, 0);
+        int col = (cols - nbuttons * (button_w + 2) + 2) / 2 + i * (button_w + 2);
+        uint32_t bg = buttons[i].on ? theme_rgb(THEME_ACCENT, 0x46669A) : theme_rgb(THEME_CONTROL, 0x304860);
+        uint32_t fg = buttons[i].on ? theme_rgb(THEME_ON_ACCENT, 0xFFFFFF) : FG;
+        screen_fill(col, r, button_w, button_rows, bg);
+        screen_text(col + (button_w - ui_cells(line)) / 2, r + button_rows / 2, line, fg, bg);
+        ui_hit(col, r, button_w, button_rows, buttons[i].id);
     }
     /* TRANSLATORS: Enter and Esc are key names; keep them. */
     centered(footer, setting ? _("There is no password yet: type one, then again.   Esc: clear") :
@@ -227,13 +240,14 @@ int main(void)
     int64_t active_at = base_monotonic_ms();
     for (int i = 0; i < NWAYS && user[0]; i++)
         if (ways[i].on) start_way(&ways[i]);
+    int sensors = open_uevent_socket(); /* at boot the accelerometer may come after the lock */
     screen_draw_outputs(screen_output_current(), draw_output, NULL);
     int ctl = control_fd();
     if (ctl >= 0) control_send(ctl, "locked", 6, NULL, 0); /* process 1 may let the machine sleep */
     int last_minute = (int)(time(NULL) / 60);
     int last_osk_h = screen_osk_height();
     for (;;) {
-        struct pollfd extra[NWAYS];
+        struct pollfd extra[NWAYS + 1];
         int wait = 1000;
         int64_t now = base_monotonic_ms();
         for (int i = 0; i < NWAYS; i++) {
@@ -242,9 +256,15 @@ int main(void)
             if (!w->a.pid && w->again_at > 0 && w->again_at - now < wait)
                 wait = w->again_at > now ? (int)(w->again_at - now) : 0;
         }
-        int key = key_poll_many(extra, NWAYS, wait);
+        extra[NWAYS] = (struct pollfd){ .fd = sensors, .events = POLLIN };
+        int key = key_poll_many(extra, NWAYS + 1, wait);
         int dirty = key == K_SHOWN || key == K_REPAINT;
         int has_input = key && !dirty;
+        if (extra[NWAYS].revents) {
+            int lost, seen = base_drain_uevents(sensors, "iio", &lost);
+            if (seen < 0) { base_close(sensors); sensors = -1; }
+            dirty |= seen || lost;
+        }
         now = base_monotonic_ms();
         if (has_input) active_at = now;
         if (key == K_POINTER) {
@@ -253,13 +273,20 @@ int main(void)
                 if (!e || !e->pressed || e->button != BTN_LEFT || e->cancelled) continue;
                 int prev = screen_output_current(), out = prev;
                 if (screen_is_extended() && e->output >= 0 && screen_output_select(e->output) >= 0) out = e->output;
-                if (ui_hit_at(e->col, e->row) == HIT_OSK) {
+                int hit = ui_hit_at(e->col, e->row);
+                if (hit == HIT_OSK) {
                     if (out != prev && screen_osk_height() > 0) screen_osk_set(OSK_FULL);
                     else screen_osk_toggle();
                     dirty = 1;
                 } else if (out != prev) {
                     screen_output_select(prev);
                 }
+                if (hit != HIT_ROTATE) continue;
+                int turns;
+                dirty = 1;
+                if (!rotation(&turns, 0)) continue; /* the accelerometer has gone, and its button goes */
+                if (rotation(&turns, 1)) status_line[0] = '\0';
+                else snprintf(status_line, sizeof status_line, _("Cannot write %s: %s"), RC_CONF, strerror(errno));
             } while (pointer_next());
         }
         for (int i = 0; i < NWAYS; i++) {
@@ -343,8 +370,6 @@ int main(void)
             last_osk_h = cur_osk_h;
             dirty = 1;
         }
-        if (dirty) {
-            screen_draw_outputs(screen_output_current(), draw_output, NULL);
-        }
+        if (dirty) screen_draw_outputs(screen_output_current(), draw_output, NULL);
     }
 }

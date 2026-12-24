@@ -267,11 +267,11 @@ msgstr "输出"
 msgid "Brightness %d%%"
 msgstr "亮度 %d%%"
 
-#: base/control-center.c
+#: base/control-center.c progs/lock.c
 msgid "Rotate lock"
 msgstr "旋转锁定"
 
-#: base/control-center.c
+#: base/control-center.c progs/lock.c
 msgid "Rotate on"
 msgstr "自动旋转"
 
@@ -10787,7 +10787,7 @@ msgstr ""
 "上下键: 选择行   Enter: 编辑、选择或切换   Delete: 移除目录   Esc: 返回（不保"
 "存）"
 
-#: progs/packages.c
+#: progs/lock.c progs/packages.c
 #, c-format
 msgid "Cannot write %s: %s"
 msgstr "无法写入 %s：%s"
