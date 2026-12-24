@@ -149,6 +149,20 @@ assert load_helper(name, extra_dirs=(second,)) is new
              mock.patch.object(jobs, "ask", side_effect=FileNotFoundError):
             self.assertRaises(FileNotFoundError, jobs.boot_route, [])
 
+    def test_a_followed_job_outlives_a_restart_of_its_service(self):
+        def follow(answers, clock):
+            with mock.patch.object(jobs, "ask", side_effect=answers) as ask, mock.patch.object(jobs.time, "sleep"), \
+                    mock.patch.object(jobs.time, "monotonic", side_effect=clock):
+                return jobs.submit("boot"), [call.args[0][0] for call in ask.call_args_list]
+        gone = [ConnectionRefusedError(), RuntimeError("job service: no answer"), FileNotFoundError()]
+        # The service ends while the job runs and is back seconds later: the job's own result, submitted once.
+        self.assertEqual(follow([["1", "0"], *gone, ["1\tboot\tdone\t0\t0\t\t\t"]], iter(range(20))),
+                         (0, ["submit"] + ["status"] * 4))
+        self.assertEqual(follow([["1", "0"], *gone, ["1\tboot\tfailed\t1\t0\t\t\tno space"]], iter(range(20))),
+                         (1, ["submit"] + ["status"] * 4))
+        # It stays away: said after 30 s, never submitted again.
+        self.assertEqual(follow([["1", "0"], *gone], iter([0, 0, 0, 20, 40])), (1, ["submit"] + ["status"] * 3))
+
     def test_pipe_input_has_eof_no_secret_in_message_and_no_fd_leak(self):
         try:
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)

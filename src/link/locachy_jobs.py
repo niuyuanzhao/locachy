@@ -103,12 +103,18 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     print(f"locachy-jobs: job {number} ({kind}), {position} before it", flush=True)
     if not wait:
         return 0
-    offset = 0
+    offset, away = 0, 0
     while True:
         try:
             [row] = ask(["status", number])
+            away = 0
         except (OSError, RuntimeError):
-            # A job outlives its service. Never resubmit after an accepted ID.
+            # A job outlives its service, which process 1 starts again after 5 s (an update
+            # replaced it): asked again for 30 s. Never resubmit after an accepted ID.
+            away = away or time.monotonic() + 30
+            if time.monotonic() < away:
+                time.sleep(0.5)
+                continue
             print(f"locachy-jobs: job {number} still registered; service unavailable; check home jobs", file=sys.stderr)
             return 1
         data = b""
