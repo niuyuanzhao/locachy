@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +22,10 @@ static int fake_osk_panel_state = -1;
 static int fake_audio_key_last = 0;
 static char fake_win_prog[64], fake_win_target[128];
 static int fake_win_calls = 0;
-static int fake_overview_calls = 0;
+static int fake_overview_calls = 0, fake_shot_calls = 0;
+static int fake_roundtrip_calls, fake_roundtrip_fail;
+static uint32_t fake_key_code, fake_key_mods, fake_depressed;
+static int fake_key_presses, fake_key_releases;
 static int fake_sig_last = 0;
 static int fake_set_size_calls = 0;
 static int fake_set_excl_calls = 0;
@@ -48,6 +52,8 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 #define BAR_TEST_NO_INIT_SIGNAL 1
 #define BAR_SEAT_SPAWN test_seat_spawn
 #define BAR_OVERVIEW_SPAWN test_overview_spawn
+static void test_shot_spawn(void);
+#define BAR_SHOT_SPAWN test_shot_spawn
 #define CC_IIO_DIR fake_iio_dir
 #define kill test_kill
 #define base_audio_get test_audio_get
@@ -103,9 +109,20 @@ static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 
 /* Include Wayland and file-io headers before intercepting mutators/clock used in bar.c. */
 #include <wayland-client.h>
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "file-io.h"
 #include "wl-layer.h"
+static int test_roundtrip(struct wl_display *d);
+static void test_layer_close(struct wl_layer_output *o);
+static void test_vkbd_key(struct zwp_virtual_keyboard_v1 *k, uint32_t time, uint32_t code, uint32_t state);
+static void test_vkbd_modifiers(struct zwp_virtual_keyboard_v1 *k, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp);
+static int test_display_flush(struct wl_display *d) { (void)d; return 0; }
+#define wl_display_roundtrip test_roundtrip
+#define wl_display_flush test_display_flush
+#define wl_layer_surface_close test_layer_close
+#define zwp_virtual_keyboard_v1_key test_vkbd_key
+#define zwp_virtual_keyboard_v1_modifiers test_vkbd_modifiers
 static void test_layer_set_size(struct zwlr_layer_surface_v1 *l, uint32_t w, uint32_t h)
 {
     (void)l; (void)w; (void)h;
@@ -158,6 +175,51 @@ static const char *const *fixture_rc;
 #undef main
 #undef kill
 #include "i18n-stub.h"
+
+static void test_shot_spawn(void)
+{
+    assert(visible_modal == MODAL_NONE && osk.vis == OSK_HIDDEN);
+    assert(!quick_ovl.l.surf && !osk_ovl.l.surf && fake_roundtrip_calls > 0);
+    fake_shot_calls++;
+}
+
+static int test_roundtrip(struct wl_display *d)
+{
+    assert(d == display && !quick_ovl.l.surf && !osk_ovl.l.surf);
+    fake_roundtrip_calls++;
+    if (fake_roundtrip_fail) { errno = EPIPE; return -1; }
+    return 0;
+}
+
+static void test_layer_close(struct wl_layer_output *o)
+{
+    o->surf = NULL;
+    o->configured = 0;
+}
+
+static void test_vkbd_key(struct zwp_virtual_keyboard_v1 *k, uint32_t time, uint32_t code, uint32_t state)
+{
+    (void)k; (void)time;
+    if (code == KEY_SYSRQ) {
+        assert(osk.vis == OSK_HIDDEN && !osk_ovl.l.surf && fake_roundtrip_calls > 0);
+    } else {
+        assert(osk.vis == OSK_FULL);
+    }
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        fake_key_code = code;
+        fake_key_mods = fake_depressed;
+        fake_key_presses++;
+    } else {
+        assert(code == fake_key_code && state == WL_KEYBOARD_KEY_STATE_RELEASED);
+        fake_key_releases++;
+    }
+}
+
+static void test_vkbd_modifiers(struct zwp_virtual_keyboard_v1 *k, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp)
+{
+    (void)k; (void)lat; (void)lck; (void)grp;
+    fake_depressed = dep;
+}
 
 #undef wl_shm_frame_begin
 static int fail_frame, frame_attempts;
@@ -575,13 +637,14 @@ static void test_quick_popover_geometry_and_sliders(void)
     const struct cc_hit *lock_act = find_cc_hit(CC_HIT_ACT_LOCK, 0);
     const struct cc_hit *home_act = find_cc_hit(CC_HIT_ACT_HOME, 0);
     const struct cc_hit *overview = find_cc_hit(CC_HIT_TOOL_OVERVIEW, 0);
+    const struct cc_hit *shot = find_cc_hit(CC_HIT_ACT_SCREENSHOT, 0);
     const struct cc_hit *mixer = find_cc_hit(CC_HIT_TOOL_MIXER, 0);
     const struct cc_hit *bt_tool = find_cc_hit(CC_HIT_TOOL_BT, 0);
     const struct cc_hit *net_tool = find_cc_hit(CC_HIT_TOOL_NET, 0);
     const struct cc_hit *settings = find_cc_hit(CC_HIT_TOOL_SETTINGS, 0);
     assert(edit_btn && close_btn && vslider && bslider && vmute);
     assert(rot_tog && inp_tog && tab_tog && osk_tog && bt_tog && bt0 && bt1);
-    assert(lock_act && home_act && overview && mixer && bt_tool && net_tool && settings);
+    assert(lock_act && home_act && overview && shot && mixer && bt_tool && net_tool && settings);
 
     /* All hitboxes stay inside Control Center bounds and have positive area. */
     for (int i = 0; i < bar_cc.nhits; i++) {
@@ -676,6 +739,26 @@ static void test_quick_popover_geometry_and_sliders(void)
     fake_overview_calls = 0;
     click_cc_hit(overview);
     assert(visible_modal != MODAL_QUICK && fake_overview_calls == 1);
+
+    visible_modal = MODAL_QUICK;
+    int display_token, quick_token, osk_token;
+    display = (struct wl_display *)&display_token;
+    quick_ovl.l.surf = (struct wl_surface *)&quick_token;
+    osk_ovl.l.surf = (struct wl_surface *)&osk_token;
+    osk_set_visibility(&osk, OSK_VIS_EXPAND);
+    osk_hide_due = 500;
+    fake_roundtrip_calls = 0;
+    click_cc_hit(shot);
+    assert(fake_shot_calls == 1 && fake_roundtrip_calls == 1);
+    assert(osk_hide_due < 0 && fake_osk_panel_state == OSK_HIDDEN);
+    visible_modal = MODAL_QUICK;
+    fake_roundtrip_fail = 1;
+    click_cc_hit(shot);
+    assert(fake_shot_calls == 1 && fake_roundtrip_calls == 2);
+    fake_roundtrip_fail = 0;
+    display = NULL;
+    puts("PASS Control Center Screenshot closes both surfaces before synchronization and launch");
+
     visible_modal = MODAL_QUICK;
     fake_win_calls = 0;
     click_cc_hit(mixer); /* what the volume block opens: the mixer where it is installed */
@@ -732,6 +815,74 @@ static void test_quick_popover_geometry_and_sliders(void)
     rmdir(iio_tmp);
 
     puts("PASS Control Center layout, slider drag math, Rotate/Kbd-Pad/Tablet/BT/OSK/Edit/Close actions, top-bar Rotate block, and control_center_items filtering");
+}
+
+static void test_osk_pointer_leave_and_shortcuts(void)
+{
+    osk_init(&osk, 1);
+    osk_set_visibility(&osk, OSK_VIS_EXPAND);
+    osk_set_size(&osk, 1280, osk_height(&osk, 1280, 800, 120), 120);
+    int surface_token;
+    pointer_surface = osk_ovl.l.surf = (struct wl_surface *)&surface_token;
+    int ctrl_x = osk.strip_vp_x0 + (osk.strip_x0[0] + osk.strip_x1[0]) / 2;
+    int shift_x = osk.strip_vp_x0 + (osk.strip_x0[1] + osk.strip_x1[1]) / 2;
+    int y = 4 + osk.row_h / 2;
+    assert(osk_input_step(OSK_DOWN, 1, 0, ctrl_x, y));
+    assert(osk_input_step(OSK_DOWN, 0, 0, shift_x, y));
+    assert(osk.mod_held[OSK_MOD_CTRL] == 1 && osk.mod_held[OSK_MOD_SHIFT] == 1);
+    pointer_leave(NULL, NULL, 0, osk_ovl.l.surf);
+    assert(!osk_pointer_down && osk_touch_slots[0].used && osk_touch_slots[0].id == 0);
+    assert(osk.mod_held[OSK_MOD_CTRL] == 1 && !osk.mod_held[OSK_MOD_SHIFT]);
+    touch_cancel(NULL, NULL);
+    assert(!osk_touch_slots[0].used && !osk.mod_held[OSK_MOD_CTRL]);
+
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(ctx);
+    struct xkb_rule_names names = { .layout = "us" };
+    struct xkb_keymap *map = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(map);
+    struct xkb_state *state = xkb_state_new(map);
+    assert(state);
+    xkb_mod_index_t ctrl = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_CTRL);
+    xkb_mod_index_t shift = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT);
+    xkb_mod_index_t super = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_LOGO);
+    assert(ctrl < 32 && shift < 32 && super < 32);
+    int vkbd_token, display_token;
+    assert(nlayouts == 0);
+    nlayouts = 1;
+    layouts[0] = (struct layout){ .map = map, .st = state, .keymap_sent = 1,
+                                  .vkbd = (struct zwp_virtual_keyboard_v1 *)&vkbd_token };
+    display = (struct wl_display *)&display_token;
+    fake_roundtrip_calls = fake_key_presses = fake_key_releases = 0;
+    struct osk_event ev = { .kind = OSK_EV_KEY, .code = KEY_C, .key = 3, .mods = KEYS_CTRL };
+    osk_emit_cb(&ev, NULL);
+    assert(fake_key_mods == (1u << ctrl));
+    ev.mods |= KEYS_SHIFT;
+    osk_emit_cb(&ev, NULL);
+    assert(fake_key_mods == ((1u << ctrl) | (1u << shift)));
+    assert(fake_key_code == KEY_C && fake_key_presses == 2 && fake_key_releases == 2);
+    assert(!fake_depressed && !fake_roundtrip_calls && osk.vis == OSK_FULL);
+
+    static const unsigned int print_mods[] = { 0, KEYS_SHIFT, KEYS_META };
+    const uint32_t wire_mods[] = { 0, 1u << shift, 1u << super };
+    for (size_t i = 0; i < sizeof print_mods / sizeof *print_mods; i++) {
+        osk_set_visibility(&osk, OSK_VIS_EXPAND);
+        osk_ovl.l.surf = (struct wl_surface *)&surface_token;
+        osk_hide_due = 500;
+        ev = (struct osk_event){ .kind = OSK_EV_KEY, .code = KEY_SYSRQ, .mods = print_mods[i] };
+        osk_emit_cb(&ev, NULL);
+        assert(fake_key_code == KEY_SYSRQ && fake_key_mods == wire_mods[i] && !fake_depressed);
+        assert(osk_hide_due < 0 && fake_osk_panel_state == OSK_HIDDEN);
+        assert(fake_roundtrip_calls == (int)i + 1);
+    }
+    assert(fake_key_presses == 5 && fake_key_releases == 5);
+    display = NULL;
+    nlayouts = 0;
+    layouts[0] = (struct layout){ 0 };
+    xkb_state_unref(state);
+    xkb_keymap_unref(map);
+    xkb_context_unref(ctx);
+    puts("PASS Wayland OSK pointer leave retains touch, Ctrl+C chords stay visible, and PrtSc unmaps before forwarding");
 }
 
 static void test_overlay_stability_and_wait(void)
@@ -995,6 +1146,7 @@ int main(void)
     test_osk_policy_and_geometry();
     test_input_method_transitions();
     test_quick_popover_geometry_and_sliders();
+    test_osk_pointer_leave_and_shortcuts();
     test_overlay_stability_and_wait();
     test_draw_windows_compact_switcher();
     test_two_row_tablet_and_narrow_bar();

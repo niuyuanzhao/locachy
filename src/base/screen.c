@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -60,9 +61,10 @@
 #include "include/tty-backend.h"
 
 /* Weak hooks so standalone screen.c unit tests and process 1 (musl) stay clean
- * without pulling osk.c, control-center.c, keys.c, status.c, backlight.c or
- * rc.c unless linked. A file is linked whole: osk_init answers for every
- * osk_ function (direct_osk_ready), cc_init for every cc_ one (direct_cc_open). */
+ * without pulling the optional screenshot, OSK, Control Center, keys, status,
+ * backlight or configuration modules unless linked. A file is linked whole:
+ * osk_init answers for every osk_ function (direct_osk_ready), and cc_init for
+ * every cc_ one (direct_cc_open). */
 __attribute__((weak)) void keys_inject(int key, int mods, const char *utf8);
 __attribute__((weak)) int keys_modifiers(void);
 __attribute__((weak)) int key_action(int key, int mods);
@@ -95,6 +97,10 @@ __attribute__((weak)) int osk_nav(struct osk *osk, int key, osk_emit_fn emit, vo
 __attribute__((weak)) int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg);
 __attribute__((weak)) int osk_next_deadline_ms(const struct osk *osk, long long now_ms);
 __attribute__((weak)) void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_offset);
+__attribute__((weak)) int base_screenshot_save_rgb(const char *path, const uint32_t *pixels, size_t stride_px,
+                                                    uint32_t w, uint32_t h, char *saved_path, size_t saved_size);
+__attribute__((weak)) int base_screenshot_copy_rgb(const uint32_t *pixels, size_t stride_px,
+                                                    uint32_t w, uint32_t h);
 
 struct output_surface;
 static int extended, selected_output = -1;
@@ -169,6 +175,7 @@ struct output_surface {
     int presented_valid;
     double scale;
     int redraw, drawn;               /* drawn: something was painted since it was made (touch) */
+    int osk_h;                       /* last composited keyboard height on this canvas */
     struct drm_clip_rect dirty;
     struct psf_font psf;
     uint32_t glyph_w, glyph_h, glyph_mag;
@@ -181,8 +188,9 @@ static struct output_surface mirrored = { .glyph_mag = 1, .bar_h = PANEL_H };
 static struct output_surface *surfaces, *drawing_surface = &mirrored;
 
 struct cc_rect { int x, y, w, h; };
+struct overlay_pixels { uint32_t *under; size_t capacity; };
 static int direct_cc_output;
-static uint32_t *direct_cc_under;
+static struct overlay_pixels cc_pixels, osk_pixels;
 
 static void hover_frame(struct output *o);
 static void cursor_put(int fd);
@@ -201,11 +209,10 @@ static struct cc_state direct_cc;
 static int direct_cc_ready, direct_cc_dirty, direct_cc_open, direct_cc_slot = -999;
 static int direct_cc_is_home, direct_cc_is_locked, direct_cc_is_settings;
 static struct cc_rect cc_rect, cc_previous;
-static size_t direct_cc_under_cap;
 static int direct_osk_strip(struct output_surface *c, int resize);
 static struct cc_rect direct_cc_geometry(struct output_surface *c);
 static int bar_show(int idx, const char *title, const char *ime);
-
+static void direct_bar_refresh(int flush_now);
 static void direct_cc_close(int flush);
 static void direct_cc_expand_rect(struct drm_clip_rect *d, int x0, int y0, int x1, int y1, uint32_t w, uint32_t h);
 static struct output_surface *direct_canvas(int idx)
@@ -291,7 +298,7 @@ static void replace_canvas(uint32_t *pixels, uint32_t w, uint32_t h)
 {
     struct output_surface *c = drawing_surface;
     free(c->pixels);
-    c->pixels = pixels; c->width = w; c->height = h; c->drawn = 0;
+    c->pixels = pixels; c->width = w; c->height = h; c->drawn = c->osk_h = 0;
     drop_presented(c);
 }
 
@@ -1736,6 +1743,8 @@ int screen_idle_power(int on)
 void screen_release(void)
 {
     direct_cc_close(0);
+    free(osk_pixels.under);
+    osk_pixels = (struct overlay_pixels){ 0 };
     direct_bar_audio(0);
     if (direct_tablet_fd >= 0) close(direct_tablet_fd);
     direct_tablet_fd = -1;
@@ -2324,6 +2333,7 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
     if (present_diff(pixels, w, h, want, surface->presented, surface->presented_w, surface->presented_h,
                      surface->presented_valid, &diff)) {
         int copied = 0;
+        uint32_t cursor_mask = 0;
         if (submit) {
             if (submit(pixels, (int)w, (int)h, diff.x1, diff.y1, diff.x2, diff.y2) != 0) return;
             copied = 1;
@@ -2359,10 +2369,8 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
                     soft_cursor_flush(o, 0);
                     copy_to_output(o, &o->front, pixels, w, h, diff);
                 }
-                if (!output) {
-                    if (ndesk >= 2 && hover_output >= 0) hover_frame(o);
-                    soft_cursor_flush(o, 1);
-                }
+                if (!output && ndesk >= 2 && hover_output >= 0) hover_frame(o);
+                if (o->soft_cursor) cursor_mask |= 1u << i; /* one CRTC per output, at most 32 */
                 copied = 1;
             }
         }
@@ -2381,54 +2389,69 @@ static void flush_canvas(const uint32_t *pixels, uint32_t w, uint32_t h, struct 
                 surface->presented_valid = 1;
             }
         }
-        if (output) {
-            if (ndesk >= 2 && hover_output >= 0) hover_frame(output);
-            soft_cursor_flush(output, 1);
-        }
+        if (output && ndesk >= 2 && hover_output >= 0) hover_frame(output);
+        for (uint32_t i = 0; cursor_mask; i++, cursor_mask >>= 1)
+            if (cursor_mask & 1u) soft_cursor_flush(&outputs[i], 1);
     }
     surface->dirty.x2 = surface->dirty.x1;
 }
 
+/* Temporarily compose overlays in the canvas for scanout, never for capture. */
+static int overlay_pixels_copy(struct output_surface *c, struct cc_rect r, struct overlay_pixels *buf, int restore)
+{
+    if (r.w <= 0 || r.h <= 0) return 0;
+    size_t count = (size_t)r.w * (size_t)r.h;
+    if (!restore && count > buf->capacity) {
+        uint32_t *p = realloc(buf->under, count * sizeof *p);
+        if (!p) { say("screen: cannot compose overlay: %s", strerror(errno)); return 0; }
+        *buf = (struct overlay_pixels){ p, count };
+    }
+    uint32_t *at = c->pixels + (size_t)r.y * c->width + r.x;
+    size_t row = (size_t)r.w * sizeof *at, stride = (size_t)c->width * sizeof *at;
+    if (restore) copy_rows(at, stride, buf->under, row, row, (uint32_t)r.h);
+    else copy_rows(buf->under, row, at, stride, row, (uint32_t)r.h);
+    return 1;
+}
+
 static void flush_direct(struct output_surface *c, struct output *out, int osk, int cc)
 {
-    if (osk && c->pixels) {
-        int kh = direct_osk_strip(c, 1), y0 = (int)c->height - kh;
-        if (kh && (direct_osk.dirty || (c->dirty.x1 != c->dirty.x2 && c->dirty.y2 > y0))) {
-            osk_draw(&direct_osk, c->pixels, (int)c->width, (int)c->height, (int)c->width, y0);
-            direct_osk.dirty = 0;
-            direct_cc_expand_rect(&c->dirty, 0, y0, (int)c->width, (int)c->height, c->width, c->height);
+    uint32_t *pixels = c->pixels;
+    if (!pixels || !c->width || !c->height) return;
+    struct drm_clip_rect *d = &c->dirty;
+    int kh = osk ? direct_osk_strip(c, 1) : 0;
+    int w = (int)c->width, h = (int)c->height, y0 = h - kh;
+    struct cc_rect k = { 0, y0, w, kh }, r = { 0 };
+    if (kh != c->osk_h || (kh && direct_osk.dirty)) {
+        int old_y = h - c->osk_h;
+        direct_cc_expand_rect(d, 0, old_y < y0 ? old_y : y0, w, h, c->width, c->height);
+        c->osk_h = kh;
+    }
+    if (cc && direct_cc_open) {
+        struct cc_rect old = cc_previous;
+        cc_rect = r = direct_cc_geometry(c);
+        if (direct_cc_dirty || old.x != r.x || old.y != r.y || old.w != r.w || old.h != r.h) {
+            direct_cc_expand_rect(d, r.x, r.y, r.x + r.w, r.y + r.h, c->width, c->height);
+            direct_cc_expand_rect(d, old.x, old.y, old.x + old.w, old.y + old.h, c->width, c->height);
         }
     }
-    struct cc_rect rest = { 0 };
-    if (cc && direct_cc_open && c->pixels && c->width && c->height) {
-        struct cc_rect old = cc_previous, r = direct_cc_geometry(c);
-        struct drm_clip_rect *d = &c->dirty;
-        int rect_changed = old.x != r.x || old.y != r.y || old.w != r.w || old.h != r.h;
-        int damaged = d->x1 != d->x2;
-        int overlaps = damaged && d->x1 < r.x + r.w && d->x2 > r.x && d->y1 < r.y + r.h && d->y2 > r.y;
-        int full_flip = damaged && !extended && noutputs == 1 && outputs[0].back.map && !outputs[0].soft_cursor && ndesk < 2;
-        if (r.w > 0 && r.h > 0 && (direct_cc_dirty || rect_changed || overlaps || full_flip || old.w <= 0 || old.h <= 0)) {
-            cc_rect = r;
-            size_t need = (size_t)r.w * r.h;
-            uint32_t *buf = need > direct_cc_under_cap ? realloc(direct_cc_under, need * sizeof *buf) : direct_cc_under;
-            if (buf) {
-                direct_cc_under = buf;
-                if (need > direct_cc_under_cap) direct_cc_under_cap = need;
-                uint32_t *base = c->pixels + (size_t)r.y * c->width + r.x;
-                size_t bytes = (size_t)r.w * sizeof *base;
-                copy_rows(direct_cc_under, bytes, base, c->width * sizeof *base, bytes, (uint32_t)r.h);
-                cc_paint(&direct_cc, c->pixels, (int)c->width, (int)c->height, (int)c->width, r.x, r.y, r.w, r.h, (uint32_t)scale120(c->scale));
-                for (int y = 0; y < r.h; y++)
-                    for (int x = 0; x < r.w; x++) base[(size_t)y * c->width + x] &= 0xFFFFFFu;
-                direct_cc_expand_rect(d, r.x, r.y, r.x + r.w, r.y + r.h, c->width, c->height);
-                direct_cc_expand_rect(d, old.x, old.y, old.x + old.w, old.y + old.h, c->width, c->height);
-                cc_previous = rest = r;
-                direct_cc_dirty = 0;
-            }
-        } else if (r.w > 0 && r.h > 0) cc_rect = r;
+    int changed = d->x1 != d->x2, flipped = 0;
+    int full_flip = changed && !out && noutputs == 1 && outputs[0].back.map && !outputs[0].soft_cursor && ndesk < 2;
+    int k_saved = changed && (full_flip || d->y2 > y0) && overlay_pixels_copy(c, k, &osk_pixels, 0);
+    if (k_saved) {
+        osk_draw(&direct_osk, pixels, w, h, w, y0);
+        direct_osk.dirty = 0;
     }
-    int changed = c->pixels && c->dirty.x1 != c->dirty.x2, flipped = 0;
-    if (changed && !out && noutputs == 1 && outputs[0].back.map && !outputs[0].soft_cursor && ndesk < 2) {
+    int overlaps = d->x1 < r.x + r.w && d->x2 > r.x && d->y1 < r.y + r.h && d->y2 > r.y;
+    int cc_saved = changed && (full_flip || overlaps) && overlay_pixels_copy(c, r, &cc_pixels, 0);
+    if (cc_saved) {
+        cc_paint(&direct_cc, pixels, w, h, w, r.x, r.y, r.w, r.h, (uint32_t)scale120(c->scale));
+        uint32_t *at = pixels + (size_t)r.y * c->width + r.x;
+        for (int y = 0; y < r.h; y++)
+            for (int x = 0; x < r.w; x++) at[(size_t)y * c->width + x] &= 0xFFFFFFu;
+        cc_previous = r;
+        direct_cc_dirty = 0;
+    }
+    if (full_flip) {
         struct output *o = &outputs[0];
         /* Avoid writing into a live front buffer during a synchronous redraw. */
         if (o->pending.kind == FLIP_DUMB && screen_flip_complete() <= 0 && o->pending.kind == FLIP_DUMB) {
@@ -2447,11 +2470,9 @@ static void flush_direct(struct output_surface *c, struct output *out, int osk, 
         }
         flush_canvas(c->pixels, c->width, c->height, c->dirty, c, out, NULL);
     }
-    if (rest.w && direct_cc_under) {
-        uint32_t *dst = c->pixels + (size_t)rest.y * c->width + rest.x;
-        size_t bytes = rest.w * sizeof *dst;
-        copy_rows(dst, c->width * sizeof *dst, direct_cc_under, bytes, bytes, rest.h);
-    }
+    if (c->pixels != pixels) return; /* a modeset replaced the canvas */
+    if (cc_saved) overlay_pixels_copy(c, r, &cc_pixels, 1);
+    if (k_saved) overlay_pixels_copy(c, k, &osk_pixels, 1);
 }
 
 void screen_flush(void)
@@ -2543,14 +2564,15 @@ void screen_hover(int output)
         struct output *o = &outputs[was];
         struct drm_clip_rect clips[4];
         struct output_surface *c = direct_canvas((int)(o - outputs));
-        if (o->map && hover_strips(o, clips) && c->pixels && c->width && c->height) {
+        const uint32_t *pixels = c->presented_valid ? c->presented : c->pixels;
+        if (o->map && hover_strips(o, clips) && pixels && c->width && c->height) {
             soft_cursor_flush(o, 0);
             uint32_t pw, ph;
             output_canvas_size(o, &pw, &ph);
             struct drm_clip_rect fit = fit_rect(c->width, c->height, pw, ph);
             for (int k = 0; k < 4; k++)
                 copy_fit_clip_turned(o->map, o->pitch, o->mode.hdisplay, o->mode.vdisplay,
-                                     c->pixels, c->width, c->height, fit, clips[k], o->transform);
+                                     pixels, c->width, c->height, fit, clips[k], o->transform);
             dirty_fb(o->fb_id, clips, 4);
             soft_cursor_flush(o, 1);
         }
@@ -3103,11 +3125,31 @@ static void direct_osk_vis_updated(int prev_h)
 {
     if (panel_set_osk_state) panel_set_osk_state((int)direct_osk.vis);
     int cur_h = screen_osk_height();
+    if (direct_osk.vis == OSK_HIDDEN) {
+        free(osk_pixels.under);
+        osk_pixels = (struct overlay_pixels){ 0 };
+    }
     direct_osk.dirty = 1;
     direct_osk_last_h = cur_h;
-    mark_all();
+    direct_bar_refresh(0);
     screen_flush();
     if (cur_h != prev_h && keys_inject) keys_inject(K_REPAINT, 0, NULL);
+}
+
+static void direct_take_screenshot(int out_idx)
+{
+    if (window_mode || tty_on() || direct_cc_is_locked || !base_screenshot_save_rgb) return;
+    if (direct_osk_ready && direct_osk.vis != OSK_HIDDEN) screen_osk_set(OSK_HIDDEN);
+    struct output_surface *c = direct_canvas(out_idx);
+    if (!c || !c->pixels || !c->width || !c->height) return;
+    char saved[PATH_MAX] = "";
+    if (base_screenshot_save_rgb(NULL, c->pixels, c->width, c->width, c->height, saved, sizeof saved) == 0) {
+        if (base_screenshot_copy_rgb && base_screenshot_copy_rgb(c->pixels, c->width, c->width, c->height) < 0)
+            say("screen: cannot copy screenshot: %s", strerror(errno));
+        say("screen: saved screenshot %s", saved);
+    } else {
+        say("screen: cannot save screenshot: %s", strerror(errno));
+    }
 }
 
 static void direct_osk_emit(const struct osk_event *ev, void *arg)
@@ -3115,7 +3157,8 @@ static void direct_osk_emit(const struct osk_event *ev, void *arg)
     (void)arg;
     if (!ev) return;
     if (ev->kind == OSK_EV_KEY) {
-        if (keys_inject) keys_inject(ev->key, (int)ev->mods, NULL);
+        if (ev->code == KEY_SYSRQ) direct_take_screenshot(selected_output < 0 ? 0 : selected_output);
+        else if (keys_inject) keys_inject(ev->key, (int)ev->mods, NULL);
     } else if (ev->kind == OSK_EV_TEXT) {
         if (keys_inject) keys_inject(0, (int)ev->mods, ev->text);
     } else if (ev->kind == OSK_EV_ACTION) {
@@ -3193,6 +3236,7 @@ static struct cc_host direct_cc_host_spec(void)
         .can_lock = have_ctl && !direct_cc_is_locked,
         .can_home = have_ctl && !direct_cc_is_home && !direct_cc_is_locked,
         .can_overview = 0,
+        .can_screenshot = !direct_cc_is_locked && base_screenshot_save_rgb != NULL,
         .can_tools = have_ctl && !direct_cc_is_locked,
         .osk_open = direct_osk_ready && direct_osk.vis != OSK_HIDDEN,
         .osk_available = osk_init != NULL,
@@ -3294,9 +3338,8 @@ static void direct_cc_close(int flush)
     cc_rect = cc_previous = (struct cc_rect){ 0 };
     direct_cc.sink_open = 0;
     if (direct_cc_ready) cc_pointer(&direct_cc, CC_POINTER_CANCEL, 0, 0);
-    free(direct_cc_under);
-    direct_cc_under = NULL;
-    direct_cc_under_cap = 0;
+    free(cc_pixels.under);
+    cc_pixels = (struct overlay_pixels){ 0 };
     if (was_open && flush) {
         direct_bar_refresh(0);
         struct output_surface *c = direct_canvas(direct_cc_output);
@@ -3368,8 +3411,10 @@ static void direct_cc_on_action(enum cc_action act, void *arg)
     }
     static const enum panel_block tools[] = { PANEL_BLOCK_VOLUME, PANEL_BLOCK_BLUETOOTH, PANEL_BLOCK_NETWORK };
     if (act < CC_ACT_CLOSE || act > CC_ACT_TOOL_EDIT) return;
+    int out_idx = direct_cc_output;
     direct_cc_close(1);
-    if (act >= CC_ACT_TOOL_MIXER && act <= CC_ACT_TOOL_NET)
+    if (act == CC_ACT_SCREENSHOT) direct_take_screenshot(out_idx);
+    else if (act >= CC_ACT_TOOL_MIXER && act <= CC_ACT_TOOL_NET)
         direct_open(tools[act - CC_ACT_TOOL_MIXER], NULL, NULL);
     else if (act == CC_ACT_TOOL_EDIT || (act == CC_ACT_TOOL_SETTINGS && !direct_cc_is_settings))
         direct_open(PANEL_BLOCK_NONE, "settings", act == CC_ACT_TOOL_EDIT ? "control-center" : NULL);
@@ -3838,7 +3883,7 @@ static void soft_cursor_flush(struct output *o, int draw)
     uint32_t pw, ph;
     output_canvas_size(o, &pw, &ph);
     struct output_surface *c = direct_canvas((int)(o - outputs));
-    const uint32_t *src = c->pixels;
+    const uint32_t *src = c->presented_valid ? c->presented : c->pixels;
     uint32_t sw = c->width, sh = c->height;
     struct drm_clip_rect fit = sw && sh ? fit_rect(sw, sh, pw, ph) : (struct drm_clip_rect){0};
     struct drm_clip_rect strips[4];

@@ -29,6 +29,7 @@
 #include "ime.h"
 #include "clipboard.h"
 #include "file-io.h"
+#include "ui-form.h"
 
 /* The high byte distinguishes default/indexed colors from literal RGB.
  * Store these in the grid and history; only resolve them when drawing. */
@@ -601,8 +602,19 @@ static const char *selection_clipboard(int primary, int paste)
     return failed ? _("Cannot queue paste") : NULL;
 }
 
-/* Returns whether local display/selection/scroll state changed; sets a
- * notice when a clipboard action needs feedback. */
+enum { TERM_COPY = 1, TERM_PASTE, TERM_SELECT_LINE };
+
+static unsigned terminal_menu_state(int id, void *arg)
+{
+    (void)arg;
+    return ((id == TERM_COPY && !selection.active) || (id == TERM_SELECT_LINE && (rows <= 0 || cols <= 0)))
+        ? UI_CMD_DISABLED : 0;
+}
+
+static int terminal_menu_pick(int id, void *arg) { (void)arg; return id; }
+
+/* Returns whether the display changed, or UI_FORM_QUIT on a menu quit;
+ * sets a notice when a clipboard action needs feedback. */
 static int pointer_input(const struct pointer_event *event, const char **notice)
 {
     if (!event || cols <= 0 || rows <= 0 || event->gesture || (event->hwheel && !event->wheel) ||
@@ -656,14 +668,33 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
         *notice = selection_clipboard(1, 1);
         return toast_expire > 0;
     }
-    if (event->button == BTN_LEFT && event->pressed) {
+    int n = row < view ? base_clamp(hist_cols, 0, cols) : cols;
+    int pick = 0;
+    if (event->button == BTN_RIGHT && event->pressed) {
+        static const struct ui_command commands[] = {
+            { .id = TERM_COPY, .name = N_("Copy"), .shortcut = "Ctrl+Shift+C", .state = terminal_menu_state, .projections = UI_CMD_MENU },
+            { .id = TERM_PASTE, .name = N_("Paste"), .shortcut = "Ctrl+Shift+V", .projections = UI_CMD_MENU },
+            { .id = TERM_SELECT_LINE, .name = N_("Select line"), .shortcut = "", .state = terminal_menu_state, .projections = UI_CMD_MENU },
+        };
+        static const struct ui_command_set menu = {
+            .commands = commands, .count = sizeof commands / sizeof commands[0], .invoke = terminal_menu_pick,
+        };
+        selection.dragging = 0;
+        pick = ui_command_menu(&menu, event->col, event->row);
+        memset(dirty, 1, (size_t)rows);
+        painted.mouse = -1;
+        if (pick == UI_FORM_QUIT) return UI_FORM_QUIT;
+        if (pick == TERM_COPY || pick == TERM_PASTE) *notice = selection_clipboard(0, pick == TERM_PASTE);
+        if (pick != TERM_SELECT_LINE) return 1;
+    }
+    if (pick == TERM_SELECT_LINE || (event->button == BTN_LEFT && event->pressed)) {
         int was_active = selection.active, old_anchor = selection.anchor, old_end = selection.end;
+        int clicks = pick == TERM_SELECT_LINE ? 3 : event->clicks;
         selection.active = 0;
-        selection.dragging = 1;
+        selection.dragging = clicks < 2;
         selection.anchor = selection.end = row * cols + col;
-        const struct cell *line = shown_row(row);
-        int n = row < view ? base_clamp(hist_cols, 0, cols) : cols;
-        if (event->clicks == 2 && col < n) { /* a word, stepping over wide placeholders */
+        if (clicks == 2 && col < n) { /* a word, stepping over wide placeholders */
+            const struct cell *line = shown_row(row);
             if (col > 0 && !line[col].ch) col--;
             int bounds[2] = { col, col }, kind = -1;
             for (int side = 0; side < 2; side++) {
@@ -683,16 +714,15 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
             selection.anchor = row * cols + bounds[0];
             selection.end = row * cols + bounds[1];
             selection.active = 1;
-        } else if (event->clicks >= 3 && n > 0) { /* a line */
+        } else if (clicks >= 3 && n > 0) { /* a line */
             selection.anchor = row * cols;
             selection.end = row * cols + n - 1;
             selection.active = 1;
         }
-        if (event->clicks >= 2) selection.dragging = 0;
         if (selection.active) *notice = selection_clipboard(1, 0);
         if (was_active) dirty_row_range(old_anchor / cols, old_end / cols);
         if (selection.active) dirty_row_range(selection.anchor / cols, selection.end / cols);
-        return was_active || selection.active;
+        return pick || was_active || selection.active;
     }
     if (!selection.dragging || (event->button && event->button != BTN_LEFT)) return 0;
     int end = row * cols + col, moved = end != selection.end;
@@ -863,7 +893,8 @@ int main(int argc, char **argv)
         const char *notice = NULL;
         if (key > 0 && key != K_CTRL_SPACE && key != K_ACT_IME_CN && key != K_ACT_IME_RAW &&
             key != K_ACT_IME_WIDTH && key != K_POINTER && key != K_REPAINT) toast_expire = 0;
-        if (key == K_CLOSE) {
+        if (key == K_POINTER) need_draw = pointer_input(pointer_last(), &notice);
+        if (key == K_CLOSE || need_draw == UI_FORM_QUIT) {
             /* The window's close: as a terminal closing, the child's process
              * group is hung up (SIGHUP) and the terminal goes; whatever is
              * left of it ends with the window's cgroup. */
@@ -877,9 +908,7 @@ int main(int argc, char **argv)
             ime_done();
             return 0;
         }
-        if (key == K_POINTER) {
-            need_draw = pointer_input(pointer_last(), &notice);
-        } else if (key == K_SHOWN || key == K_REPAINT) {
+        if (key == K_SHOWN || key == K_REPAINT) {
             if (key == K_SHOWN) {
                 say("term: shown %d (pid %d)", ++shown, (int)getpid());
                 int ncols = screen_cols(), nrows = screen_rows() - 1;
@@ -895,7 +924,7 @@ int main(int argc, char **argv)
             }
             memset(dirty, 1, (size_t)rows);
             painted.mouse = -1;
-        } else {
+        } else if (key != K_POINTER) {
             int mods = keys_modifiers(), handled = ime_action(key, &notice);
             int commit = handled, send = 0;
             if (handled) {

@@ -232,17 +232,18 @@ int main(void)
     write_file(accel_raw, "10\n");
 
     /* 1. Item catalog parse/format round-trip and "none"/empty defaults. */
-    assert(cc_item_count() == 14);
+    assert(cc_item_count() == 15);
     assert(cc_items_parse(NULL) == CC_ITEMS_DEFAULT);
     assert(cc_items_parse("") == CC_ITEMS_DEFAULT);
     assert(cc_items_parse("   ") == CC_ITEMS_DEFAULT);
     assert(cc_items_parse("none") == 0);
     assert(cc_items_parse("off") == 0);
-    uint32_t sub = cc_items_parse("volume rotate input settings");
-    assert(sub == (CC_ITEM_VOLUME | CC_ITEM_ROTATE | CC_ITEM_INPUT | CC_ITEM_SETTINGS));
+    uint32_t sub = cc_items_parse("volume rotate input screenshot settings");
+    assert(sub == (CC_ITEM_VOLUME | CC_ITEM_ROTATE | CC_ITEM_INPUT | CC_ITEM_SCREENSHOT | CC_ITEM_SETTINGS));
     char fmt[256];
     cc_items_format(sub, fmt, sizeof fmt);
-    assert(strcmp(fmt, "volume rotate input settings") == 0);
+    assert(strcmp(fmt, "volume rotate input screenshot settings") == 0);
+    assert((CC_ITEMS_DEFAULT & CC_ITEM_SCREENSHOT) && cc_items_parse("screenshot") == CC_ITEM_SCREENSHOT);
     assert((CC_ITEMS_DEFAULT & CC_ITEM_AWAKE) && cc_items_parse("awake") == CC_ITEM_AWAKE);
     cc_items_format(CC_ITEM_AWAKE | CC_ITEM_LOCK, fmt, sizeof fmt);
     assert(strcmp(fmt, "awake lock") == 0);
@@ -257,7 +258,7 @@ int main(void)
                "tablet_disable_input=\"off\"\n"
                "internal_input=\"usb:258a:000c\"\n"
                "osk=\"tablet\"\n"
-               "control_center_items=\"volume brightness rotate input tablet osk bt awake lock home overview mixer net settings\"\n");
+               "control_center_items=\"volume brightness rotate input tablet osk bt awake lock home overview screenshot mixer net settings\"\n");
     snprintf(fake_bt[0].path, sizeof fake_bt[0].path, "/org/bluez/hci0/dev_AA_BB");
     snprintf(fake_bt[0].name, sizeof fake_bt[0].name, "Headphones");
     fake_bt[0].connected = 0;
@@ -265,7 +266,7 @@ int main(void)
     struct cc_state cc;
     cc_init(&cc);
     struct cc_host host = {
-        .can_lock = 1, .can_home = 1, .can_overview = 1, .can_tools = 1,
+        .can_lock = 1, .can_home = 1, .can_overview = 1, .can_screenshot = 1, .can_tools = 1,
         .osk_open = 0, .osk_available = 1, .on_action = record_action,
     };
     cc_refresh(&cc, &host);
@@ -553,6 +554,25 @@ int main(void)
     }
     puts("PASS Control Center clamped panel_h keeps all hitboxes inside panel_h - pad and writes no out-of-bounds pixels");
 
+    /* Screenshot dispatch requires both the item and host capability. */
+    write_file(fx_rc, "control_center_items=\"screenshot\"\n");
+    cc_refresh(&cc, &host);
+    cc_layout_size(&cc, 120, 800, 600, &pw, &ph);
+    cc_paint(&cc, canvas, 800, 900, 800, 0, 0, pw, ph, 120);
+    const struct cc_hit *h_shot = find_hit(&cc, CC_HIT_ACT_SCREENSHOT, 0);
+    assert(h_shot);
+    int shot_x = (h_shot->x0 + h_shot->x1) / 2, shot_y = (h_shot->y0 + h_shot->y1) / 2;
+    nlast_actions = 0;
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, shot_x, shot_y) == 1);
+    assert(nlast_actions == 1 && last_actions[0] == CC_ACT_SCREENSHOT);
+    host.can_screenshot = 0;
+    cc_refresh(&cc, &host);
+    cc_paint(&cc, canvas, 800, 900, 800, 0, 0, pw, ph, 120);
+    assert(!find_hit(&cc, CC_HIT_ACT_SCREENSHOT, 0));
+    assert(cc_pointer(&cc, CC_POINTER_PRESS, shot_x, shot_y) == 0 && nlast_actions == 1);
+    host.can_screenshot = 1;
+    puts("PASS Control Center Screenshot dispatch and host capability");
+
     /* 4. Configurable subset & "none" hide disabled items while keeping Edit/Close reachable. */
     write_file(fx_rc, "control_center_items=\"rotate settings\"\n");
     cc_refresh(&cc, &host);
@@ -563,7 +583,7 @@ int main(void)
     assert(find_hit(&cc, CC_HIT_TOGGLE_ROTATE, 0) && find_hit(&cc, CC_HIT_TOOL_SETTINGS, 0));
     assert(!find_hit(&cc, CC_HIT_VOL_SLIDER, 0) && !find_hit(&cc, CC_HIT_BRI_SLIDER, 0));
     assert(!find_hit(&cc, CC_HIT_TOGGLE_TABLET, 0) && !find_hit(&cc, CC_HIT_TOGGLE_BT, 0));
-    assert(!find_hit(&cc, CC_HIT_TOGGLE_AWAKE, 0));
+    assert(!find_hit(&cc, CC_HIT_TOGGLE_AWAKE, 0) && !find_hit(&cc, CC_HIT_ACT_SCREENSHOT, 0));
 
     write_file(fx_rc, "control_center_items=\"none\"\n");
     cc_refresh(&cc, &host);

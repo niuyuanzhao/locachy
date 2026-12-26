@@ -5,10 +5,10 @@
  * click unless turned off) from rc.conf, two-finger and TrackPoint
  * scrolling, the touchpad ignored while typing.
  * Motions move the screen's cursor at once and become K_POINTER events
- * (merged while unread). Touch screens: a tap is a click, holding still a
- * right click, dragging scrolls, two fingers pinch and scroll (libinput
- * gives only the touches; the canvas is the internal panel's, so a touch's
- * place on it is its place in the picture). Touchpad pinches are pinches;
+ * (merged while unread). Touch screens: a tap clicks, a hold and lift right
+ * clicks, and a hold or tap followed by a drag selects. A plain drag scrolls;
+ * two fingers pinch and scroll. Libinput gives only the touches; their
+ * positions map to the internal panel. Touchpad pinches are pinches;
  * swipes of three or more fingers go home (up) or to the next or previous
  * task (left, right). A pen points, its tip is the left button. No uinput,
  * daemon, or shared read of a device. With several screens, each program
@@ -143,7 +143,8 @@ static double touch_ppmm = 4.0;      /* pixels of the picture per millimetre of 
 static double touch_w_mm, touch_h_mm; /* the touch screen's size; ppmm follows the turn per touch */
 #endif
 static struct touch { int down; double x, y, xmm, ymm; } touches[TOUCHES];
-static enum { TOUCH_IDLE, TOUCH_PENDING, TOUCH_SCROLL, TOUCH_TWO, TOUCH_DONE } touch_state;
+static enum { TOUCH_IDLE, TOUCH_PENDING, TOUCH_HELD, TOUCH_DRAG, TOUCH_SCROLL, TOUCH_TWO, TOUCH_DONE } touch_state;
+static int touch_tap_drag;
 static int touch_first, touch_second; /* their slots */
 static struct touch touch_origin;   /* where the first finger went down */
 static int touch_col, touch_row;     /* the cell its scrolling has reached */
@@ -246,6 +247,7 @@ int pointer_scroll_events(int on)
 }
 
 static void touch_reset(void);
+static void cancel_held(void);
 
 static void raw_reset(int emit_cancel)
 {
@@ -502,13 +504,34 @@ static void scroll_input(int source, double v, double h, int axes, void *device)
     if (source != SCROLL_WHEEL && !scroll_axes) scroll_finish(SCROLL_END);
 }
 
-/* A touch held still for half a second is a right click. */
+/* 400 ms is a human gesture threshold, matching foot's long-press-delay
+ * and the usual touch long press. */
 static void arm_hold(int on)
 {
     if (timer_fd < 0 || (!on && !timer_armed)) return;
-    struct itimerspec t = { .it_value.tv_nsec = on ? 500000000L : 0 };
+    struct itimerspec t = { .it_value.tv_nsec = on ? 400000000L : 0 };
     timerfd_settime(timer_fd, 0, &t, NULL);
     timer_armed = on;
+}
+
+static void touch_timer(void)
+{
+    if (touch_state != TOUCH_PENDING) return;
+    touch_state = TOUCH_HELD;
+    touch_tap_drag = 0;
+}
+
+#if !defined(CONFIG_LIBINPUT) && !defined(CONFIG_WAYLAND)
+static
+#endif
+void pointer_drain_touch_timer(void)
+{
+    if (!timer_armed || timer_fd < 0) return;
+    uint64_t expired;
+    if (read(timer_fd, &expired, sizeof expired) == (ssize_t)sizeof expired) {
+        timer_armed = 0;
+        touch_timer();
+    }
 }
 
 /* A click where the touch went down; double taps by millimetres. */
@@ -520,6 +543,20 @@ static void tap(int code)
     cursor_move_to((int)px, (int)py);
     press(code, 1, slack);
     press(code, 0, slack);
+}
+
+static void touch_begin_drag(double x, double y)
+{
+    touch_state = TOUCH_DRAG;
+    touch_tap_drag = 0;
+    arm_hold(0);
+    px = touch_origin.x; py = touch_origin.y;
+    cursor_move_to((int)px, (int)py);
+    click_count = 0; /* a selection drag starts with a single press */
+    press(BTN_LEFT, 1, 0);
+    px = x; py = y;
+    cursor_move_to((int)px, (int)py);
+    push((struct pointer_event){ .x = (int)px, .y = (int)py });
 }
 
 /* The pair's centre in canvas pixels and its separation in millimetres. */
@@ -547,7 +584,7 @@ __attribute__((unused))
 static void touch_down(int slot, double x, double y, double xmm, double ymm)
 {
     if (slot < 0 || slot >= TOUCHES) return;
-    int grabbed = !raw_direct && screen_osk_pointer && slot < 32 &&
+    int grabbed = touch_state != TOUCH_DRAG && !raw_direct && screen_osk_pointer && slot < 32 &&
                   screen_osk_pointer(SCREEN_OSK_DOWN, slot, (int)x, (int)y);
     struct touch contact = { 1, x, y, xmm, ymm };
     if (grabbed) osk_touch_slots |= 1u << slot;
@@ -555,14 +592,18 @@ static void touch_down(int slot, double x, double y, double xmm, double ymm)
     if (!touch_hid) { touch_hid = 1; show_cursor(); }
     if (grabbed) return;
     if (touch_state == TOUCH_IDLE) {
+        int slack = (int)(DOUBLE_TAP_MM * touch_ppmm);
         touch_state = TOUCH_PENDING;
+        touch_tap_drag = click_button == BTN_LEFT && click_count == 1 &&
+                         base_monotonic() - click_at < CLICK_S &&
+                         abs((int)x - click_x) <= slack && abs((int)y - click_y) <= slack;
         touch_first = slot;
         touch_origin = contact;
         cell_at((int)x, (int)y, &touch_col, &touch_row);
         arm_hold(1);
         return;
     }
-    if (slot == touch_first || touch_state == TOUCH_DONE ||
+    if (slot == touch_first || touch_state == TOUCH_DRAG || touch_state == TOUCH_DONE ||
         (touch_state == TOUCH_TWO && slot == touch_second)) return;
     if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
     if (touch_state == TOUCH_TWO) {
@@ -570,6 +611,7 @@ static void touch_down(int slot, double x, double y, double xmm, double ymm)
         return;
     }
     touch_state = TOUCH_TWO;
+    touch_tap_drag = 0;
     touch_second = slot;
     pinch_last = touch_pair(&x, &y);
     cell_at((int)x, (int)y, &touch_col, &touch_row);
@@ -586,10 +628,24 @@ static void touch_motion(int slot, double x, double y, double xmm, double ymm)
     }
     if (!touches[slot].down) return;
     touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
-    if (touch_state == TOUCH_PENDING && slot == touch_first &&
-        hypot(xmm - touch_origin.xmm, ymm - touch_origin.ymm) >= SLOP_MM) {
-        touch_state = TOUCH_SCROLL;
-        arm_hold(0);
+    /* Input and the hold timer can both be ready in one wakeup. */
+    if (touch_state == TOUCH_PENDING) pointer_drain_touch_timer();
+    if (slot == touch_first) {
+        if (touch_state == TOUCH_DRAG) {
+            px = x; py = y;
+            cursor_move_to((int)px, (int)py);
+            push((struct pointer_event){ .x = (int)px, .y = (int)py });
+            return;
+        }
+        if (touch_state == TOUCH_PENDING || touch_state == TOUCH_HELD) {
+            if (hypot(xmm - touch_origin.xmm, ymm - touch_origin.ymm) < SLOP_MM) return;
+            if (touch_state == TOUCH_HELD || touch_tap_drag) {
+                touch_begin_drag(x, y);
+                return;
+            }
+            touch_state = TOUCH_SCROLL;
+            arm_hold(0);
+        }
     }
     if (touch_state == TOUCH_TWO && (slot == touch_first || slot == touch_second)) {
         double distance = touch_pair(&x, &y);
@@ -620,25 +676,34 @@ static void touch_up(int slot)
         return;
     }
     if (!touches[slot].down) return;
+    if (touch_state == TOUCH_PENDING) pointer_drain_touch_timer();
     touches[slot].down = 0;
-    if (touch_state == TOUCH_PENDING && slot == touch_first) {
-        arm_hold(0);
-        tap(BTN_LEFT);
-    } else if (touch_state == TOUCH_TWO || (touch_state == TOUCH_SCROLL && slot == touch_first)) {
+    if (touch_state == TOUCH_TWO) {
         if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_END);
-        if (touch_state == TOUCH_TWO) touch_state = TOUCH_DONE; /* no tap on the other lift */
+        touch_state = TOUCH_DONE; /* no tap on the other lift */
+    } else if (slot == touch_first) {
+        switch (touch_state) {
+        case TOUCH_PENDING:
+            arm_hold(0);
+            touch_tap_drag = 0;
+            tap(BTN_LEFT);
+            break;
+        case TOUCH_HELD:
+            tap(BTN_RIGHT);
+            break;
+        case TOUCH_DRAG:
+            press(BTN_LEFT, 0, 0);
+            click_count = 0; /* a completed drag is not a tap */
+            touch_state = TOUCH_DONE;
+            break;
+        case TOUCH_SCROLL:
+            if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_END);
+            break;
+        default: break;
+        }
     }
     for (int i = 0; i < TOUCHES; i++) if (touches[i].down) return;
     touch_state = TOUCH_IDLE;
-}
-
-/* Held still: a right click (a menu), and nothing more from this touch. */
-__attribute__((unused))
-static void touch_timer(void)
-{
-    if (touch_state != TOUCH_PENDING) return;
-    touch_state = TOUCH_DONE;
-    tap(BTN_RIGHT);
 }
 
 /* Cancel only this owner: mouse release and touch reset have distinct ordering. */
@@ -652,23 +717,13 @@ static void osk_cancel(uint32_t *grab)
 static void touch_reset(void)
 {
     osk_cancel(&osk_touch_slots);
-    if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
+    if (touch_state == TOUCH_DRAG) cancel_held();
+    else if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
     memset(touches, 0, sizeof touches);
     touch_state = TOUCH_IDLE;
+    touch_tap_drag = 0;
     arm_hold(0);
 }
-
-#if defined(CONFIG_LIBINPUT) || defined(CONFIG_WAYLAND)
-void pointer_drain_touch_timer(void)
-{
-    if (!timer_armed || timer_fd < 0) return;
-    uint64_t expired;
-    if (read(timer_fd, &expired, sizeof expired) == (ssize_t)sizeof expired) {
-        timer_armed = 0;
-        touch_timer();
-    }
-}
-#endif
 
 /* A swipe of three or more fingers ended: up goes home (as Super+Esc), left
  * and right to the next and previous task; process 1 does it. */
@@ -1285,6 +1340,7 @@ void pointer_window_scroll(int source, double v, double h, int axes)
 
 void pointer_window_leave(void)
 {
+    if (touch_state == TOUCH_DRAG) return; /* pointer focus is independent of touch focus */
     cancel_held();
     /* End hover even if no button or scroll gesture was active. */
     pointer_window_motion(-1, -1);

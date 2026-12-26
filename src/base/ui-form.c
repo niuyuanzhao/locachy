@@ -82,7 +82,11 @@ static int prompt_edit(const struct ui_prompt *p, char *buf, size_t size, void *
     char *work = cap <= sizeof stack ? stack : malloc(cap);
     if (!work) return 0;
     snprintf(work, cap, "%s", buf);
-    struct ui_edit_spec spec = p->edit ? *p->edit : (struct ui_edit_spec){0};
+    struct ui_edit_spec spec = p->edit ? *p->edit : (struct ui_edit_spec){
+        .flags = UI_EDIT_RANGE | UI_EDIT_READLINE | UI_EDIT_PASTE | UI_EDIT_PRIMARY_PASTE |
+                 UI_EDIT_PATH_BYTES | (p->line_flags & UI_EDIT_NO_QUOTE) |
+                 ((p->line_flags & UI_LINE_SLASH_WORD) ? UI_EDIT_PATH_WORD : 0),
+    };
     if (p->line_flags & UI_LINE_HIDDEN) spec.flags |= UI_EDIT_PASSWORD;
     struct ui_edit edit;
     ui_edit_init(&edit, &spec, work, cap, edit_arg);
@@ -128,19 +132,17 @@ static int prompt_edit(const struct ui_prompt *p, char *buf, size_t size, void *
         if (idle) continue;
         if (in.action == ACT_CANCEL) break;
         if (p->reveal_f2 && (spec.flags & UI_EDIT_PASSWORD) && key == K_F1 + 1) { edit.reveal = !edit.reveal; continue; }
-        if (p->edit) {
-            if (ui_edit_step(&edit, &in) || ((spec.flags & UI_EDIT_SHIFT_ENTER) && key == '\n' && (mods & KEYS_SHIFT))) continue;
+        if (!p->edit) {
+            /* Default prompts select all with Ctrl+A and accept raw readline controls. */
+            if (in.action == ACT_SELECT_ALL) in.key = K_ACT_SELECT_ALL;
+            if (key == 4 || key == 5 || key == 11 || key == 21) in.mods |= KEYS_CTRL;
         }
-        if (key == '\n') {
+        if ((p->edit || key != '\n') && ui_edit_step(&edit, &in)) continue;
+        if (key == '\n' && !((spec.flags & UI_EDIT_SHIFT_ENTER) && (mods & KEYS_SHIFT))) {
             if (p->validate && !p->validate(work, p->arg)) continue;
             snprintf(buf, size, "%s", work);
             result = 1;
             break;
-        }
-        if (!p->edit) {
-            int all = edit.anchor != edit.caret;
-            ui_line_edit_key(key, mods, work, cap, &edit.caret, &all, p->line_flags, NULL);
-            edit.anchor = all ? 0 : edit.caret;
         }
     }
     if (spec.flags & UI_EDIT_PASSWORD) ui_edit_wipe(&edit);

@@ -296,27 +296,39 @@ static void quick_open(void)
         if (quit_requested || key == 27) break;
         if (!key || key == K_SHOWN) continue;
         struct ui_input in = ui_input_decode(key, mods, 0);
+        int changed = 0;
+        char before[sizeof query];
+        base_copy_z(before, sizeof before, query);
         if (key == K_POINTER) {
             const struct pointer_event *e = in.pointer.event;
-            if (ui_list_step(&rows, &in) && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) {
-                open_idx = rows.selected;
-                break;
-            }
-            if (e && e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
-                (e->col < b.col || e->col >= b.col + b.cols || e->row < b.row || e->row >= b.row + b.rows)) break;
-            continue;
-        }
-        const char *commit = NULL, *notice = NULL;
-        int taken = prompt_ime(&in, &commit, &notice, NULL), changed = commit && *commit;
-        if (notice) say_toast(notice);
-        if (changed) ui_edit_replace(&field, commit);
-        if (!taken) {
-            if (key == '\n') { open_idx = rows.selected; break; }
-            if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
-                ui_list_step(&rows, &in);
+            int on_field = e && (field.dragging || (e->col >= field.area.col && e->col - field.area.col < field.area.cols &&
+                                                    e->row >= field.area.row && e->row - field.area.row < field.area.rows));
+            if (on_field && field_step(&field, &in)) changed = strcmp(before, query) != 0;
+            else {
+                if (ui_list_step(&rows, &in) && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) {
+                    open_idx = rows.selected;
+                    break;
+                }
+                if (e && e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
+                    (e->col < b.col || e->col >= b.col + b.cols || e->row < b.row || e->row >= b.row + b.rows)) break;
                 continue;
             }
-            field_key(&field, real_key(key, mods), mods, &changed);
+        } else {
+            const char *commit = NULL, *notice = NULL;
+            int taken = prompt_ime(&in, &commit, &notice, NULL);
+            changed = commit && *commit;
+            if (notice) say_toast(notice);
+            if (changed) ui_edit_replace(&field, commit);
+            if (!taken) {
+                if (key == '\n') { open_idx = rows.selected; break; }
+                if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
+                    ui_list_step(&rows, &in);
+                    continue;
+                }
+                int rkey = real_key(key, mods);
+                field_step(&field, &(struct ui_input){ .key = rkey, .mods = mods, .action = key_meaning(rkey, mods) });
+                changed |= strcmp(before, query) != 0;
+            }
         }
         if (changed) {
             size_t len = strcspn(query, ":");

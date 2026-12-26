@@ -17,19 +17,22 @@
 #define screen_text test_screen_text
 #define theme_get test_theme_get
 #define uptime test_uptime
+#define ui_command_menu test_ui_command_menu
 #define main term_main
 #include "../progs/term.c"
 #include "i18n-stub.h"
 #undef main
 #include <assert.h>
 
-static int mods, offer_fd = -1;
+static int mods, offer_fd = -1, copy_primary = 1, paste_primary = 1;
+static int menu_calls, menu_pick, menu_col, menu_row;
+static unsigned menu_disabled;
 static size_t offer_size;
 static char copied[256];
 int keys_modifiers(void) { return mods; }
 int clipboard_set(int primary, const void *text, size_t size)
 {
-    assert(primary && size < sizeof copied);
+    assert(primary == copy_primary && size < sizeof copied);
     memcpy(copied, text, size);
     copied[size] = '\0';
     return CLIPBOARD_OK;
@@ -37,13 +40,29 @@ int clipboard_set(int primary, const void *text, size_t size)
 const char *clipboard_error(int status) { (void)status; abort(); }
 int clipboard_get(int primary, int *fd, size_t *size)
 {
-    assert(primary && offer_fd >= 0);
+    assert(primary == paste_primary && offer_fd >= 0);
     *fd = dup(offer_fd);
     assert(*fd >= 0);
     *size = offer_size;
     return CLIPBOARD_OK;
 }
 double uptime(void) { abort(); }
+
+int ui_command_menu(const struct ui_command_set *set, int col, int row)
+{
+    assert(set->count == 3);
+    menu_calls++;
+    menu_col = col;
+    menu_row = row;
+    menu_disabled = 0;
+    for (size_t i = 0; i < set->count; i++) {
+        const struct ui_command *c = &set->commands[i];
+        assert((c->projections & UI_CMD_MENU) && c->name && c->shortcut);
+        if (c->state && (c->state(c->id, set->arg) & UI_CMD_DISABLED)) menu_disabled |= 1u << i;
+        if (c->id == menu_pick && !(menu_disabled & (1u << i))) return set->invoke(c->id, set->arg);
+    }
+    return menu_pick == UI_FORM_QUIT ? UI_FORM_QUIT : 0;
+}
 
 /* Standalone screen and shared-palette doubles. The screen records the RGB
  * actually used, not the tagged values stored in the terminal. */
@@ -161,9 +180,60 @@ static void choose_text(int a, int b, const char *expected)
     free(text);
 }
 
+static void test_context_menu(void)
+{
+    setup_grid(8, 3);
+    feed_text("alpha\r\nbeta");
+    const struct pointer_event right = { .col = 2, .row = 2, .button = BTN_RIGHT, .pressed = 1 };
+    const char *notice = NULL;
+    memset(dirty, 0, (size_t)rows);
+    menu_pick = TERM_COPY;
+    assert(pointer_input(&right, &notice) && !notice && !selection.active);
+    assert(menu_calls == 1 && menu_col == right.col && menu_row == right.row && menu_disabled == 1);
+    for (int row = 0; row < rows; row++) assert(dirty[row]);
+
+    point(0, 0, BTN_LEFT, 1, 2, 0);
+    assert(strcmp(copied, "alpha") == 0);
+    copy_primary = 0;
+    assert(pointer_input(&right, &notice) && notice && strcmp(notice, "Copied") == 0);
+    assert(menu_calls == 2 && !menu_disabled && strcmp(copied, "alpha") == 0);
+    notice = NULL;
+
+    offer_size = 3;
+    offer_fd = base_memfd_sealed("test-term-menu-paste", offer_size, "xyz");
+    assert(offer_fd >= 0);
+    paste_primary = 0;
+    menu_pick = TERM_PASTE;
+    assert(pointer_input(&right, &notice) && !notice && menu_calls == 3);
+    output_is("xyz");
+    close(offer_fd);
+    offer_fd = -1;
+    paste_primary = copy_primary = 1;
+
+    menu_pick = TERM_SELECT_LINE;
+    assert(pointer_input(&right, &notice) && !notice && menu_calls == 4);
+    assert(selection.active && !selection.dragging && selection.anchor == cols && selection.end == 2 * cols - 1);
+    assert(strcmp(copied, "beta") == 0);
+
+    feed_text("\033[?1000;1006h");
+    assert(!pointer_input(&right, &notice) && !notice && menu_calls == 4);
+    struct pointer_event release = right;
+    release.pressed = 0;
+    assert(!pointer_input(&release, &notice));
+    output_is("\033[<2;3;2M\033[<2;3;2m");
+    mods = KEYS_SHIFT;
+    menu_pick = 0;
+    assert(pointer_input(&right, &notice) && !notice && menu_calls == 5 && !output.size);
+    menu_pick = UI_FORM_QUIT;
+    assert(pointer_input(&right, &notice) == UI_FORM_QUIT && !notice);
+    mods = 0;
+    puts("PASS terminal context menu: disabled copy, regular clipboard, select line and Shift override of PTY mouse tracking");
+}
+
 int main(void)
 {
     test_theme_repaint();
+    test_context_menu();
     setup_grid(120, 80);
     feed_text("To authenticate, visit:\r\nhttps://example.invalid/login\r\n"
               "  \xe2\x96\x88\xe2\x96\x88  \r\n"

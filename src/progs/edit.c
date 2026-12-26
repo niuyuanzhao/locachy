@@ -364,7 +364,7 @@ static struct project *project;
 static int view_scrollbar_default = 1, view_minimap_default = 1, view_marks_default = 0, view_icons_default = 0;
 
 /* Only one pointer operation owns a press at a time. */
-static enum { CAP_NONE, CAP_CHARS, CAP_WORDS, CAP_LINES, CAP_SCROLL, CAP_SPLIT, CAP_SIDEBAR, CAP_ICON } capture;
+static enum { CAP_NONE, CAP_CHARS, CAP_WORDS, CAP_LINES, CAP_SCROLL, CAP_SPLIT, CAP_SIDEBAR, CAP_ICON, CAP_BAR } capture;
 static struct { struct edit_split *split; struct edit_rect area; } split_drag;
 static struct {
     int space;
@@ -2264,22 +2264,6 @@ static void scroll_rows(int s, struct tab *t, long rows)
  * The bars (KateSearchBar, KateGotoBar).
  */
 
-/* Leave Kate's Ctrl+W/K/D/U/E and Alt mnemonics to the editor. */
-static int field_key(struct ui_edit *f, int key, int mods, int *changed)
-{
-    *changed = 0;
-    int act = key_meaning(key, mods);
-    if ((mods & KEYS_ALT) || ((mods & KEYS_CTRL) && act != ACT_SELECT_ALL && act != ACT_PASTE &&
-        key != K_LEFT && key != K_RIGHT && key != K_BOL && key != K_EOL && key != K_DEL) ||
-        (key == K_DEL && (mods & KEYS_SHIFT))) return 0;
-    char before[FIELD_SIZE];
-    base_copy_z(before, sizeof before, f->text);
-    struct ui_input in = { .key = key, .mods = mods, .action = act };
-    int taken = ui_edit_step(f, &in);
-    *changed = strcmp(before, f->text) != 0;
-    return taken;
-}
-
 static int pattern_ok(void)
 {
     int power = (bar_kind == BAR_FIND || bar_kind == BAR_POWER ? bar_kind : bar.last) == BAR_POWER;
@@ -2372,6 +2356,25 @@ static void inc_search(int s)
     if (search_setup(s, 0, 0, &lo, &hi))
         bar.match = search_select(s, t, &bar.s, 0, bar.inc_start, lo, hi, hi, WRAP_SILENT, 0);
     else clear_highlights(t->doc);
+}
+
+static struct ui_edit *bar_drag;
+
+/* A search field updates the same way for key edits and pointer-menu edits. */
+static int field_step(struct ui_edit *f, const struct ui_input *in)
+{
+    int key = in->key, mods = in->mods, act = in->action;
+    /* Leave Kate's Ctrl+W/K/D/U/E and Alt mnemonics to the editor. */
+    if (!in->pointer.event && ((mods & KEYS_ALT) || ((mods & KEYS_CTRL) && act != ACT_SELECT_ALL && act != ACT_PASTE &&
+        key != K_LEFT && key != K_RIGHT && key != K_BOL && key != K_EOL && key != K_DEL) ||
+        (key == K_DEL && (mods & KEYS_SHIFT)))) return 0;
+    char before[FIELD_SIZE];
+    if (f == &bar.find) base_copy_z(before, sizeof before, f->text);
+    int taken = ui_edit_step(f, in);
+    if (f == &bar.find && strcmp(before, f->text)) {
+        if (bar_kind == BAR_FIND) inc_search(active); else bar.match = MATCH_NOTHING;
+    }
+    return taken;
 }
 
 /* findOrReplace: the next match from the cursor (past a selected match, which
@@ -3246,10 +3249,19 @@ static int icon_border_at(struct tab *t, struct view_geom g, const struct pointe
     return 1;
 }
 
+static void editor_canvas_menu(int col, int row);
+
 static void pointer(const struct pointer_event *e)
 {
+    struct ui_input in = ui_input_decode(K_POINTER, keys_modifiers(), 0);
+    int id = in.pointer.hit, item = id - HIT_BAR, s = -1;
+    if (capture == CAP_BAR) {
+        if (in.pointer_kind == UI_POINTER_MOTION || in.pointer_kind == UI_POINTER_NONE ||
+            e->cancelled || (e->button == BTN_LEFT && !e->pressed)) field_step(bar_drag, &in);
+        if (!bar_drag->dragging) { bar_drag = NULL; capture = CAP_NONE; }
+        if (!e->cancelled) return;
+    }
     if (e->cancelled) { capture = CAP_NONE; preview_hide(); language_hover_set(NULL, 0); return; }
-    int id = ui_hit_at(e->col, e->row), s = -1;
     for (int i = 0; i < nspaces; i++) {
         struct edit_rect r = space_rect(i);
         if (e->col >= r.x && e->col < r.x + r.w && e->row >= r.y && e->row < r.y + r.h) { s = i; break; }
@@ -3337,6 +3349,18 @@ static void pointer(const struct pointer_event *e)
         return;
     }
     if (e->pressed && (scroll_pointer(id, e) || docs_pointer(id, e))) return;
+    if (bar_kind && (unsigned)item < G_N_ELEMENTS(bar_controls) && e->pressed &&
+        (e->button == BTN_LEFT || e->button == BTN_RIGHT)) {
+        struct ui_edit *f = bar_controls[item].field;
+        if (f || e->button == BTN_LEFT) {
+            editor_focus_set(FOCUS_BAR); bar.item = item;
+            if (f) {
+                field_step(f, &in);
+                if (f->dragging) { bar_drag = f; capture = CAP_BAR; }
+            } else bar_activate(item, 0);
+        }
+        return;
+    }
     if (e->button == BTN_MIDDLE) {
         size_t at;
         if (e->pressed) {
@@ -3346,6 +3370,23 @@ static void pointer(const struct pointer_event *e)
         } else if (hit && point_at(hit, g, e, &at, 0)) {
             active = s; hit->cursor = hit->anchor = at; paste(s, hit, 1);
         }
+        return;
+    }
+    if (e->button == BTN_RIGHT && e->pressed && hit) {
+        size_t at;
+        if (!point_at(hit, g, e, &at, 0)) return;
+        active = s; editor_focus_set(FOCUS_VIEW);
+        size_t lo = MIN(hit->anchor, hit->cursor), hi = MAX(hit->anchor, hit->cursor);
+        if (at < lo || at >= hi) {
+            hit->cursor = hit->anchor = at;
+            hit->goal = -1;
+            mc_clear(hit);
+            doc_safe_point(hit->doc);
+            bar.inc_start = at;
+        }
+        capture = CAP_NONE;
+        draw();
+        editor_canvas_menu(e->col, e->row);
         return;
     }
     if (e->button != BTN_LEFT || !e->pressed) return;
@@ -3364,12 +3405,6 @@ static void pointer(const struct pointer_event *e)
     } else if (id >= HIT_WELCOME) {
         active = (id - HIT_WELCOME) / 10;
         editor_dispatch((id - HIT_WELCOME) % 10 == 0 ? EA_NEW : EA_OPEN, active, 0);
-    } else if (id >= HIT_BAR) {
-        int item = id - HIT_BAR;
-        if ((unsigned)item >= G_N_ELEMENTS(bar_controls)) return;
-        editor_focus_set(FOCUS_BAR); bar.item = item;
-        struct ui_edit *f = bar_controls[item].field;
-        if (f) f->caret = f->anchor = ui_edit_at_cell(f, e->col, e->row); else bar_activate(item, 0);
     } else if (id >= HIT_ACTION) {
         int sp = (id - HIT_ACTION) / 100, note = (id - HIT_ACTION) % 100 / 10, k = (id - HIT_ACTION) % 10;
         struct tab *t = tab_of(sp);
@@ -3502,6 +3537,21 @@ static void view_key(int s, struct tab *t, int key, int mods)
 #include "edit-documents.inc"
 #include "edit-quickopen.inc"
 #include "edit-actions.inc"
+
+static void editor_canvas_menu(int col, int row)
+{
+    static const int actions[] = { EA_CUT, EA_COPY, EA_PASTE, EA_SELECT_ALL, EA_UNDO, EA_REDO };
+    struct ui_command rows[G_N_ELEMENTS(actions)];
+    size_t n = 0;
+    const struct ui_command_set *edit = &editor_sets[MENU_EDIT], *selection = &editor_sets[MENU_SELECTION];
+    for (size_t i = 0; i < G_N_ELEMENTS(actions); i++) {
+        const struct ui_command_set *set = actions[i] == EA_SELECT_ALL ? selection : edit;
+        for (size_t j = 0; j < set->count; j++)
+            if (set->commands[j].id == actions[i]) { rows[n++] = set->commands[j]; break; }
+    }
+    struct ui_command_set canvas_menu = { rows, n, edit->invoke, edit->arg };
+    edit_modal_result(ui_command_menu(&canvas_menu, col, row));
+}
 
 /* What a key does: process 1's and the input method's first, then Rime's
  * composition, then edit's. */
@@ -3658,15 +3708,9 @@ static void key_event(int key)
         }
         if (rkey == '\n') { bar_activate(bar.item, bar.item == ITEM_MODE ? 0 : mods); goto key_done; }
         if (f) {
-            int changed;
             if (bar.item == ITEM_LINE && keys_typed(rkey) && !(mods & (KEYS_CTRL | KEYS_ALT)) &&
                 !goto_digit((uint32_t)rkey, NULL)) goto key_done;
-            if (field_key(f, rkey, mods, &changed)) {
-                if (changed && bar.item == ITEM_FIND) {
-                    if (bar_kind == BAR_FIND) inc_search(active); else bar.match = MATCH_NOTHING;
-                }
-                goto key_done;
-            }
+            if (field_step(f, &(struct ui_input){ .key = rkey, .mods = mods, .action = mact })) goto key_done;
         } else if (rkey == ' ' && !(mods & (KEYS_CTRL | KEYS_ALT))) { bar_activate(bar.item, 0); goto key_done; }
         else if (bar.item == ITEM_MODE && (rkey == K_UP || rkey == K_DOWN)) { bar_activate(ITEM_MODE, rkey == K_UP ? KEYS_SHIFT : 0); goto key_done; }
     }

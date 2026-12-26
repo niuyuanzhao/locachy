@@ -230,7 +230,23 @@ static void test_sticky_and_multitouch_mods(void)
     assert(log.n == 1 && log.ev[0].kind == OSK_EV_KEY && log.ev[0].code == KEY_C &&
            log.ev[0].key == 3 && log.ev[0].mods == KEYS_CTRL);
     assert(osk.mod_state[OSK_MOD_CTRL] == OSK_MOD_OFF);
-    puts("PASS osk three-state sticky modifiers, armed repeat consumption, and multi-touch chords");
+
+    /* Cancel the pointer slot only: the two held touch modifiers still apply. */
+    log.n = 0;
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 0, ctrl_x, strip_y, 2300, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, sx, sy, 2310, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, -100, cx, cy, 2320, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_CANCEL, -100, 0, 0, 2330, record_ev, &log) == 1);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, -100, 0, 0, 2340, record_ev, &log) == 0);
+    assert(osk.mod_held[OSK_MOD_CTRL] == 1 && osk.mod_held[OSK_MOD_SHIFT] == 1 && log.n == 0);
+    tap(&osk, 2, cx, cy, 2350, &log);
+    assert(log.n == 1 && log.ev[0].kind == OSK_EV_KEY && log.ev[0].code == KEY_C &&
+           log.ev[0].key == 3 && log.ev[0].mods == (KEYS_CTRL | KEYS_SHIFT));
+    assert(osk_touch(&osk, OSK_TOUCH_CANCEL, 0, 0, 0, 2400, record_ev, &log) == 1);
+    assert(!osk.mod_held[OSK_MOD_CTRL] && !osk.mod_held[OSK_MOD_SHIFT]);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 0, 0, 0, 2410, record_ev, &log) == 0);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 2420, record_ev, &log) == 0 && log.n == 1);
+    puts("PASS osk sticky modifiers, armed repeat consumption, multi-touch chords, and slot cancellation");
 }
 
 static void test_strip_scroll_and_slop_cancel(void)
@@ -425,7 +441,11 @@ static void test_layers(void)
     assert(log.ev[1].kind == OSK_EV_ACTION && log.ev[1].action == OSK_ACT_BRI_UP);
     assert(log.ev[2].kind == OSK_EV_ACTION && log.ev[2].action == OSK_ACT_HOME);
     assert(log.ev[3].kind == OSK_EV_ACTION && log.ev[3].action == OSK_ACT_LOCK);
-    puts("PASS osk all four layers emit expected keycodes, UTF-8 symbols, and system actions");
+
+    tap(&osk, 1, main_key_x(&osk, 0, eq8, 8, 7), main_row_y(&osk, 3), 1840, &log); /* PrtSc */
+    assert(log.n == 5 && log.ev[4].kind == OSK_EV_KEY && log.ev[4].code == KEY_SYSRQ &&
+           log.ev[4].key == 0 && log.ev[4].mods == 0);
+    puts("PASS osk all four layers emit expected keycodes, PrtSc, UTF-8 symbols, and system actions");
 }
 
 /* A menu as base/ime.c ime_get_menu gives it. */

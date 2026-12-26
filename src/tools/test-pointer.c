@@ -7,10 +7,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#define base_monotonic test_monotonic
 #include "../base/pointer.c"
+#undef base_monotonic
 #include <assert.h>
 #include <math.h>
 #include <sys/socket.h>
+
+static double now;
+double test_monotonic(void) { return now; }
 
 static int channel[2], opened, cursor_x = -1, cursor_y = -1, cursor_shown = -1;
 static char sent[8][32];
@@ -188,7 +193,7 @@ int main(void)
     /* A touch screen, 10 pixels of the picture to a millimetre. */
     touch_ppmm = 10;
     nmice = 1;
-    usleep(450000); /* no double click with the presses above */
+    now += 0.45; /* no double click with the presses above */
     touch_down(0, 200, 300, 20, 30);
     assert(cursor_shown == 0 && !pointer_next()); /* touching hides the cursor; nothing yet */
     touch_up(0);
@@ -196,11 +201,14 @@ int main(void)
     assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1 && e.x == 200 && e.y == 300);
     e = next();
     assert(e.button == BTN_LEFT && !e.pressed && !pointer_next());
-    touch_down(0, 240, 300, 24, 30); /* 4 mm away: a double tap */
+    now += 0.39;
+    touch_down(0, 260, 300, 26, 30); /* At the 6 mm limit: a double tap. */
+    assert(touch_tap_drag && !pointer_next());
     touch_up(0);
     e = next();
-    assert(e.clicks == 2);
-    next();
+    assert(e.button == BTN_LEFT && e.pressed && e.clicks == 2 && e.x == 260 && e.y == 300);
+    e = next();
+    assert(e.button == BTN_LEFT && !e.pressed && !e.buttons && !pointer_next());
     px = 10;
     moved_delta(0, 0);
     assert(cursor_shown == 1); /* a mouse moving shows it again */
@@ -210,13 +218,85 @@ int main(void)
     touch_down(1, 400, 400, 40, 40);
     touch_motion(1, 405, 402, 40.5, 40.2); /* within 3 mm: still */
     touch_timer();
-    e = next();
-    assert(e.button == BTN_RIGHT && e.pressed && e.x == 400 && e.y == 400);
-    e = next();
-    assert(e.button == BTN_RIGHT && !e.pressed);
+    assert(touch_state == TOUCH_HELD && !pointer_next());
     touch_up(1);
-    assert(!pointer_next());
-    puts("PASS touch: holding still is a right click, lifting after it nothing");
+    e = next();
+    assert(e.button == BTN_RIGHT && e.pressed && e.buttons == 2 && e.x == 400 && e.y == 400);
+    e = next();
+    assert(e.button == BTN_RIGHT && !e.pressed && !e.buttons && !pointer_next());
+    puts("PASS touch: holding still right-clicks at the original point only on lift");
+
+    touch_down(0, 400, 400, 40, 40);
+    touch_timer();
+    touch_motion(0, 429, 400, 42.9, 40); /* still short of 3 mm */
+    assert(touch_state == TOUCH_HELD && !pointer_next());
+    touch_motion(0, 430, 400, 43, 40);
+    e = next();
+    assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1 && e.buttons == 1 && e.x == 400 && e.y == 400);
+    e = next();
+    assert(!e.button && !e.wheel && !e.gesture && e.buttons == 1 && e.x == 430 && e.y == 400);
+    touch_down(1, 500, 400, 50, 40);
+    touch_motion(1, 510, 420, 51, 42);
+    assert(touch_state == TOUCH_DRAG && touches[1].down && !pointer_next());
+    touch_motion(0, 440, 420, 44, 42);
+    e = next();
+    assert(!e.button && !e.wheel && !e.gesture && e.buttons == 1 && e.x == 440 && e.y == 420);
+    touch_up(0);
+    e = next();
+    assert(e.button == BTN_LEFT && !e.pressed && !e.buttons && !e.cancelled && e.x == 440 && e.y == 420);
+    assert(touch_state == TOUCH_DONE && !pointer_next());
+    touch_motion(1, 540, 440, 54, 44);
+    touch_up(1);
+    assert(touch_state == TOUCH_IDLE && !pointer_next());
+    puts("PASS touch: a hold then drag selects from the origin and ignores other fingers until they lift");
+
+    touch_down(0, 400, 400, 40, 40);
+    touch_up(0);
+    e = next();
+    assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1); /* the preceding drag was not a tap */
+    next();
+    now += 0.39;
+    touch_down(0, 400, 400, 40, 40);
+    assert(touch_tap_drag && !pointer_next());
+    /* The same origin would make this a double click without resetting the count. */
+    touch_motion(0, 400, 430, 40, 43);
+    e = next();
+    assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1 && e.buttons == 1 && e.x == 400 && e.y == 400);
+    e = next();
+    assert(!e.button && !e.wheel && !e.gesture && e.buttons == 1 && e.x == 400 && e.y == 430);
+    touch_up(0);
+    e = next();
+    assert(e.button == BTN_LEFT && !e.pressed && !e.buttons && !e.cancelled && !pointer_next());
+    puts("PASS touch: tap then drag starts a single-click selection at the second contact");
+
+    /* Make the real timerfd readable without a delayed gesture or a sleep. */
+    timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    assert(timer_fd >= 0);
+    touch_down(0, 300, 400, 30, 40);
+    struct itimerspec due = { .it_value.tv_nsec = 1 }; /* already past on CLOCK_MONOTONIC */
+    struct pollfd ready = { .fd = timer_fd, .events = POLLIN };
+    assert(timer_armed && timerfd_settime(timer_fd, TFD_TIMER_ABSTIME, &due, NULL) == 0);
+    assert(poll(&ready, 1, -1) == 1 && (ready.revents & POLLIN));
+    touch_motion(0, 330, 400, 33, 40); /* motion is handled before the poller's timer callback */
+    next(); next();
+    touch_reset();
+    e = next();
+    assert(e.button == BTN_LEFT && !e.pressed && !e.buttons && e.cancelled && e.x == 330 && e.y == 400);
+    touch_up(0);
+    assert(touch_state == TOUCH_IDLE && !pointer_next());
+    puts("PASS touch: a ready timer beats motion; cancelling a drag releases without committing");
+
+    touch_down(0, 300, 400, 30, 40);
+    assert(timer_armed && timerfd_settime(timer_fd, TFD_TIMER_ABSTIME, &due, NULL) == 0);
+    assert(poll(&ready, 1, -1) == 1 && (ready.revents & POLLIN));
+    touch_up(0); /* lift too can queue before the poller's timer callback */
+    e = next();
+    assert(e.button == BTN_RIGHT && e.pressed && e.x == 300 && e.y == 400);
+    e = next();
+    assert(e.button == BTN_RIGHT && !e.pressed && !e.buttons && !pointer_next());
+    close(timer_fd);
+    timer_fd = -1;
+    puts("PASS touch: a ready hold timer is honored even when lift is handled first");
 
     touch_down(0, 500, 400, 50, 40);
     touch_motion(0, 500, 420, 50, 42);
@@ -388,8 +468,10 @@ int main(void)
     e = next(); assert(e.button == BTN_LEFT && !e.pressed && !e.scroll_phase && !pointer_next());
     touch_down(0, 200, 200, 20, 20);
     touch_timer();
+    assert(!pointer_next());
+    touch_up(0);
     e = next(); assert(e.button == BTN_RIGHT && e.pressed && !e.scroll_phase);
-    next(); touch_up(0);
+    next();
     assert(!pointer_next());
     puts("PASS third-finger arrival cancels scrolling; opted-in taps and holds retain their button events");
 
@@ -512,7 +594,7 @@ int main(void)
     touch_hid = 0;
     px = 900; py = 100; moved_delta(0, 0); next();
     assert(hovered == 0 && cursor_shown == 1);
-    usleep(450000); /* no double click with the taps above */
+    now += 0.45; /* no double click with the taps above */
     pointer_window_button(BTN_LEFT, 1);
     assert(recv(channel[1], request, sizeof request, MSG_DONTWAIT) == 13 && !strcmp(request, "pointer-press"));
     pointer_window_button(BTN_LEFT, 0); next(); next();
@@ -539,7 +621,7 @@ int main(void)
     extended_fixture = 1;
     snprintf(outs[0].name, sizeof outs[0].name, "eDP-1");
     snprintf(outs[1].name, sizeof outs[1].name, "HDMI-A-1");
-    usleep(450000); /* no double click with the presses above */
+    now += 0.45; /* no double click with the presses above */
     px = 1200; py = 100;
     pointer_window_button(BTN_LEFT, 1);
     assert(nsent == 5 && !strcmp(sent[4], "pointer-press HDMI-A-1"));

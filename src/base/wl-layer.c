@@ -9,6 +9,7 @@
 #ifdef CONFIG_WAYLAND
 #include <errno.h>
 #include <limits.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -357,7 +358,10 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
     if (pointer) pointer->g = g;
     struct wl_seat_devices *devices = g->seat_devices;
     void *saved_pointer_data = devices ? devices->pointer_data : NULL;
+    int share_touch = pointer && devices && devices->touch_listener == &wl_layer_touch_listener;
+    void *saved_touch_data = share_touch ? devices->touch_data : NULL;
     if (pointer && devices) devices->pointer_data = pointer;
+    if (share_touch) devices->touch_data = pointer;
     g->run_spec = s;
     g->available = 0;
     g->registry_error = 0;
@@ -537,7 +541,11 @@ done:
         .finished = saved_finished,
     };
     if (devices) devices->pointer_data = saved_pointer_data;
-    if (pointer) pointer->out = NULL;
+    if (share_touch) devices->touch_data = saved_touch_data;
+    if (pointer) {
+        pointer->out = NULL;
+        pointer->touch = pointer->touch_active = 0;
+    }
     while (stop_installed > 0) {
         --stop_installed;
         if (sigaction(signals[stop_installed], &saved_signals[stop_installed], NULL) < 0) {
@@ -556,10 +564,12 @@ done:
 static void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, int32_t x, int32_t y)
 {
     struct wl_layer_pointer *ptr = data;
+    ptr->touch = 0;
     ptr->out = wl_layer_output_of(ptr->g->outputs, s);
     if (!ptr->out) return;
     ptr->x = wl_fixed_to_double(x);
     ptr->y = wl_fixed_to_double(y);
+    wl_layer_keyboard_to(ptr->g->outputs, ptr->out);
     if (ptr->entered) ptr->entered();
     wl_cursor_apply(ptr->cursor, ptr->g->shm, p, serial, ptr->out->scale120, ptr->cursor_names);
 }
@@ -576,6 +586,7 @@ static void layer_pointer_motion(void *data, struct wl_pointer *p, uint32_t time
 {
     struct wl_layer_pointer *lp = data;
     (void)p;
+    lp->touch = 0;
     lp->x = wl_fixed_to_double(x);
     lp->y = wl_fixed_to_double(y);
     if (lp->out) wl_layer_keyboard_to(lp->g->outputs, lp->out);
@@ -593,6 +604,55 @@ static void layer_pointer_button(void *data, struct wl_pointer *p, uint32_t seri
 const struct wl_pointer_listener wl_layer_pointer_listener = {
     .enter = wl_layer_pointer_enter, .leave = wl_layer_pointer_leave,
     .motion = layer_pointer_motion, .button = layer_pointer_button,
+};
+
+static void layer_touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
+                             struct wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+    struct wl_layer_pointer *lp = data;
+    (void)t;
+    if (lp->touch_active) return;
+    struct wl_layer_output *out = wl_layer_output_of(lp->g->outputs, s);
+    if (!out) return;
+    lp->touch = lp->touch_active = 1;
+    lp->touch_id = id;
+    lp->out = out;
+    lp->x = wl_fixed_to_double(x);
+    lp->y = wl_fixed_to_double(y);
+    wl_layer_keyboard_to(lp->g->outputs, out);
+    if (lp->button) lp->button(lp, serial, time, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+}
+
+static void layer_touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
+{
+    struct wl_layer_pointer *lp = data;
+    (void)t;
+    if (!lp->touch_active || id != lp->touch_id) return;
+    lp->touch_active = 0;
+    if (lp->button) lp->button(lp, serial, time, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+}
+
+static void layer_touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+    struct wl_layer_pointer *lp = data;
+    (void)t;
+    if (!lp->touch_active || id != lp->touch_id) return;
+    lp->x = wl_fixed_to_double(x);
+    lp->y = wl_fixed_to_double(y);
+    if (lp->motion) lp->motion(lp, time);
+}
+
+static void layer_touch_cancel(void *data, struct wl_touch *t)
+{
+    struct wl_layer_pointer *lp = data;
+    (void)t;
+    lp->touch_active = lp->touch = 0;
+    if (lp->reset) lp->reset();
+}
+
+const struct wl_touch_listener wl_layer_touch_listener = {
+    .down = layer_touch_down, .up = layer_touch_up,
+    .motion = layer_touch_motion, .cancel = layer_touch_cancel,
 };
 
 #else

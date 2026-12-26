@@ -349,14 +349,51 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     int middle = p && p->pressed && p->button == BTN_MIDDLE;
     int inside = p && p->col >= e->area.col && p->col - e->area.col < e->area.cols &&
                  p->row >= e->area.row && p->row - e->area.row < e->area.rows;
+    const char *split = flags & UI_EDIT_PATH_WORD ? " /" : " ";
     if (!legacy && p && in->pointer_kind == UI_POINTER_NONE) { e->dragging = 0; return 0; }
     if (!legacy && (flags & UI_EDIT_RANGE) && p &&
         ((inside && p->button == BTN_LEFT && p->pressed) || (e->dragging &&
          (p->button == BTN_LEFT || in->pointer_kind == UI_POINTER_MOTION)))) {
-        e->caret = ui_edit_at_cell(e, p->col, p->row);
+        int row = p->row;
+        if (e->dragging && e->area.rows > 0) row = base_clamp(row, e->area.row, e->area.row + e->area.rows - 1);
+        e->caret = ui_edit_at_cell(e, p->col, row);
+        if (inside && p->button == BTN_LEFT && p->pressed && p->clicks >= 2) {
+            size_t a = 0, b = len;
+            if (p->clicks == 2) {
+                a = b = e->caret;
+                while (a && !strchr(split, e->text[a - 1])) a--;
+                while (b < len && !strchr(split, e->text[b])) b++;
+            }
+            e->anchor = a;
+            e->caret = b;
+            e->dragging = 0;
+            return 1;
+        }
         if (!e->dragging && !(mods & KEYS_SHIFT)) e->anchor = e->caret;
         e->dragging = !p->button || p->pressed;
         return 1;
+    }
+    if (!legacy && inside && p->button == BTN_RIGHT && p->pressed) {
+        int can_copy = e->anchor != e->caret && !(flags & (UI_EDIT_PASSWORD | UI_EDIT_NO_COPY));
+        int acts[4], n = 0;
+        const char *items[5];
+        if (can_copy) {
+            items[n] = _("Cut"); acts[n++] = ACT_CUT;
+            items[n] = _("Copy"); acts[n++] = ACT_COPY;
+        }
+        if (flags & UI_EDIT_PASTE) { items[n] = _("Paste"); acts[n++] = ACT_PASTE; }
+        if ((flags & UI_EDIT_RANGE) && len) { items[n] = _("Select All"); acts[n++] = ACT_SELECT_ALL; }
+        if (n) {
+            items[n] = NULL;
+            e->dragging = 0;
+            int pick = ui_menu(p->col, p->row, items);
+            screen_cursor(CURSOR_TEXT);
+            if (pick >= 0) {
+                int chosen = acts[pick];
+                edit_step(e, &(struct ui_input){ .action = chosen, .key = chosen == ACT_SELECT_ALL ? K_ACT_SELECT_ALL : 0 }, 0, copy);
+            }
+            return 1;
+        }
     }
     /* Backend-specific IME adapters are optional; no rime/Wayland API here. */
     if (!p && (flags & UI_EDIT_IME) && !(flags & UI_EDIT_PASSWORD) && e->spec->ime) {
@@ -446,7 +483,6 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     if (back || key == K_DEL || kill || word) {
         if (e->anchor == e->caret) {
             if (word) {
-                const char *split = (flags & UI_EDIT_PATH_WORD) ? " /" : " ";
                 while (next && strchr(split, e->text[next - 1])) next--;
                 while (next && !strchr(split, e->text[next - 1])) next--;
             } else if (key == 11) next = len;

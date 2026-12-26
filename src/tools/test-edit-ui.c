@@ -1374,6 +1374,80 @@ static void test_ime_mouse(void)
     CHECK(t->sub == 0 && t->top == 0); /* nothing below to scroll to */
 }
 
+static void test_context_menu(void)
+{
+    reset();
+    struct tab *t = open_text("context.txt", "hello world\n");
+    draw();
+    int y = view_geometry(0, t).y;
+    click(4 + 7, y, BTN_LEFT, 1, 2);
+    click(4 + 7, y, BTN_LEFT, 0, 0);
+    CHECK(t->anchor == 6 && t->cursor == 11);
+
+    push(27, 0, NULL);
+    click(4 + 7, y, BTN_RIGHT, 1, 1);
+    CHECK(t->anchor == 6 && t->cursor == 11 && qhead == qtail);
+    int before = clip_sets[0];
+    push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Copy */
+    click(4 + 7, y, BTN_RIGHT, 1, 1);
+    CHECK(clip_sets[0] == before + 1 && !strcmp(clip[0], "world") && has_sel(t));
+
+    push('\n', 0, NULL); /* Cut */
+    click(4 + 7, y, BTN_RIGHT, 1, 1);
+    CHECK(text_is(t->doc, "hello \n") && !strcmp(clip[0], "world"));
+    push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Paste */
+    click(4, y, BTN_RIGHT, 1, 1);
+    CHECK(text_is(t->doc, "worldhello \n"));
+
+    push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Select All */
+    click(4, y, BTN_RIGHT, 1, 1);
+    CHECK(t->anchor == 0 && t->cursor == doc_len(t->doc) && !strcmp(clip[1], "worldhello \n"));
+    t->anchor = 5; t->cursor = 10;
+    push('\n', 0, NULL); push(27, 0, NULL); /* Cut is disabled outside the selection. */
+    click(4 + 2, y, BTN_RIGHT, 1, 1);
+    CHECK(t->anchor == 2 && t->cursor == 2 && t->goal == -1 && qhead == qtail);
+    CHECK(text_is(t->doc, "worldhello \n"));
+    puts("PASS editor context menu: preserve or move the selection; regular Cut, Copy and Paste; Select All");
+}
+
+static void test_pointer_fields(void)
+{
+    reset();
+    struct tab *t = open_text("context-field.txt", "hello world\n");
+    open_search(0);
+    ui_edit_reset(&bar.find, "hello world");
+    draw();
+    struct ui_rect r = bar.find.area;
+    click(r.col + 6, r.row, BTN_LEFT, 1, 1);
+    ptr_now = (struct pointer_event){ .col = r.col + 11, .row = r.row - 1, .buttons = 1 };
+    key_event(K_POINTER);
+    click(r.col + 11, r.row - 1, BTN_LEFT, 0, 0);
+    CHECK(bar.find.anchor == 6 && bar.find.caret == 11 && !bar.find.dragging && capture == CAP_NONE);
+    push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Copy the selected range. */
+    click(r.col + 7, r.row, BTN_RIGHT, 1, 1);
+    CHECK(!strcmp(clip[0], "world") && !strcmp(bar.find.text, "hello world"));
+
+    click(r.col, r.row, BTN_LEFT, 1, 1);
+    CHECK(bar.find.dragging && capture == CAP_BAR);
+    ptr_now = (struct pointer_event){ .button = BTN_LEFT, .cancelled = 1 };
+    key_event(K_POINTER);
+    CHECK(!bar.find.dragging && capture == CAP_NONE);
+    click(r.col + 7, r.row, BTN_LEFT, 1, 2);
+    CHECK(bar.find.anchor == 6 && bar.find.caret == 11);
+    click(r.col + 7, r.row, BTN_LEFT, 1, 3);
+    CHECK(bar.find.anchor == 0 && bar.find.caret == 11 && !bar.find.dragging);
+    push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Paste over the field. */
+    click(r.col + 7, r.row, BTN_RIGHT, 1, 1);
+    CHECK(!strcmp(bar.find.text, "world") && t->anchor == 6 && t->cursor == 11);
+
+    char answer[64] = "replace this";
+    push(1, KEYS_CTRL, NULL); push('x', 0, NULL); push('\n', 0, NULL);
+    CHECK(ui_prompt_ask(NULL, "Test prompt", answer, sizeof answer, 0) == 1 && !strcmp(answer, "x"));
+    push(21, 0, NULL); push('y', 0, NULL); push('\n', 0, NULL);
+    CHECK(ui_prompt_ask(NULL, "Test prompt", answer, sizeof answer, 0) == 1 && !strcmp(answer, "y"));
+    puts("PASS field pointer: drag and cancel, double and triple selection, Copy and Paste; prompt Ctrl+A and Ctrl+U");
+}
+
 static void test_notes(void)
 {
     reset();
@@ -1811,6 +1885,8 @@ int main(int argc, char **argv)
     test_tree();
     test_disk();
     test_ime_mouse();
+    test_context_menu();
+    test_pointer_fields();
     test_notes();
     test_quit();
     test_large();

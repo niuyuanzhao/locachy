@@ -179,6 +179,14 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   same toggle of `auto_rotate` as Control Center's, so the screen can be
   turned, or held as it is, before anyone has logged in.
 
+## Selecting and copying text by touch
+
+In native programs, hold your finger on the text for 400 ms and then drag, or
+double-tap and drag without lifting on the second tap, to select individual
+characters. Double-tap to select a word or triple-tap to select a line. Hold for
+400 ms and lift without dragging to open a menu with **Cut**, **Copy**, **Paste**
+and **Select**.
+
 ## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 
 In tablet mode—or on any narrow/portrait screen below 900 logical pixels wide—
@@ -238,6 +246,13 @@ lock screen):
     ([Keep awake](DISPLAY-POWER.md#keep-awake): no automatic display-off or
     lock).
   - **Actions and tools:** `lock`, `home`, `overview` (shared desktop),
-    `mixer` (native [Mixer](AUDIO.md)), `bt` (`bluetui`), `net` (Network settings) and
-    `settings`.
+    `screenshot`, `mixer` (native [Mixer](AUDIO.md)), `bt` (`bluetui`),
+    `net` (Network settings) and `settings`.
+
+Tap **Screenshot** in Control Center or **PrtSc** on the on-screen keyboard's
+**Fn** layer. On the shared Wayland desktop this opens the touch-enabled
+`locachy-shot` capture tool. In direct KMS programs it saves the screen as a
+PNG and tries to copy the image to the clipboard. The Control Center and
+on-screen keyboard close before capture. Screenshots are unavailable on the
+lock screen.
 

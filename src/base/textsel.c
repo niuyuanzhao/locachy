@@ -157,6 +157,13 @@ static int word_cell(int row, int col)
     return ch[0] && strcmp(ch, " ") != 0;
 }
 
+/* Trim the blank cells around a displayed line. */
+static void line_bounds(int row, int *a, int *b)
+{
+    for (*a = 0; *a < SHOWN_COLS - 1 && !word_cell(row, *a); ++*a) {}
+    for (*b = SHOWN_COLS - 1; *b > *a && !word_cell(row, *b); --*b) {}
+}
+
 int textsel_pointer(const struct pointer_event *e, int may_start)
 {
     int inside = shown && e->row >= 0 && e->row < SHOWN_ROWS && e->col >= 0 && e->col < SHOWN_COLS;
@@ -185,12 +192,7 @@ int textsel_pointer(const struct pointer_event *e, int may_start)
         if (e->clicks == 2) {
             while (a > 0 && word_cell(e->row, a - 1)) a--;
             while (b + 1 < SHOWN_COLS && word_cell(e->row, b + 1)) b++;
-        } else {
-            for (a = 0; a < SHOWN_COLS - 1 && !word_cell(e->row, a); a++) {
-            }
-            for (b = SHOWN_COLS - 1; b > a && !word_cell(e->row, b); b--) {
-            }
-        }
+        } else line_bounds(e->row, &a, &b);
         sel.anchor = e->row * SHOWN_COLS + a;
         sel.end = e->row * SHOWN_COLS + b;
         sel.dragging = 0;
@@ -253,10 +255,30 @@ int textsel_copy_to_notice(int primary, const char *text, struct ui_notice *n)
 int textsel_pointer_copy(const struct pointer_event *e, int may_start,
                          void (*notice)(int status, const char *msg, void *), void *arg)
 {
-    int result = textsel_pointer(e, may_start);
-    if (result == TEXTSEL_MADE) {
+    int primary = 1, result;
+    int row = e->row;
+    if (may_start && !e->cancelled && e->button == BTN_RIGHT && e->pressed && shown &&
+        row >= 0 && row < SHOWN_ROWS && e->col >= 0 && e->col < SHOWN_COLS) {
+        sel.dragging = 0;
+        if (textsel_active()) {
+            int pick = ui_menu(e->col, row, (const char *const[]){ _("Copy"), _("Clear selection"), NULL });
+            if (pick == 1) textsel_clear();
+            if (pick != 0) return TEXTSEL_ON;
+        } else {
+            int a, b;
+            line_bounds(row, &a, &b);
+            if (!word_cell(row, a)) return TEXTSEL_NONE;
+            if (ui_menu(e->col, row, (const char *const[]){ _("Copy line"), NULL }) != 0) return TEXTSEL_ON;
+            sel.anchor = row * SHOWN_COLS + a;
+            sel.end = row * SHOWN_COLS + b;
+            sel.active = 1;
+        }
+        primary = 0;
+        result = TEXTSEL_ON;
+    } else result = textsel_pointer(e, may_start);
+    if (!primary || result == TEXTSEL_MADE) {
         char *text = textsel_get(), msg[256];
-        int status = copy_status(1, text, notice ? msg : NULL, sizeof msg);
+        int status = copy_status(primary, text, notice ? msg : NULL, sizeof msg);
         if (notice) notice(status, msg, arg);
         free(text);
     }

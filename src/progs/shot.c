@@ -55,9 +55,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
+#ifdef SHOT_TEST
+#include <poll.h>
 #include <unistd.h>
+#endif
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -373,6 +374,8 @@ static struct wl_layer_output *focused_output(struct wl_overlay_globals *globals
     if (!w) w = windows.first;
     if (active) *active = (struct wl_overlay_window *)w;
     if (ptr.out) return ptr.out;
+    for (struct wl_layer_output *o = globals->outputs; o; o = o->next)
+        if (o->keyboard) return o;
     for (struct wl_layer_output *o = globals->outputs; w && w->noutputs && o; o = o->next)
         if (o->wl == w->outputs[0]) return o;
     return globals->outputs;
@@ -438,27 +441,6 @@ static int stitch_fullscreen(struct wl_image *out)
 
 static int export_shot(enum finish how, char *saved_path, size_t size)
 {
-    if (how != FINISH_COPY) {
-        if (request.output && request.output[0]) snprintf(saved_path, size, "%s", request.output);
-        else {
-            struct base_user user;
-            const char *home = base_user(1000, &user) == 0 && user.home[0] ? user.home : getenv("HOME");
-            char dir[512], stamp[32];
-            snprintf(dir, sizeof dir, "%.480s/Pictures/Screenshots", home && *home ? home : "/tmp");
-            time_t now = time(NULL);
-            struct tm tm;
-            localtime_r(&now, &tm);
-            strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", &tm);
-            int suffix;
-            for (suffix = 0; suffix < 1000; suffix++) {
-                int n = suffix ? snprintf(saved_path, size, "%s/Screenshot_%s_%d.png", dir, stamp, suffix) :
-                                 snprintf(saved_path, size, "%s/Screenshot_%s.png", dir, stamp);
-                if (n < 0 || (size_t)n >= size) return -1;
-                if (access(saved_path, F_OK) != 0) break;
-            }
-            if (suffix == 1000) return -1;
-        }
-    }
     struct wl_image exp = { 0 };
     int built = -1;
     if (!((!request.background && target.mode == MODE_UNDERCURSOR) ||
@@ -512,51 +494,18 @@ static int export_shot(enum finish how, char *saved_path, size_t size)
         say("locachy-shot: nothing captured to %s", how == FINISH_COPY ? "copy" : "save");
         return -1;
     }
-    const char *path = how == FINISH_COPY ? NULL : saved_path;
-    int r = -1;
-    if (path) {
-        char parent[PATH_MAX];
-        if (base_path_parent(path, parent, sizeof parent) < 0) {
-            say("locachy-shot: cannot open %s: %s", path, strerror(errno));
-            free(exp.px);
-            return -1;
-        }
-        struct stat st;
-        if (parent[0] && stat(parent, &st) < 0 && errno == ENOENT) {
-            struct base_user user;
-            int has_user = geteuid() == 0 && base_user(1000, &user) == 0;
-            for (char *p = parent + 1; *p; p++) {
-                if (*p != '/') continue;
-                *p = '\0';
-                if (mkdir(parent, 0755) == 0 && has_user && chown(parent, user.uid, user.gid) < 0) {}
-                *p = '/';
-            }
-            if (mkdir(parent, 0755) == 0 && has_user && chown(parent, user.uid, user.gid) < 0) {}
-        }
-    }
-    char *data = NULL;
-    size_t dsize = 0;
-    FILE *fp = path ? fopen(path, "wb") : open_memstream(&data, &dsize);
-    if (!fp) {
-        if (path) say("locachy-shot: cannot open %s: %s", path, strerror(errno));
+    int r;
+    if (how == FINISH_COPY) {
+        r = base_screenshot_copy_rgb(exp.px, exp.w, exp.w, exp.h);
+        if (r < 0) say("locachy-shot: could not copy the image to the clipboard");
     } else {
-        r = base_png_write_rgb(fp, exp.px, (size_t)exp.w, (uint32_t)exp.w, (uint32_t)exp.h, -1);
-        if (path && r == 0 && fflush(fp) < 0) r = -1;
-        if (path && r == 0) {
-            struct base_user user;
-            int fd = fileno(fp);
-            if (fchmod(fd, 0644) < 0) {}
-            if (geteuid() == 0 && base_user(1000, &user) == 0 && fchown(fd, user.uid, user.gid) < 0) {}
-        }
-        if (fclose(fp) != 0) r = -1;
-        if (!path) {
-            if (r == 0 && clipboard_set_png(data, dsize) != CLIPBOARD_OK) r = -1;
-            if (r < 0) say("locachy-shot: could not copy the image to the clipboard");
-            free(data);
-        }
+        saved_path[0] = '\0';
+        r = base_screenshot_save_rgb(request.output, exp.px, exp.w, exp.w, exp.h, saved_path, size);
+        if (r < 0) say("locachy-shot: cannot open %s: %s",
+                       request.output && *request.output ? request.output : saved_path, strerror(errno));
+        else if (request.copy_path) clipboard_set(0, saved_path, strlen(saved_path));
     }
-    free(exp.px);
-    if (r == 0 && path && request.copy_path) clipboard_set(0, saved_path, strlen(saved_path));
+    wl_image_free(&exp);
     return r;
 }
 
@@ -771,7 +720,10 @@ static void draw(struct wl_layer_output *lo, void *arg)
         int cells = 9, zoom = 6, box = cells * zoom, cx = gesture.current.x, cy = gesture.current.y;
         int lx = cx + 24, ly = cy + 24;
         if (lx + box + 8 > W) lx = cx - box - 24;
-        if (ly + box + ch + 16 > H) ly = cy - box - ch - 24;
+        if (ptr.touch) {
+            ly = cy - box - ch - 36;
+            if (ly < 8) ly = cy + 24;
+        } else if (ly + box + ch + 16 > H) ly = cy - box - ch - 24;
         if (lx < 4) lx = 4;
         if (ly < 4) ly = 4;
         wl_draw_round_rect(px, W, H, lx - 2, ly - 2, box + 4, box + ch + 8, 4, 0, HUD_BG);
@@ -869,6 +821,22 @@ static void draw(struct wl_layer_output *lo, void *arg)
 
     wl_shm_frame_end(&frame, NULL);
     lo->dirty = 0;
+#ifdef SHOT_TEST
+    const struct hit *copy = NULL, *cancel = NULL;
+    for (int i = 0; i < o->nhits; i++) {
+        if (o->hits[i].id == HIT_COPY) copy = &o->hits[i];
+        if (o->hits[i].id == HIT_CANCEL) cancel = &o->hits[i];
+    }
+    if (copy && cancel) {
+        int selected = target.has_rect && target.out == o;
+        double sc = 120.0 / s120;
+        printf("frame %ux%u %dx%d %.3f %.3f %.3f %.3f\n", lo->w, lo->h,
+               selected ? target.w : 0, selected ? target.h : 0,
+               (copy->x + copy->w / 2) * sc, (copy->y + copy->h / 2) * sc,
+               (cancel->x + cancel->w / 2) * sc, (cancel->y + cancel->h / 2) * sc);
+        fflush(stdout);
+    }
+#endif
 }
 
 /* Input handling */
@@ -945,6 +913,12 @@ static void pointer_reset(void)
     else gesture.click.valid = 0;
 }
 
+static void touch_lost(void)
+{
+    ptr.touch_active = ptr.touch = 0;
+    pointer_reset();
+}
+
 static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
 {
     (void)time;
@@ -955,7 +929,9 @@ static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
     int W, H;
     buffer_size(o, &W, &H);
     /* During a drag there is no toolbar: every motion moves the drag. */
-    int h = gesture.kind == DRAG_NONE ? hud_hit(o, (int)floor(lp->x * sc), (int)floor(lp->y * sc)) : HIT_OUTSIDE;
+    int h = HIT_PADDING;
+    if (!lp->touch && gesture.kind == DRAG_NONE)
+        h = hud_hit(o, (int)floor(lp->x * sc), (int)floor(lp->y * sc));
     if (h < 0) h = HIT_PADDING;
     if (h != o->hovered_hit) {
         o->hovered_hit = h;
@@ -1021,6 +997,13 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
 {
     (void)serial;
     struct output *o = (struct output *)lp->out;
+    if (lp->touch && o) {
+        for (struct output *p = OUTPUTS; p; p = (struct output *)p->lo.next) {
+            if (p->hovered_hit < 0) continue;
+            p->hovered_hit = HIT_PADDING;
+            p->lo.dirty = 1;
+        }
+    }
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
         if (button == BTN_LEFT && gesture.kind != DRAG_NONE) {
             end_gesture(gesture.kind == DRAG_MOVE && !gesture.moved && o && o == target.out &&
@@ -1088,18 +1071,19 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
 
     enum drag_kind handle = DRAG_NONE;
     if (target.has_rect && target.out == o) {
-        int r = (HANDLE_R + 4) * (wl_layer_scale(&o->lo) >= 180 ? 2 : 1);
+        int r = lp->touch ? (int)lround(24 * sc) : (HANDLE_R + 4) * (wl_layer_scale(&o->lo) >= 180 ? 2 : 1);
+        int64_t best_d2 = (int64_t)r * r + 1;
         for (enum drag_kind i = DRAG_NW; i <= DRAG_W; i++) {
             struct pt p = handle_center(i);
-            int dx = bx - p.x, dy = by - p.y;
-            if (dx * dx + dy * dy <= r * r) {
+            int64_t dx = (int64_t)bx - p.x, dy = (int64_t)by - p.y, d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
                 handle = i;
-                break;
+                best_d2 = d2;
             }
         }
     }
     int copy = inside && handle == DRAG_NONE && gesture.click.valid && time - gesture.click.ms < 350 &&
-               hypot(lp->x - gesture.click.x, lp->y - gesture.click.y) < 10;
+               hypot(lp->x - gesture.click.x, lp->y - gesture.click.y) < (lp->touch ? 24 : 10);
     gesture.click.valid = 0;
     if (copy) {
         finish_with(FINISH_COPY);
@@ -1164,6 +1148,49 @@ static void shot_cleanup(struct wl_overlay_globals *globals, void *arg)
     for (struct output *o = OUTPUTS; o; o = (struct output *)o->lo.next) wl_image_free(&o->scaled);
 }
 
+#ifdef SHOT_TEST
+static int test_input = 1;
+
+/* wlroots has no virtual touch device. Send test events through the same
+ * listener as a touchscreen, on the real overlay surfaces. */
+static int shot_test_line(const char *line, size_t len, void *arg)
+{
+    (void)len; (void)arg;
+    unsigned w, h;
+    double x, y;
+    uint32_t time = (uint32_t)base_monotonic_ms();
+    const struct wl_touch_listener *touch = &wl_layer_touch_listener;
+    if (sscanf(line, "down %ux%u %lf %lf", &w, &h, &x, &y) == 4) {
+        struct wl_layer_output *o = g.outputs;
+        while (o && (o->w != w || o->h != h)) o = o->next;
+        if (o) touch->down(&ptr, NULL, 0, time, o->surf, 1, wl_fixed_from_double(x), wl_fixed_from_double(y));
+    } else if (sscanf(line, "motion %lf %lf", &x, &y) == 2) {
+        touch->motion(&ptr, NULL, time, 1, wl_fixed_from_double(x), wl_fixed_from_double(y));
+    } else if (!strcmp(line, "up")) touch->up(&ptr, NULL, 0, time, 1);
+    else if (!strcmp(line, "cancel")) touch->cancel(&ptr, NULL);
+    return finished;
+}
+
+static void shot_test_events(const struct pollfd *extra, void *arg)
+{
+    (void)arg;
+    static char line[128];
+    static struct base_lines lines = { .buf = line, .cap = sizeof line,
+        .flags = BASE_LINES_LF | BASE_LINES_DROP, .line = shot_test_line };
+    char chunk[512];
+    ssize_t n = read(extra->fd, chunk, sizeof chunk);
+    if (n < 0 && errno == EINTR) return;
+    if (n <= 0 || base_lines_feed(&lines, chunk, (size_t)n) != 0) test_input = 0;
+}
+
+static int shot_test_tick(struct wl_overlay_globals *globals, void *arg, double *deadline, struct pollfd *extra)
+{
+    (void)globals; (void)arg; (void)deadline;
+    if (test_input) *extra = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     static const struct { const char *s, *l; enum mode mode; } modes[] = {
@@ -1196,7 +1223,8 @@ int main(int argc, char **argv)
                                      .configured = configured, .finished = &finished };
     windows.ops = &win_ops;
     seat_dev = (struct wl_seat_devices){ .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
-        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd };
+        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd,
+        .touch_listener = &wl_layer_touch_listener, .on_touch_lost = touch_lost };
     const struct wl_overlay_spec spec = {
         .name = "locachy-shot", .required = WL_OVERLAY_COMPOSITOR | WL_OVERLAY_SHM | WL_OVERLAY_COPIER | WL_OVERLAY_OUTPUTS,
         .optional = WL_OVERLAY_WINDOWS | WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES |
@@ -1205,6 +1233,9 @@ int main(int argc, char **argv)
         .capture_ms = 600, .capture = &capture_ops, .output_size = sizeof(struct output), .output_version = 4,
         .pointer = &ptr, .ready = shot_ready, .focus = focused_output,
         .draw = draw, .cleanup = shot_cleanup,
+#ifdef SHOT_TEST
+        .tick = shot_test_tick, .events = shot_test_events,
+#endif
     };
     int r = wl_overlay_run(&g, &spec, NULL);
     return r < 0 ? 1 : r ? r : exit_code;

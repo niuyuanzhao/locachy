@@ -188,19 +188,22 @@ struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const 
 
 uint32_t wl_layer_scale(const struct wl_layer_output *o);
 
-/* Listener data for shared pointer coordinates, focus and cursor. Motion
- * and button policy remain in the application. reset also runs on seat loss. */
+/* Listener data for shared pointer and single-touch coordinates and focus.
+ * Motion and button policy remain in the application. */
 struct wl_layer_pointer {
     struct wl_overlay_globals *g;
     struct wl_cursor_state *cursor;
     const char *const *cursor_names;
     struct wl_layer_output *out;
     double x, y;
+    int touch, touch_active;
+    int32_t touch_id;
     void (*entered)(void);
     void (*reset)(void);
     void (*motion)(struct wl_layer_pointer *lp, uint32_t time);
     void (*button)(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
 };
 extern const struct wl_pointer_listener wl_layer_pointer_listener;
+extern const struct wl_touch_listener wl_layer_touch_listener;
 
 #endif

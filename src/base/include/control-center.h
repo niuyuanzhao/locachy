@@ -12,7 +12,7 @@
  * framebuffer programs (base/screen.c, excluded on the lock screen).
  *
  * Configuration key in /etc/locachy/rc.conf:
- *   control_center_items="volume brightness rotate input tablet osk bt awake lock home overview mixer net settings"
+ *   control_center_items="volume brightness rotate input tablet osk bt awake lock home overview screenshot mixer net settings"
  *   (unset/empty -> CC_ITEMS_DEFAULT; "none" -> 0)
  */
 /* Keep awake, process 1's: the file is there while the display stays on and
@@ -43,9 +43,10 @@ enum cc_item_bit {
     CC_ITEM_NET        = 1u << 11,
     CC_ITEM_SETTINGS   = 1u << 12,
     CC_ITEM_AWAKE      = 1u << 13,
+    CC_ITEM_SCREENSHOT = 1u << 14,
 };
 
-#define CC_ITEMS_DEFAULT 0x3FFFu
+#define CC_ITEMS_DEFAULT 0x7FFFu
 
 struct cc_item_def {
     uint32_t bit;
@@ -77,6 +78,7 @@ enum cc_hit_kind {
     CC_HIT_ACT_LOCK,
     CC_HIT_ACT_HOME,
     CC_HIT_TOOL_OVERVIEW,
+    CC_HIT_ACT_SCREENSHOT,
     CC_HIT_TOOL_MIXER,
     CC_HIT_TOOL_BT,
     CC_HIT_TOOL_NET,
@@ -94,6 +96,7 @@ enum cc_action {
     CC_ACT_LOCK,
     CC_ACT_HOME,
     CC_ACT_OVERVIEW,
+    CC_ACT_SCREENSHOT,
     CC_ACT_TOOL_MIXER,
     CC_ACT_TOOL_BT,
     CC_ACT_TOOL_NET,
@@ -111,6 +114,7 @@ struct cc_host {
     int can_lock;      /* 1: show Lock action when enabled */
     int can_home;      /* 1: show Home action when enabled */
     int can_overview;  /* 1: Wayland desktop with Overview */
+    int can_screenshot; /* 1: screenshots supported in this context */
     int can_tools;     /* 1: can launch Mixer/BT/Net/Settings/Edit */
     int osk_open;      /* 1: OSK currently visible */
     int osk_available; /* 1: OSK policy != "off" or currently open */

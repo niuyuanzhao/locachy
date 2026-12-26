@@ -1145,25 +1145,30 @@ static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, str
 #ifndef OVERVIEW
 #define OVERVIEW "/usr/local/bin/locachy-overview"
 #endif
+#ifndef SHOT
+#define SHOT "/usr/local/bin/locachy-shot"
+#endif
 
-enum seat_open_kind { SEAT_WINDOW, SEAT_CONTAINER, SEAT_OWN_TOR, SEAT_OVERVIEW };
+enum seat_open_kind { SEAT_WINDOW, SEAT_CONTAINER, SEAT_OWN_TOR, SEAT_OVERVIEW, SEAT_SHOT };
 
 static void seat_open(enum seat_open_kind kind, const char *name, const char *target)
 {
-    int overview = kind == SEAT_OVERVIEW;
+    int helper = kind == SEAT_OVERVIEW || kind == SEAT_SHOT;
 #ifdef BAR_OVERVIEW_SPAWN
-    if (overview) { BAR_OVERVIEW_SPAWN(); return; }
+    if (kind == SEAT_OVERVIEW) { BAR_OVERVIEW_SPAWN(); return; }
 #endif
-    char *argv[] = { overview ? "locachy-overview" : "locachy-seat",
-                     overview ? NULL : kind == SEAT_WINDOW ? "--window" : "--open",
+#ifdef BAR_SHOT_SPAWN
+    if (kind == SEAT_SHOT) { BAR_SHOT_SPAWN(); return; }
+#endif
+    const char *path = kind == SEAT_SHOT ? SHOT : kind == SEAT_OVERVIEW ? OVERVIEW : SEAT_CLIENT;
+    char *argv[] = { (char *)base_path_name(path), helper ? NULL : kind == SEAT_WINDOW ? "--window" : "--open",
                      (char *)name, (char *)target, NULL };
     if (kind == SEAT_OWN_TOR) { argv[2] = "--own-tor"; argv[3] = (char *)name; }
 #ifdef BAR_SEAT_SPAWN
-    if (!overview) { BAR_SEAT_SPAWN(argv); return; }
+    if (!helper) { BAR_SEAT_SPAWN(argv); return; }
 #endif
-#if !defined(BAR_SEAT_SPAWN) || !defined(BAR_OVERVIEW_SPAWN)
+#if !defined(BAR_SEAT_SPAWN) || !defined(BAR_OVERVIEW_SPAWN) || !defined(BAR_SHOT_SPAWN)
     /* Run in a session of its own; the bar reaps only the intermediary. */
-    const char *path = overview ? OVERVIEW : SEAT_CLIENT;
     pid_t pid = fork();
     if (pid == 0) {
         const struct base_child_setup setup = { .flags = BASE_CHILD_SESSION,
@@ -4070,6 +4075,20 @@ static void render_osk(struct overlay *o)
     overlay_end(o);
 }
 
+/* Wait for labwc to process the unmaps before launching a capture. */
+static int bar_capture_ready(int closed_panel)
+{
+    if (osk.vis != OSK_HIDDEN) {
+        osk_hide_due = -1;
+        osk_set_visibility(&osk, OSK_VIS_HIDE);
+        osk_sync_surface();
+        closed_panel = 1;
+    }
+    if (!closed_panel || !display || wl_display_roundtrip(display) >= 0) return 1;
+    say("locachy-bar: cannot prepare screenshot: %s", strerror(errno));
+    return 0;
+}
+
 /* -1: input ownership changed during commit; otherwise the IME's consumed flag. */
 static int ime_dispatch(int key, xkb_keysym_t sym, unsigned int mask, int osk_event)
 {
@@ -4094,6 +4113,7 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
     (void)arg;
     if (!ev) return;
     if (ev->kind == OSK_EV_KEY) {
+        if (ev->code == KEY_SYSRQ && !bar_capture_ready(0)) return;
         if (ime_mode() != IME_MODE_RAW && !im_password && !(ev->mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
             int k = ev->key - ((ev->mods & KEYS_SHIFT) && ev->key >= 'a' && ev->key <= 'z' ? 32 : 0);
             int edit = k == '\b' || k == '\n' || k == 27 || k == ' ' || k == '\t' ||
@@ -4185,7 +4205,9 @@ static int osk_input_step(enum osk_input event, int touch, int32_t id, double x,
         osk_pointer_down = 0;
     }
     if (event >= OSK_CANCEL) {
-        if (event == OSK_CANCEL && had && osk.vis != OSK_HIDDEN && osk_touch(&osk, OSK_TOUCH_CANCEL, 0, 0, 0, 0, NULL, NULL)) render_osk(&osk_ovl);
+        if (event == OSK_CANCEL && had && osk.vis != OSK_HIDDEN &&
+            osk_touch(&osk, OSK_TOUCH_CANCEL, touch ? 0 : OSK_POINTER_SLOT, 0, 0, 0, NULL, NULL))
+            render_osk(&osk_ovl);
         return had;
     }
     if ((event == OSK_DOWN || !touch) && osk.vis == OSK_HIDDEN) return 0;
@@ -4290,8 +4312,12 @@ static void bar_cc_action(enum cc_action act, void *arg)
         return;
     }
     case CC_ACT_CLOSE: case CC_ACT_OSK_TOGGLE: case CC_ACT_LOCK: case CC_ACT_HOME: case CC_ACT_OVERVIEW:
-    case CC_ACT_TOOL_SETTINGS: case CC_ACT_TOOL_EDIT:
+    case CC_ACT_SCREENSHOT: case CC_ACT_TOOL_SETTINGS: case CC_ACT_TOOL_EDIT:
         modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_QUICK });
+        if (act == CC_ACT_SCREENSHOT) {
+            if (bar_capture_ready(1)) seat_open(SEAT_SHOT, NULL, NULL);
+            break;
+        }
         if (act == CC_ACT_TOOL_SETTINGS || act == CC_ACT_TOOL_EDIT)
             seat_open(SEAT_WINDOW, "settings", act == CC_ACT_TOOL_EDIT ? "control-center" : NULL);
         else if (act == CC_ACT_OSK_TOGGLE) osk_toggle_focus(0);
@@ -4309,6 +4335,11 @@ static struct cc_host bar_cc_host(void)
         .can_lock = 1,
         .can_home = 1,
         .can_overview = 1,
+#ifdef BAR_SHOT_SPAWN
+        .can_screenshot = 1,
+#else
+        .can_screenshot = access(SHOT, X_OK) == 0,
+#endif
         .can_tools = 1,
         .osk_open = osk.vis != OSK_HIDDEN,
         .osk_available = osk_policy != OSK_POLICY_OFF || osk.vis != OSK_HIDDEN,

@@ -17,6 +17,7 @@
 #   4c. A drag that ends inside the toolbar still follows the pointer: the
 #      toolbar is hidden while the drag lasts, as in Spectacle
 #   4d. Moving a captured window keeps its pixels; resizing exports a screen crop
+#   4e. Touch-only selection, SE resize, HUD Copy (exact pixels) and HUD Cancel
 #   5. Escape clears the tool, then selection, then cancels without writing a
 #      file
 # Tested with both pixman and gles2 (XBGR8888) renderers.
@@ -38,6 +39,8 @@ ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
 $cc -o labwc-control "$src/progs/labwc-control.c" $BASE_TEST_LINK || exit 1
 $cc -o clipboard "$src/progs/clipboard.c" $BASE_TEST_LINK || exit 1
 $cc -o locachy-shot "$src/progs/shot.c" \
+    $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $BASE_TEST_LINK || exit 1
+$cc -DSHOT_TEST -o shot-touch "$src/progs/shot.c" \
     $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $BASE_TEST_LINK || exit 1
 $cc -o test-window "$src/tools/test-window.c" $BASE_TEST_LINK || exit 1
 $cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
@@ -150,10 +153,13 @@ int main(int argc, char **argv)
 
     uint8_t *row = malloc((size_t)w * 3);
     long count = 0;
-    uint32_t target = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 16) : 0;
+    int raw = argc > 2 && !strcmp(argv[2], "--rgb");
+    uint32_t target = argc > 2 && !raw ? (uint32_t)strtoul(argv[2], NULL, 16) : 0;
     for (int y = 0; y < h; y++) {
         png_read_row(png, row, NULL);
-        if (argc > 2) {
+        if (raw) {
+            if (fwrite(row, 3, (size_t)w, stdout) != (size_t)w) return 1;
+        } else if (argc > 2) {
             for (int x = 0; x < w; x++) {
                 uint32_t c = ((uint32_t)row[x * 3] << 16) | ((uint32_t)row[x * 3 + 1] << 8) | row[x * 3 + 2];
                 if (c == target) count++;
@@ -163,8 +169,10 @@ int main(int argc, char **argv)
     free(row);
     png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
-    if (argc > 2) printf("%dx%d %ld\n", w, h, count);
-    else printf("%dx%d\n", w, h);
+    if (!raw) {
+        if (argc > 2) printf("%dx%d %ld\n", w, h, count);
+        else printf("%dx%d\n", w, h);
+    }
     return 0;
 }
 EOF
@@ -211,8 +219,10 @@ int main(int argc, char **argv)
             for (int k = 0; k < 4; k++) {
                 if (c == col[k]) {
                     sx[k] += x; sy[k] += y; cnt[k]++;
-                    if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
-                    if (y < by0) by0 = y; if (y > by1) by1 = y;
+                    if (x < bx0) bx0 = x;
+                    if (x > bx1) bx1 = x;
+                    if (y < by0) by0 = y;
+                    if (y > by1) by1 = y;
                 }
             }
         }
@@ -273,6 +283,7 @@ EOF
 
 run_suite() {
     export out src SHOT_RENDERER="$1"
+    printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1.5\n" >"$out/etc/monitors.conf"
     echo "=== Renderer: $SHOT_RENDERER ==="
     unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
     set -u
@@ -534,6 +545,86 @@ EOF
     check "moving preserves the exact window image ($info)" "[ \"$info\" = \"160x100 16000\" ]"
     info=$($out/png-info $out/shot-resize.png 4488cc 2>/dev/null || echo "none 0")
     check "resizing exports a 200x100 desktop crop ($info)" "[ \"${info%% *}\" = 200x100 ]"
+
+    echo "-- 4e. Touch selects, resizes, copies the exact crop, and cancels"
+    $out/clipboard clear
+    rm -rf "$user_home/Pictures/Screenshots"
+    rm -f "$out/touch-save.png"
+    $out/test-screenshot "$out/touch-reference-$SHOT_RENDERER" 2>>$out/client.log
+    # Slice the expected 350x240 crop at (300,100) from the desktop before
+    # opening the overlay, independently of the gesture and export paths.
+    python3 -I - "$out/touch-reference-$SHOT_RENDERER-HEADLESS-1.ppm" >"$out/touch-expected.rgb" <<"EOF"
+import sys
+magic, size, depth, pixels = open(sys.argv[1], "rb").read().split(b"\n", 3)
+assert (magic, size, depth) == (b"P6", b"1280 720", b"255")
+assert len(pixels) == 1280 * 720 * 3
+for y in range(100, 340):
+    start = (y * 1280 + 300) * 3
+    sys.stdout.buffer.write(pixels[start:start + 350 * 3])
+EOF
+
+    # Wait for a drawn HUD of the requested size, with a bound only to report
+    # missing output as a test failure. Coordinates come from its actual hit boxes.
+    touch_frame() {
+        local tag screen selection
+        while read -r -t 5 -u 8 tag screen selection copy_x copy_y cancel_x cancel_y; do
+            [ "$tag $screen $selection" = "frame 1280x720 $1" ] && return 0
+        done
+        return 1
+    }
+    touch_exit() {
+        local rc
+        while :; do
+            read -r -t 5 -u 8 && continue
+            rc=$?
+            break
+        done
+        if [ "$rc" != 1 ]; then
+            kill "$touch_pid" 2>/dev/null || true
+            wait "$touch_pid"
+            return 124
+        fi
+        wait "$touch_pid"
+    }
+    touch_start() {
+        local label=$1
+        shift
+        mkfifo "$out/touch-in" "$out/touch-out" || return 1
+        "$out/shot-touch" -r "$@" <"$out/touch-in" >"$out/touch-out" 2>"$out/touch-$label-$SHOT_RENDERER.log" &
+        touch_pid=$!
+        exec 7>"$out/touch-in" 8<"$out/touch-out"
+        rm "$out/touch-in" "$out/touch-out"
+    }
+    touch_start copy -o "$out/touch-save.png" || exit 1
+    check "touch overlay draws on HEADLESS-1" "touch_frame 0x0"
+    printf "%s\n" "down 1280x720 300 100" "motion 600 300" up >&7
+    check "touch drag draws a 300x200 selection" "touch_frame 300x200"
+    # A cancelled touch must release the ID and end the drag before resizing.
+    printf "%s\n" "down 1280x720 450 200" cancel >&7
+    # Start inside the touch radius, but outside the mouse radius, at SE.
+    printf "%s\n" "down 1280x720 585 288" "motion 635 328" up >&7
+    check "touch drag on the SE handle draws a 350x240 selection after a cancelled touch" "touch_frame 350x240"
+    printf "%s\n" "down 1280x720 $copy_x $copy_y" up >&7
+    # A successful HUD action closes the overlay (and its stdout).
+    touch_exit
+    touch_status=$?
+    exec 7>&- 8<&-
+    $out/clipboard get --png >"$out/touch-copy.png" 2>/dev/null
+    dim=$($out/png-info "$out/touch-copy.png" 2>/dev/null || true)
+    $out/png-info "$out/touch-copy.png" --rgb >"$out/touch-copy.rgb" 2>/dev/null
+    check "tapping HUD Copy exports the exact resized PNG without saving a file" \
+        "[ $touch_status = 0 ] && [ \"$dim\" = 350x240 ] && cmp -s $out/touch-expected.rgb $out/touch-copy.rgb && [ ! -e $out/touch-save.png ]"
+
+    touch_start cancel || exit 1
+    check "a fresh HUD offers Cancel" "touch_frame 0x0"
+    printf "%s\n" "down 1280x720 100 100" "motion 400 300" up >&7
+    check "a selection is drawn before tapping Cancel" "touch_frame 300x200"
+    printf "%s\n" "down 1280x720 $cancel_x $cancel_y" up >&7
+    touch_exit
+    touch_status=$?
+    exec 7>&- 8<&-
+    check "tapping HUD Cancel exits normally without writing a screenshot" \
+        "[ $touch_status = 1 ] && [ ! -d \"$user_home/Pictures/Screenshots\" ]"
 
     echo "-- 5. Escape clears tool, then selection, then leaves without writing a file"
     rm -rf "$user_home/Pictures/Screenshots"

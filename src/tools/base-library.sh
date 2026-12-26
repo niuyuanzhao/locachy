@@ -212,6 +212,11 @@ base_features() {
     done
     BASE_LIBS="$BASE_LIBS -lm"
     case " $BASE_HAVE " in *" CONFIG_WAYLAND "*) BASE_WAYLAND=1 ;; *) BASE_WAYLAND= ;; esac
+    case " $BASE_HAVE " in
+        *" CONFIG_PNG "*) HOOK_CC="$HOOK_CC_BASE -Wl,-u,base_screenshot_save_rgb -Wl,-u,base_screenshot_copy_rgb" ;;
+        *) HOOK_CC=$HOOK_CC_BASE ;;
+    esac
+    HOOK_BAR="$HOOK_BAR_BASE $HOOK_CC"
 }
 
 base_fonts() { # ROOT (empty on the host)
@@ -366,8 +371,10 @@ base_musl_for_tests() {
 # it names one of their symbols; --gc-sections then drops what it does not use.
 HOOK_THEME="-Wl,-u,theme_get -Wl,-u,theme_reload"
 HOOK_THEME_WATCH="$HOOK_THEME -Wl,-u,theme_watch_open -Wl,-u,theme_watch_read"
-HOOK_CC="-Wl,-u,cc_init -Wl,-u,cc_refresh -Wl,-u,cc_layout_size -Wl,-u,cc_paint -Wl,-u,cc_pointer -Wl,-u,cc_rotation -Wl,-u,screen_cc_key -Wl,-u,screen_bar_poll_prepare -Wl,-u,screen_bar_poll_dispatch"
-HOOK_BAR="-Wl,-u,base_status_fields -Wl,-u,base_status_poll_prepare -Wl,-u,base_status_poll_dispatch -Wl,-u,base_audio_set_persistent $HOOK_CC"
+HOOK_CC_BASE="-Wl,-u,cc_init -Wl,-u,cc_refresh -Wl,-u,cc_layout_size -Wl,-u,cc_paint -Wl,-u,cc_pointer -Wl,-u,cc_rotation -Wl,-u,screen_cc_key -Wl,-u,screen_bar_poll_prepare -Wl,-u,screen_bar_poll_dispatch"
+HOOK_BAR_BASE="-Wl,-u,base_status_fields -Wl,-u,base_status_poll_prepare -Wl,-u,base_status_poll_dispatch -Wl,-u,base_audio_set_persistent"
+HOOK_CC=$HOOK_CC_BASE
+HOOK_BAR="$HOOK_BAR_BASE $HOOK_CC"
 HOOK_OPEN="-Wl,-u,open_request_publish"
 HOOK_RAW="-Wl,-u,base_raw_cancel -Wl,-u,base_raw_emit -Wl,-u,base_raw_exclusive -Wl,-u,base_raw_pending"
 HOOK_DATA="-Wl,-u,wl_data_active -Wl,-u,wl_data_clipboard_get -Wl,-u,wl_data_clipboard_set -Wl,-u,wl_data_clipboard_clear -Wl,-u,wl_data_drag_active -Wl,-u,wl_data_drag_start -Wl,-u,wl_data_press_serial"

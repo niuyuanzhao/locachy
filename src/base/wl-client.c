@@ -427,18 +427,18 @@ static int seat_input_event(const void *impl, void *target, uint32_t opcode, con
                             union wl_argument *a)
 {
     (void)msg;
+    void *d = wl_proxy_get_user_data(target);
     if (strcmp(wl_proxy_get_class(target), "wl_touch") == 0) {
         const struct wl_touch_listener *l = impl;
         switch (opcode) {
-        case 0: l->down(NULL, target, a[0].u, a[1].u, (struct wl_surface *)a[2].o, a[3].i, a[4].f, a[5].f); break;
-        case 1: l->up(NULL, target, a[0].u, a[1].u, a[2].i); break;
-        case 2: l->motion(NULL, target, a[0].u, a[1].i, a[2].f, a[3].f); break;
-        case 4: l->cancel(NULL, target); break;
+        case 0: if (l->down) l->down(d, target, a[0].u, a[1].u, (struct wl_surface *)a[2].o, a[3].i, a[4].f, a[5].f); break;
+        case 1: if (l->up) l->up(d, target, a[0].u, a[1].u, a[2].i); break;
+        case 2: if (l->motion) l->motion(d, target, a[0].u, a[1].i, a[2].f, a[3].f); break;
+        case 4: if (l->cancel) l->cancel(d, target); break;
         }
         return 0;
     }
     const struct wl_pointer_listener *l = impl;
-    void *d = wl_proxy_get_user_data(target);
     switch (opcode) {
     case 0: l->enter(d, target, a[0].u, (struct wl_surface *)a[1].o, a[2].f, a[3].f); break;
     case 1: l->leave(d, target, a[0].u, (struct wl_surface *)a[1].o); break;
@@ -480,7 +480,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
         dev->touch = wl_seat_get_touch(seat);
         if (dev->touch)
             wl_proxy_add_dispatcher((struct wl_proxy *)dev->touch, dev->touch_event ? dev->touch_event : seat_input_event,
-                                    dev->touch_listener, NULL);
+                                    dev->touch_listener, dev->touch_data);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && dev->touch) {
         if (dev->on_touch_lost) dev->on_touch_lost();
         if (wl_touch_get_version(dev->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(dev->touch);

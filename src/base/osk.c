@@ -825,17 +825,16 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
     struct osk_slot *slot = NULL, *free_slot = NULL;
     struct osk_slot ended = {0};
     int any = 0, fired = 0;
+    int all = phase == OSK_TOUCH_CANCEL && id == 0;
     for (int i = 0; i < OSK_SLOTS_MAX; i++) {
         struct osk_slot *s = &osk->slots[i];
-        if (phase == OSK_TOUCH_CANCEL || (s->active && s->id == id && phase == OSK_TOUCH_UP)) {
-            if (s->active) {
-                ended = *s;
-                any = 1;
-                fired |= s->fired;
-                release_slot_mod(osk, s);
-            }
+        if (s->active && (all || (s->id == id && (phase == OSK_TOUCH_CANCEL || phase == OSK_TOUCH_UP)))) {
+            ended = *s;
+            any = 1;
+            fired |= s->fired;
+            release_slot_mod(osk, s);
             *s = (struct osk_slot){ .key_idx = -1, .mod_idx = -1 };
-            if (phase == OSK_TOUCH_UP) break;
+            if (!all) break;
         } else if (s->active && s->id == id) {
             slot = s;
             break;

@@ -165,6 +165,7 @@ struct wl_seat_devices {
     struct wl_touch *touch;
     const struct wl_touch_listener *touch_listener;
     wl_dispatcher_func_t touch_event;
+    void *touch_data;
     void (*on_touch_lost)(void);
 };
 

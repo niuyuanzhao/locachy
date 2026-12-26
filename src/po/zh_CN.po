@@ -21853,6 +21853,26 @@ msgstr "正在查找批注..."
 msgid "No annotations"
 msgstr "无批注"
 
+#: base/control-center-items.c base/control-center.c
+msgid "Screenshot"
+msgstr "截图"
+
+#: base/control-center-items.c
+msgid "Capture a screenshot."
+msgstr "截取屏幕画面。"
+
+#: base/textsel.c
+msgid "Clear selection"
+msgstr "取消选中"
+
+#: base/textsel.c
+msgid "Copy line"
+msgstr "复制整行"
+
+#: progs/term.c
+msgid "Select line"
+msgstr "选中整行"
+
 #, c-format
 #~ msgid "Cannot start %s."
 #~ msgstr "无法启动 %s。"
