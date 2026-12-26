@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-23 14:08+0000\n"
+"POT-Creation-Date: 2026-12-25 04:11+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -1699,7 +1699,8 @@ msgstr ""
 msgid "Name"
 msgstr ""
 
-#: progs/archive.c progs/files.c progs/packages.c progs/view.c
+#: progs/archive.c progs/extdisplay.c progs/files.c progs/packages.c
+#: progs/view.c
 msgid "Size"
 msgstr ""
 
@@ -1984,6 +1985,10 @@ msgid "Added with warnings."
 msgstr ""
 
 #: progs/archive.c
+msgid "Nothing was added."
+msgstr ""
+
+#: progs/archive.c
 #, c-format
 msgid "%s added (%d warning)."
 msgid_plural "%s added (%d warnings)."
@@ -1996,10 +2001,6 @@ msgid "%s added."
 msgstr ""
 
 #: progs/archive.c
-msgid "Nothing was added."
-msgstr ""
-
-#: progs/archive.c
 #, c-format
 msgid "Remove %d entry from the archive?"
 msgid_plural "Remove %d entries from the archive?"
@@ -2008,6 +2009,10 @@ msgstr[1] ""
 
 #: progs/archive.c
 msgid "Removing..."
+msgstr ""
+
+#: progs/archive.c
+msgid "Nothing was removed."
 msgstr ""
 
 #: progs/archive.c
@@ -2027,10 +2032,6 @@ msgid "%d entry removed."
 msgid_plural "%d entries removed."
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/archive.c
-msgid "Nothing was removed."
-msgstr ""
 
 #: progs/archive.c
 msgid "Testing the archive..."
@@ -2145,11 +2146,11 @@ msgid "The archive could not be opened."
 msgstr ""
 
 #: progs/archive.c
-msgid "The files to compress are to be in one folder."
+msgid "Nothing was compressed."
 msgstr ""
 
 #: progs/archive.c
-msgid "Nothing was compressed."
+msgid "The files to compress are to be in one folder."
 msgstr ""
 
 #: progs/archive.c
@@ -2208,6 +2209,7 @@ msgstr ""
 msgid "Win %d"
 msgstr ""
 
+#. TRANSLATORS: compact taskbar button hint: opens window overview; keep short.
 #: progs/bar.c
 msgid "Switch"
 msgstr ""
@@ -2332,20 +2334,20 @@ msgstr ""
 msgid "System and hardware"
 msgstr ""
 
-#: progs/bar.c progs/home.c
-msgid "reboot"
-msgstr ""
-
-#: progs/bar.c progs/home.c
-msgid "power off"
-msgstr ""
-
 #: progs/bar.c
 msgid "full screen"
 msgstr ""
 
 #: progs/bar.c
 msgid "window"
+msgstr ""
+
+#: progs/bar.c progs/home.c
+msgid "reboot"
+msgstr ""
+
+#: progs/bar.c progs/home.c
+msgid "power off"
 msgstr ""
 
 #: progs/bar.c
@@ -2954,11 +2956,6 @@ msgid_plural ""
 "refused."
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/edit-filesearch-ui.inc progs/edit-language.inc
-#: progs/edit-session-ui.inc progs/edit.c
-msgid "&Cancel"
-msgstr ""
 
 #: progs/edit-filesearch-ui.inc
 msgid "&Replace Checked"
@@ -3990,10 +3987,6 @@ msgid "Recovered unsaved documents and views"
 msgstr ""
 
 #: progs/edit-session-ui.inc
-msgid "&Quit Without Replacing Recovery"
-msgstr ""
-
-#: progs/edit-session-ui.inc
 msgid "Protected Recovery"
 msgstr ""
 
@@ -4002,6 +3995,10 @@ msgid ""
 "This session's previous recovery is protected.\n"
 "Use Save Session As to preserve current work in another session before "
 "quitting."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+msgid "&Quit Without Replacing Recovery"
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -4063,14 +4060,14 @@ msgid ""
 msgstr ""
 
 #: progs/edit-session-ui.inc
-msgid "&Delete Session"
-msgstr ""
-
-#: progs/edit-session-ui.inc
 #, c-format
 msgid ""
 "Delete session '%s', including its unsaved recovery buffers?\n"
 "This does not delete any document files."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+msgid "&Delete Session"
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -4334,6 +4331,10 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/edit.c
+msgid "&Cancel"
+msgstr ""
+
+#: progs/edit.c
 msgid "&OK"
 msgstr ""
 
@@ -4382,15 +4383,15 @@ msgid "Unknown encoding. Choose one of the encodings listed in the prompt."
 msgstr ""
 
 #: progs/edit.c
-msgid "&Discard Changes and Reload"
-msgstr ""
-
-#: progs/edit.c
 msgid "Reloading discards unsaved changes. Continue?"
 msgstr ""
 
 #: progs/edit.c
 msgid "Reopen with Encoding"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Discard Changes and Reload"
 msgstr ""
 
 #: progs/edit.c
@@ -4404,10 +4405,6 @@ msgid ""
 "Saving may change its content. Reopen with the correct encoding or raise the "
 "line limit instead.\n"
 "Enable editing anyway?"
-msgstr ""
-
-#: progs/edit.c
-msgid "Save Nevertheless"
 msgstr ""
 
 #: progs/edit.c
@@ -4451,6 +4448,10 @@ msgid "Trying to Save Unmodified File"
 msgstr ""
 
 #: progs/edit.c
+msgid "Save Nevertheless"
+msgstr ""
+
+#: progs/edit.c
 #, c-format
 msgid ""
 "The document could not be saved, as it was not possible to write to %s.\n"
@@ -4461,15 +4462,15 @@ msgid ""
 msgstr ""
 
 #: progs/edit.c
-msgid "&Save Copy"
-msgstr ""
-
-#: progs/edit.c
 msgid ""
 "This document contains invalid encoded bytes or lines wrapped while "
 "loading.\n"
 "The saved copy may differ from the original. Reopen with the correct "
 "encoding or raise the line limit for an intact copy. Continue?"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Save Copy"
 msgstr ""
 
 #. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
@@ -4479,10 +4480,6 @@ msgstr ""
 
 #: progs/edit.c
 msgid "File name:"
-msgstr ""
-
-#: progs/edit.c
-msgid "Close Other && Save"
 msgstr ""
 
 #: progs/edit.c
@@ -4497,11 +4494,11 @@ msgid ""
 msgstr ""
 
 #: progs/edit.c
-msgid "File Already Open"
+msgid "Close Other && Save"
 msgstr ""
 
 #: progs/edit.c
-msgid "&Overwrite"
+msgid "File Already Open"
 msgstr ""
 
 #: progs/edit.c
@@ -4510,11 +4507,11 @@ msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
 msgstr ""
 
 #: progs/edit.c
-msgid "Overwrite File?"
+msgid "&Overwrite"
 msgstr ""
 
 #: progs/edit.c
-msgid "Close Nevertheless"
+msgid "Overwrite File?"
 msgstr ""
 
 #: progs/edit.c
@@ -4531,6 +4528,10 @@ msgid ""
 "The file '%s' was modified on disk.\n"
 "\n"
 "Do you really want to continue to close this file? Data loss may occur."
+msgstr ""
+
+#: progs/edit.c
+msgid "Close Nevertheless"
 msgstr ""
 
 #: progs/edit.c
@@ -4720,7 +4721,112 @@ msgid "the receiver stopped listening on the network"
 msgstr ""
 
 #: progs/extdisplay-setup.c
+msgid "The other computer closed the window or disconnected."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "It was ended here."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The picture went to another computer."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "Paired computers may not show this screen any more."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "That computer is not paired any more."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The connection ended, or the program that sends the picture stopped."
+msgstr ""
+
+#: progs/extdisplay-setup.c
 msgid "The broker ended the pairing."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "An exclusive gaming session has this computer."
+msgstr ""
+
+#: progs/extdisplay-setup.c
+msgid "The shared desktop has ended or cannot start."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Extended display keys"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connect the selected link or show the selected host"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Allow paired computers to show this screen, or no more"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connect a Thunderbolt/USB4 link to the host."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Choose a host to show its display."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting for a host to connect automatically..."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Send screen"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Send screen keys"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connect the selected link, or show this screen on the selected computer"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "While it is shown there: the keyboard and mouse go to the desktop"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "On the desktop: back to this panel; here: home, and the sending goes on"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Connect a paired computer by Thunderbolt/USB4 or network cable."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "This screen goes to a paired computer as soon as one is there."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Choose a computer to show this screen on."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "No computer is paired yet.  P: pair one by code"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "No wired network yet. For Wi-Fi, see Settings, Input & Output."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4763,6 +4869,12 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "The sender handshake or the stream failed."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"A paired computer asked for this screen, but the program that sends it did "
+"not start."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4816,12 +4928,92 @@ msgid "Could not release the display. Reopen Extended display to try again."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid ""
-"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
+msgid "Data"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Connect a Thunderbolt/USB4 link to the host."
+msgid "Delay"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Link"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Pictures"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Video"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Thunderbolt/USB4 cable"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "wired network"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "wireless network"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "on the CPU"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "not known yet"
+msgstr ""
+
+#. TRANSLATORS: the picture's pixels, wide and high, and its scale in per cent.
+#: progs/extdisplay.c
+#, c-format
+msgid "%u x %u at %u%%"
+msgstr ""
+
+#. TRANSLATORS: pictures sent a second, and how many both computers agreed on at most.
+#: progs/extdisplay.c
+#, c-format
+msgid "%.0f a second (at most %u)"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "not known yet (at most %u a second)"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%.1f Mb/s"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%d ms"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "no change on the screen"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting until the other mode has ended here"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s waits for this screen: this computer is locked."
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Paired computers"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4865,7 +5057,18 @@ msgid "network"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "wireless network"
+#, c-format
+msgid "%s · not paired yet"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · default · shows this screen"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · shows this screen"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4875,6 +5078,11 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "New host"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s  not connected"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4971,6 +5179,10 @@ msgid "Unknown"
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "Sending this computer's screen"
+msgstr ""
+
+#: progs/extdisplay.c
 #, c-format
 msgid "Remember %s? Enter: remember   Esc: don't"
 msgstr ""
@@ -4997,11 +5209,19 @@ msgid "Connecting to %s in %d s — press any key to choose"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Choose a host to show its display."
+msgid "Connecting..."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Connecting..."
+msgid "New host on the cable.  R: remember it to show this screen there"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "The keyboard and mouse work here."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "The keyboard and mouse work on the desktop."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5020,10 +5240,6 @@ msgid "Waiting for one of %s to connect automatically..."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Waiting for a host to connect automatically..."
-msgstr ""
-
-#: progs/extdisplay.c
 #, c-format
 msgid "Interface %s   Address %s   Port %s"
 msgstr ""
@@ -5033,12 +5249,24 @@ msgstr ""
 msgid "Network: %s  Port %d"
 msgstr ""
 
+#. TRANSLATORS: S is the S key; keep it.
 #: progs/extdisplay.c
-msgid "Starting the local network listener."
+#, c-format
+msgid "Shown on %s   S: end it and allow no more"
+msgstr ""
+
+#. TRANSLATORS: S is the S key; keep it.
+#: progs/extdisplay.c
+msgid "S: allow paired computers to show this screen (on)"
+msgstr ""
+
+#. TRANSLATORS: S is the S key; keep it.
+#: progs/extdisplay.c
+msgid "S: allow paired computers to show this screen (off)"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
+msgid "Starting the local network listener."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5109,6 +5337,18 @@ msgid "Esc don't   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "Super+Esc back to this panel"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter to the desktop   P pair by code   F1 help   Ctrl+Q quit"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter show it there   P pair by code   F1 help   Ctrl+Q quit"
+msgstr ""
+
+#: progs/extdisplay.c
 msgid ""
 "Enter connect   D set or clear default   P pair by code   Esc cancel   F1 "
 "help   Ctrl+Q quit"
@@ -5122,10 +5362,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Select a cable interface or a waiting host"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Connect the selected link or show the selected host"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5163,7 +5399,30 @@ msgid "Rescan cable interfaces and listen on the network again"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Extended display keys"
+msgid "The keyboard and mouse cannot go to the desktop."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"The program that sends the picture is not installed. It comes with the "
+"desktop: Settings, Software & Updates."
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen. Quitting ends that."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Stop sending and quit?"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Could not save the option. Try again in Settings."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Only a paired computer can show this screen. R: remember this one."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -7021,6 +7280,14 @@ msgid "Ctrl+Tab: page  Ctrl+Q: quit"
 msgstr ""
 
 #: progs/firmware.c
+msgid "BIOS settings reloaded."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Machine firmware list reloaded."
+msgstr ""
+
+#: progs/firmware.c
 msgid "Install fwupd"
 msgstr ""
 
@@ -7065,10 +7332,6 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "fwupd unlock"
-msgstr ""
-
-#: progs/firmware.c
-msgid "BIOS settings reloaded."
 msgstr ""
 
 #: progs/firmware.c
@@ -7133,10 +7396,6 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "SPI write & verify"
-msgstr ""
-
-#: progs/firmware.c
-msgid "Machine firmware list reloaded."
 msgstr ""
 
 #: progs/firmware.c
@@ -9116,6 +9375,11 @@ msgstr ""
 msgid "There is no user (uid 1000) to unlock for."
 msgstr ""
 
+#: progs/lock.c progs/packages.c
+#, c-format
+msgid "Cannot write %s: %s"
+msgstr ""
+
 #: progs/lock.c
 msgid "Not set; again."
 msgstr ""
@@ -9570,8 +9834,54 @@ msgid "After the update: no update state recorded (%s is missing)."
 msgstr ""
 
 #: progs/packages.c
+msgid "check for updates"
+msgstr ""
+
+#: progs/packages.c
+msgid "update LOCachy source"
+msgstr ""
+
+#: progs/packages.c
+msgid "bring the host to its manifest"
+msgstr ""
+
+#: progs/packages.c
 #, c-format
-msgid "Cannot start %s."
+msgid "add %s to the host"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s from the host"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "build %s"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "install %s on the host"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "roll back %s"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s and its home"
+msgstr ""
+
+#: progs/packages.c
+msgid "Apply:"
 msgstr ""
 
 #: progs/packages.c
@@ -9606,57 +9916,6 @@ msgstr ""
 #: progs/packages.c
 #, c-format
 msgid "validpgpkeys of the AUR's recipe: %s"
-msgstr ""
-
-#: progs/packages.c
-msgid "check for updates"
-msgstr ""
-
-#: progs/packages.c
-msgid "update LOCachy source"
-msgstr ""
-
-#: progs/packages.c
-msgid "bring the host to its manifest"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "add %s to the host"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s from the host"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "roll back %s"
-msgstr ""
-
-#: progs/packages.c
-msgid "Apply:"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "build %s"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "install %s on the host"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s"
-msgstr ""
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s and its home"
 msgstr ""
 
 #: progs/packages.c
@@ -10723,11 +10982,6 @@ msgstr ""
 msgid ""
 "Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   "
 "Esc: back, not saved"
-msgstr ""
-
-#: progs/lock.c progs/packages.c
-#, c-format
-msgid "Cannot write %s: %s"
 msgstr ""
 
 #. TRANSLATORS: g is the g key; keep it.
@@ -14449,6 +14703,26 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"While this computer is shown elsewhere, its own screens are off; they come "
+"back when that ends."
+msgstr ""
+
+#: progs/settings.c
+msgid "off: the picture is only there"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"While this computer is shown elsewhere, that is one more screen beside its "
+"own."
+msgstr ""
+
+#: progs/settings.c
+msgid "on: one more screen there"
+msgstr ""
+
+#: progs/settings.c
 msgid "Auto (battery power-saving)"
 msgstr ""
 
@@ -17032,6 +17306,24 @@ msgid "Enter: choose a paired host or None."
 msgstr ""
 
 #: progs/settings.c
+msgid "Allow paired computers to show this screen"
+msgstr ""
+
+#: progs/settings.c
+msgid "Paired computers cannot show this computer's screen."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"While Extended display is open, paired computers may show this computer's "
+"screen and use it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Screens while it is shown elsewhere"
+msgstr ""
+
+#: progs/settings.c
 msgid "This machine has no tablet mode"
 msgstr ""
 
@@ -18224,6 +18516,11 @@ msgstr ""
 #. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Tor carries the network: ipinfo.io is not asked. Enter: choose a zone."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Only while Extended display is open. Nothing is sent until one of them asks."
 msgstr ""
 
 #: progs/settings.c

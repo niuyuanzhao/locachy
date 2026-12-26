@@ -19,7 +19,7 @@ enum {
 void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
 void apps_sessions_locked(int locked);
 int apps_sleep_inhibited(void);
-/* The cgroup's owner holds a live link (base_session_hold): not frozen. */
+/* How the cgroup's owner holds a link to another computer (enum base_hold): with any it is not frozen. */
 int apps_session_holding(const char *cgroup);
 /* Process 1 hook for authoritative Caps Lock (desired -1 queries 0/1, desired
  * 0/1 sets Caps without touching Num Lock and syncs the shared display seat). */

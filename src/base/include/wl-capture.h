@@ -80,15 +80,17 @@ struct wl_capture {
     uint32_t pending, offered; /* the format of the constraints being sent; the last offered */
     int pending_rank;
     int live;                  /* kept after a frame for the next (wl_capture_next_frame) */
+    int64_t at_ms;             /* when the last frame was on its output (CLOCK_MONOTONIC) */
     double next_at;            /* the program's: when to ask for the next live frame; 0 none */
     struct wl_image *into;
     void *ctx;                 /* the program's (a window's capture: the window) */
     const struct wl_capture_ops *ops;
 };
 
-/* A capture of source (consumed) into into: one frame, or (live) a frame
- * each time one is asked for; ops always, with its tag. No copier or source:
- * done at once. */
+/* A capture of source (consumed) into into: one frame, or (live, WL_CAPTURE_LIVE) a
+ * frame each time one is asked for; with WL_CAPTURE_CURSOR the pointer is in the
+ * picture. ops always, with its tag. No copier or source: done at once. */
+enum { WL_CAPTURE_LIVE = 1, WL_CAPTURE_CURSOR = 2 };
 void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manager_v1 *copier, struct wl_shm *shm,
                       struct ext_image_capture_source_v1 *source, struct wl_image *into, int live, void *ctx,
                       const struct wl_capture_ops *ops);

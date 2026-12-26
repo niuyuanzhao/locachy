@@ -1,6 +1,7 @@
 /* Process 1 replacing itself and updates taking effect (init.c update_*,
  * reexec_*): the state record written and read back (frames with their
- * control sockets, lent keyboards and pointers, places, globals), a record of
+ * control sockets, lent keyboards and pointers, places, globals), also while
+ * the desktop has the input alone and from a release before that, a record of
  * a version this image does not read refused, descriptors made close-on-exec
  * again, a failed execve leaving everything as it was, the state file (read
  * back by the UI's reader), the blockers of both kinds of step from a fake
@@ -133,7 +134,8 @@ static void record_test(void)
     keep_awake = 1;
     snprintf(upd.restarted, sizeof upd.restarted, "network,drives");
     power_fds[0] = pw[0];
-    power_subscribed = 1;
+    power_subscribed = display_holds = holds_ready = 1;
+    view_active = 2;
     power_listen_fd = -1;
     free(services);
     services = calloc(1, sizeof *services);
@@ -170,7 +172,7 @@ static void record_test(void)
     swap_dev[0] = upd.restarted[0] = '\0';
     desktop_generation = 0;
     power_fds[0] = -1;
-    power_subscribed = 0;
+    power_subscribed = display_holds = holds_ready = view_active = 0;
     reexec_apply(text);
     free(text);
 
@@ -190,6 +192,12 @@ static void record_test(void)
     CHECK(next_cgroup == 9 && !strcmp(swap_dev, "/dev/dm-1") && desktop_generation == 1ULL << 40);
     CHECK(!strcmp(upd.restarted, "network,drives"));
     CHECK(power_fds[0] == pw[0] && cloexec(pw[0]) && power_subscribed == 1 && power_listen_fd == -1);
+    CHECK(display_holds == 1 && holds_ready == 1 && view_active == 2);
+    power_fds[0] = -1; /* one lost on the way asks for nothing more */
+    power_drop(0);
+    CHECK(!power_subscribed && !display_holds && !holds_ready && view_active == 2);
+    power_fds[0] = pw[0];
+    view_active = 0;
     CHECK(rx.nservices == 1 && !strcmp(rx.services[0].name, "jobs") && rx.services[0].pid == 5151 &&
           rx.services[0].tree == 5151);
     CHECK(locker.pid == 0); /* not running: not in the record */
@@ -206,6 +214,90 @@ static void record_test(void)
     reexec_apply(old);
     CHECK(keep_awake == 0 && next_cgroup == 11);
     verdict(before, "record: frames, sockets, lent keyboards and pointers, places and globals (Keep awake among them) read back, close-on-exec again");
+}
+
+/* What reexec_restore makes of the record's places, as far as desk needs it. */
+static void places_back(char *record)
+{
+    memset(tasks, 0, sizeof tasks);
+    memset(&home, 0, sizeof home);
+    memset(&rx, 0, sizeof rx);
+    memset(places, 0, sizeof places);
+    rx.front = rx.search = rx.card = -1;
+    display_holds = holds_ready = 0;
+    power_fds[0] = -1;
+    locked = LOCK_UNLOCKED;
+    display_front = NULL;
+    reexec_apply(record);
+    nplaces = rx.nplaces;
+    for (int i = 0; i < rx.nplaces; i++) {
+        memcpy(places[i].name, rx.places[i].name, sizeof places[i].name);
+        if (rx.places[i].task >= 0) places[i].task = &tasks[rx.places[i].task];
+    }
+    focus_place = place_find(PLACE_NAME, rx.focus);
+}
+
+/* Replaced while the desktop has the keyboard and the mouse and no screen: it
+ * has them afterwards, with nothing to hand over. The last release knew neither
+ * that hold nor that bit: from its record nothing is lent. */
+static void desktop_input_record_test(void)
+{
+    int before = failed;
+    memset(&home, 0, sizeof home);
+    memset(tasks, 0, sizeof tasks);
+    memset(places, 0, sizeof places);
+    struct frame *panel = &tasks[2].f[0], *sh = &tasks[3].f[0];
+    tasks[2].depth = tasks[3].depth = 1;
+    snprintf(panel->name, sizeof panel->name, "extdisplay --send");
+    panel->pid = 4343;
+    panel->ctl = sv[0];
+    panel->screens = 1;
+    panel->holding = BASE_HOLD_DESKTOP;
+    snprintf(sh->name, sizeof sh->name, "locachy-seat labwc");
+    sh->pid = 4444;
+    sh->ctl = sv[1];
+    sh->seat = sh->shared_display = sh->display_ready = 1;
+    sh->screens = PLACE_INPUT;
+    sh->kbd[0] = kb[0];
+    sh->nkbd = 1;
+    nplaces = 1;
+    snprintf(places[0].name, sizeof places[0].name, "eDP-1");
+    places[0].task = &tasks[2];
+    focus_place = hover_place = 0;
+    display_front = NULL;
+    search_prev = NULL;
+    locked = LOCK_UNLOCKED;
+    power_fds[0] = pw[0];
+    power_listen_fd = -1;
+    display_holds = holds_ready = 1;
+    CHECK(desk() == sh && desk_lent() == sh);
+
+    char *text = NULL;
+    size_t len = 0;
+    FILE *out = open_memstream(&text, &len);
+    nhanded = 0;
+    fprintf(out, REEXEC_MAGIC " %d\n", REEXEC_VERSION);
+    reexec_save(out);
+    CHECK(fclose(out) == 0 && text);
+    CHECK(text && strstr(text, "f.2.0.holding=3\n") && strstr(text, "f.3.0.screens=2147483648\n"));
+    if (text) places_back(text);
+    free(text);
+    CHECK(tasks[2].f[0].screens == 1 && tasks[3].f[0].screens == PLACE_INPUT && tasks[3].f[0].nkbd == 1);
+    CHECK(desk() == &tasks[3].f[0] && desk_lent() == desk() && typed_to() == desk());
+
+    char older[] = REEXEC_MAGIC " 1\ng.focus=eDP-1\ng.display_holds=1\ng.holds_ready=1\npl.0.name=eDP-1\npl.0.task=2\n"
+        "t.2.depth=1\nf.2.0.name=extdisplay\nf.2.0.pid=4343\nf.2.0.holding=2\nf.2.0.screens=1\n"
+        "t.3.depth=1\nf.3.0.name=locachy-seat labwc\nf.3.0.pid=4444\nf.3.0.shared_display=1\nf.3.0.display_ready=1\n"
+        "f.3.0.screens=0\n";
+    places_back(older);
+    CHECK(tasks[2].f[0].holding == BASE_HOLD_BACKGROUND && tasks[3].f[0].display_ready && holds_ready == 1);
+    CHECK(!desk() && !desk_lent() && typed_to() == &tasks[2].f[0]);
+
+    memset(tasks, 0, sizeof tasks);
+    memset(places, 0, sizeof places);
+    display_holds = holds_ready = 0;
+    power_fds[0] = pw[0];
+    verdict(before, "record: the desktop's input without screens crosses as it is, and an older record lends none");
 }
 
 /* A record is read only from a sealed memfd, of a version this image reads;
@@ -582,6 +674,7 @@ int main(int argc, char **argv)
     }
     sigemptyset(&handled);
     record_test();
+    desktop_input_record_test();
     refusal_test();
     reaped_output_test();
     check_test();

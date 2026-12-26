@@ -8,10 +8,13 @@
  * link-local address. It can also listen on eligible LAN interfaces in
  * locachy-net while the setting and firewall allow it. It sends the bound
  * listeners to one isolated, unprivileged TLS pump, which relays the chosen
- * connection to extdisplay in the "paired" message. On release, carrier loss,
- * a lease that fails while it is
- * prepared, or control EOF the interface goes back to locachy-net if it is
- * still the leased device; NetworkManager then applies its configured policy.
+ * connection to extdisplay in the "paired" message. After "send on" a paired
+ * host may also ask for the other direction, to view this computer's screen;
+ * that connection goes to the frontend in the "viewer" message. After "send
+ * now" there is only that direction, and the frontend chooses the viewer. On
+ * release, carrier loss, a lease that fails while it is prepared, or control
+ * EOF the interface goes back to locachy-net if it is still the leased device;
+ * NetworkManager then applies its configured policy.
  * Individual connections can leave while the lobby and its advertisement
  * stay up. When an attempt ends with carrier, the lease is kept for the next
  * attempt until one of those. The broker never drives NetworkManager.
@@ -28,7 +31,10 @@
  * (thunderbolt-net has no link ops) to the initial namespace, and
  * link/90-locachy-network.rules runs network-client, which moves it back into
  * locachy-net. Virtual devices are destroyed with the namespace instead. The
- * record stays until the device is back in locachy-net. */
+ * record stays until the device is back in locachy-net.
+ *
+ * One broker runs at a time (lock_wait): the next one starts when the last has
+ * put everything back. */
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -103,8 +109,12 @@ enum lan_state {
     LAN_REPUBLISHING, /* already reported, no new list */
     LAN_LISTENING,
 };
-enum lobby_phase { UNOCCUPIED, HELD, ACTIVATING, ACTIVE, RETIRING };
-enum remember_step { NOT_ASKED, ASKED, NAMED }; /* a cable session guest's remember */
+/* WAITING, ASKING and VIEWING are a view's: held until the frontend chooses it,
+ * until the pump has written viewing, and from then on, when the frontend has
+ * its stream. */
+enum lobby_phase { UNOCCUPIED, HELD, ACTIVATING, ACTIVE, WAITING, ASKING, VIEWING, RETIRING };
+/* A cable session guest's remember, which a connection answers once. */
+enum remember_step { NOT_ASKED, ASKED, NAMED, ANSWERED };
 struct lobby_slot {
     enum lobby_phase state;
     int peer, listener, announced, requested;
@@ -119,6 +129,9 @@ struct lobby_slot {
 
 static int control = -1, home_ns = -1, nl_home = -1, home_monitor = -1, lock_fd = -1, log_fd = 2;
 static int subscribed, shared_netns_mode, paired_only_mode;
+static enum { SEND_OFF, SEND_ON, SEND_NOW } sending; /* the frontend's send off, on or now */
+static unsigned char opening[EXTDISPLAY_DISCOVERY_INSTANCE_BYTES]; /* the instance of every offer with send now */
+static int peers_watch = -1;     /* the paired hosts' records, from the first view on */
 static void broker_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static uid_t pump_uid;
 static gid_t pump_gid;
@@ -191,8 +204,11 @@ static struct lease {
 } L = { .sess_ns = -1, .nl_sess = -1, .nl_mon = -1, .discovery = { .pid = -1, .status = -1 } };
 
 struct lan_listener { struct extdisplay_endpoint link; int fd; }; /* fd + 1 */
+enum lan_scope { LAN_NONE, LAN_WIRED, LAN_ALL };
 static struct lan_source {
-    int wanted, monitor, watch;
+    enum lan_scope wanted; /* lan start wired: LAN_WIRED, whatever the option says */
+    enum lan_scope scope;  /* what the settings made of it last */
+    int monitor, watch;
     enum lan_state state;
     struct lan_listener ifaces[EXTDISPLAY_BROKER_LAN_MAX]; /* ID is array index + 1 */
     struct extdisplay_discovery discovery;
@@ -203,15 +219,17 @@ static struct lan_source {
 
 static struct lobby {
     pid_t pump;
-    int status, front; /* front: pending until the pump confirms activation */
+    int status, front, view_front; /* the fronts: pending until the pump confirms activation */
     int showing;      /* one plus the active slot, 0 when no host is shown */
+    int view;         /* one plus the slot of the one open view, ASKING or VIEWING */
+    int view_relayed; /* one plus the view's slot in the pump; the next view waits until it is gone */
     unsigned acked, removed, ignore_ack[BROKER_LISTENERS];
     int lan_hosts;
     struct lobby_slot slots[EXTDISPLAY_BROKER_SLOTS];
     struct extdisplay_broker_key peers;
-    struct { char id[33], name[EXTDISPLAY_BROKER_HOST_NAME]; } hosts[EXTDISPLAY_BROKER_MAX_PEERS];
+    struct paired_host { char id[33], name[EXTDISPLAY_BROKER_HOST_NAME]; } hosts[EXTDISPLAY_BROKER_MAX_PEERS];
     long long idle_due;
-} P = { .pump = -1, .status = -1, .front = -1 };
+} P = { .pump = -1, .status = -1, .front = -1, .view_front = -1 };
 
 /* The LAN pairing window, open while due is set. The code goes only to the
  * frontend; the pump gets the registration record for the offer nonce. */
@@ -226,7 +244,7 @@ static struct pairing {
     char guest[EXTDISPLAY_BROKER_HOST_NAME];
 } W;
 
-static int send_holds(int only);
+static int send_holds(int only, enum lobby_phase held);
 static void pump_failed(const char *reason);
 static int pair_close(const char *line, int republish);
 static int pair_offer(void);
@@ -352,17 +370,16 @@ static void pump_stop(void)
     }
     if (P.status >= 0) close(P.status);
     if (P.front >= 0) close(P.front);
+    if (P.view_front >= 0) close(P.view_front);
     OPENSSL_cleanse(&P.peers, sizeof P.peers);
-    P = (struct lobby){ .pump = -1, .status = -1, .front = -1 };
+    P = (struct lobby){ .pump = -1, .status = -1, .front = -1, .view_front = -1 };
 }
 
 static void lobby_idle_update(void)
 {
     if (P.pump <= 0) return;
-    for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++) {
-        enum lobby_phase state = P.slots[i].state;
-        if (state == HELD || state == ACTIVATING || state == ACTIVE) { P.idle_due = 0; return; }
-    }
+    for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
+        if (P.slots[i].state >= HELD && P.slots[i].state < RETIRING) { P.idle_due = 0; return; }
     if (!P.idle_due) P.idle_due = base_monotonic_ms() + 1000LL * EXTDISPLAY_BROKER_ATTEMPT_SECONDS;
 }
 
@@ -372,8 +389,17 @@ static int retire_slot(int i, const char *reason, int report)
 {
     struct lobby_slot *slot = &P.slots[i];
     enum lobby_phase state = slot->state;
-    if (state != HELD && state != ACTIVATING && state != ACTIVE) return 0;
+    if (state < HELD || state >= RETIRING) return 0;
     slot->state = RETIRING;
+    if (state == ASKING || state == VIEWING) {
+        P.view = 0;
+        if (P.view_front >= 0) { close(P.view_front); P.view_front = -1; }
+    }
+    if (state == VIEWING) {
+        /* Said whatever report is: the frontend has an engine at the stream. */
+        packet_line(control, -1, "viewer-ended %d %s", i, reason);
+        return P.status >= 0 ? send_holds(-1, WAITING) : 0;
+    }
     if (state == ACTIVATING && P.front >= 0) { close(P.front); P.front = -1; }
     if (state == ACTIVE) P.showing = 0;
     if (!report || !slot->announced) return 0;
@@ -393,7 +419,7 @@ static int remove_listener(int id, int *fd, int report)
         if (P.slots[i].listener == id && retire_slot(i, "peer-closed", report) < 0) rc = -1;
     close(*fd - 1);
     *fd = 0;
-    if (report && P.status >= 0 && old_showing != P.showing && send_holds(-1) < 0) rc = -1;
+    if (report && P.status >= 0 && old_showing != P.showing && send_holds(-1, HELD) < 0) rc = -1;
     lobby_idle_update();
     return rc;
 }
@@ -515,51 +541,79 @@ static struct json_object *read_private_json(const char *path)
     return obj;
 }
 
+/* One paired host's record (validated per locachy_peers.py _validate_peer_record):
+ * 0 when it is there, valid and may use the extended display, else -1. */
+static int read_peer(const char *file, struct paired_host *host, unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES])
+{
+    static const char *const known_scopes[] = { "extdisplay", "compute", "hid", "camera" };
+    char path[PATH_MAX], want[EXTDISPLAY_BROKER_PEER_ID_MAX];
+    if (base_path_join(path, sizeof path, BROKER_RECORDS_DIR, file) < 0) return -1;
+    struct json_object *rec = read_private_json(path);
+    if (!rec) return -1;
+    int has_ext = 0;
+    struct json_object *scopes = jobj_arr(rec, "scopes");
+    const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
+    const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex"), *name = jobj_str_strict(rec, "name");
+    size_t id_len = peer_id ? strspn(peer_id, "0123456789abcdef") : 0;
+    int ok = id_len >= 16 && id_len <= 32 && !peer_id[id_len] && jobj_int_range(rec, "version", 1, 1, NULL) == 0 &&
+             ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && extdisplay_pair_name_valid(name, 1);
+    for (size_t i = 0; ok && i < json_object_array_length(scopes); i++) {
+        const char *scope = jobj_str_strict(json_object_array_get_idx(scopes, i), NULL);
+        size_t k = 0;
+        while (scope && k < sizeof known_scopes / sizeof known_scopes[0] && strcmp(scope, known_scopes[k])) k++;
+        ok = scope && k < sizeof known_scopes / sizeof known_scopes[0];
+        has_ext |= !k;
+    }
+    ok = ok && has_ext && snprintf(want, sizeof want, "locachy-peer-%s", peer_id) < (int)sizeof want &&
+         strcmp(ident, want) == 0 && strspn(psk_hex, "0123456789abcdef") == 2 * EXTDISPLAY_BROKER_KEY_BYTES &&
+         base_hex_decode(psk_hex, psk, EXTDISPLAY_BROKER_KEY_BYTES) == 0;
+    if (ok) {
+        memcpy(host->name, name, strlen(name) + 1);
+        memcpy(host->id, peer_id, id_len + 1);
+    }
+    struct json_object *secret = jobj_get(rec, "extdisplay_psk_hex");
+    if (secret && json_object_is_type(secret, json_type_string))
+        OPENSSL_cleanse((void *)json_object_get_string(secret), (size_t)json_object_get_string_len(secret));
+    json_object_put(rec);
+    return ok ? 0 : -1;
+}
+
 /* Load persistent extdisplay peer PSKs and names from BROKER_PEERS_DIR. Peers
  * already loaded keep their index; new ones are appended (the pump's table
  * only grows while it runs). */
 static void load_peers(void)
 {
-    /* Validate per locachy_peers.py _validate_peer_record. */
-    static const char *const known_scopes[] = { "extdisplay", "compute", "hid", "camera" };
-    char records[PATH_MAX];
-    snprintf(records, sizeof records, "%s/peers", BROKER_PEERS_DIR);
-    DIR *dir = is_private_dir(BROKER_PEERS_DIR) && is_private_dir(records) ? opendir(records) : NULL;
+    DIR *dir = is_private_dir(BROKER_PEERS_DIR) && is_private_dir(BROKER_RECORDS_DIR) ? opendir(BROKER_RECORDS_DIR) : NULL;
     for (struct dirent *entry; dir && P.peers.peer_count < EXTDISPLAY_BROKER_MAX_PEERS && (entry = readdir(dir));) {
         size_t len = strlen(entry->d_name);
-        char path[PATH_MAX], want[EXTDISPLAY_BROKER_PEER_ID_MAX];
+        int at = P.peers.peer_count, known = 0;
         if (entry->d_name[0] == '.' || len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0 ||
-            base_path_join(path, sizeof path, records, entry->d_name) < 0) continue;
-        struct json_object *rec = read_private_json(path);
-        if (!rec) continue;
-        int at = P.peers.peer_count, has_ext = 0;
-        struct json_object *scopes = jobj_arr(rec, "scopes");
-        const char *peer_id = jobj_str_strict(rec, "peer_id"), *ident = jobj_str_strict(rec, "extdisplay_identity");
-        const char *psk_hex = jobj_str_strict(rec, "extdisplay_psk_hex"), *name = jobj_str_strict(rec, "name");
-        size_t id_len = peer_id ? strspn(peer_id, "0123456789abcdef") : 0;
-        int ok = id_len >= 16 && id_len <= 32 && !peer_id[id_len] && jobj_int_range(rec, "version", 1, 1, NULL) == 0 &&
-                 ident && psk_hex && scopes && json_object_array_length(scopes) > 0 && extdisplay_pair_name_valid(name, 1);
-        for (int k = 0; ok && k < at; k++) ok = strcmp(P.hosts[k].id, peer_id) != 0;
-        for (size_t i = 0; ok && i < json_object_array_length(scopes); i++) {
-            const char *scope = jobj_str_strict(json_object_array_get_idx(scopes, i), NULL);
-            size_t k = 0;
-            while (scope && k < sizeof known_scopes / sizeof known_scopes[0] && strcmp(scope, known_scopes[k])) k++;
-            ok = scope && k < sizeof known_scopes / sizeof known_scopes[0];
-            has_ext |= !k;
-        }
-        if (ok && has_ext && snprintf(want, sizeof want, "locachy-peer-%s", peer_id) < (int)sizeof want &&
-            strcmp(ident, want) == 0 && strspn(psk_hex, "0123456789abcdef") == 2 * EXTDISPLAY_BROKER_KEY_BYTES &&
-            base_hex_decode(psk_hex, P.peers.peers[at], EXTDISPLAY_BROKER_KEY_BYTES) == 0) {
-            memcpy(P.hosts[at].name, name, strlen(name) + 1);
-            memcpy(P.hosts[at].id, peer_id, id_len + 1);
-            P.peers.peer_count++;
-        }
-        struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");
-        if (psk && json_object_is_type(psk, json_type_string))
-            OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
-        json_object_put(rec);
+            read_peer(entry->d_name, &P.hosts[at], P.peers.peers[at]) < 0) continue;
+        for (int k = 0; k < at; k++) known |= !strcmp(P.hosts[k].id, P.hosts[at].id);
+        if (!known) P.peers.peer_count++;
     }
     if (dir) closedir(dir);
+}
+
+/* Whether a loaded host is still paired. Its key stays in the pump's table, but
+ * a view shows this computer's screen: one opens only while the records are
+ * watched, and ends when its host is forgotten. */
+static int still_paired(int peer)
+{
+    if (peers_watch < 0 &&
+        (peers_watch = base_inotify_open(&(struct base_watch_spec){ BROKER_RECORDS_DIR,
+             IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF }, 1, NULL)) < 0) {
+        broker_log("cannot watch the paired hosts: %s", strerror(errno));
+        return 0;
+    }
+    struct paired_host now;
+    unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES];
+    char file[sizeof now.id + sizeof ".json"];
+    snprintf(file, sizeof file, "%s.json", P.hosts[peer].id);
+    int same = read_peer(file, &now, psk) == 0 && !strcmp(now.id, P.hosts[peer].id) &&
+               !CRYPTO_memcmp(psk, P.peers.peers[peer], sizeof psk);
+    OPENSSL_cleanse(psk, sizeof psk);
+    return same;
 }
 
 static const char *pump_start(void)
@@ -585,11 +639,14 @@ static const char *pump_start(void)
 }
 
 /* Source offers share the peer set; each has its own nonce and instance. With
- * keep (the peers changed) the instance stays and the nonce and tags are new. */
+ * keep (the peers changed) the instance stays and the nonce and tags are new.
+ * With send now all have one instance, by which a viewer knows this opening of
+ * the mode from the next. */
 static int offer_generate(struct extdisplay_discovery_offer *offer, int keep)
 {
     unsigned char instance[sizeof offer->instance];
-    memcpy(instance, offer->instance, sizeof instance);
+    memcpy(instance, sending == SEND_NOW ? opening : offer->instance, sizeof instance);
+    keep |= sending == SEND_NOW;
     *offer = (struct extdisplay_discovery_offer){ .count = P.peers.peer_count };
     if (keep) memcpy(offer->instance, instance, sizeof instance);
     if (RAND_bytes(offer->nonce, sizeof offer->nonce) != 1 ||
@@ -602,6 +659,27 @@ static int offer_generate(struct extdisplay_discovery_offer *offer, int keep)
         if (extdisplay_broker_tag(P.peers.peers[i], offer->nonce, offer->tags[j]) < 0) return -1;
     }
     return 0;
+}
+
+/* TXT o as it should be now. */
+static const char *offer_does(void)
+{
+    return sending == SEND_NOW ? EXTDISPLAY_DISCOVERY_DOES_NOW : sending ? EXTDISPLAY_DISCOVERY_DOES_BOTH : "";
+}
+
+/* Publish the cable offer, or publish it again with the same instance, nonce and
+ * code. The code is in it only while it is passed on. */
+static int cable_advertise(void)
+{
+    /* The cable advertisement never carries w=1. */
+    struct extdisplay_endpoint link = { .ifindex = L.sess_ifindex, .address = L.linklocal, .wireless = 0 };
+    strcpy(link.name, L.name);
+    extdisplay_discovery_stop(&L.discovery);
+    strcpy(L.offer.does, offer_does());
+    int rc = L.code_accepted ? extdisplay_broker_code_encode(L.key, L.offer.code, sizeof L.offer.code) : 0;
+    if (rc == 0) rc = extdisplay_discovery_start(&L.discovery, L.sess_ns, &link, 1, &L.offer);
+    OPENSSL_cleanse(L.offer.code, sizeof L.offer.code);
+    return rc;
 }
 
 static int install_listener(int id, int fd, int ifindex)
@@ -647,14 +725,33 @@ static enum link_rank listener_rank(int id)
     return !id ? RANK_CABLE : N.ifaces[id - 1].link.wireless ? RANK_WIRELESS : RANK_WIRED;
 }
 
-/* A negative slot selects every held candidate in slot order. */
-static int announce_candidates(int only)
+/* A new stream to the slot's peer: one end to the pump, the other in *front
+ * until the pump says active. */
+static int stream_open(int slot, int *front)
+{
+    int plain[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, plain) < 0) return -1;
+    *front = plain[0];
+    int rc = packet_line(P.status, plain[1], "activate %d", slot);
+    close(plain[1]);
+    return rc;
+}
+
+/* The slots whose source the frontend knows to be up: hosts that are held are
+ * announced as candidates, and the view opens. With send now, of those that
+ * offer a picture only the cable's guest is one, to be remembered. A negative
+ * slot selects all in slot order. */
+static int announce_slots(int only)
 {
     for (int id = 0; id < EXTDISPLAY_BROKER_SLOTS; id++) {
         struct lobby_slot *slot = &P.slots[id];
-        if ((only >= 0 && id != only) || slot->state != HELD || slot->announced ||
-            (slot->listener ? N.state != LAN_LISTENING : L.state != READY)) continue;
-        int peer = slot->peer;
+        if ((only >= 0 && id != only) || (slot->listener ? N.state != LAN_LISTENING : L.state != READY)) continue;
+        if (slot->state == ASKING && !P.view_relayed) {
+            P.view_relayed = id + 1;
+            if (stream_open(id, &P.view_front) < 0) return -1;
+        }
+        int peer = slot->peer, offers = slot->state == HELD && (sending != SEND_NOW || peer == EXTDISPLAY_BROKER_SESSION);
+        if ((!offers && slot->state != WAITING) || slot->announced) continue;
         int rc = peer == EXTDISPLAY_BROKER_SESSION ? packet_line(control, -1, "candidate %d cable session", id)
             : packet_line(control, -1, "candidate %d %s %s %s", id, rank_links[listener_rank(slot->listener)],
                           P.hosts[peer].id, P.hosts[peer].name);
@@ -672,11 +769,14 @@ static int announce_hosts(void)
     return 0;
 }
 
-static int send_holds(int only)
+/* Tells the hosts that wait, HELD to be shown here or WAITING for this screen,
+ * which one has that now, if any. */
+static int send_holds(int only, enum lobby_phase held)
 {
-    const char *name = P.showing ? slot_name(P.showing - 1) : "";
+    int has = held == HELD ? P.showing : P.view && P.slots[P.view - 1].state == VIEWING ? P.view : 0;
+    const char *name = has ? slot_name(has - 1) : "";
     for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
-        if ((only < 0 || i == only) && P.slots[i].state == HELD &&
+        if ((only < 0 || i == only) && P.slots[i].state == held &&
             packet_line(P.status, -1, "hold %d %s", i, name) < 0) return -1;
     return 0;
 }
@@ -692,7 +792,7 @@ static int enter_phase(enum attempt_state phase)
     L.state = phase;
     L.deadline = phases[phase].ms ? base_monotonic_ms() + phases[phase].ms : 0;
     if (phases[phase].progress) packet_line(control, -1, "preparing %s %s", L.name, phases[phase].progress);
-    return phase == READY ? announce_candidates(-1) : 0;
+    return phase == READY ? announce_slots(-1) : 0;
 }
 
 /* A netlink event can advance preparation; expiry can also run one half of
@@ -735,9 +835,7 @@ static const char *prepare_link(int expired)
     const char *error = pump_start();
     if (error) return error;
     L.code_accepted = !paired_only_mode || !P.peers.peer_count;
-    if (offer_generate(&L.offer, 0) < 0 || (L.code_accepted &&
-        (RAND_priv_bytes(L.key, sizeof L.key) != 1 ||
-         extdisplay_broker_code_encode(L.key, L.offer.code, sizeof L.offer.code) < 0)))
+    if (offer_generate(&L.offer, 0) < 0 || (L.code_accepted && RAND_priv_bytes(L.key, sizeof L.key) != 1))
         return "cannot generate cable discovery or the session code";
     struct extdisplay_endpoint link = { .ifindex = L.sess_ifindex, .address = L.linklocal };
     int stranded, fd = listener_open(L.shared ? -1 : L.sess_ns, home_ns, &link, &stranded);
@@ -845,22 +943,83 @@ static int lobby_id(const char *text, const char **arg)
     return *text - '0';
 }
 
+/* The slot's connection closes without a frame. */
+static int release_slot(int i)
+{
+    enum lobby_phase state = P.slots[i].state;
+    if (packet_line(P.status, -1, "drop %d released", i) < 0 || retire_slot(i, "released", 1) < 0) return -1;
+    lobby_idle_update();
+    return state == ACTIVATING || state == ACTIVE ? send_holds(-1, HELD) : 0;
+}
+
+/* The broker ends a view, whether it is open yet or not: its peer gets closing,
+ * after a started picture. */
+static int end_view(int i, const char *reason)
+{
+    if (packet_line(P.status, -1, "drop %d closing", i) < 0 || retire_slot(i, reason, 1) < 0) return -1;
+    lobby_idle_update();
+    return 0;
+}
+
+/* There is one view: a waiting one that opens takes its place. */
+static int open_view(int i)
+{
+    P.slots[i].state = ASKING;
+    if (P.view && end_view(P.view - 1, "replaced") < 0) return -1;
+    P.view = i + 1;
+    lobby_idle_update();
+    return announce_slots(i);
+}
+
 static int choose_slot(int slot)
 {
-    if (P.slots[slot].state != HELD || !P.slots[slot].announced || P.front >= 0) return 0;
-    int plain[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, plain) < 0) return -1;
-    P.front = plain[0];
-    int rc = 0;
+    enum lobby_phase state = P.slots[slot].state;
+    if (!P.slots[slot].announced) return 0;
+    if (state == WAITING) return open_view(slot);
+    if (state != HELD || P.front >= 0 || sending == SEND_NOW) return 0;
     if (P.showing) {
         int old = P.showing - 1;
-        rc = packet_line(P.status, -1, "drop %d replaced %s", old, slot_name(slot));
-        if (rc == 0) rc = retire_slot(old, "replaced", 1);
+        if (packet_line(P.status, -1, "drop %d replaced %s", old, slot_name(slot)) < 0 ||
+            retire_slot(old, "replaced", 1) < 0) return -1;
     }
-    if (rc == 0) rc = packet_line(P.status, plain[1], "activate %d", slot);
-    close(plain[1]);
-    if (rc == 0) P.slots[slot].state = ACTIVATING;
-    return rc;
+    P.slots[slot].state = ACTIVATING;
+    return stream_open(slot, &P.front);
+}
+
+/* A new slot, HELD or WAITING, waits for the frontend's choice. The same paired
+ * host asking for the same on several links is one host, on its best link: a new
+ * slot on a worse link than one it has is dropped; on a better link, its held
+ * slots on worse links go first. One that is open or opening stays: the
+ * frontend's choice moves the session. */
+static int hold_slot(int i)
+{
+    const struct lobby_slot *slot = &P.slots[i];
+    int first = slot->state, last = first == WAITING ? VIEWING : ACTIVE;
+    enum link_rank rank = listener_rank(slot->listener);
+    for (int other = 0; slot->peer >= 0 && other < EXTDISPLAY_BROKER_SLOTS; other++) {
+        const struct lobby_slot *old = &P.slots[other];
+        if (i == other || old->peer != slot->peer || (int)old->state < first || (int)old->state > last) continue;
+        enum link_rank held = listener_rank(old->listener);
+        if (rank > held) return release_slot(i);
+        if (rank < held && old->state == slot->state && release_slot(other) < 0) return -1;
+    }
+    lobby_idle_update();
+    if (send_holds(i, slot->state) < 0) return -1;
+    return announce_slots(i);
+}
+
+/* A paired host asks for this computer's screen. With send on it has it at once:
+ * a newer view of the same host takes the open one's place, another host is
+ * refused. With send now it waits to be chosen. */
+static int view_request(int i, int peer, int listener)
+{
+    /* A forgotten host's connection closes without an answer, as its handshake
+     * will fail once the pump starts again without its key. */
+    const char *refusal = !sending ? "refused off" : !still_paired(peer) ? "released" :
+                          sending == SEND_ON && P.view && P.slots[P.view - 1].peer != peer ? "refused busy" : NULL;
+    P.slots[i] = (struct lobby_slot){ .state = refusal ? RETIRING : WAITING, .peer = peer, .listener = listener };
+    if (refusal) return packet_line(P.status, -1, "drop %d %s", i, refusal);
+    return sending == SEND_NOW ? hold_slot(i) : open_view(i);
 }
 
 static int pump_reply(char *line)
@@ -874,7 +1033,8 @@ static int pump_reply(char *line)
     if (!strncmp(line, "pair-", 5) || !strcmp(line, "remember-name")) return pairing_reply(line, i, arg);
     struct lobby_slot *slot = &P.slots[i];
     enum lobby_phase state = slot->state;
-    if (!strcmp(line, "auth") && arg && state == UNOCCUPIED) {
+    int view = !strcmp(line, "view");
+    if ((view || !strcmp(line, "auth")) && arg && state == UNOCCUPIED) {
         char *end;
         long peer = strtol(arg, &end, 10);
         const char *rest = NULL;
@@ -882,31 +1042,12 @@ static int pump_reply(char *line)
         int listener = lobby_id(end + 1, &rest);
         if (listener < 0 || listener >= BROKER_LISTENERS || rest) return -1;
         unsigned bit = 1u << listener;
-        if (peer == EXTDISPLAY_BROKER_SESSION ? listener != 0 : peer < 0 || peer >= P.peers.peer_count) return -1;
+        if (peer == EXTDISPLAY_BROKER_SESSION ? listener != 0 || view : peer < 0 || peer >= P.peers.peer_count) return -1;
         if (!(P.acked & bit)) return P.removed & bit ? 0 : -1; /* crossed unlisten */
         if (peer == EXTDISPLAY_BROKER_SESSION && !L.code_accepted) return -1;
+        if (view) return view_request(i, (int)peer, listener);
         *slot = (struct lobby_slot){ .state = HELD, .peer = (int)peer, .listener = listener };
-        /* The same paired host on several links is one host, on its best link:
-         * a new slot on a worse link than one it has is dropped; on a better
-         * link, its held slots on worse links go first. An activating or
-         * active one stays: the frontend's choice moves the session. */
-        enum link_rank rank = listener_rank(listener);
-        for (int other = 0; peer >= 0 && other < EXTDISPLAY_BROKER_SLOTS; other++) {
-            const struct lobby_slot *old = &P.slots[other];
-            if (i == other || old->peer != peer || old->state < HELD || old->state >= RETIRING) continue;
-            enum link_rank held = listener_rank(old->listener);
-            if (rank > held) {
-                if (packet_line(P.status, -1, "drop %d released", i) < 0) return -1;
-                return retire_slot(i, "released", 0);
-            }
-            if (rank < held && old->state == HELD) {
-                if (packet_line(P.status, -1, "drop %d released", other) < 0 ||
-                    retire_slot(other, "released", 1) < 0) return -1;
-            }
-        }
-        lobby_idle_update();
-        if (send_holds(i) < 0) return -1;
-        return announce_candidates(i);
+        return hold_slot(i);
     }
     if (!strcmp(line, "request") && !arg) {
         if (state == HELD && slot->announced) return packet_line(control, -1, "candidate-request %d", i);
@@ -915,12 +1056,20 @@ static int pump_reply(char *line)
     }
     if (!strcmp(line, "active") && !arg) {
         if (state == RETIRING) return 0;
+        if (state == ASKING && P.view_front >= 0) {
+            int rc = packet_line(control, P.view_front, "viewer %d %s %s %s", i, rank_links[listener_rank(slot->listener)],
+                                 P.hosts[slot->peer].id, P.hosts[slot->peer].name);
+            close(P.view_front);
+            P.view_front = -1;
+            slot->state = VIEWING;
+            return rc < 0 ? rc : send_holds(-1, WAITING);
+        }
         if (state != ACTIVATING || P.front < 0 || packet_line(control, P.front, "paired") < 0) return -1;
         close(P.front);
         P.front = -1;
         slot->state = ACTIVE;
         P.showing = i + 1;
-        return send_holds(-1);
+        return send_holds(-1, HELD);
     }
     if (!arg || (strcmp(line, "gone") && strcmp(line, "closed"))) return -1;
     broker_log("pump slot %d %s: %s", i, line, arg);
@@ -929,7 +1078,11 @@ static int pump_reply(char *line)
     *slot = (struct lobby_slot){ 0 };
     lobby_idle_update();
     if (packet_line(P.status, -1, "forget %d", i) < 0) return -1;
-    return (old_showing != P.showing || state == ACTIVATING) ? send_holds(-1) : 0;
+    if (P.view_relayed == i + 1) {
+        P.view_relayed = 0;
+        if (announce_slots(-1) < 0) return -1; /* the view that waited for it */
+    }
+    return (old_showing != P.showing || state == ACTIVATING) ? send_holds(-1, HELD) : 0;
 }
 
 /* A helper (nft, locachy-pair) in the broker's already validated locachy-net
@@ -1031,9 +1184,9 @@ static int broker_read_fields(struct conf_field *fields, size_t count)
 #endif
 }
 
-/* 1 when the settings let the LAN listen; otherwise it ends in the state that
- * says why not (force as in lan_finish). */
-static int lan_allowed(int force)
+/* The links the settings let the LAN listen on; with none it ends in the state
+ * that says why not (force as in lan_finish). */
+static enum lan_scope lan_allowed(int force)
 {
     char tor[CONF_LINE_MAX] = "", why[280];
     int enabled = 0;
@@ -1042,13 +1195,14 @@ static int lan_allowed(int force)
     };
     if (broker_read_fields(fields, sizeof fields / sizeof *fields) < 0) {
         lan_failed("cannot read the network settings: %s", strerror(errno));
-        return 0;
+        return LAN_NONE;
     }
-    int runtime = !enabled ? 0 : tor[0] ? 1 : tor_runtime(why, sizeof why);
-    if (enabled && !runtime) return 1;
+    enum lan_scope scope = enabled ? LAN_ALL : N.wanted == LAN_WIRED ? LAN_WIRED : LAN_NONE;
+    int runtime = !scope ? 0 : tor[0] ? 1 : tor_runtime(why, sizeof why);
+    if (!runtime && scope) return scope;
     if (runtime < 0) lan_failed("cannot check full-system Tor: %s", why);
-    else lan_finish(enabled ? LAN_REFUSED : LAN_OFF, NULL, force);
-    return 0;
+    else lan_finish(scope ? LAN_REFUSED : LAN_OFF, NULL, force);
+    return LAN_NONE;
 }
 
 /* force: 1 always reports, 0 reports a change, -1 is silent final cleanup. */
@@ -1114,6 +1268,7 @@ static void lan_open_advertiser(void)
         pump_failed("cannot pass the pairing record to the pump");
         return;
     }
+    strcpy(N.offer.does, offer_does());
     if (extdisplay_discovery_start(&N.discovery, home_ns, links, (size_t)count, &N.offer) < 0) {
         lan_failed("cannot start LAN discovery: %s", strerror(errno));
         return;
@@ -1136,9 +1291,9 @@ static void lan_reconcile(int force, int refresh)
         lan_failed("cannot watch LAN interfaces or configuration: %s", strerror(errno));
         return;
     }
-    if (!lan_allowed(force)) return;
+    if (!(N.scope = lan_allowed(force))) return;
     struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX];
-    int count = nl_lan_links(nl_home, links, broker_log);
+    int count = nl_lan_links(nl_home, N.scope == LAN_ALL, links, broker_log);
     if (count < 0) {
         lan_failed("cannot read local interfaces and addresses: %s", strerror(errno));
         return;
@@ -1209,7 +1364,7 @@ static void lan_config_event(const struct inotify_event *e, void *arg)
 
 static void lan_stop(int report)
 {
-    N.wanted = 0;
+    N.wanted = LAN_NONE;
     if (N.watch >= 0) close(N.watch);
     if (N.monitor >= 0) close(N.monitor);
     N.watch = N.monitor = -1;
@@ -1264,19 +1419,56 @@ static void lan_discovery_event(void)
         P.lan_hosts = 1;
     }
     N.state = LAN_LISTENING;
-    if (announce_candidates(-1) < 0) pump_failed("cannot announce the LAN candidates");
+    if (announce_slots(-1) < 0) pump_failed("cannot announce the LAN candidates");
 }
 
 /* Publish the LAN offer again on the same listeners and pump (a pairing
- * window opened or closed, or the peers changed): as with rotation, the
- * frontend sees nothing, and the instance stays. */
-static void lan_republish(void)
+ * window opened or closed), or renew it, with a new nonce and tags (the peers
+ * changed, or send now begins): as with rotation, the frontend sees nothing. */
+static void lan_republish(int renew)
 {
     if (N.state < LAN_STARTING) return;
+    if (renew && offer_generate(&N.offer, 1) < 0) {
+        lan_finish(LAN_FAILED, "cannot renew the LAN discovery offer", 1);
+        return;
+    }
     extdisplay_discovery_stop(&N.discovery);
     if (N.state == LAN_LISTENING) N.state = LAN_REPUBLISHING;
     N.ready_due = base_monotonic_ms() + LAN_READY_MS;
     lan_open_advertiser();
+}
+
+/* The same for the cable's offer, once there is one. */
+static void cable_republish(int renew)
+{
+    int rc = renew && L.listener ? offer_generate(&L.offer, 1) : 0;
+    if (rc == 0 && L.discovery.status >= 0) rc = cable_advertise();
+    if (rc == 0) return;
+    broker_log("cannot publish the cable offer again: %s", strerror(errno));
+    end_attempt("error");
+}
+
+/* send off|on|now: who may stay, then what the advertisements say. The open view
+ * ends only with off. Without now no view waits: each is taken or refused as if
+ * its host had just asked. With now a session that is shown ends, and the hosts
+ * held for one stay so but are candidates no more. */
+static void offer_change(int to)
+{
+    int now = to == SEND_NOW, failed = 0;
+    if (now && sending != SEND_NOW) arc4random_buf(opening, sizeof opening);
+    sending = to;
+    if (!to && P.view) failed = end_view(P.view - 1, "off") < 0;
+    for (int i = 0; !failed && i < EXTDISPLAY_BROKER_SLOTS; i++) {
+        struct lobby_slot *slot = &P.slots[i];
+        if (now && (slot->state == ACTIVATING || slot->state == ACTIVE)) failed = release_slot(i) < 0;
+        if (slot->state != (now ? HELD : WAITING) || (now && slot->peer == EXTDISPLAY_BROKER_SESSION)) continue;
+        if (slot->announced) packet_line(control, -1, "candidate-gone %d", i);
+        slot->announced = 0;
+        if (!now) failed = view_request(i, slot->peer, slot->listener) < 0;
+    }
+    if (failed || announce_slots(-1) < 0) pump_failed("cannot tell the pump who may stay");
+    if (strcmp(L.offer.does, offer_does())) cable_republish(now);
+    if (strcmp(N.offer.does, offer_does())) lan_republish(now);
 }
 
 /* The registration record for the current LAN nonce (Argon2id: this blocks
@@ -1309,7 +1501,7 @@ static int pair_close(const char *line, int republish)
     int rc = told ? packet_line(P.status, -1, "pair-close") : 0;
     if (line) packet_line(control, -1, "pair %s", line);
     if (republish) {
-        lan_republish();
+        lan_republish(0);
         if (rc < 0) pump_failed("cannot close the pairing window in the pump");
     }
     return rc;
@@ -1355,7 +1547,9 @@ static void pair_open(void)
     /* A silent republish or rotation is still listening for the frontend. */
     if (N.state < LAN_REPUBLISHING) {
         const char *text = N.state >= LAN_STARTING ? "the network listener is still starting"
-            : N.state == LAN_FAILED ? N.failure : lan_text[N.state];
+            : N.state == LAN_FAILED ? N.failure
+            : N.state == LAN_WAITING && N.scope == LAN_WIRED
+            ? "no wired network with IPv6 is available, and wireless ones are not allowed" : lan_text[N.state];
         packet_line(control, -1, "pair failed not listening on the local network: %s", text);
         return;
     }
@@ -1369,7 +1563,7 @@ static void pair_open(void)
     }
     W.due = base_monotonic_ms() + 1000LL * BROKER_PAIR_SECONDS;
     pair_code_line();
-    lan_republish(); /* pair_offer gives the pump the record before TXT says pair=1 */
+    lan_republish(0); /* pair_offer gives the pump the record before TXT says pair=1 */
 }
 
 struct saved_peer {
@@ -1420,32 +1614,26 @@ static int peer_save(const char *name, struct saved_peer *s, char *why, size_t s
     return ok ? 0 : -1;
 }
 
-/* After a save: the pump learns the appended peers, and the LAN offer gets a
- * new nonce and tag set (and no pair=1) on the same instance. */
-static void peers_changed(void)
+/* After a save the pump learns the appended peers, or -1. */
+static int peers_pass(void)
 {
     int before = P.peers.peer_count;
     load_peers();
     if (P.peers.peer_count == before) {
         broker_log("the saved host is not loaded: at most %d paired hosts are used", EXTDISPLAY_BROKER_MAX_PEERS);
-    } else if (P.status >= 0) {
-        int fd = base_memfd_sealed("extdisplay-peers", (size_t)P.peers.peer_count * EXTDISPLAY_BROKER_KEY_BYTES,
-                                   P.peers.peers);
-        int rc = fd < 0 ? -1 : packet_line(P.status, fd, "peers");
-        if (fd >= 0) close(fd);
-        if (rc < 0) { pump_failed("cannot pass the paired hosts to the pump"); return; }
+        return 0;
     }
-    if (N.state < LAN_STARTING) return;
-    if (offer_generate(&N.offer, 1) < 0) {
-        lan_finish(LAN_FAILED, "cannot renew the LAN discovery offer", 1);
-        return;
-    }
-    lan_republish();
+    int fd = base_memfd_sealed("extdisplay-peers", (size_t)P.peers.peer_count * EXTDISPLAY_BROKER_KEY_BYTES, P.peers.peers);
+    int rc = fd < 0 ? -1 : packet_line(P.status, fd, "peers");
+    if (fd >= 0) close(fd);
+    return rc;
 }
 
-/* Save and send one credential. Only a failure after a save takes down the
- * pump; a failed LAN save closes the pairing window and republishes. */
-static void save_and_send(int slot, const char *guest, int pairing)
+/* Save and send one credential. The pump knows the host before the host has
+ * its key: it may dial with it at once. Only a failure after a save takes down
+ * the pump; a failed LAN save closes the pairing window and republishes. 1 when
+ * the host was saved. */
+static int save_and_send(int slot, const char *guest, int pairing)
 {
     struct saved_peer s;
     char why[300], self[EXTDISPLAY_HOST_NAME_MAX], psk[2 * EXTDISPLAY_BROKER_KEY_BYTES + 1];
@@ -1455,8 +1643,9 @@ static void save_and_send(int slot, const char *guest, int pairing)
     else if (peer_save(guest, &s, why, sizeof why) == 0) {
         saved = 1;
         base_hex_encode(s.psk, sizeof s.psk, psk);
-        int rc = packet_line(P.status, -1, "%s %d %s %s %s %s", pairing ? "pair-done" : "remembered",
-                             slot, s.host, s.peer, psk, self);
+        int rc = peers_pass();
+        if (rc == 0) rc = packet_line(P.status, -1, "%s %d %s %s %s %s", pairing ? "pair-done" : "remembered",
+                                      slot, s.host, s.peer, psk, self);
         OPENSSL_cleanse(psk, sizeof psk);
         OPENSSL_cleanse(s.psk, sizeof s.psk);
         if (rc < 0) snprintf(why, sizeof why, "cannot pass the saved host to the pump");
@@ -1465,8 +1654,10 @@ static void save_and_send(int slot, const char *guest, int pairing)
         else {
             if (pairing) packet_line(control, -1, "pair saved %s %s", s.peer, s.name);
             else packet_line(control, -1, "remember saved %d %s %s", slot, s.peer, s.name);
-            peers_changed();
-            return;
+            /* With views off, cable display hosts dial by code or remembered identity, not by tag. */
+            if (sending != SEND_OFF) cable_republish(1);
+            lan_republish(1);
+            return 1;
         }
     }
     if (pairing && !saved) {
@@ -1478,6 +1669,7 @@ static void save_and_send(int slot, const char *guest, int pairing)
         pair_close(NULL, 0);
     } else packet_line(control, -1, "remember failed %d %s", slot, why);
     if (saved) pump_failed(why);
+    return saved;
 }
 
 static void pair_answer(int accept)
@@ -1507,6 +1699,8 @@ static void remember_command(const char *text)
     if (!accept && !decline) {
         if (slot->listener || slot->peer != EXTDISPLAY_BROKER_SESSION)
             packet_line(control, -1, "remember failed %d only a new host on the cable can be remembered", id);
+        else if (slot->remember == ANSWERED)
+            packet_line(control, -1, "remember failed %d it was asked already, and can be again once it reconnects", id);
         else if (slot->remember == NOT_ASKED) {
             if (packet_line(P.status, -1, "remember %d", id) < 0) pump_failed("cannot ask the host to be remembered");
             else slot->remember = ASKED;
@@ -1516,9 +1710,11 @@ static void remember_command(const char *text)
     int named = slot->remember == NAMED;
     char guest[EXTDISPLAY_BROKER_HOST_NAME];
     memcpy(guest, slot->guest, sizeof guest);
-    slot->remember = NOT_ASKED;
+    slot->remember = ANSWERED;
     memset(slot->guest, 0, sizeof slot->guest);
-    if (!decline && named) save_and_send(id, guest, 0);
+    int saved = !decline && named && save_and_send(id, guest, 0);
+    /* With send now a guest is there for this alone: it dials again, to be asked again. */
+    if (!saved && sending == SEND_NOW && release_slot(id) < 0) pump_failed("cannot release the guest");
 }
 
 /* Pairing and remember lines from the pump (extdisplay-broker.h). Lines that
@@ -1530,7 +1726,7 @@ static int pairing_reply(const char *word, int i, const char *arg)
         if (arg && *arg && !extdisplay_pair_name_valid(arg, 1)) return -1;
         if (slot->state != HELD || slot->remember != ASKED) return 0; /* crossed its release, choice or decline */
         if (!arg || !*arg) {
-            slot->remember = NOT_ASKED;
+            slot->remember = ANSWERED;
             return packet_line(control, -1, "remember failed %d the host cannot store a pairing", i);
         }
         slot->remember = NAMED;
@@ -1696,14 +1892,20 @@ static int lease_control(void)
                 broker_log("cannot activate slot %d: %s", id, strerror(errno));
                 pump_failed("cannot activate the chosen slot");
             }
-        } else if (P.slots[id].state == ACTIVE) {
-            if (packet_line(P.status, -1, "drop %d released", id) < 0 ||
-                retire_slot(id, "released", 1) < 0 || send_holds(-1) < 0)
-                pump_failed("cannot release the active slot");
-            lobby_idle_update();
-        }
-    } else if (!strcmp(line, "lan start")) {
-        N.wanted = 1;
+        } else if (P.slots[id].state == ACTIVE && release_slot(id) < 0) pump_failed("cannot release the active slot");
+    } else if (!strncmp(line, "viewer-drop ", 12)) {
+        const char *arg = NULL;
+        int id = lobby_id(line + 12, &arg);
+        if (id < 0 || arg) packet_line(control, -1, EXTDISPLAY_BROKER_ERROR "invalid lobby command");
+        else if (P.slots[id].state == VIEWING && end_view(id, "released") < 0) pump_failed("cannot end the view");
+    } else if (!strcmp(line, "send off")) {
+        offer_change(SEND_OFF);
+    } else if (!strcmp(line, "send on")) {
+        offer_change(SEND_ON);
+    } else if (!strcmp(line, "send now")) {
+        offer_change(SEND_NOW);
+    } else if (!strcmp(line, "lan start") || !strcmp(line, "lan start wired")) {
+        N.wanted = line[strlen("lan start")] ? LAN_WIRED : LAN_ALL;
         lan_reconcile(1, 0);
     } else if (!strcmp(line, "lan stop")) {
         lan_stop(1);
@@ -1737,6 +1939,35 @@ __attribute__((noreturn)) static void startup_fail(const char *text)
     exit(1);
 }
 
+/* flock cannot be polled for: a child sleeps in it, and its lock is this
+ * process's, for the open file is the same. */
+static int lock_take(void *arg)
+{
+    (void)arg;
+    return flock(lock_fd, LOCK_EX) < 0;
+}
+
+/* The cable's lease, the port and the advertisement have one owner. 1 once this
+ * broker is it; 0 when the frontend left or a signal came before the last
+ * broker ended. */
+static int lock_wait(int signals)
+{
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) return 1;
+    if (errno != EWOULDBLOCK) startup_fail("cannot lock the broker's state directory");
+    packet_line(control, -1, "waiting");
+    const struct base_child_sandbox owner = { .flags = BASE_SANDBOX_PDEATHSIG };
+    pid_t child = base_child_start_pid(&(struct base_child_spec){ .entry = lock_take, .sandbox = &owner });
+    int ended = child > 0 ? (int)syscall(SYS_pidfd_open, child, 0) : -1, status = -1;
+    if (ended < 0) startup_fail("cannot wait for the last broker's end");
+    struct pollfd p[] = { { ended, POLLIN, 0 }, { signals, POLLIN, 0 }, { control, 0, 0 } };
+    while (poll(p, sizeof p / sizeof *p, -1) < 0 && errno == EINTR) { }
+    if (!p[0].revents) kill(child, SIGKILL);
+    (void)base_child_wait(child, 0, 0, &status);
+    close(ended);
+    if (p[0].revents && status) startup_fail("cannot wait for the last broker's end");
+    return !status;
+}
+
 static void pump_event(void)
 {
     char line[EXTDISPLAY_BROKER_LINE_MAX + 1];
@@ -1761,12 +1992,7 @@ static void pump_event(void)
         P.removed &= ~bit;
         if (id) lan_open_advertiser();
         else {
-            /* The cable advertisement never carries w=1. */
-            struct extdisplay_endpoint link = { .ifindex = L.sess_ifindex, .address = L.linklocal, .wireless = 0 };
-            strcpy(link.name, L.name);
-            int started = extdisplay_discovery_start(&L.discovery, L.sess_ns, &link, 1, &L.offer);
-            OPENSSL_cleanse(L.offer.code, sizeof L.offer.code);
-            if (started < 0) lease_release("cannot start cable discovery");
+            if (cable_advertise() < 0) lease_release("cannot start cable discovery");
             else enter_phase(DISCOVERY);
         }
     } else if (!strncmp(line, "error ", 6)) pump_failed(line + 6);
@@ -1827,10 +2053,10 @@ int main(int argc, char **argv)
         if ((base_path_parent(BROKER_STATE_DIR, parent, sizeof parent) == 0 && strcmp(parent, "/") != 0 &&
              mkdir(parent, 0755) < 0 && errno != EEXIST) ||
             (mkdir(BROKER_STATE_DIR, 0700) < 0 && errno != EEXIST) || !is_private_dir(BROKER_STATE_DIR) ||
-            (lock_fd = open(BROKER_STATE_DIR "/lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0 ||
-            flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
-            startup_fail("another broker is running, or its state directory is unusable");
+            (lock_fd = open(BROKER_STATE_DIR "/lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
+            startup_fail("the broker's state directory is unusable");
     }
+    if (!lock_wait(signals)) return 0;
     atexit(tb_pm_release);
     tb_pm_scan(BROKER_TB_PCI_DIR, 1);
     tb_pm_scan(BROKER_TB_BUS_DIR, 0);
@@ -1868,12 +2094,13 @@ int main(int argc, char **argv)
     previous_count = candidates(previous);
     int released = 0;
     for (;;) {
-        enum { CTL, SIGNALS, PUMP, CABLE_NET, HOME_NET, CABLE_DNS, LAN_NET, CONFIG, LAN_DNS, POLL_COUNT };
+        enum { CTL, SIGNALS, PUMP, CABLE_NET, HOME_NET, CABLE_DNS, LAN_NET, CONFIG, LAN_DNS, PEERS, POLL_COUNT };
         struct pollfd p[POLL_COUNT] = {
             [CTL] = { control, POLLIN, 0 }, [SIGNALS] = { signals, POLLIN, 0 }, [PUMP] = { P.status, POLLIN, 0 },
             [CABLE_NET] = { L.nl_mon, POLLIN, 0 }, [HOME_NET] = { home_monitor, POLLIN, 0 },
             [CABLE_DNS] = { L.discovery.status, POLLIN, 0 }, [LAN_NET] = { N.monitor, POLLIN, 0 },
             [CONFIG] = { N.watch, POLLIN, 0 }, [LAN_DNS] = { N.discovery.status, POLLIN, 0 },
+            [PEERS] = { peers_watch, POLLIN, 0 },
         };
         const long long dues[] = { L.deadline, P.idle_due, N.ready_due, N.refresh_due, W.due };
         long long due = 0;
@@ -1917,6 +2144,15 @@ int main(int argc, char **argv)
             if (watch != WATCH_UNCHANGED) lan_reconcile(0, 0);
             continue;
         }
+        if (p[PEERS].revents) {
+            enum config_watch watch = WATCH_UNCHANGED;
+            if (base_inotify_drain(peers_watch, 0, lan_config_event, &watch) < 0) watch = WATCH_LOST;
+            if (watch == WATCH_LOST) { close(peers_watch); peers_watch = -1; }
+            for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
+                if (P.slots[i].state >= WAITING && P.slots[i].state <= VIEWING && !still_paired(P.slots[i].peer) &&
+                    end_view(i, "unpaired") < 0) pump_failed("cannot end the view");
+            continue;
+        }
         if (p[LAN_NET].revents && nl_drain_events(N.monitor, 0, NL_EV_LINK | NL_EV_ADDRESS) != 0) {
             lan_reconcile(0, 0);
             continue;
@@ -1928,7 +2164,8 @@ int main(int argc, char **argv)
                 if (nl_drain_events(L.nl_mon, L.sess_ifindex, NL_EV_LINK | NL_EV_ADDRESS) != 0)
                     prep_error = prepare_link(0);
             } else if (L.state != IDLE) {
-                if (check_carrier_lost(P.showing && !P.slots[P.showing - 1].listener)) end_attempt("carrier-lost");
+                if (check_carrier_lost((P.showing && !P.slots[P.showing - 1].listener) ||
+                                       (P.view && !P.slots[P.view - 1].listener))) end_attempt("carrier-lost");
             } else if (check_carrier_lost(0) && L.moved && L.nl_sess >= 0) {
                 lease_release(NULL);
                 if (subscribed && !candidates_notified) {

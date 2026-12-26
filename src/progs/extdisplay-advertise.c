@@ -64,10 +64,11 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
     if (failed || state != AVAHI_SERVER_RUNNING || group) return;
     char nonce[3 + 2 * EXTDISPLAY_BROKER_NONCE_BYTES] = "n=", code[5 + EXTDISPLAY_BROKER_CODE_TEXT] = "code=";
     char tags[EXTDISPLAY_DISCOVERY_TAG_KEYS][4 + EXTDISPLAY_DISCOVERY_TAGS_PER_KEY * EXTDISPLAY_BROKER_TAG_HEX_LEN] = {{ 0 }};
-    char name[5 + EXTDISPLAY_BROKER_HOST_NAME] = "name=";
+    char name[5 + EXTDISPLAY_BROKER_HOST_NAME] = "name=", does[2 + sizeof offer.does] = "o=";
     base_hex_encode(offer.nonce, sizeof offer.nonce, nonce + 2);
     memcpy(code + 5, offer.code, sizeof offer.code);
     memcpy(name + 5, offer.name, sizeof offer.name);
+    memcpy(does + 2, offer.does, sizeof offer.does);
     for (unsigned i = 0; i < offer.count; i += EXTDISPLAY_DISCOVERY_TAGS_PER_KEY) {
         unsigned slot = i / EXTDISPLAY_DISCOVERY_TAGS_PER_KEY, count = offer.count - i;
         if (count > EXTDISPLAY_DISCOVERY_TAGS_PER_KEY) count = EXTDISPLAY_DISCOVERY_TAGS_PER_KEY;
@@ -78,7 +79,8 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
     }
     /* The last value is only in txt[1], the wireless interfaces' record. */
     const char *const values[] = { EXTDISPLAY_DISCOVERY_VERSION, nonce, tags[0], tags[1], tags[2], offer.code[0] ? code : "",
-                                   offer.pair ? "pair=1" : "", offer.pair ? name : "", EXTDISPLAY_DISCOVERY_WIRELESS };
+                                   offer.pair ? "pair=1" : "", offer.pair ? name : "", offer.does[0] ? does : "",
+                                   EXTDISPLAY_DISCOVERY_WIRELESS };
     const size_t n_values = sizeof values / sizeof values[0];
     AvahiStringList *txt[2] = { NULL, NULL };
     int used[2] = { 0, 0 };
@@ -156,6 +158,8 @@ int main(int argc, char **argv)
     /* A pairing offer is the LAN's (never with a code) and names the receiver. */
     if (offer.pair > 1 || offer.name[sizeof offer.name - 1] || (offer.pair && offer.code[0]) ||
         !offer.pair != !offer.name[0]) return 78;
+    if (offer.does[sizeof offer.does - 1] || (offer.does[0] && strcmp(offer.does, EXTDISPLAY_DISCOVERY_DOES_BOTH) &&
+                                              strcmp(offer.does, EXTDISPLAY_DISCOVERY_DOES_NOW))) return 78;
     for (size_t i = 0; offer.name[i]; i++)
         if (offer.name[i] < 0x20 || offer.name[i] > 0x7e) return 78;
     for (size_t i = 0; offer.code[0] && i < sizeof offer.code - 1; i++) {

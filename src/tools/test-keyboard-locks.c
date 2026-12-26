@@ -26,6 +26,7 @@
 #define apps_sessions_locked test_apps_sessions_locked
 #define apps_sessions_revoke test_apps_sessions_revoke
 #define apps_sleep_inhibited test_apps_sleep_inhibited
+#define apps_stop_program test_apps_stop_program
 #define apps_tick test_apps_tick
 #define apps_window_open test_apps_window_open
 #define base_audio_key test_base_audio_key
@@ -243,6 +244,7 @@ int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
+int apps_stop_program(const char *program) { (void)program; abort(); }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee) { (void)names; (void)n; (void)lessee; abort(); }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; abort(); }
 int screen_drop_master(uint32_t lessee) { (void)lessee; abort(); }

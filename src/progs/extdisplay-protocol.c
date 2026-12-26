@@ -87,6 +87,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_TABLET_NAME, EXTDISPLAY_INPUT_TABLET },
     { EXTDISPLAY_CAP_CAPS_LOCK_NAME, EXTDISPLAY_INPUT_CAPS_LOCK },
     { EXTDISPLAY_CAP_SCREEN_STATE_NAME, EXTDISPLAY_INPUT_SCREEN_STATE },
+    { EXTDISPLAY_CAP_MOTION_NAME, EXTDISPLAY_INPUT_MOTION },
 };
 
 static int input_capabilities(struct json_object *o, uint32_t *caps_out)
@@ -268,10 +269,10 @@ size_t extdisplay_host_name(char *out, size_t size)
     return extdisplay_label(host, out, size);
 }
 
-int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double scale,
+int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double scale, uint32_t fps,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps)
 {
-    if (extdisplay_dimensions(w, h, NULL) < 0 || !within(scale, 0.5, 4) ||
+    if (extdisplay_dimensions(w, h, NULL) < 0 || !within(scale, 0.5, 4) || !fps || fps > EXTDISPLAY_FPS_MAX ||
         !video_caps) return -1;
     char extra[192] = "", input[160] = "", vcaps[512] = "";
     const struct { const char *key, *value; } labels[] = { { "host", host }, { "model", model } };
@@ -287,8 +288,8 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
     for (size_t i = 0; i < sizeof codecs / sizeof codecs[0]; i++) {
         if (!(video_caps & codecs[i].bit)) continue;
         int added = format_json(vcaps + vpos, sizeof vcaps - vpos,
-            "%s{\"codec\":\"%s\",\"maxWidth\":%u,\"maxHeight\":%u,\"maxFrameRate\":%d}",
-            vpos ? "," : "", codecs[i].name, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX, EXTDISPLAY_FPS_MAX);
+            "%s{\"codec\":\"%s\",\"maxWidth\":%u,\"maxHeight\":%u,\"maxFrameRate\":%u}",
+            vpos ? "," : "", codecs[i].name, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX, fps);
         if (added < 0) return -1;
         vpos += (size_t)added;
     }
@@ -304,9 +305,9 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         "{\"type\":\"hello\",\"pv\":3,\"locachy\":%d,\"device\":\"LOCachy\",\"extendedOnly\":true,\"frameAck\":true%s,"
         "\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f,"
         "\"panel\":{\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f},"
-        "\"displayMaxFrameRate\":%d,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u,"
+        "\"displayMaxFrameRate\":%u,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u,"
         "\"videoCaps\":[%s],\"input\":[%s]}",
-        EXTDISPLAY_SENDER_VERSION, extra, w, h, scale, w, h, scale, EXTDISPLAY_FPS_MAX, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX,
+        EXTDISPLAY_SENDER_VERSION, extra, w, h, scale, w, h, scale, fps, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX,
         vcaps, input);
 }
 
@@ -321,7 +322,7 @@ int extdisplay_key_json(char *s, size_t size, uint32_t device, uint32_t code, ui
 
 int extdisplay_button_json(char *s, size_t size, uint32_t button, int pressed, double x, double y)
 {
-    if (button < 272 || button > 274 || (pressed != 0 && pressed != 1) || !within(x, 0, 1) || !within(y, 0, 1)) return -1;
+    if (button < 272 || button > 279 || (pressed != 0 && pressed != 1) || !within(x, 0, 1) || !within(y, 0, 1)) return -1;
     return format_json(s, size, "{\"type\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f}",
                          button, pressed, x, y);
 }

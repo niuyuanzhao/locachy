@@ -1,0 +1,141 @@
+--- a/include/labwc.h
++++ b/include/labwc.h
+@@ -175,10 +175,12 @@
+ 	struct wlr_renderer *renderer;
+ 	struct wlr_allocator *allocator;
+ 	struct wlr_backend *backend;
++	struct wl_listener backend_destroy;
+ 	struct headless {
+ 		struct wlr_backend *backend;
+ 	} headless;
+ 	struct wlr_session *session;
++	struct wl_listener session_destroy;
+ 	struct wlr_linux_dmabuf_v1 *linux_dmabuf;
+ 	struct wlr_compositor *compositor;
+ 
+--- a/src/config/session.c
++++ b/src/config/session.c
+@@ -208,8 +208,12 @@
+ 	}
+ 
+ 	/* With no valid preference, update when a DRM backend is in use */
+-	bool have_drm = false;
+-	wlr_multi_for_each_backend(server.backend, backend_check_drm, &have_drm);
++	static bool have_drm;
++	/* Use the last result at shutdown if the backend has already gone. */
++	if (server.backend) {
++		have_drm = false;
++		wlr_multi_for_each_backend(server.backend, backend_check_drm, &have_drm);
++	}
+ 	return have_drm;
+ }
+ 
+--- a/src/output-virtual.c
++++ b/src/output-virtual.c
+@@ -15,6 +15,10 @@
+ output_virtual_add(const char *output_name,
+ 		struct wlr_output **store_wlr_output)
+ {
++	if (!server.backend) {
++		return;
++	}
++
+ 	if (output_name) {
+ 		/* Prevent creating outputs with the same name */
+ 		struct output *output;
+@@ -111,6 +115,10 @@
+ void
+ output_virtual_update_fallback(void)
+ {
++	if (!server.backend) {
++		return;
++	}
++
+ 	struct wl_list *layout_outputs = &server.output_layout->outputs;
+ 	const char *fallback_output_name = getenv("LABWC_FALLBACK_OUTPUT");
+ 
+--- a/src/output.c
++++ b/src/output.c
+@@ -827,7 +827,6 @@
+ void
+ output_finish(void)
+ {
+-	wl_list_remove(&server.new_output.link);
+ 	output_manager_finish();
+ }
+ 
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -749,7 +749,6 @@
+ seat_finish(void)
+ {
+ 	struct seat *seat = &server.seat;
+-	wl_list_remove(&seat->new_input.link);
+ 	wl_list_remove(&seat->focus_change.link);
+ 	wl_list_remove(&seat->new_virtual_pointer.link);
+ 	wl_list_remove(&seat->new_virtual_keyboard.link);
+--- a/src/server.c
++++ b/src/server.c
+@@ -8,6 +8,9 @@
+ #include <wlr/backend/headless.h>
+ #include <wlr/backend/multi.h>
+ #include <wlr/config.h>
++#if WLR_HAS_SESSION
++#include <wlr/backend/session.h>
++#endif
+ #include <wlr/render/allocator.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_color_management_v1.h>
+@@ -401,11 +404,37 @@
+ 		struct wlr_backend **headless = data;
+ 		*headless = backend;
+ 	}
++}
++
++static void
++handle_backend_destroy(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&server.seat.new_input.link);
++	wl_list_remove(&server.new_output.link);
++	wl_list_remove(&listener->link);
++	server.backend = NULL;
++	server.headless.backend = NULL;
++	wl_display_terminate(server.wl_display);
+ }
+ 
++#if WLR_HAS_SESSION
+ static void
++handle_session_destroy(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&listener->link);
++	server.session = NULL;
++	if (server.backend) {
++		wl_display_terminate(server.wl_display);
++	}
++}
++#endif
++
++static void
+ handle_renderer_lost(struct wl_listener *listener, void *data)
+ {
++	if (!server.backend) {
++		return;
++	}
+ 	wlr_log(WLR_INFO, "Re-creating renderer after GPU reset");
+ 
+ 	struct wlr_renderer *renderer = wlr_renderer_autocreate(server.backend);
+@@ -741,6 +770,14 @@
+ 	server.text_input_manager = wlr_text_input_manager_v3_create(
+ 		server.wl_display);
+ 	seat_init();
++	server.backend_destroy.notify = handle_backend_destroy;
++	wl_signal_add(&server.backend->events.destroy, &server.backend_destroy);
++#if WLR_HAS_SESSION
++	if (server.session) {
++		server.session_destroy.notify = handle_session_destroy;
++		wl_signal_add(&server.session->events.destroy, &server.session_destroy);
++	}
++#endif
+ 	xdg_shell_init();
+ 	kde_server_decoration_init();
+ 	xdg_server_decoration_init();

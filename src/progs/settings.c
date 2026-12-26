@@ -311,7 +311,8 @@ static char extdisplay_card_cfg[64] = "auto";
 static struct screen_card_info drm_cards[8];
 static int ndrm_cards;
 static int extd_tb_shared = -1;
-static int extd_paired_only, extd_lan;
+static int extd_paired_only, extd_lan, extd_send;
+static int extd_send_screens; /* 0 "only": the view is the one screen; 1 "extend": one more */
 static const char extd_choose_key[] = "extdisplay_choose_seconds", extd_host_key[] = "extdisplay_default_host";
 static int extd_choose_seconds = EXTDISPLAY_CHOOSE_SECONDS_DEFAULT;
 static char extd_default_host[EXTDISPLAY_SETUP_PEER_ID + 1], extd_default_name[EXTDISPLAY_BROKER_HOST_NAME];
@@ -1092,6 +1093,10 @@ static const struct setting_option extd_options[] = {
     { .value = EXTD_HW, .wire = "hw", .label = N_("GPU hardware only"), .notice = N_("Extended display decodes on the GPU only (VA-API); refused without it; applies on next session.") },
     { .value = EXTD_SW, .wire = "sw", .label = N_("CPU sandbox only"), .notice = N_("Extended display uses the CPU-only sandbox decoder; applies on next session.") },
 };
+static const struct setting_option extd_screens_options[] = {
+    { .value = 0, .wire = "only", .label = N_("off: the picture is only there"), .notice = N_("While this computer is shown elsewhere, its own screens are off; they come back when that ends.") },
+    { .value = 1, .wire = "extend", .label = N_("on: one more screen there"), .notice = N_("While this computer is shown elsewhere, that is one more screen beside its own.") },
+};
 static const struct setting_option power_options[] = {
     { .value = PPROF_AUTO, .wire = "auto", .label = N_("Auto (battery power-saving)") }, { .value = PPROF_POWER, .wire = "power", .label = N_("Power saver") },
     { .value = PPROF_BALANCED, .wire = "balanced", .label = N_("Balanced") }, { .value = PPROF_PERF, .wire = "performance", .label = N_("Performance") },
@@ -1193,8 +1198,8 @@ static const struct setting_option osk_dock_options[] = {
 enum {
     RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_EXTD,
     RB_EXTD_TB_SHARED, RB_AUTO_ROTATE, RB_TABLET_INPUT, RB_OSK, RB_OSK_DOCK,
-    RB_PERIPH_HID, RB_POWER_PROFILE, RB_POWER_BUTTON, RB_BOOT_SESSION, RB_GPU_GSP,
-    RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_EXTD_LAN, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
+    RB_EXTD_SEND_SCREENS, RB_PERIPH_HID, RB_POWER_PROFILE, RB_POWER_BUTTON, RB_BOOT_SESSION, RB_GPU_GSP,
+    RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_EXTD_LAN, RB_EXTD_SEND, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
     RB_PERIPH_SVC, RB_PERIPH_CAM, RB_ZRAM, RB_BLANK, RB_SSH_PASSWORD,
     RB_TNET, RB_COMPUTE, RB_COMPUTE_TB, RB_COMPUTE_GPU, RB_NOTES_DND,
     RB_SEARCH_SVC, RB_SEARCH_DOCS, RB_NTP, RB_BOOT, RB_UPDATE_APPLY, RB_KERNEL_SWAP,
@@ -1207,6 +1212,7 @@ static const struct rc_binding rc_bindings[] = {
     [RB_GAMEPAD_NAV] = { .key = "gamepad_nav", .type = RC_INT, .target = &gamepad_nav, .flags = RC_MACHINE | RC_LOGICAL, .def = 1 },
     [RB_EXTD] = { .key = "extdisplay_decode", .type = RC_ENUM, .target = &extd_decode, .options = extd_options, .count = sizeof extd_options / sizeof *extd_options, .def = EXTD_AUTO },
     [RB_EXTD_TB_SHARED] = { .key = "extdisplay_tb_shared", .type = RC_ENUM, .target = &extd_tb_shared, .options = tb_options, .count = sizeof tb_options / sizeof *tb_options, .def = -1 },
+    [RB_EXTD_SEND_SCREENS] = { .key = "extdisplay_send_screens", .type = RC_ENUM, .target = &extd_send_screens, .options = extd_screens_options, .count = sizeof extd_screens_options / sizeof *extd_screens_options },
     [RB_AUTO_ROTATE] = { .key = "auto_rotate", .type = RC_ENUM, .target = &auto_rotate_mode, .options = auto_rotate_options, .count = sizeof auto_rotate_options / sizeof *auto_rotate_options, .def = TABLET_POLICY_OFF },
     [RB_TABLET_INPUT] = { .key = "tablet_disable_input", .type = RC_ENUM, .target = &tablet_disable_input_mode, .options = tablet_input_options, .count = sizeof tablet_input_options / sizeof *tablet_input_options, .def = TABLET_POLICY_OFF },
     [RB_OSK] = { .key = "osk", .type = RC_ENUM, .target = &osk_mode, .options = osk_options, .count = sizeof osk_options / sizeof *osk_options, .def = OSK_POLICY_TABLET },
@@ -1219,6 +1225,7 @@ static const struct rc_binding rc_bindings[] = {
     [RB_IME_EN] = { .key = "ime_english", .type = RC_TOKEN, .target = &ime_en },
     [RB_EXTD_PAIRED_ONLY] = { .key = "extdisplay_paired_only", .type = RC_TOKEN, .target = &extd_paired_only },
     [RB_EXTD_LAN] = { .key = "extdisplay_lan", .type = RC_TOKEN, .target = &extd_lan },
+    [RB_EXTD_SEND] = { .key = "extdisplay_send", .type = RC_TOKEN, .target = &extd_send, .flags = RC_EXTD_LOBBY },
     [RB_TABLET_LID] = { .key = "tablet_ignore_lid", .type = RC_TOKEN, .target = &tablet_ignore_lid },
     [RB_GPU_GRAPHICS] = { .key = "gpu_graphics_policy", .type = RC_TOKEN, .target = &gpu_graphics_auto, .token = "auto", .write = { "off", "auto" } },
     [RB_VOLUME_FEEDBACK] = { .key = "volume_feedback", .type = RC_NOT0, .target = &volume_feedback, .def = 1 },
@@ -2774,6 +2781,7 @@ enum setting_id {
     SR_TR, SR_TR_MODE, SR_TR_BRIDGES, SR_TR_STATUS, SR_BT, SR_BT_ENABLE, SR_BT_DEVICES, SR_NW, SR_MAC_DEFAULT,
     SR_WP, SR_CONTROL_CENTER, SR_NOTES_DND, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
     SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_EXTD_LAN, SR_EXTD_CHOOSE_SECONDS, SR_EXTD_DEFAULT_HOST,
+    SR_EXTD_SEND, SR_EXTD_SEND_SCREENS,
     SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
     SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_PKG, SR_WINMAINT_MODE, SR_WIN_REBOOT,
     SR_WINMAINT, SR_WIN_STATUS, SR_WIN_BOOT_ONCE, SR_WIN_HEAL, SR_WIN_VM, SR_WIN_DISK, SR_LINK,
@@ -3925,7 +3933,7 @@ static void drm_card_label(const char *selector, char *out, size_t size)
 
 static void paired_hosts(int choose)
 {
-    read_rc_policy(RC_EXTD_LOBBY, RC_POLICY_LAYERED); /* extdisplay's D key may have changed the default */
+    read_rc_policy(RC_EXTD_LOBBY, RC_POLICY_LAYERED); /* extdisplay's D and S keys may have changed them */
     char buf[8192] = "", err[256] = "", labels[sizeof buf], *label = labels;
     char *const argv[] = { LOCACHY_PAIR, "list", "--machine", choose ? "--scope" : NULL, "extdisplay", NULL };
     /* Output and diagnostics share buf; only exact five-field TSV rows are hosts. */
@@ -5361,6 +5369,8 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_EXTD_LAN, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display over the network"), .rc = &rc_bindings[RB_EXTD_LAN], .changed = { N_("Extended display listens on the cable only."), N_("Extended display also listens on the local network while it is open (not while full-system Tor is on).") } },
     { .id = SR_EXTD_CHOOSE_SECONDS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display countdown (s)"), .step = 1, .format = "%d", .saved = N_("Extended display countdown saved: %d s."), .rc = &rc_bindings[RB_EXTD_CHOOSE_SECONDS] },
     { .id = SR_EXTD_DEFAULT_HOST, .enter_arg = paired_hosts, .arg = 1, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .hint = N_("Enter: choose a paired host or None.") },
+    { .id = SR_EXTD_SEND, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Allow paired computers to show this screen"), .rc = &rc_bindings[RB_EXTD_SEND], .changed = { N_("Paired computers cannot show this computer's screen."), N_("While Extended display is open, paired computers may show this computer's screen and use it.") } },
+    { .id = SR_EXTD_SEND_SCREENS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Screens while it is shown elsewhere"), .rc = &rc_bindings[RB_EXTD_SEND_SCREENS], .flags = SF_IND },
     { .id = SR_TABLET_MODE, .available_flag = &tablet_capable, .unavailable_text = N_("This machine has no tablet mode"), .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tablet mode"), .target = &tablet_on },
     { .id = SR_AUTO_ROTATE, .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Automatic rotation"), .rc = &rc_bindings[RB_AUTO_ROTATE], .flags = SF_HUP | SF_BAR },
     { .id = SR_TABLET_INPUT, .available_text = internal_input_cfg, .unavailable_text = N_("No built-in devices are declared"), .section = SS_TABLET, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Built-in keyboard and touchpad"), .rc = &rc_bindings[RB_TABLET_INPUT], .flags = SF_HUP | SF_BAR },
@@ -5668,6 +5678,9 @@ static void build_entries(void)
             case SR_CLOCK:
                 /* TRANSLATORS: Enter is the Enter key; keep it. */
                 if (tz_auto && tor_on) add_entry(E_NOTE, _("Tor carries the network: ipinfo.io is not asked. Enter: choose a zone."));
+                break;
+            case SR_EXTD_SEND:
+                add_entry(E_NOTE, _("Only while Extended display is open. Nothing is sent until one of them asks."));
                 break;
             case SR_DURESS_ENABLE:
                 add_entry(E_NOTE, _("Typed where a password is asked, it wipes the encrypted disk at once and powers off."));

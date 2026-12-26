@@ -804,6 +804,7 @@ int main(int argc, char **argv)
     put("info.txt", "microsoft-edge-stable-bin\taur\t\t155.0.4283.62-1\tThe web browser from Microsoft\t\n"
                     "sl\trepo\textra-x86-64-v2\t5.05-6.1\tSteam Locomotive runs across your terminal\t\n");
     put("commands.txt", "/usr/bin/microsoft-edge-stable\t--new-window\tMicrosoft Edge\n/usr/bin/sl\t\t\n");
+    _Static_assert(sizeof ((struct search_hit *)0)->arguments == CONTAINER_ARGUMENTS, "a found recipe's arguments are not cut");
     put("search.txt", "firefox\trecipe\tfirefox\tlibnotify\t/usr/bin/firefox\t\t1\tMozilla Firefox\n");
     /* The doubles: they answer, and write down their arguments in calls.
      * With keys-wanted, apply and build stop as locachy-build does for

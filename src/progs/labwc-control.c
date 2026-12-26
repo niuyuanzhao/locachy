@@ -18,7 +18,11 @@
  *   close NAME       ask the windows of container NAME to close cleanly:
  *                    "ok closed N" (0 when none is open)
  *   reload-monitors  apply MONITORS_CONF: "ok monitors" or "error ..."
- *   virtual-add NAME add a transient EXTD-* output: "ok NAME" or "error ..."
+ *   virtual-add NAME [only|extend]
+ *                    add a transient EXTD-* output: "ok NAME" or "error ...".
+ *                    With a mode it lasts as long as this connection; "only":
+ *                    the other outputs are off until it is gone, then as
+ *                    they were (locachy-vout.c)
  *   virtual-remove NAME remove that output: "ok" or "error ..."
  *   focused          the container of the focused window: "ok NAME", or "ok"
  *                    when no container's window has the focus
@@ -42,8 +46,10 @@
  * Idleness: labwc's inhibitable notifications separately time automatic
  * locking and display-off. The private link to locachy-seat forwards idle
  * events to process 1 and resets the timers on a seat handover. Display-off
- * uses retained output-power objects to restore only outputs switched off here.
+ * uses retained output-power objects to restore only outputs switched off here,
+ * never a transient one (its viewer's own screen sleeps by itself).
  * While KEEP_AWAKE_STATE (process 1's Keep awake) is there, neither is timed.
+ * Input at a transient output is reported to process 1 (watch_view).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -83,10 +89,10 @@ static struct wl_display *display;
 static struct wl_seat *seat;
 static struct wp_security_context_manager_v1 *security;
 static struct wl_toplevel_list windows; /* wl-toplevel.c keeps them */
-static void apply_monitors(struct wl_heads *event);
-static struct wl_heads inventory = { .done = apply_monitors };
+static void heads_changed(struct wl_heads *event);
+static struct wl_heads inventory = { .done = heads_changed };
 static struct ext_idle_notifier_v1 *idle_notifier;
-static struct ext_idle_notification_v1 *idle, *blank_idle;
+static struct ext_idle_notification_v1 *idle, *blank_idle, *view_idle;
 static int idle_minutes = -1, blank_minutes = -1;
 static int seat_active = 1;
 /* Private, bidirectional link to locachy-seat (LOCACHY_SEAT_REQUESTS). */
@@ -183,6 +189,11 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
 
 /* Screens */
 
+static int transient(const char *output)
+{
+    return !strncmp(output, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN);
+}
+
 static enum power_phase { POWER_AWAKE, POWER_PROBE, POWER_OFF, POWER_DARK, POWER_ON } power_phase;
 
 static struct wl_head_mode *pick_mode(struct wl_head *h, const struct monitor_conf *pl)
@@ -266,10 +277,10 @@ static void send_monitor_transaction(void)
      * and prepends each request. Restore transient positions after physical
      * mode and scale changes have reflowed the compositor's auto layout. */
     for (struct wl_head *hd = inventory.first; hd; hd = hd->next)
-        if (hd->enabled && !strncmp(hd->name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN))
+        if (hd->enabled && transient(hd->name))
             zwlr_output_configuration_v1_enable_head(c, hd->head);
     for (struct wl_head *hd = inventory.first; hd; hd = hd->next) {
-        if (hd->enabled && !strncmp(hd->name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN)) continue;
+        if (hd->enabled && transient(hd->name)) continue;
         int i = 0;
         while (i < layout.n && layout.heads[i] != hd) i++;
         if (i == layout.n) { zwlr_output_configuration_v1_disable_head(c, hd->head); continue; }
@@ -298,7 +309,7 @@ static void apply_monitors(struct wl_heads *event)
     struct monitor_identity connected[MONITOR_PROFILE_MAX];
     int nconnected = 0, ndrm = monitor_profiles_connected(connected, MONITOR_PROFILE_MAX);
     for (int i = 0; i < ndrm; i++) {
-        if (!strncmp(connected[i].connector, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN)) continue;
+        if (transient(connected[i].connector)) continue;
         if (nconnected != i) connected[nconnected] = connected[i];
         nconnected++;
     }
@@ -306,12 +317,12 @@ static void apply_monitors(struct wl_heads *event)
         /* Without DRM sysfs the output manager still lists connected heads,
          * including not-yet-enabled ones. Transient outputs are not a profile. */
         for (struct wl_head *hd = inventory.first; hd && nconnected < MONITOR_PROFILE_MAX; hd = hd->next)
-            if (hd->name[0] && strncmp(hd->name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN))
+            if (hd->name[0] && !transient(hd->name))
                 monitor_identity_sysfs(hd->name, &connected[nconnected++]);
     }
     monitor_profiles_select(connected, nconnected);
     for (struct wl_head *hd = inventory.first; hd && layout.n < (int)(sizeof layout.heads / sizeof *layout.heads); hd = hd->next) {
-        if (!hd->enabled || !hd->name[0] || !strncmp(hd->name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN)) continue;
+        if (!hd->enabled || !hd->name[0] || transient(hd->name)) continue;
         int i = layout.n++;
         struct monitor_conf conf;
         configured += monitor_conf(hd->name, &conf);
@@ -351,8 +362,7 @@ static void apply_monitors(struct wl_heads *event)
  * acknowledgement. Keep the same controls across OFF and ON, even if a
  * wl_output global goes away, until the power object itself fails. */
 struct power_output {
-    uint32_t name;
-    struct wl_output *output;
+    struct wl_output_watch watch; /* its name; no output once the global is gone */
     struct zwlr_output_power_v1 *control;
     /* OFF may be observed already or acknowledged as our own request. */
     enum { OUTPUT_UNKNOWN, OUTPUT_OFF, OUTPUT_ON, OUTPUT_OFF_PENDING, OUTPUT_OWNED_OFF } state;
@@ -411,7 +421,7 @@ static void power_finish(void)
         if (o->control) zwlr_output_power_v1_destroy(o->control);
         o->control = NULL;
         o->state = OUTPUT_UNKNOWN;
-        if (o->output) p = &o->next;
+        if (o->watch.snapshot.output) p = &o->next;
         else { *p = o->next; free(o); }
     }
     if (seat_active && layout.reload) {
@@ -438,7 +448,8 @@ static void power_batch(enum power_phase phase, int tries)
     power_phase = phase;
     for (struct power_output *o = power_outputs; o; o = o->next) {
         if (phase == POWER_PROBE) {
-            o->control = zwlr_output_power_manager_v1_get_output_power(power_manager, o->output);
+            if (transient(o->watch.snapshot.name)) continue;
+            o->control = zwlr_output_power_manager_v1_get_output_power(power_manager, o->watch.snapshot.output);
             if (o->control) zwlr_output_power_v1_add_listener(o->control, &power_listener, o);
             continue;
         }
@@ -470,7 +481,8 @@ static void power_check(void *data, struct wl_callback *cb, uint32_t serial)
     switch (power_phase) {
     case POWER_PROBE:
         for (struct power_output *o = power_outputs; o; o = o->next)
-            if (!o->output || o->state == OUTPUT_UNKNOWN) power_flags |= POWER_CANCELLED;
+            if (!transient(o->watch.snapshot.name) && (!o->watch.snapshot.output || o->state == OUTPUT_UNKNOWN))
+                power_flags |= POWER_CANCELLED;
         if ((power_flags & POWER_CANCELLED) || !seat_active) break;
         power_batch(POWER_OFF, 0);
         return;
@@ -514,11 +526,25 @@ static void power_check(void *data, struct wl_callback *cb, uint32_t serial)
 
 static struct ext_idle_notification_v1 *input_idle;
 
+/* The link to process 1 while there is a transient output. Its own keyboards
+ * and pointers are all process 1 has for the idle lock and the display-off
+ * while the seat is released; a person at a transient output counts too. */
+static int view_link = -1;
+
+static void view_report(const char *text)
+{
+    if (view_link < 0 || send(view_link, text, strlen(text), MSG_NOSIGNAL | MSG_DONTWAIT) >= 0) return;
+    say("labwc-control: cannot report a view's input to process 1: %s", strerror(errno));
+    close(view_link);
+    view_link = -1;
+}
+
 static int keep_awake_active(void) { return access(KEEP_AWAKE_STATE, F_OK) == 0; }
 
 static void idled(void *data, struct ext_idle_notification_v1 *n)
 {
     (void)data;
+    if (n == view_idle) { view_report("view-idle"); return; }
     if (!seat_active || keep_awake_active()) return; /* a timer may end before the file's event is read */
     if (n == input_idle) {
         say("labwc-control: no input for %d minutes", idle_minutes);
@@ -535,17 +561,18 @@ static void idled(void *data, struct ext_idle_notification_v1 *n)
 static void resumed(void *data, struct ext_idle_notification_v1 *n)
 {
     (void)data;
-    if (n == blank_idle) power_batch(POWER_ON, 0);
+    if (n == view_idle) view_report("view-active");
+    else if (n == blank_idle) power_batch(POWER_ON, 0);
 }
 
 static const struct ext_idle_notification_v1_listener idle_listener = { idled, resumed };
 
-static void reset_idle(struct ext_idle_notification_v1 **n, int minutes, int input_only)
+static void reset_idle(struct ext_idle_notification_v1 **n, int ms, int input_only)
 {
     if (*n) ext_idle_notification_v1_destroy(*n);
     *n = NULL;
-    if (minutes <= 0) return;
-    uint32_t timeout = (uint32_t)minutes * 60000;
+    if (ms <= 0) return;
+    uint32_t timeout = (uint32_t)ms;
     *n = input_only ? ext_idle_notifier_v1_get_input_idle_notification(idle_notifier, timeout, seat) :
         ext_idle_notifier_v1_get_idle_notification(idle_notifier, timeout, seat);
     if (*n) ext_idle_notification_v1_add_listener(*n, &idle_listener, NULL);
@@ -565,15 +592,37 @@ static void watch_idle(int activity)
     }
     if (activity ? blank > 0 : blank != blank_minutes) {
         if (!activity) power_batch(POWER_ON, 0);
-        reset_idle(&blank_idle, blank, 0);
+        reset_idle(&blank_idle, blank * 60000, 0);
         blank_minutes = blank;
     }
     if (activity ? minutes > 0 : minutes != idle_minutes) {
-        reset_idle(&idle, minutes, 0);
+        reset_idle(&idle, minutes * 60000, 0);
         int log_input = minutes > 0 && ext_idle_notifier_v1_get_version(idle_notifier) >= 2;
-        reset_idle(&input_idle, log_input ? minutes : 0, 1);
+        reset_idle(&input_idle, log_input ? minutes * 60000 : 0, 1);
         idle_minutes = minutes;
     }
+}
+
+/* Pauses in typing shorter than this are not reported one by one. */
+#define VIEW_IDLE_MS 5000
+
+static void watch_view(void)
+{
+    int views = 0;
+    for (const struct wl_head *hd = inventory.first; hd; hd = hd->next) views |= hd->enabled && transient(hd->name);
+    if ((views != 0) == (view_idle != NULL) || !idle_notifier || !seat) return;
+    reset_idle(&view_idle, views ? VIEW_IDLE_MS : 0, 0);
+    if (view_link >= 0) close(view_link); /* the last input counts until here */
+    view_link = views ? base_unix_connect(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL) : -1;
+    if (views && view_link < 0) say("labwc-control: cannot reach process 1 for a view's input: %s", strerror(errno));
+    view_report("view-active");
+    if (!views) watch_idle(1); /* the screens that come back count from now */
+}
+
+static void heads_changed(struct wl_heads *event)
+{
+    watch_view();
+    apply_monitors(event);
 }
 
 static void config_watch_event(const struct inotify_event *ev, void *arg)
@@ -637,8 +686,8 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
     }
     if (strcmp(interface, wl_output_interface.name) == 0) {
         struct power_output *o = calloc(1, sizeof *o);
-        if (o && (o->output = wl_registry_bind(registry, name, &wl_output_interface, version < 3 ? version : 3))) {
-            o->name = name; o->next = power_outputs; power_outputs = o;
+        if (o && wl_output_watch(&o->watch, registry, name, version, NULL, NULL) == 0) {
+            o->next = power_outputs; power_outputs = o;
         } else {
             free(o);
             power_inventory_failed = 1;
@@ -661,10 +710,8 @@ static void global_remove(void *data, struct wl_registry *registry, uint32_t nam
     }
     for (struct power_output **p = &power_outputs; *p; p = &(*p)->next) {
         struct power_output *o = *p;
-        if (!o->output || o->name != name) continue;
-        if (wl_output_get_version(o->output) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o->output);
-        else wl_output_destroy(o->output);
-        o->output = NULL;
+        if (!o->watch.snapshot.output || o->watch.snapshot.global != name) continue;
+        wl_output_unwatch(&o->watch);
         if (power_phase == POWER_AWAKE) { *p = o->next; free(o); }
         /* During a power cycle global removal alone does not invalidate
          * the retained control. Its failed event does. */
@@ -709,19 +756,31 @@ malformed:
     snprintf(reply, size, "error malformed %s request", action ? "container" : "window");
 }
 
-static void virtual_output_request(const char *action, const char *name, char *reply, size_t size)
+/* ARGS: NAME, or to add it NAME only|extend; the output then lasts as long as
+ * the client's connection, which goes to the compositor with the request. */
+static void virtual_output_request(const char *action, const char *args, int client, char *reply, size_t size)
 {
-    size_t len = strlen(name);
-    if (len <= LOCACHY_VOUT_PREFIX_LEN || len > LOCACHY_VOUT_NAME_MAX ||
-        strncmp(name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN) || strspn(name, LOCACHY_VOUT_NAME_CHARS) != len) {
-        snprintf(reply, size, "error invalid output name");
+    size_t len = strcspn(args, " ");
+    const char *mode = args + len;
+    int only = !strcmp(mode, " only"), bound = only || !strcmp(mode, " extend");
+    if (len <= LOCACHY_VOUT_PREFIX_LEN || len > LOCACHY_VOUT_NAME_MAX || !transient(args) ||
+        strspn(args, LOCACHY_VOUT_NAME_CHARS) != len || (*mode && (!bound || strcmp(action, "add")))) {
+        snprintf(reply, size, "error invalid output name or mode");
         return;
     }
-    char path[sizeof control_path], request[sizeof "remove " + LOCACHY_VOUT_NAME_MAX];
-    snprintf(request, sizeof request, "%s %s", action, name);
-    int n = base_runtime_socket(LOCACHY_VOUT_SOCKET, path, sizeof path) < 0 ? -1 :
-        base_unix_exchange(path, request, strlen(request), reply, size, 1000);
-    if (n <= 0) snprintf(reply, size, "error no reply from virtual output control: %s", n < 0 ? strerror(errno) : "empty reply");
+    char path[sizeof control_path], request[sizeof "remove  extend" + LOCACHY_VOUT_NAME_MAX];
+    snprintf(request, sizeof request, "%s %s", action, args);
+    /* Switching several real screens off is a mode set for each. */
+    const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + (only ? 5000 : 1000) };
+    int fd = base_runtime_socket(LOCACHY_VOUT_SOCKET, path, sizeof path) < 0 ? -1 :
+        base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, &deadline);
+    ssize_t n = fd < 0 ? -1 : base_packet_exchange(fd, request, strlen(request), bound ? client : -1, reply, size - 1,
+                                                   NULL, &deadline, BP_STRICT_CMSG);
+    if (n > 0) reply[n] = '\0';
+    else snprintf(reply, size, "error no reply from virtual output control: %s", n < 0 ? strerror(errno) : "empty reply");
+    if (fd >= 0) close(fd);
+    /* Those switched off for idleness are the compositor's now: a wake must not light them beside the view. */
+    if (only && n > 0 && !strncmp(reply, "ok", 2) && power_phase != POWER_AWAKE) power_finish();
 }
 
 /* Real-time signals may be computed by libc, not integer constants. */
@@ -765,7 +824,7 @@ static void serve(int listener)
             break;
         case VIRTUAL:
             if (memchr(request, '\0', (size_t)n)) snprintf(reply, sizeof reply, "error invalid packet");
-            else virtual_output_request(name + sizeof "virtual-" - 1, args, reply, sizeof reply);
+            else virtual_output_request(name + sizeof "virtual-" - 1, args, client, reply, sizeof reply);
             break;
         case SHOW: case RAISE: case CLOSE:
             wl_display_roundtrip(display);

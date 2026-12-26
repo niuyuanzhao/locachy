@@ -244,7 +244,9 @@ class DeclarePackages(unittest.TestCase):
         # The receiver is installed as /usr/local/bin/extdisplay ($bin of make.sh).
         self.assertTrue("-o /usr/local/bin/extdisplay " in make or '-o "$bin/extdisplay" ' in make)
         self.assertIn("bin=/usr/local/bin ", make)
-        self.assertEqual(module["rc"], {"program_extdisplay": "/usr/local/bin/extdisplay"})
+        # Its two ways of use are two entries of home, one program.
+        self.assertEqual(module["rc"], {"program_extdisplay": "/usr/local/bin/extdisplay",
+                                        "program_sendscreen": "/usr/local/bin/extdisplay --send"})
         # settings' row installs the module's packages and sets its rc keys from
         # modules.json (it keeps no copy of either).
         self.assertNotIn('"program_extdisplay", "/usr/local/bin/extdisplay"',

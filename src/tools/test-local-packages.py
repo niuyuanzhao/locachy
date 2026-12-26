@@ -334,6 +334,44 @@ class LocalPackages(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "howdy-git.sed"):
             pkg.plan()
 
+    def test_apply_includes_host_work_first_found_by_the_updated_updater(self):
+        self.record()
+        self.patch("PLAN_FILE", str(self.root / "plan"))
+        origin, git, _ = self.source_origin()
+        (origin / "src/pkgbuilds/labwc-locachy/guard.patch").write_text("patch version two\n")
+        git("commit", "-qam", "Change the compositor patch")
+        commit = git("rev-parse", "HEAD")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pkg.cmd_plan([]), 0)
+        rows, _ = pkg.read_plan(pkg.PLAN_FILE)
+        self.assertEqual([r for r in rows if r[0] == "host"], [("host", "rebuild", pkg.CHECKED_AFTER_SOURCE, "", "")])
+        targets = pkg.targets_of(rows)
+        self.assertEqual(targets, ["host", "locachy"])
+
+        build = [pkg.BUILD_TOOL, "-i", "-r", "--local", "labwc-locachy"]
+
+        def run(cmd, net=False):
+            if cmd == build:
+                refreshed, _ = pkg.read_plan(pkg.PLAN_FILE)
+                self.assertIn(("host", "local", "labwc-locachy", self.host["labwc-locachy"],
+                               "local recipe or patch changed"), refreshed)
+                self.record()
+            return 0
+
+        commands = mock.Mock(side_effect=run)
+        self.patch("run", commands)
+        self.patch("rebuild_locachy", lambda: pkg.source_built(str(self.src)) == 0)
+        with mock.patch.object(pkg.os, "execv", side_effect=SystemExit) as execv, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            pkg.cmd_apply(targets)
+        execv.assert_called_once_with(pkg.SELF, [pkg.SELF, "apply", "--after-source", "host", "locachy"])
+        self.assertEqual(Path(pkg.SOURCE_PENDING_FILE).read_text().strip(), commit)
+        self.assertEqual(commands.call_count, 2)  # only the source setup helpers
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pkg.cmd_apply(targets, after_source=True), 0)
+        commands.assert_called_with(build)
+        self.assertEqual(pkg.read_plan(pkg.PLAN_FILE)[0], [])
+
     def source_update_fixture(self, gate):
         """A source tree whose libinput recipe and contract name gate; its
         view module has libraw, which the published one did not."""
@@ -518,6 +556,7 @@ class LocalPackages(unittest.TestCase):
         applied = []
         self.patch("check_source_update", lambda: fetched.append(newer) or (installed[:7], newer, "newer", "main"))
         self.patch("apply_source_update", lambda c: self.fail("phase two applied an unselected newer source"))
+        self.patch("host_databases_mismatch", lambda: None)
 
         def apply(target, rows):
             # The initial phase-two refresh must not fetch another source.
@@ -526,8 +565,8 @@ class LocalPackages(unittest.TestCase):
             return 0
         self.patch("apply_target", apply)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(pkg.cmd_apply(["locachy"], after_source=True), 0)
-        self.assertEqual([t for t, _ in applied], ["locachy"])
+            self.assertEqual(pkg.cmd_apply(["host", "locachy"], after_source=True), 0)
+        self.assertEqual([t for t, _ in applied], ["locachy"])  # no host work in the refreshed plan
         self.assertFalse(any(r[4] == newer for _, rows in applied for r in rows))
         self.assertEqual(fetched, [newer])  # the final Check offers it for a later Apply
         remaining, _ = pkg.read_plan(pkg.PLAN_FILE)

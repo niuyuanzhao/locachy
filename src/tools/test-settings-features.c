@@ -597,6 +597,7 @@ int main(void)
     assert(setting_category(SR_EXTD_LAN) == CAT_INPUT);
     assert(setting_category(SR_EXTD_CHOOSE_SECONDS) == CAT_INPUT);
     assert(setting_category(SR_EXTD_DEFAULT_HOST) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_SEND) == CAT_INPUT && setting_category(SR_EXTD_SEND_SCREENS) == CAT_INPUT);
     assert(setting_category(SR_PAIRED_DEVICES) == CAT_DEVICES);
     assert(setting_category(SR_COMPUTE) == CAT_COMPUTE);
     assert(setting_category(SR_WINMAINT) == CAT_COMPUTE);
@@ -788,6 +789,45 @@ int main(void)
     on_rc("extdisplay_choose_seconds", NULL, NULL);
     on_rc("extdisplay_default_host", NULL, NULL);
     puts("PASS extdisplay countdown is bounded and default host stores a live extdisplay peer ID or None");
+
+    /* 3c. Whether paired computers may show this screen while Extended display is
+     * open: a permission beside its other rows, off as shipped. */
+    char send_default[8] = "", screens_default[8] = "";
+    struct conf_field send_fields[] = { { "extdisplay_send", send_default, sizeof send_default, 0 },
+                                        { "extdisplay_send_screens", screens_default, sizeof screens_default, 0 } };
+    assert(conf_read_fields(rc_template, send_fields, 2) == 0 && !strcmp(send_default, "0") && !strcmp(screens_default, "only"));
+    fixture_category(CAT_INPUT);
+    int send_k = entry_of(SR_EXTD_SEND);
+    assert(send_k == entry_of(SR_EXTD_DEFAULT_HOST) + 1 && entry_of(SR_EXTD_SEND_SCREENS) == send_k + 2);
+    assert(!strcmp(entries[send_k + 1].text, "Only while Extended display is open. Nothing is sent until one of them asks."));
+    on_rc("extdisplay_send", send_default, NULL);
+    setting_render(SR_EXTD_SEND, line, sizeof line);
+    assert(!extd_send && strstr(line, "Allow paired computers to show this screen") && strstr(line, "[OFF]"));
+    selected = SR_EXTD_SEND;
+    int send_reloads = reloads;
+    fixture_commit(+1);
+    setting_render(SR_EXTD_SEND, line, sizeof line);
+    assert(extd_send && !strcmp(test_rc("extdisplay_send"), "1") && strstr(line, "[ON ]") &&
+           strstr(notice, "While Extended display is open, paired computers may show this computer's screen"));
+    fail_rc = 1;
+    fixture_commit(-1);
+    fail_rc = 0;
+    assert(extd_send && !strcmp(test_rc("extdisplay_send"), "1") && strstr(notice, "Cannot write"));
+    fixture_commit(-1);
+    assert(!extd_send && !strcmp(test_rc("extdisplay_send"), "0") && strstr(notice, "cannot show this computer's screen"));
+    assert(reloads == send_reloads); /* nothing runs for it: extdisplay reads rc.conf itself */
+    assert(rc_bindings[RB_EXTD_SEND].flags & RC_EXTD_LOBBY); /* S there changes it too: read again with the default host */
+    selected = SR_EXTD_SEND_SCREENS;
+    on_rc("extdisplay_send_screens", "bogus", NULL);
+    setting_render(SR_EXTD_SEND_SCREENS, line, sizeof line);
+    assert(!extd_send_screens && strstr(line, "Screens while it is shown elsewhere") && strstr(line, "only there >"));
+    fixture_commit(+1);
+    assert(extd_send_screens == 1 && !strcmp(test_rc("extdisplay_send_screens"), "extend"));
+    fixture_commit(+1);
+    assert(extd_send_screens == 0 && !strcmp(test_rc("extdisplay_send_screens"), "only"));
+    rc_set("extdisplay_send", NULL);
+    rc_set("extdisplay_send_screens", NULL);
+    puts("PASS extdisplay_send is a permission, off as shipped, and toggles both ways without touching process 1");
 
     /* 4. Paired devices: count parsing + terminal launch (no secrets). */
     fake_pair_installed = 0;

@@ -372,13 +372,13 @@ int main(void)
 #ifndef EXTDISPLAY_WORKER_TEST_NO_SANDBOX
     {
         int hw = render_fd >= 0;
-        /* The FFmpeg decoder at 4096x4096 with VA-API/FFmpeg surface pools, the
-         * picture and the sealed copy: 2.5 GiB virtual address headroom. VA-API
+        /* The FFmpeg decoder at the largest picture with VA-API/FFmpeg surface pools,
+         * the picture and the sealed copy: 160 bytes of address space a pixel. VA-API
          * keeps DRM surface fds open. Hardware decode also holds one PRIME fd per
          * GBM scanout slot plus dup'd exports to the frontend, so it gets 256
          * descriptors rather than 64 to avoid EMFILE during slot exports. */
         const struct base_sandbox_limits lim = {
-            .as = 2560ul << 20, .nofile = hw ? 256 : 16, .fsize = 64ul << 20, .memlock = RLIM_INFINITY,
+            .as = EXTDISPLAY_PIXELS_MAX * 160ul, .nofile = hw ? 256 : 16, .fsize = EXTDISPLAY_PIXELS_MAX * 4ul, .memlock = RLIM_INFINITY,
         };
 #define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)

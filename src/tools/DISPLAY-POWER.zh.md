@@ -87,8 +87,9 @@ make.sh 安装以下 LOCachy 默认值。同名文件放在优先级更高的目
     （`01`）、视频（`0e`）、无线（`e0`）、CDC（`02`、`0a`）或打印机（`07`）接口的设备，
     其父设备保持 `power/control=on`。接口规则同样在 `bind` 时运行，因为 udev 不保证
     不同设备事件的先后。
-  - SATA 主机设为 `link_power_management_policy=med_power`；未采用 DIPM 变体，因为它
-    在某些 SSD 上会造成 I/O 停顿。
+  - 报告 `link_power_management_supported=1` 的 SATA 主机设为
+    `link_power_management_policy=medium_power`；未采用 DIPM 变体，因为它在某些
+    SSD 上会造成 I/O 停顿。
   - I2C 设备不做处理：触摸控制器和手写笔就在那里。
   - 要修改单条规则，在 `/etc/udev/rules.d` 中放同名文件；要整体停用，在那里把它链接到
     `/dev/null`。

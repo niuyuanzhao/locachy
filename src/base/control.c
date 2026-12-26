@@ -124,20 +124,24 @@ int base_sleep_inhibit(int enabled)
     return session_ask("inhibit", !!enabled) > 0 ? 0 : -1;
 }
 
-int base_session_hold(int on)
+static enum base_hold session_held;
+
+int base_session_hold(enum base_hold hold)
 {
     int fd = base_session_fd();
+    char text[16];
+    int len = snprintf(text, sizeof text, "hold %d", (int)hold);
     if (fd >= 0) {
-        char text[16];
-        int len = snprintf(text, sizeof text, "hold %d", on ? 1 : 0);
-        return send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) == len ? 0 : -1;
+        if (hold == BASE_HOLD_DESKTOP) { errno = ENOTSUP; return -1; }
+        if (send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) != len) return -1;
+    } else if (control_fd() < 0 || control_send_fields(control_fd(), (const char *const[]){ "hold", text + 5, NULL }) < 0) {
+        return -1;
     }
-    if (control_fd() >= 0) {
-        const char *fields[] = { "hold", on ? "1" : "0", NULL };
-        return control_send_fields(control_fd(), fields);
-    }
-    return -1;
+    if (hold != BASE_HOLD_DESKTOP) session_held = hold;
+    return 0;
 }
+
+enum base_hold base_session_held(void) { return session_held; }
 
 int base_session_caps(int desired)
 {
@@ -185,6 +189,11 @@ int control_service(char *other, size_t size, int *len)
         int held[CONTROL_MAX_FDS], had = keys_fds(held, CONTROL_MAX_FDS);
         keys_update(fds, n);
         if (locks >= 0 && had == 0 && n > 0) keys_set_locks(locks); /* a program's own presses stand */
+        return 1;
+    }
+    if (strcmp(msg, "hold") == 0 && n == 0 && got > 5) {
+        int hold = atoi(msg + 5);
+        if (hold >= BASE_HOLD_NONE && hold <= BASE_HOLD_DESKTOP) session_held = (enum base_hold)hold;
         return 1;
     }
     if (strcmp(msg, "pointer-retry") == 0 && n == 0) {

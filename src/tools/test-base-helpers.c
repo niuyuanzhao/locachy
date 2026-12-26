@@ -773,7 +773,16 @@ static void test_presets(const char *root)
     CHECK(conf.directories_found && !conf.directories[0] && !strcmp(conf.tor_port, "9150") && !strcmp(conf.package, "keep"));
     snprintf(path, sizeof path, "%s/z.conf", dir);
     CHECK(base_container_conf_read(path, &conf) == 0 && !conf.directories_found && !strcmp(conf.command, "run") && conf.network);
-    puts("PASS container configuration: last literal boolean wins, explicit empty clears, missing keys inherit");
+    /* A browser's list of features is longer than most values: none of it is cut. */
+    char longest[CONTAINER_ARGUMENTS];
+    memset(longest, 'x', sizeof longest - 1);
+    longest[sizeof longest - 1] = '\0';
+    snprintf(path, sizeof path, "%s/long.conf", dir);
+    f = fopen(path, "w");
+    CHECK(f && fprintf(f, "arguments=\"%s\"\n", longest) > 0 && fclose(f) == 0);
+    CHECK(base_container_conf_read(path, &conf) == 0 && !strcmp(conf.arguments, longest));
+    CHECK(unlink(path) == 0);
+    puts("PASS container configuration: last literal boolean wins, explicit empty clears, missing keys inherit, long arguments whole");
 }
 
 struct line_collect {

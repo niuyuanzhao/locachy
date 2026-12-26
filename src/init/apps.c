@@ -140,7 +140,7 @@ static __attribute__((format(printf, 4, 5))) int answer(char *why, size_t size, 
 #endif
 struct session_owner {
     int used, fd, directory, pidfd, inhibited, allowed, cancelled, revoking;
-    int holding; /* a live link (base_session_hold): process 1 does not freeze it */
+    int holding; /* enum base_hold: with any, process 1 does not freeze it */
     pid_t pid;
     unsigned long long epoch;
     double revoke_deadline; /* uptime() s: non-blocking kill/close if owner did not reply */
@@ -252,9 +252,9 @@ static void owner_read(int i)
     snprintf(path, sizeof path, APP_PROC "/%d/exe", (int)o->pid);
     ssize_t xn = readlink(path, exe, sizeof exe);
     int can_hold = xn > 0 && (size_t)xn < sizeof exe && (exe[xn] = '\0', base_native_binary_has_flags(exe, BASE_NATIVE_HOLD_LINK));
-    if (sscanf(text, "hold %d%n", &held, &end) == 1 && !text[end] && (held == 0 || held == 1)) {
-        o->holding = held && can_hold;
-        if (!o->holding && caps_owner == i) { caps_owner = -1; init_session_caps_release(); }
+    if (sscanf(text, "hold %d%n", &held, &end) == 1 && !text[end] && held >= BASE_HOLD_NONE && held <= BASE_HOLD_BACKGROUND) {
+        o->holding = can_hold ? held : BASE_HOLD_NONE;
+        if (o->holding != BASE_HOLD_LINK && caps_owner == i) { caps_owner = -1; init_session_caps_release(); }
         return;
     }
     unsigned long long id, epoch;
@@ -303,9 +303,9 @@ int apps_session_holding(const char *cgroup)
 {
     for (int i = 0; i < MAX_OWNERS; i++) {
         const struct session_owner *o = &owners[i];
-        if (o->used && o->holding && cgroup && strcmp(cgroup, o->cgroup) == 0) return 1;
+        if (o->used && o->holding && cgroup && strcmp(cgroup, o->cgroup) == 0) return o->holding;
     }
-    return 0;
+    return BASE_HOLD_NONE;
 }
 
 int apps_sleep_inhibited(void)

@@ -300,7 +300,7 @@ package() { printf 'package:%s\\n' \"$pkgname\" >>\"$TEST_LOG\"; }
         (recipe / "src/labwc/include").mkdir()
         for name in ("clipboard-guard.patch", "inner-edge-hold.patch", "corner-edge-hold.patch",
                      "drop-gate.patch", "keyboard-locks.patch", "floating-usable-area.patch",
-                     "virtual-output-ipc.patch",
+                     "backend-lifetime.patch", "virtual-output-ipc.patch",
                      "locachy-clipboard.c", "locachy-clipboard.h",
                      "locachy-drop.c", "locachy-drop.h",
                      "locachy-vout.c", "locachy-vout.h"):
@@ -316,7 +316,7 @@ srcdir=$PWD/src
 source ./PKGBUILD
 [[ $pkgname == labwc-locachy && $epoch == 1 && $pkgver == 0.21.0 && $pkgrel == 2 ]]
 [[ ${depends[*]} == 'new-wlroots cairo' && ${options[*]} == '!lto debug' ]]
-[[ ${#source[@]} == 14 && ${#sha256sums[@]} == 14 && ${sha256sums[0]} == upstream-sum ]]
+[[ ${#source[@]} == 15 && ${#sha256sums[@]} == 15 && ${sha256sums[0]} == upstream-sum ]]
 prepare
 build
 check
@@ -338,8 +338,9 @@ package
         self.assertIn("drop-gate.patch", lines)
         self.assertIn("keyboard-locks.patch", lines)
         self.assertIn("floating-usable-area.patch", lines)
+        self.assertIn("backend-lifetime.patch", lines)
         self.assertIn("virtual-output-ipc.patch", lines)
-        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 7)
+        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 8)
         self.assertEqual((recipe / "src/labwc/src/locachy-clipboard.c").read_bytes(),
                          (self.baseline / "locachy-clipboard.c").read_bytes())
         self.assertEqual((recipe / "src/labwc/src/locachy-drop.c").read_bytes(),

@@ -2,7 +2,9 @@
  * Each output has a status bar and hot corner. The launcher, control center,
  * notifications, chooser and Rime/OSK overlays follow the focused output
  * unless pinned. Apps publish tray items and notifications on private buses.
- * Keyboard input comes only from devices lent by process 1 through the seat. */
+ * Keyboard input comes only from devices lent by process 1 through the seat;
+ * in a view (another computer shows this desktop) an open dialog has its keys
+ * from the compositor. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -57,6 +59,7 @@
 #include "wl-client.h"
 #include "wl-xkb.h"
 #include "wl-toplevel.h"
+#include "../pkgbuilds/labwc-locachy/locachy-vout.h"
 
 #define OVL_BG     theme_argb(THEME_PANEL, 0xFF182848u)
 #define OVL_FG1    theme_argb(THEME_FG, 0xFFFFFFFFu)
@@ -106,6 +109,23 @@ struct bar {
     struct bar *next;
 };
 static struct bar *bars;
+/* The seat is ours: its lent input devices are the bar's to read and grab, and
+ * the desktop is on this computer's screens (SIGUSR1 takes, SIGUSR2 releases). */
+static volatile sig_atomic_t active = 1;
+
+/* The screen that another computer shows (a view), if there is one. labwc has
+ * no wl_output for a screen that is off. */
+static const struct bar *view_bar(void)
+{
+    const struct bar *b = bars;
+    while (b && strncmp(b->l.watch.snapshot.name, LOCACHY_VOUT_PREFIX, LOCACHY_VOUT_PREFIX_LEN)) b = b->next;
+    return b;
+}
+
+/* Somebody can see this desktop, here or in a view: only then the clock ticks,
+ * dialogs open and the time of a notification runs. */
+static int desktop_seen(void) { return active || view_bar(); }
+
 static int bars_dirty; /* draw them now: a bar was configured, the windows changed */
 static int launcher_dirty, question_dirty, quick_dirty, notes_center_dirty;
 static int bar_tablet_capable, bar_tablet_on;
@@ -1576,11 +1596,19 @@ static void overlay_surface_coords(const struct overlay *o, double lx, double ly
     *py = (int)(ly * s120 / 120.0);
 }
 
+/* o's screen: the one it is pinned to or the focused window's (NULL: none has
+ * the focus); with the seat released, the view's, as nobody sees the others. */
+static struct wl_output *overlay_screen(const struct overlay *o)
+{
+    const struct bar *view = active ? NULL : view_bar();
+    return view ? view->output : o->pin ? o->pin : focused_output();
+}
+
 /* Prepare overlay o on its target screen and return its effective scale120.
  * Destroys stale surface if focus moved to another screen. */
 static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
 {
-    struct wl_output *out = o->pin ? o->pin : focused_output();
+    struct wl_output *out = overlay_screen(o);
     if (!out && bars) out = bars->output;
     if (o->l.surf && out && out != o->output) overlay_destroy(o);
     if (!o->l.surf) { const struct bar *b = *bar_for_output(out, NULL); o->scale120 = b && b->l.viewport ? b->l.scale120 : 120; }
@@ -1588,6 +1616,8 @@ static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
     *outp = out;
     return scaled ? o->scale120 : 120;
 }
+
+static void view_keyboard(struct overlay *o);
 
 /* Open/resize overlay o to logical (want_w, want_h) with exclusive zone excl,
  * and acquire its SHM frame when configured. */
@@ -1612,6 +1642,7 @@ static int overlay_begin_px(struct overlay *o, struct wl_output *out, uint32_t s
         if (want_w != o->l.requested_w || want_h != o->l.requested_h) o->l.configured = o->mapped = 0;
         wl_layer_surface_resize(&o->l, want_w, want_h, excl);
     }
+    if (o == modal_specs[visible_modal].overlay && view_bar()) view_keyboard(o);
     if (!o->l.configured) { if (display) wl_display_flush(display); return 0; }
     o->bw = wl_scale_pixels((int)o->l.w, s120);
     o->bh = wl_scale_pixels((int)o->l.h, s120);
@@ -1726,7 +1757,7 @@ static int kbds[MAX_KBDS];
 static struct gamepad_state kbd_gp[MAX_KBDS];
 static int nkbds;
 static int kbd_layout[MAX_KBDS];
-static volatile sig_atomic_t sig_regrab, sig_release, sig_reload, active = 1;
+static volatile sig_atomic_t sig_regrab, sig_release, sig_reload;
 static int grabbed, want_grab;
 enum { GRAB_FROM_POLICY = -1 };
 static void set_grab(int on);
@@ -2582,6 +2613,7 @@ static void keyboard_signals(void)
     if (sig_release) {
         desktop_wait_set(0);
         modal_step(MODAL_CLOSE_POPUPS, (struct modal_payload){ 0 });
+        bars_dirty |= desktop_seen(); /* a question or notification goes on in the view */
         sig_release = 0;
         reset_keyboard_state();
         /* Acknowledge the release so locachy-seat stops waiting immediately
@@ -2786,7 +2818,7 @@ static void deliver_app(int client, const char *name, const char *target, int ow
 /* A container exists, or a program/container accepts the requested type. */
 static int opens_type(const char *name, const char *type)
 {
-    char names[CHOICES][OPEN_NAME];
+    char names[CHOICES][OPEN_NAME] = { "" };
     int count = type ? open_candidates(type, names, CHOICES) : open_containers(names, CHOICES);
     return base_text_index(names, sizeof names[0], count, name) >= 0;
 }
@@ -2847,7 +2879,7 @@ static void deliver(int client, const char *name, int user_picked)
 static void warning_tick(void)
 {
     if (!(again.pending || visible_modal == MODAL_WARNING)) return;
-    if (!active) {
+    if (!desktop_seen()) {
         modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_WARNING, .reply = "error cancelled" }); /* home or the lock took the seat: no queued confirmation survives */
         return;
     }
@@ -3344,7 +3376,7 @@ static void render_notes(struct overlay *o)
 {
     int center = o == &notes_center_ovl, sw, sh;
     struct note_hit_list *hits = center ? &center_hits : &popup_hits;
-    if (!active || !layer_globals.compositor || !layer_globals.layer_shell ||
+    if (!desktop_seen() || !layer_globals.compositor || !layer_globals.layer_shell ||
         (center ? visible_modal != MODAL_NOTES : visible_modal == MODAL_NOTES || !notes_stats(NULL, NULL))) {
         hits->count = 0; hits->hover = -1;
         if (o->l.surf) { overlay_destroy(o); if (display) wl_display_flush(display); }
@@ -3446,14 +3478,15 @@ static void render_notes(struct overlay *o)
 }
 
 /* Each turn: finite live popups expire into Notification Center history. While
- * home/lock is in front (including the transition back on SIGUSR1), pause time. */
+ * nobody sees them (including the turn in which somebody does again), pause time. */
 static void notes_tick(void)
 {
     static double last;
-    static int prev_active = -1;
+    static int prev_seen = -1;
+    int seen = desktop_seen();
     double now = uptime();
-    if (prev_active < 0) { last = now; prev_active = active; }
-    int paused = !active || prev_active == 0;
+    if (prev_seen < 0) { last = now; prev_seen = seen; }
+    int paused = !seen || prev_seen == 0;
     int expired = 0;
     for (int i = nnotes - 1; i >= 0; i--) {
         struct note *n = &notes[i];
@@ -3468,10 +3501,10 @@ static void notes_tick(void)
         }
     }
     last = now;
-    prev_active = active;
+    prev_seen = seen;
     if (expired) { bars_dirty = 1; render_notes(&notes_ovl); if (visible_modal == MODAL_NOTES) notes_center_dirty = 1; }
-    else if (((!active || visible_modal == MODAL_NOTES) && notes_ovl.l.surf) ||
-             (active && visible_modal != MODAL_NOTES && notes_stats(NULL, NULL) > 0 && !notes_ovl.l.surf))
+    else if (((!seen || visible_modal == MODAL_NOTES) && notes_ovl.l.surf) ||
+             (seen && visible_modal != MODAL_NOTES && notes_stats(NULL, NULL) > 0 && !notes_ovl.l.surf))
         render_notes(&notes_ovl);
 }
 
@@ -3734,7 +3767,7 @@ static void layer_configured(struct wl_layer_output *l, int resized, void *data)
     b->screen_w = l->w;
     if (b->screen_h != l->h) {
         b->screen_h = l->h;
-        if (visible_modal == MODAL_LAUNCHER && b->output == (launcher_ovl.pin ? launcher_ovl.pin : focused_output())) render_launcher(&launcher_ovl);
+        if (visible_modal == MODAL_LAUNCHER && b->output == overlay_screen(&launcher_ovl)) render_launcher(&launcher_ovl);
     }
     int w = l->viewport ? 1 : (int)l->w, h = l->viewport ? 1 : (int)l->h;
     struct wl_shm_frame frame;
@@ -3771,7 +3804,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
     enum modal_kind shown = visible_modal;
     const struct modal_spec *current = &modal_specs[shown];
     if (event == MODAL_TICK) {
-        if (!current->popup || (active && focus_changes == popup_focus_mark)) return;
+        if (!current->popup || (desktop_seen() && focus_changes == popup_focus_mark)) return;
         event = MODAL_CLOSE_POPUPS;
     }
     if (event == MODAL_REPAINT) {
@@ -3799,7 +3832,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
     if (event == MODAL_TOGGLE) event = shown == p.kind ? MODAL_CLOSE : MODAL_SHOW;
     const struct modal_spec *spec = &modal_specs[p.kind];
     struct overlay *o = spec->overlay;
-    if (event == MODAL_SHOW && (shown == p.kind || current->route == ROUTE_QUESTION || !active)) return;
+    if (event == MODAL_SHOW && (shown == p.kind || current->route == ROUTE_QUESTION || !desktop_seen())) return;
     if (p.choice) {
         const struct base_open_choice *choice = p.choice;
         choose.more = !choice->all;
@@ -3883,7 +3916,7 @@ static void modal_step(enum modal_event event, struct modal_payload p)
         case MODAL_LAUNCHER: case MODAL_NONE: break;
         }
         if (client >= 0) { if (p.reply) answer(client, "%s", p.reply); else if (event == MODAL_PEER_GONE) close(client); }
-        if (shown == p.kind) { o->pin = NULL; overlay_destroy(o); catchers(0); }
+        if (shown == p.kind) { o->pin = NULL; overlay_destroy(o); catchers(0); view_keyboard(NULL); }
     }
     if (event == MODAL_REPLACE) return;
     set_grab(GRAB_FROM_POLICY);
@@ -4286,7 +4319,7 @@ static struct cc_host bar_cc_host(void)
 
 static void render_quick(struct overlay *o)
 {
-    if (visible_modal != MODAL_QUICK || !active || !layer_globals.compositor || !layer_globals.layer_shell) {
+    if (visible_modal != MODAL_QUICK || !desktop_seen() || !layer_globals.compositor || !layer_globals.layer_shell) {
         if (o->l.surf) { overlay_destroy(o); if (display) wl_display_flush(display); }
         return;
     }
@@ -4376,7 +4409,7 @@ static void overlay_input_step(struct overlay *o, enum overlay_input event, doub
                 if (question_hover_key != key) question_dirty = 1;
                 question_hover_key = key;
             } else if (button == BTN_RIGHT || row < 0 || key == KEY_ESC) {
-                if (visible_modal == MODAL_WARNING && active)
+                if (visible_modal == MODAL_WARNING && desktop_seen())
                     modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_WARNING, .reply = "error cancelled" });
                 else modal_key(KEY_ESC, XKB_KEY_NoSymbol, 1, 0, 0, 2);
                 return;
@@ -4461,7 +4494,7 @@ static void socket_request(int tray_request)
         }
         return;
     }
-    if (!active) { answer(client, "error the shared display is not on the screen%s", ""); return; }
+    if (!desktop_seen()) { answer(client, "error the shared display is not on the screen%s", ""); return; }
     if (question_active()) { answer(client, "error a question is on the screen%s", ""); return; }
     const char *target, *space;
     if (strncmp(request, "open ", 5) == 0) target = request + 5;
@@ -4516,12 +4549,12 @@ static void socket_request(int tray_request)
     if (!with[0] && choice.preferred &&
         (choice.rule == OPEN_RULE_CONTAINER || !(choose.from_isolated && open_host(choice.preferred))))
         deliver(client, choice.preferred, choice.rule == OPEN_RULE_CONTAINER);
-    else if (!active) answer(client, "error the shared display is not on the screen to choose the program%s", "");
+    else if (!desktop_seen()) answer(client, "error the shared display is not on the screen to choose the program%s", "");
     else modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_CHOOSER, .client = client, .choice = &choice, .prefer = prefer });
     base_open_choice_clear(&choice);
 }
 
-/* Unified modal keyboard dispatcher (src: 0=evdev keyboard, 1=gamepad, 2=pointer button). */
+/* Unified modal keyboard dispatcher (src: 0=keyboard, 1=gamepad, 2=pointer button). */
 static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int held, int src)
 {
     enum modal_route route = modal_specs[visible_modal].route;
@@ -4534,7 +4567,7 @@ static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int he
         if (modifier || (!src && route != ROUTE_LAUNCHER && value != 1) ||
             (route == ROUTE_QUESTION && !src && held)) return 1;
         if (src == 1 || value == 1) report_activity(src == 1);
-    } else if (!active || route != ROUTE_QUESTION) return 0;
+    } else if (!desktop_seen() || route != ROUTE_QUESTION) return 0;
 
     int enter = code == KEY_ENTER || code == KEY_KPENTER;
     if (route == ROUTE_LAUNCHER) {
@@ -4547,7 +4580,7 @@ static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int he
         return 1;
     }
     if (route == ROUTE_QUESTION) {
-        if (!active) return 1;
+        if (!desktop_seen()) return 1;
         if (visible_modal == MODAL_WARNING) {
             if (again.wait_release) return 1;
             int own_tor = again.own_tor, client = again.client;
@@ -4633,6 +4666,42 @@ static int modal_key(int code, xkb_keysym_t sym, int value, int modifier, int he
         notes_pointer(&notes_center_ovl, OVERLAY_WHEEL, 1, (code == KEY_UP || code == KEY_PAGEUP ? -1 : 1) * (page ? 4 : 1), 0);
     }
     return 1;
+}
+
+static struct wl_xkb_state view_xkb;
+static struct wl_xkb_keyboard view_keys = { .xkb = &view_xkb };
+
+/* wl_keyboard events. Until the lent keyboards are grabbed their keys come
+ * here too: those handle_kbd_event has from the device. */
+static int view_keyboard_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                               union wl_argument *a)
+{
+    if (opcode != 3) return wl_xkb_keyboard_event(impl, target, opcode, msg, a);
+    if (a[3].u == WL_KEYBOARD_KEY_STATE_PRESSED && view_xkb.st && (grabbed || !keys_down))
+        modal_key((int)a[2].u, xkb_state_key_get_one_sym(view_xkb.st, a[2].u + 8), 1,
+                  wl_xkb_effective_mods(view_xkb.st) & ~KEYS_SHIFT, 0, 0);
+    return 0;
+}
+
+/* What is typed in a view reaches the bar only through labwc, which gives it
+ * to the surface with the focus: dialog o takes the focus. NULL: it closed.
+ * The wl_keyboard goes with it: labwc sends every one each keymap the bar
+ * types text with. get_keyboard is an error on a seat that never had a
+ * keyboard; text_vkbd is one. */
+static void view_keyboard(struct overlay *o)
+{
+    if (o && !seat_dev.keyboard && text_vkbd) {
+        view_xkb.ctx = xkb_ctx;
+        seat_dev.keyboard = wl_seat_get_keyboard(layer_globals.seat);
+        if (seat_dev.keyboard)
+            wl_proxy_add_dispatcher((struct wl_proxy *)seat_dev.keyboard, view_keyboard_event, NULL, &view_keys);
+    }
+    if (!seat_dev.keyboard) return;
+    if (o) wl_layer_keyboard_to(&o->l, &o->l);
+    else {
+        wl_keyboard_release(seat_dev.keyboard);
+        seat_dev.keyboard = NULL;
+    }
 }
 
 static void bar_gamepad_key(int key, int repeat)
@@ -4874,7 +4943,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     }
     if (!bound) {
         int had_seat = layer_globals.seat != NULL;
-        bound = wl_bind_once(reg, name, iface, ver, &wl_seat_interface, 1, &layer_globals.seat, NULL, NULL);
+        bound = wl_bind_once(reg, name, iface, ver, &wl_seat_interface, WL_KEYBOARD_RELEASE_SINCE_VERSION,
+                             &layer_globals.seat, NULL, NULL);
         if (bound && !had_seat && layer_globals.seat) wl_seat_devices_attach(&seat_dev, layer_globals.seat);
     }
     if (bound) {
@@ -4995,9 +5065,10 @@ static void min_wait(int *ms, int other)
     if (other >= 0 && (*ms < 0 || other < *ms)) *ms = other;
 }
 
-/* Earliest tick, or -1 if none. Only the active desktop needs a clock tick. */
+/* Earliest tick, or -1 if none. Only a desktop that somebody sees needs a clock tick. */
 static int wait_ms(void)
 {
+    int seen = desktop_seen();
     if (bars_dirty || launcher_dirty || question_dirty || quick_dirty || notes_center_dirty ||
         (active && osk.vis != OSK_HIDDEN && osk.dirty && !(osk_ovl.l.surf && !osk_ovl.l.configured)))
         return 0;
@@ -5008,11 +5079,11 @@ static int wait_ms(void)
     if (again.watch[0]) min_due(&next, activation.due);
     if (again.pending || visible_modal == MODAL_WARNING) {
         min_due(&next, again.until);
-        if (again.pending && active && visible_modal != MODAL_CHOOSER) min_due(&next, now);
+        if (again.pending && seen && visible_modal != MODAL_CHOOSER) min_due(&next, now);
     }
     if (exec_wanted && !again.pending && visible_modal == MODAL_NONE && !notes_stats(NULL, NULL) && !ime_bar.l.surf)
         min_due(&next, now + 1.0);
-    for (int i = 0; active && visible_modal != MODAL_NOTES && i < nnotes; i++)
+    for (int i = 0; seen && visible_modal != MODAL_NOTES && i < nnotes; i++)
         if (notes[i].popup && notes[i].time > 0 && notes[i].shown_at > 0)
             min_due(&next, notes[i].shown_at + notes[i].time / 1000.0);
     for (struct bar *b = bars; b; b = b->next) {
@@ -5026,7 +5097,7 @@ static int wait_ms(void)
     if (active && osk.vis != OSK_HIDDEN) min_wait(&ms, osk_next_deadline_ms(&osk, mono_ms));
     if (active && (visible_modal != MODAL_NONE || again.pending || osk.vis == OSK_FULL) && gamepad_enabled())
         for (int i = 0; i < nkbds; i++) min_wait(&ms, gamepad_next_ms(&kbd_gp[i], mono_ms));
-    if (active) {
+    if (seen) {
         int step;
         base_wall_period(5, &step);
         min_wait(&ms, step);
@@ -5118,7 +5189,7 @@ int main(int argc, char **argv)
             tray_changed = 1;
         }
         while (polled > 0 && (p[wake_poll].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
-        if (base_status_poll_dispatch(p + nbase, nstatus, polled, active)) status_changed();
+        if (base_status_poll_dispatch(p + nbase, nstatus, polled, desktop_seen())) status_changed();
         if (polled < 0) { if (poll_errno == EINTR) continue; break; }
         if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
         if (p[chooser_poll].fd >= 0 && p[chooser_poll].fd == choose.client &&
@@ -5140,7 +5211,7 @@ int main(int argc, char **argv)
                 else gamepad_reset(&kbd_gp[i]);
             }
         }
-        if (choose.client >= 0 && !active)
+        if (choose.client >= 0 && !desktop_seen())
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });
         modal_step(MODAL_TICK, (struct modal_payload){ 0 });
@@ -5165,7 +5236,7 @@ int main(int argc, char **argv)
          * Bluetooth, power supply, volume); bar_signature() skips drawing and
          * surface commit when nothing visually changed. */
         long long tick = base_wall_period(5, NULL);
-        if (bars_dirty || (active && tick != last_second)) {
+        if (bars_dirty || (tick != last_second && desktop_seen())) {
             bars_dirty = 0;
             last_second = tick;
             if (visible_modal == MODAL_LAUNCHER) {
@@ -5174,8 +5245,10 @@ int main(int argc, char **argv)
             }
             render_bars();
             for (size_t i = 0; i < sizeof overlays / sizeof *overlays; i++) {
-                struct wl_output *want = overlays[i]->pin ? overlays[i]->pin : focused_output();
-                if (overlays[i]->l.surf && want && want != overlays[i]->output) overlays[i]->render(overlays[i]);
+                struct overlay *o = overlays[i];
+                struct wl_output *want = overlay_screen(o);
+                /* A question outlives its screen: a view may begin or end meanwhile. */
+                if (o->l.surf ? want && want != o->output : o == modal_specs[visible_modal].overlay && bars) o->render(o);
             }
         }
     }

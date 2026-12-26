@@ -17,11 +17,23 @@ int base_session_input_allowed(void);
 int base_session_input_cancelled(void);
 /* Idempotent, owned by this app generation; not inherited by children. */
 int base_sleep_inhibit(int enabled);
-/* A live link to another computer (extdisplay): while held, process 1 takes
- * the screen away for home or the lock but does not freeze this program, so
- * the link stays up; remote input still follows the policy. 0 drops it. A
- * report, not a request: no answer is awaited. */
-int base_session_hold(int on);
+/* A link to another computer (extdisplay): while it is held, process 1 takes
+ * the screen away but does not freeze this program, so the link stays up;
+ * remote input still follows the policy. LINK: what the screen shows is the
+ * other computer's, so the local keys for home, the lock and a switch wait.
+ * BACKGROUND: they work, the program only goes on behind. A report, not a
+ * request: no answer is awaited.
+ * DESKTOP, for a direct program only: BACKGROUND, and while this program is on
+ * the focused screen and the display runs for a view (base_display_hold), the
+ * shared display has this computer's keyboard and mouse, its screens stay this
+ * program's (touch screens and their pens too). Asked for earlier, it waits for
+ * the display. Process 1 makes it BACKGROUND when the person asks for home there
+ * or the last such view ends; a lock in between does not end it. */
+enum base_hold { BASE_HOLD_NONE, BASE_HOLD_LINK, BASE_HOLD_BACKGROUND, BASE_HOLD_DESKTOP };
+int base_session_hold(enum base_hold hold);
+/* The hold as process 1 has it: DESKTOP once the keys went there, what it was
+ * before until then. It changes in key_poll_many, which returns 0 for it. */
+enum base_hold base_session_held(void);
 /* Authoritative Caps Lock sync for a negotiated link (extdisplay): desired
  * 0/1 sets Caps Lock without touching Num Lock; -1 queries availability and
  * current Caps Lock state (0/1), or -1 when unavailable/refused. */

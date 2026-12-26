@@ -266,7 +266,7 @@ static int sysfs_wireless(const char *name)
     return 0;
 }
 
-static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+static int lan_links_once(int nl, int with_wireless, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                           void (*log)(const char *, ...))
 {
     const unsigned required = IFF_UP | IFF_LOWER_UP | IFF_MULTICAST;
@@ -289,6 +289,7 @@ static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BR
             log("LAN interface %s skipped: cannot tell whether it is wireless: %s", link->name, strerror(errno));
             continue;
         }
+        if (wireless && !with_wireless) continue;
         struct extdisplay_endpoint *out = &scan.links[scan.count++];
         out->ifindex = link->ifindex;
         out->wireless = (unsigned char)wireless;
@@ -309,11 +310,11 @@ static int lan_links_once(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BR
 }
 
 /* A change can interrupt either dump; take the next consistent snapshot. */
-int nl_lan_links(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+int nl_lan_links(int nl, int wireless, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                  void (*log)(const char *, ...))
 {
     for (int attempt = 0;; attempt++) {
-        int rc = lan_links_once(nl, links, log);
+        int rc = lan_links_once(nl, wireless, links, log);
         if (rc >= 0 || errno != EAGAIN || attempt == 2) return rc;
     }
 }

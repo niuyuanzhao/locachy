@@ -79,7 +79,7 @@ CHECKS = {
     "optional": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
     "command": _COMMAND,
     "wrapper": (lambda v: not v or _COMMAND[0](v), _COMMAND[1]),
-    "arguments": (lambda v: True, ""),
+    "arguments": (lambda v: len(v.encode()) <= 1000, "at most 1000 bytes (CONTAINER_ARGUMENTS, config.h)"),
     "network": _BOOL,
     "tor": _BOOL,
     "own_tor": _BOOL,

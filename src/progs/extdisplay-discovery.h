@@ -30,6 +30,7 @@ struct extdisplay_discovery_offer {
     unsigned char pair; /* LAN only: 1 while a pairing window is open (TXT pair=1) */
     char code[EXTDISPLAY_BROKER_CODE_TEXT]; /* empty when no session key is accepted */
     char name[EXTDISPLAY_BROKER_HOST_NAME]; /* the receiver's name with pair, else empty */
+    char does[sizeof EXTDISPLAY_DISCOVERY_DOES_BOTH]; /* TXT o: an EXTDISPLAY_DISCOVERY_DOES_* or empty */
 };
 
 /* Publish the same offer on each selected interface in netns; a wireless

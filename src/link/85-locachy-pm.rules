@@ -31,6 +31,7 @@ ACTION=="add|bind", SUBSYSTEM=="hid", SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=
 
 # I2C devices are left alone: touch controllers and pens sit there.
 
-# SATA link power management: med_power only. The DIPM variant saves a little
-# more and is the usual source of I/O stalls on some SSDs, which felt as lag.
-ACTION=="add", SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", ATTR{link_power_management_policy}="med_power"
+# SATA link power management: medium_power only, on hosts that support LPM. The
+# DIPM variant saves a little more and is the usual source of I/O stalls on some
+# SSDs, which felt as lag.
+ACTION=="add", SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_supported}=="1", ATTR{link_power_management_policy}="medium_power"

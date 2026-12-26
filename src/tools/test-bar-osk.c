@@ -973,6 +973,19 @@ static void test_two_row_tablet_and_narrow_bar(void)
     bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
     assert(visible_modal == MODAL_NONE);
 
+    /* With the seat released it opens only while another computer shows the desktop (an EXTD- output). */
+    active = 0;
+    bars = &b;
+    bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(visible_modal == MODAL_NONE);
+    snprintf(b.l.watch.snapshot.name, sizeof b.l.watch.snapshot.name, "EXTD-1");
+    bar_click(&b, 670.0, (double)h1 * 0.5, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(visible_modal == MODAL_QUICK);
+    modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_QUICK });
+    assert(visible_modal == MODAL_NONE);
+    bars = NULL;
+    active = 1;
+
     bar_tablet_on = 0;
     puts("PASS 2-row tablet/narrow bar height/exclusive zone sync and Row 1 Ctrl vs Row 2 Overview click routing");
 }

@@ -248,6 +248,9 @@ void pointer_drain_touch_timer(void);
 void screen_cursor_move(int x, int y);
 void screen_cursor_visible(int on);
 double screen_scale(void);
+/* The refresh rate, in millihertz, of the mode the current output is in; 0:
+ * none known (no screen now, a window, a terminal). */
+int screen_mode_millihz(void);
 
 /* Built-in input matching (input-match.c): rc.conf / machine profile
  * internal_input="BUS:VENDOR:PRODUCT ..." (hexadecimal vendor and product).

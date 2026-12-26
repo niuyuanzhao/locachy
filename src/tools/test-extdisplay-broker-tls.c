@@ -1,7 +1,7 @@
 /* Test harness for the broker's pairing code and cable TLS profile
  * (progs/extdisplay-broker-tls.c), on loopback; no namespace, no root.
  *   test-extdisplay-broker-tls code
- *       code encoding cases, then the pump and pairing cases, PASS/FAIL lines
+ *       code encoding cases, then the pump, pairing and view cases, PASS/FAIL lines
  *   test-extdisplay-broker-tls pump
  *       in-process TLS pump cases (partial encrypted record does not spin),
  *       PASS/FAIL lines
@@ -9,6 +9,11 @@
  *       the real pump's pairing frames (progs/extdisplay-pair.c) on a LAN
  *       listener bound to lo, one 127.0.0.N source per case, plus the
  *       held-phase remember exchange and a live peers update, PASS/FAIL lines
+ *   test-extdisplay-broker-tls view
+ *       a paired viewer through the real pump: accepted, held and refused, pictures of
+ *       EXTDISPLAY_WIRE_MAX to a reader that stops, a display session beside it,
+ *       the end after a whole picture, an engine that ends before its viewer
+ *       has read everything, PASS/FAIL lines
  *   test-extdisplay-broker-tls serve PORT KEY_HEX COUNT
  *       COUNT connections on [::1]:PORT through the broker's own server
  *       context and handshake. Prints HANDSHAKE ok|refused and PROFILE ... */
@@ -35,11 +40,13 @@
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include "../progs/extdisplay-broker.h"
 #include "../progs/extdisplay-broker-protocol.h"
 #include "../progs/extdisplay-pair.h"
+#include "../progs/extdisplay-protocol.h"
 #include "config.h"
 #include "exec.h"
 #include "file-io.h"
@@ -87,16 +94,17 @@ static void variant(const char *text, const char *sep, int lower, char *out)
 
 static int pump_partial_record_test(void);
 static int pump_pairing_test(void);
+static int pump_view_test(void);
 
 static void identity_tests(void)
 {
     struct extdisplay_broker_key keys = { .peer_count = 3 };
     unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], tag[EXTDISPLAY_BROKER_TAG_BYTES];
-    char id[EXTDISPLAY_BROKER_IDENTITY_LEN + 1], hex[EXTDISPLAY_BROKER_TAG_HEX_LEN + 1];
+    char id[EXTDISPLAY_BROKER_IDENTITY_LEN + 1], hex[EXTDISPLAY_BROKER_TAG_HEX_LEN + 1], kind;
     for (size_t i = 0; i < sizeof nonce; i++) nonce[i] = (unsigned char)(i + 16);
     for (size_t i = 0; i < sizeof keys.peers[1]; i++) keys.peers[1][i] = (unsigned char)i;
     memset(keys.peers[2], 0xff, sizeof keys.peers[2]);
-    if (extdisplay_broker_identity(keys.peers[1], nonce, id) < 0 ||
+    if (extdisplay_broker_identity(keys.peers[1], nonce, EXTDISPLAY_BROKER_IDENTITY_DISPLAY, id) < 0 ||
         extdisplay_broker_tag(keys.peers[1], nonce, tag) < 0) {
         check_in("identity", 0, "OpenSSL derives the paired identity and tag");
         return;
@@ -105,17 +113,25 @@ static void identity_tests(void)
     check_in("identity", !strcmp(id, "p101112131415161718191a1b1c1d1e1f5abd374d5ddcb333f76a5a57920f17a8"),
              "paired identity matches independent HMAC-SHA256 vector");
     check_in("identity", !strcmp(hex, "f12564a4b7175747"), "DNS-SD tag matches independent HMAC-SHA256 vector");
-    check_in("identity", extdisplay_broker_match_identity(&keys, id) == 1, "paired key returns its load index");
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_DISPLAY,
+             "paired key returns its load index and the display kind");
+    id[0] = EXTDISPLAY_BROKER_IDENTITY_VIEW;
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_VIEW,
+             "the same identity with v asks for a view");
+    id[0] = 'w';
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH && !kind,
+             "an identity of another kind refused");
+    id[0] = EXTDISPLAY_BROKER_IDENTITY_DISPLAY;
     id[sizeof id - 2] = '9';
-    check_in("identity", extdisplay_broker_match_identity(&keys, id) == EXTDISPLAY_BROKER_NO_MATCH, "wrong HMAC refused");
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "wrong HMAC refused");
     id[sizeof id - 2] = 'Z';
-    check_in("identity", extdisplay_broker_match_identity(&keys, id) == EXTDISPLAY_BROKER_NO_MATCH, "non-hex refused");
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "non-hex refused");
     id[sizeof id - 2] = 0;
-    check_in("identity", extdisplay_broker_match_identity(&keys, id) == EXTDISPLAY_BROKER_NO_MATCH, "short identity refused");
-    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY) ==
+    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "short identity refused");
+    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
              EXTDISPLAY_BROKER_NO_MATCH, "session identity refused without enabled key");
     keys.set = 1;
-    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY) ==
+    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
              EXTDISPLAY_BROKER_SESSION, "session identity selects enabled session key");
 }
 
@@ -178,6 +194,7 @@ static int code_tests(void)
     else identity_tests();
     (void)pump_partial_record_test();
     (void)pump_pairing_test();
+    (void)pump_view_test();
     printf("code: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
@@ -321,6 +338,20 @@ static int loopback_listener(unsigned port)
     return fd;
 }
 
+/* activate SLOT with a new stream: this end, nonblocking, or -1. */
+static int stream_to(int status, int slot)
+{
+    int pair[2];
+    char line[32];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) < 0) return -1;
+    int n = snprintf(line, sizeof line, "activate %d", slot);
+    int sent = base_packet_send(status, line, (size_t)n, &pair[1], 1, 0);
+    close(pair[1]);
+    if (sent == 0) return pair[0];
+    close(pair[0]);
+    return -1;
+}
+
 /* Drive the real pump through its status socket. This test broker waits on
  * loopback status only; the session socket is created just as in production. */
 static int activate(int status, int *slot)
@@ -334,15 +365,11 @@ static int activate(int status, int *slot)
     if (sscanf(buf, "auth %d %d %d%c", slot, &index, &listener, &extra) != 3 ||
         *slot < 0 || *slot >= EXTDISPLAY_BROKER_SLOTS ||
         index != EXTDISPLAY_BROKER_SESSION || listener != 0) return -1;
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) < 0) return -1;
-    n = snprintf(buf, sizeof buf, "activate %d", *slot);
-    int sent = base_packet_send(status, buf, (size_t)n, &pair[1], 1, 0);
-    close(pair[1]);
+    int plain = stream_to(status, *slot);
     int expected = snprintf(buf, sizeof buf, "active %d", *slot);
     char got[128];
-    if (sent == 0 && recv(status, got, sizeof got, 0) == expected && !memcmp(got, buf, (size_t)expected)) return pair[0];
-    close(pair[0]);
+    if (plain < 0 || (recv(status, got, sizeof got, 0) == expected && !memcmp(got, buf, (size_t)expected))) return plain;
+    close(plain);
     return -1;
 }
 
@@ -916,7 +943,7 @@ static int pump_pairing_test(void)
     unsigned char id_nonce[EXTDISPLAY_BROKER_NONCE_BYTES] = { 1 };
     int table = base_memfd_sealed("extdisplay-peers", sizeof peer_key, peer_key);
     memcpy(paired_peer.psk, peer_key, sizeof peer_key);
-    ok = table >= 0 && extdisplay_broker_identity(peer_key, id_nonce, paired_peer.identity) == 0 &&
+    ok = table >= 0 && extdisplay_broker_identity(peer_key, id_nonce, EXTDISPLAY_BROKER_IDENTITY_DISPLAY, paired_peer.identity) == 0 &&
          base_packet_send(status[0], "peers", 5, &table, 1, 0) == 0 &&
          (ssl = tls_dial(ctx, ntohs(cable_addr.sin6_port), &paired_peer)) &&
          (slot = heard(status[0], "auth", rest, sizeof rest)) >= 0 && !strcmp(rest, "0 0") &&
@@ -947,6 +974,257 @@ done:
     OPENSSL_cleanse(right, sizeof right);
     OPENSSL_cleanse(wrong, sizeof wrong);
     const int opened[] = { status[0], status[1], lan, cable, fd, other };
+    for (size_t i = 0; i < sizeof opened / sizeof *opened; i++) if (opened[i] >= 0) close(opened[i]);
+    return failures ? 1 : 0;
+}
+
+/* A paired connection of this kind, and the pump's line about it. Its small
+ * receive buffer keeps what the kernel holds for a reader that stops short. */
+static SSL *paired_dial(SSL_CTX *ctx, unsigned port, struct tls_peer *peer, char kind, int status, int *slot)
+{
+    static unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES];
+    char rest[EXTDISPLAY_BROKER_LINE_MAX];
+    nonce[0]++;
+    if (extdisplay_broker_identity(peer->psk, nonce, kind, peer->identity) < 0) return NULL;
+    SSL *ssl = tls_dial(ctx, port, peer);
+    if (!ssl) return NULL;
+    (void)setsockopt(SSL_get_fd(ssl), SOL_SOCKET, SO_RCVBUF, &(int){ 65536 }, sizeof(int));
+    *slot = heard(status, kind == EXTDISPLAY_BROKER_IDENTITY_VIEW ? "view" : "auth", rest, sizeof rest);
+    if (*slot >= 0 && rest[0] == (peer->psk[0] ? '1' : '0') && !strcmp(rest + 1, " 0")) return ssl;
+    tls_close(ssl);
+    return NULL;
+}
+
+static int took(SSL *ssl, const char *type)
+{
+    struct json_object *o = tls_take(ssl);
+    const char *got = jobj_str_strict(o, "type");
+    int ok = got && !strcmp(got, type);
+    json_object_put(o);
+    return ok;
+}
+
+/* A viewer that is held hears who has the picture, or (NULL) nothing about that. */
+static int told_held(SSL *ssl, const char *showing)
+{
+    struct json_object *o = tls_take(ssl);
+    const char *type = jobj_str_strict(o, "type"), *name = jobj_str_strict(o, "showing");
+    int ok = type && !strcmp(type, "held") && json_object_object_length(o) == (showing ? 2 : 1) &&
+             (showing ? name && !strcmp(name, showing) : !name);
+    json_object_put(o);
+    return ok;
+}
+
+/* Nothing more comes: the pump closed, orderly or not. */
+static int tls_ended(SSL *ssl)
+{
+    unsigned char byte;
+    ERR_clear_error();
+    int r = SSL_read(ssl, &byte, 1), e = SSL_get_error(ssl, r);
+    return r <= 0 && e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE;
+}
+
+/* What the pump says when it is through with a slot. */
+static int over(int status, int slot, const char *verb, const char *reason)
+{
+    char rest[EXTDISPLAY_BROKER_LINE_MAX];
+    return heard(status, verb, rest, sizeof rest) == slot && !strcmp(rest, reason) && tell(status, "forget %d", slot) == 0;
+}
+
+/* The same picture again and again, from *sent on, until limit bytes are written
+ * or the stream takes no more. -1: the stream failed. */
+static int feed(int fd, const unsigned char *picture, size_t len, size_t *sent, size_t limit)
+{
+    while (*sent < limit) {
+        size_t at = *sent % len, part = len - at < limit - *sent ? len - at : limit - *sent;
+        ssize_t n = send(fd, picture + at, part, MSG_NOSIGNAL);
+        if (n > 0) *sent += (size_t)n;
+        else if (n < 0 && errno == EAGAIN) return 0;
+        else if (n == 0 || errno != EINTR) return -1;
+    }
+    return 0;
+}
+
+static int pump_view_test(void)
+{
+    enum { PICTURE = sizeof(uint32_t) + EXTDISPLAY_WIRE_MAX, ENDLESS = 64 * PICTURE };
+    static const char control[] = "{\"type\":\"frameShown\"}", hello[] = "{\"type\":\"hello\"}";
+    struct extdisplay_broker_key key = { .peer_count = 2 };
+    struct tls_peer viewer = { "", { 0 } }, other = { "", { 0 } };
+    unsigned char *picture = malloc(PICTURE + 128), chunk[16384], got[sizeof(uint32_t) + sizeof control];
+    int status[2] = { -1, -1 }, listener = -1, plain = -1, shown = -1, slot = -1, display = -1, ok = 0;
+    struct sockaddr_in6 addr;
+    socklen_t size = sizeof addr;
+    SSL_CTX *ctx = NULL;
+    SSL *view = NULL, *host = NULL, *ssl = NULL;
+    pid_t child = -1;
+
+    other.psk[0] = key.peers[1][0] = 0x5a; /* peer 0 is the all-zero key: paired_dial tells them by the first byte */
+    signal(SIGPIPE, SIG_IGN);
+    if (picture && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, status) == 0 &&
+        setsockopt(status[0], SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){ .tv_sec = 5 }, sizeof(struct timeval)) == 0 &&
+        (listener = loopback_listener(0)) >= 0 && getsockname(listener, (struct sockaddr *)&addr, &size) == 0 &&
+        (ctx = extdisplay_broker_tls_context(NULL, psk_as)) && (child = fork()) == 0) {
+        const struct base_fd_map map[] = { { status[1], 3 } };
+        if (base_child_prepare_fds(map, sizeof map / sizeof *map, 3) < 0) _exit(1);
+        _exit(extdisplay_broker_pump_test(&key, 3) < 0 ? 1 : 0);
+    }
+    if (status[1] >= 0) close(status[1]);
+    status[1] = -1;
+    char reply[32];
+    ok = child > 0 && base_packet_send(status[0], "listen 0 cable 0", 16, &listener, 1, 0) == 0 &&
+         recv(status[0], reply, sizeof reply, 0) == 11 && !memcmp(reply, "listening 0", 11);
+    check_in("view", ok, "the pump takes a listener and two paired peers");
+    if (!ok) goto done;
+    unsigned port = ntohs(addr.sin6_port);
+    const uint32_t length = htonl(EXTDISPLAY_WIRE_MAX);
+    memcpy(picture, &length, sizeof length);
+    for (size_t i = sizeof length; i < PICTURE; i++) picture[i] = (unsigned char)(i * 31 + (i >> 11));
+
+    /* A refusal, and a viewer that does not wait for the answer. */
+    ok = (ssl = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         tell(status[0], "drop %d refused off", slot) == 0 && took(ssl, "refused") && tls_ended(ssl) &&
+         over(status[0], slot, "closed", "dropped");
+    tls_close(ssl);
+    check_in("view", ok, "v is reported as view PEER LISTENER; a refusal reaches the viewer, then the connection closes");
+    ok = (ssl = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         tls_put(ssl, hello) == 0 && tls_ended(ssl) && over(status[0], slot, "gone", "closed or spoke before viewing");
+    tls_close(ssl);
+    check_in("view", ok, "a viewer that speaks before viewing is closed without an answer");
+    ok = (ssl = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         tell(status[0], "hold %d ", slot) == 0 && told_held(ssl, NULL) &&
+         tell(status[0], "hold %d Host \"B\"", slot) == 0 && told_held(ssl, "Host \"B\"") &&
+         tell(status[0], "drop %d refused busy", slot) == 0 && took(ssl, "refused") && tls_ended(ssl) &&
+         over(status[0], slot, "closed", "dropped");
+    tls_close(ssl);
+    check_in("view", ok, "a viewer can be held: it hears so, then who has the picture, and can still be refused");
+    ok = (ssl = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         tell(status[0], "hold %d ", slot) == 0 && told_held(ssl, NULL) && tls_put(ssl, hello) == 0 && tls_ended(ssl) &&
+         over(status[0], slot, "gone", "spoke before viewing");
+    tls_close(ssl);
+    ssl = NULL;
+    check_in("view", ok, "a held viewer that speaks before viewing is closed without an answer");
+
+    ok = (view = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         (plain = stream_to(status[0], slot)) >= 0 && heard(status[0], "active", NULL, 0) == slot && took(view, "viewing") &&
+         tls_put(view, hello) == 0 && read_exact_fd(plain, got, sizeof(uint32_t) + sizeof hello - 1, base_monotonic_ms() + 5000) == 0 &&
+         !memcmp(got + sizeof(uint32_t), hello, sizeof hello - 1);
+    check_in("view", ok, "an accepted view: viewing goes out, then active is reported; the viewer's hello reaches the engine");
+
+    /* The viewer stops reading: the engine is held back. A display session
+     * beside it goes on in both directions meanwhile. */
+    size_t sent = 0, read_back = 0;
+    int stalled = 0;
+    while (ok && !stalled && sent < ENDLESS) {
+        struct pollfd p = { plain, POLLOUT, 0 };
+        ok = feed(plain, picture, PICTURE, &sent, ENDLESS) == 0;
+        stalled = ok && poll(&p, 1, 500) == 0;
+    }
+    check_in("view", ok && stalled, "a viewer that stops reading stops the engine: the pump holds no more than its buffer");
+    int beside = ok && (host = paired_dial(ctx, port, &other, EXTDISPLAY_BROKER_IDENTITY_DISPLAY, status[0], &display)) &&
+                 (shown = stream_to(status[0], display)) >= 0 && heard(status[0], "active", NULL, 0) == display;
+    for (int i = 0; beside && i < 64; i++) {
+        /* The host's picture bytes come through unframed; the worker's control frame goes back. */
+        memset(chunk, i, sizeof chunk);
+        beside = SSL_write(host, chunk, sizeof chunk) == (int)sizeof chunk;
+        memset(chunk, 0xff, sizeof chunk);
+        beside = beside && read_exact_fd(shown, chunk, sizeof chunk, base_monotonic_ms() + 5000) == 0 &&
+                 chunk[0] == i && chunk[sizeof chunk - 1] == i;
+        ssize_t n = extdisplay_pair_frame(chunk, sizeof chunk, "%s", control);
+        beside = beside && n > 0 && write_all_fd(shown, chunk, (size_t)n, base_monotonic_ms() + 5000) == 0 && took(host, "frameShown");
+    }
+    check_in("view", beside, "a display session relays both ways while the view beside it is held back");
+
+    /* It reads again, slowly: every byte arrives, and its own frames go through. */
+    size_t limit = (sent + PICTURE - 1) / PICTURE * PICTURE;
+    while (ok && read_back < limit) {
+        int n = 0;
+        ok = feed(plain, picture, PICTURE, &sent, limit) == 0 &&
+             (read_back == sent || (n = SSL_read(view, chunk, sizeof chunk)) > 0);
+        for (size_t at = 0, part; ok && at < (size_t)n; at += part, read_back += part) {
+            size_t from = read_back % PICTURE;
+            part = PICTURE - from < (size_t)n - at ? PICTURE - from : (size_t)n - at;
+            ok = !memcmp(chunk + at, picture + from, part);
+        }
+    }
+    check_in("view", ok && limit && read_back == limit, "pictures of the largest size arrive whole once the viewer reads again");
+    ok = ok && tls_put(view, control) == 0 && read_exact_fd(plain, got, sizeof got - 1, base_monotonic_ms() + 5000) == 0 &&
+         !memcmp(got + sizeof(uint32_t), control, sizeof control - 1);
+    check_in("view", ok, "the viewer's control frames reach the engine");
+
+    /* closing in the middle of a picture: its rest goes out, what the engine
+     * sends after it does not, and the display session stays. */
+    const size_t last = sizeof length + (1u << 20);
+    const uint32_t last_length = htonl(1u << 20);
+    memcpy(picture, &last_length, sizeof last_length);
+    sent = 0;
+    ok = ok && feed(plain, picture, last, &sent, last / 2) == 0 && SSL_read(view, chunk, 1) == 1 && chunk[0] == picture[0] &&
+         tell(status[0], "drop %d closing", slot) == 0;
+    for (read_back = 1; ok && read_back < last;) {
+        int n = 0;
+        size_t part = last - read_back < sizeof chunk ? last - read_back : sizeof chunk;
+        /* The pump may close its end before it has all of the second picture. */
+        ok = (feed(plain, picture, last, &sent, last + 1000) == 0 || sent >= last) &&
+             (read_back >= sent || ((n = SSL_read(view, chunk, (int)part)) > 0 && !memcmp(chunk, picture + read_back, (size_t)n)));
+        if (ok) read_back += (size_t)n;
+    }
+    ok = ok && took(view, "closing") && tls_ended(view) && over(status[0], slot, "closed", "dropped");
+    ssize_t left = ok ? recv(plain, chunk, 1, MSG_DONTWAIT) : -1;
+    ok = ok && (left == 0 || (left < 0 && errno == ECONNRESET));
+    check_in("view", ok, "a view ends after the picture that has started, with closing");
+    beside = beside && tls_put(host, control) == 0 && read_exact_fd(shown, got, sizeof got - 1, base_monotonic_ms() + 5000) == 0;
+    check_in("view", beside, "the end of a view leaves the display session alone");
+    tls_close(view);
+    close(plain);
+    plain = -1;
+
+    /* The engine ends while its viewer is behind and still talks: what goes to
+     * the engine is lost, what it said last is not. */
+    ssize_t word = extdisplay_pair_frame(picture + PICTURE, 128, "%s", "{\"type\":\"unavailable\",\"reason\":\"stopped\"}");
+    const size_t total = PICTURE + (size_t)(word > 0 ? word : 0);
+    memcpy(picture, &length, sizeof length);
+    sent = read_back = 0;
+    ok = word > 0 && (view = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         (plain = stream_to(status[0], slot)) >= 0 && heard(status[0], "active", NULL, 0) == slot && took(view, "viewing");
+    while (ok && read_back < total) {
+        size_t part = total - read_back < sizeof chunk ? total - read_back : sizeof chunk;
+        if (plain >= 0 && feed(plain, picture, total, &sent, total) < 0) break;
+        if (plain >= 0 && sent == total) {
+            close(plain);
+            plain = -1;
+            ok = tls_put(view, control) == 0;
+        }
+        int n = SSL_read(view, chunk, (int)part);
+        ok = ok && n > 0 && !memcmp(chunk, picture + read_back, (size_t)n);
+        if (ok) read_back += (size_t)n;
+    }
+    ok = ok && read_back == total && tls_ended(view) && over(status[0], slot, "closed", "peer-closed");
+    check_in("view", ok, "an engine's last message arrives although its viewer spoke after the engine ended");
+    tls_close(view);
+    if (plain >= 0) close(plain);
+    plain = -1;
+
+    /* The next view, held before, takes the place; a frame no control message can have ends it. */
+    static const unsigned char oversized[] = { 0, 0, 0x80, 0 };
+    ok = (view = paired_dial(ctx, port, &viewer, EXTDISPLAY_BROKER_IDENTITY_VIEW, status[0], &slot)) &&
+         tell(status[0], "hold %d ", slot) == 0 && told_held(view, NULL) &&
+         (plain = stream_to(status[0], slot)) >= 0 && heard(status[0], "active", NULL, 0) == slot && took(view, "viewing") &&
+         SSL_write(view, oversized, sizeof oversized) == (int)sizeof oversized && tls_ended(view) &&
+         over(status[0], slot, "closed", "invalid viewer frame length");
+    check_in("view", ok, "a viewer's frame longer than a control message ends its view");
+    tls_close(host);
+    host = NULL;
+    ok = beside && over(status[0], display, "closed", "peer-closed");
+    check_in("view", ok, "the display session ends by itself");
+
+done:
+    if (status[0] >= 0) close(status[0]);
+    if (child > 0) while (waitpid(child, NULL, 0) < 0 && errno == EINTR) { }
+    tls_close(view);
+    tls_close(host);
+    SSL_CTX_free(ctx);
+    free(picture);
+    const int opened[] = { listener, plain, shown };
     for (size_t i = 0; i < sizeof opened / sizeof *opened; i++) if (opened[i] >= 0) close(opened[i]);
     return failures ? 1 : 0;
 }
@@ -1010,7 +1288,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "code")) return code_tests();
     if (argc == 2 && !strcmp(argv[1], "pump")) return pump_partial_record_test();
     if (argc == 2 && !strcmp(argv[1], "pair")) return pump_pairing_test();
+    if (argc == 2 && !strcmp(argv[1], "view")) return pump_view_test();
     if (argc == 5 && !strcmp(argv[1], "serve")) return serve(argv[2], argv[3], atoi(argv[4]));
-    fprintf(stderr, "usage: test-extdisplay-broker-tls code | pump | pair | serve PORT KEY_HEX COUNT\n");
+    fprintf(stderr, "usage: test-extdisplay-broker-tls code | pump | pair | view | serve PORT KEY_HEX COUNT\n");
     return 2;
 }

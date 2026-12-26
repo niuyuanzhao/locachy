@@ -125,8 +125,8 @@ try:
             break
         extra.append(instance)
     assert instance == 'INSTANCE LOCachy-0102030405060708', instance
-    assert extra == [], extra  # neither PAIR nor WIRELESS on the cable
-    print('PASS: DNS-SD pv=4 carries exactly n, code and the 32 tags in 15/15/2 groups, with no hostid and no w', flush=True)
+    assert extra == [], extra  # neither PAIR, DOES nor WIRELESS on the cable
+    print('PASS: DNS-SD pv=4 carries exactly n, code and the 32 tags in 15/15/2 groups, with no hostid, no o and no w', flush=True)
     advert.stdin.write('stop\n')
     advert.stdin.flush()
     expect(aq, 'STOPPED')
@@ -154,7 +154,7 @@ try:
     print('PASS: restarting discovery with the same offer preserves the service instance and TXT', flush=True)
 
     other_index = json.loads(run(*enter, 'ip', '-j', 'link', 'show', 'other'))[0]['ifindex']
-    dual = launch([*advert.args[:6], '--second-wireless', str(other_index), 'fe80::2', *tags],
+    dual = launch([*advert.args[:6], '--second-wireless', str(other_index), 'fe80::2', '--does', 'sn', *tags],
                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=advert_log, text=True)
     dq = lines(dual)
     expect(dq, 'READY ')
@@ -168,6 +168,7 @@ try:
         found = next((x for x in reply if x.startswith('FOUND ')), '')
         assert found.split() == ['FOUND', address, match[2], '-', *match[4:]], (found, error)
         assert ('WIRELESS' in reply) == wireless, (iface, reply)
+        assert [x for x in reply if x.startswith('DOES ')] == ['DOES sn'], (iface, reply)
         assert [x for x in reply if x.startswith('INSTANCE ')] == [want], (reply, want)
     dual.stdin.write('stop\n')
     dual.stdin.flush()
@@ -175,6 +176,7 @@ try:
     assert dual.wait(timeout=5) == 0
     print('PASS: one responder advertises the matching link-local address on each interface without a code', flush=True)
     print('PASS: only the wireless interface publishes w=1, under its own instance and host name', flush=True)
+    print('PASS: o is published on every interface as the offer has it, and not at all without it', flush=True)
     print('PASS: scoped discovery lifecycle (no system daemon, unicast DNS or default route)', flush=True)
 except Exception:
     if (work / 'packets.log').exists():

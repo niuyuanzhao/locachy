@@ -59,6 +59,7 @@ enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
  * are looked up. */
 #define BROKER_WIRELESS_DIR "/sys/class/net"
 #endif
+#define BROKER_RECORDS_DIR BROKER_PEERS_DIR "/peers"
 #define HWADDR_MAX 32
 
 /* extdisplay-broker-net.c */
@@ -75,8 +76,9 @@ struct link_info {
 
 int nl_open(unsigned groups);
 /* Qualifying link-local LAN endpoints in ascending ifindex, each marked
- * wired or wireless from sysfs. Returns count or -1. */
-int nl_lan_links(int nl, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
+ * wired or wireless from sysfs; the wireless ones only with wireless set.
+ * Returns count or -1. */
+int nl_lan_links(int nl, int wireless, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                  void (*log)(const char *, ...));
 /* netns is -1 when already in the owning namespace. Returns fd or -1; a
  * separate stranded result means the caller must terminate without using it. */
@@ -112,6 +114,15 @@ int valid_ifname(const char *name);
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
 
 /* extdisplay-broker-pump.c
+ *
+ * A paired host's connection for a view (EXTDISPLAY_BROKER_IDENTITY_VIEW) is
+ * reported by view SLOT PEER LISTENER instead of auth. The broker answers
+ * activate SLOT + its plain stream (the pump writes viewing and then reports
+ * active SLOT), hold SLOT NAME (NAME, if any, has the view now; any of these
+ * can follow) or drop SLOT refused off|busy. drop SLOT closing
+ * ends a view: a picture that has started goes out whole, then closing. One
+ * view is active at a time, beside the display session; the next activate
+ * waits for closed of the last.
  *
  * Pairing and remember lines, one per SOCK_SEQPACKET packet, besides the
  * listen/hold/activate/drop/forget lobby lines. Hex is lowercase; NAME is the

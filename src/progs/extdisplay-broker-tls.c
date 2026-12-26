@@ -82,12 +82,12 @@ static int hmac_nonce(const unsigned char *key, const unsigned char *nonce, cons
 }
 
 int extdisplay_broker_identity(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
-                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], char kind,
                                char out[EXTDISPLAY_BROKER_IDENTITY_LEN + 1])
 {
     unsigned char mac[EXTDISPLAY_BROKER_NONCE_BYTES];
     if (hmac_nonce(psk, nonce, EXTDISPLAY_BROKER_IDENTITY_LABEL, mac, sizeof mac) < 0) return -1;
-    out[0] = 'p';
+    out[0] = kind;
     base_hex_encode(nonce, EXTDISPLAY_BROKER_NONCE_BYTES, out + 1);
     base_hex_encode(mac, sizeof mac, out + 1 + 2 * EXTDISPLAY_BROKER_NONCE_BYTES);
     return 0;
@@ -100,11 +100,13 @@ int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
     return hmac_nonce(psk, nonce, EXTDISPLAY_BROKER_TAG_LABEL, out, EXTDISPLAY_BROKER_TAG_BYTES);
 }
 
-int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity)
+int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity, char *kind)
 {
+    *kind = 0;
     if (!key || !identity) return EXTDISPLAY_BROKER_NO_MATCH;
     if (key->set && !strcmp(identity, EXTDISPLAY_BROKER_SESSION_IDENTITY)) return EXTDISPLAY_BROKER_SESSION;
-    if (*identity != 'p' || strlen(identity) != EXTDISPLAY_BROKER_IDENTITY_LEN ||
+    if ((*identity != EXTDISPLAY_BROKER_IDENTITY_DISPLAY && *identity != EXTDISPLAY_BROKER_IDENTITY_VIEW) ||
+        strlen(identity) != EXTDISPLAY_BROKER_IDENTITY_LEN ||
         strspn(identity + 1, "0123456789abcdef") != EXTDISPLAY_BROKER_IDENTITY_LEN - 1 || key->peer_count < 0 ||
         key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS) return EXTDISPLAY_BROKER_NO_MATCH;
     unsigned char decoded[2 * EXTDISPLAY_BROKER_NONCE_BYTES], mac[EXTDISPLAY_BROKER_NONCE_BYTES];
@@ -117,6 +119,7 @@ int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, co
         int mask = -(CRYPTO_memcmp(decoded + EXTDISPLAY_BROKER_NONCE_BYTES, mac, sizeof mac) == 0);
         peer = (peer & ~mask) | (i & mask);
     }
+    if (peer >= 0) *kind = *identity;
     return peer;
 }
 
@@ -139,7 +142,7 @@ static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *ps
     struct extdisplay_broker_handshake *match = SSL_get_app_data(ssl);
     const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
     if (!match || !identity || strlen(identity) != match->wire_len || max < EXTDISPLAY_BROKER_KEY_BYTES ||
-        (match->peer = extdisplay_broker_match_identity(key, identity)) == EXTDISPLAY_BROKER_NO_MATCH) return 0;
+        (match->peer = extdisplay_broker_match_identity(key, identity, &match->kind)) == EXTDISPLAY_BROKER_NO_MATCH) return 0;
     memcpy(psk, match->peer == EXTDISPLAY_BROKER_SESSION ? key->key : key->peers[match->peer], EXTDISPLAY_BROKER_KEY_BYTES);
     return EXTDISPLAY_BROKER_KEY_BYTES;
 }

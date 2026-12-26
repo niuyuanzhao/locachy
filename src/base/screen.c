@@ -3047,6 +3047,12 @@ void screen_bar(const char *title, const char *ime)
 
 double screen_scale(void) { return drawing_surface->scale > 0 ? drawing_surface->scale : 1.0; }
 
+int screen_mode_millihz(void)
+{
+    int i = window_mode || tty_on() ? -1 : screen_output_current();
+    return i >= 0 && (uint32_t)i < noutputs ? monitor_mode_millihz(&outputs[i].mode) : 0;
+}
+
 /*
  * Direct KMS on-screen keyboard overlay (base/osk.c).
  * Active only in direct framebuffer mode (never in Wayland windows or TTY).

@@ -637,7 +637,7 @@ if pkg-config --exists libavcodec libavutil libswscale json-c; then
         build extdisplay-sender -pthread -I"$src/progs" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" \
             "$src/tools/test-extdisplay-sender.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
             "$src/progs/extdisplay-pair.c" "${json_libs[@]}" "${snd_ssl_libs[@]}"
-        run extdisplay-sender timeout 90 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
+        run extdisplay-sender timeout 120 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
     else
         skip extdisplay-sender 'openssl, botan-3, avahi-core, xkbcommon and wayland-client are not all installed'
     fi

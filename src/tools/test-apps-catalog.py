@@ -151,6 +151,7 @@ class Validation(Base):
                   "extras": [("ok -bad", "extras is not package names")],
                   "command": [("usr/bin/x", "command is not an absolute path"), ("/usr/../bin/x", "command is not"),
                               ("/usr/bin/a b", "command is not"), ("/", "command is not")],
+                  "arguments": [("x" * 1001, "arguments is not at most 1000 bytes")],
                   "network": [("2", "network is not 0 or 1")], "camera": [("yes", "camera is not 0 or 1")],
                   "directories": [("Documents", "directories is not absolute paths"),
                                   ("/a:/b/../c", "directories is not"), ("/a::/b", "directories is not")]}

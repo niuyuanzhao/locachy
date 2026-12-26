@@ -100,20 +100,20 @@ static void protocol(void)
 
     char s[2048];
     const uint32_t h264_hevc = EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC;
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.25, h264_hevc, NULL, NULL, 0) > 0 &&
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.25, 60, h264_hevc, NULL, NULL, 0) > 0 &&
           strstr(s, "\"extendedOnly\":true") && strstr(s, "\"frameAck\":true") && strstr(s, "\"panel\":{\"pixelsWide\":1920") &&
           strstr(s, "\"codec\":\"hevc\"") && !strstr(s, "\"host\""));
-    CHECK(extdisplay_hello_full(s, sizeof s, 2160, 1440, 2.0, h264_hevc, "cf-fv1\n", "CF-\"FV1\\R ", 0) > 0 &&
+    CHECK(extdisplay_hello_full(s, sizeof s, 2160, 1440, 2.0, 60, h264_hevc, "cf-fv1\n", "CF-\"FV1\\R ", 0) > 0 &&
           strstr(s, "\"host\":\"cf-fv1\"") && strstr(s, "\"model\":\"CF-FV1R\""));
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) > 0 && !strstr(s, "hevc"));
-    CHECK(extdisplay_hello_full(s, sizeof s, 0, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0 &&
-          extdisplay_hello_full(s, sizeof s, 64, 64, 1.0, 0, NULL, NULL, 0) < 0);
-    CHECK(extdisplay_hello_full(s, 32, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0);
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) > 0 && !strstr(s, "hevc"));
+    CHECK(extdisplay_hello_full(s, sizeof s, 0, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0 &&
+          extdisplay_hello_full(s, sizeof s, 64, 64, 1.0, 60, 0, NULL, NULL, 0) < 0);
+    CHECK(extdisplay_hello_full(s, 32, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0);
     /* Hardware capability mapping: Comet Lake / Gen9.5 (hw H.264 + hw HEVC 4:2:0, no 4:4:4)
      * advertises h264 + hevc420, never legacy "hevc" (which triggers 4:4:4 on older senders). */
     uint32_t cml_caps = extdisplay_select_video_caps(1u | 2u | 4u | 8u, "auto");
     CHECK(cml_caps == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420));
-    CHECK(extdisplay_hello_full(s, sizeof s, 3840, 2160, 2.0, cml_caps, "yoga", "X1 Yoga",
+    CHECK(extdisplay_hello_full(s, sizeof s, 3840, 2160, 2.0, 60, cml_caps, "yoga", "X1 Yoga",
                                 EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET) > 0 &&
           strstr(s, "\"codec\":\"h264\"") && strstr(s, "\"codec\":\"hevc420\"") &&
           !strstr(s, "\"codec\":\"hevc\"") && !strstr(s, "\"codec\":\"hevc444\"") &&
@@ -125,7 +125,7 @@ static void protocol(void)
     char longest[EXTDISPLAY_HOST_NAME_MAX + 1];
     memset(longest, 'x', EXTDISPLAY_HOST_NAME_MAX);
     longest[EXTDISPLAY_HOST_NAME_MAX] = '\0';
-    CHECK(extdisplay_hello_full(s, EXTDISPLAY_IPC_TEXT, 4096, 4096, 4.0, icl_caps, longest, longest, EXTDISPLAY_INPUT_ALL) > 0);
+    CHECK(extdisplay_hello_full(s, EXTDISPLAY_IPC_TEXT, 4096, 4096, 4.0, 60, icl_caps, longest, longest, EXTDISPLAY_INPUT_ALL) > 0);
     /* Software-only fallback (no VA-API) keeps h264 + hevc420 in auto mode, never legacy 4:4:4 hevc. */
     CHECK(extdisplay_select_video_caps(1u | 2u, "auto") == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420));
     /* Explicit sw mode keeps full software codecs including legacy hevc. */
@@ -139,7 +139,7 @@ static void protocol(void)
           (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC));
     CHECK(extdisplay_key_json(s, sizeof s, 5, 30, 0x61, 2, 1, 1) > 0 && strstr(s, "\"code\":30") && strstr(s, "\"state\":1"));
     CHECK(extdisplay_key_json(s, sizeof s, 0, 30, 0x61, 0, 0, 1) < 0 && extdisplay_key_json(s, sizeof s, 1, 30, 0x61, 0, 0, 3) < 0);
-    CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 275, 1, 0, 0) < 0);
+    CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 279, 1, 0, 0) > 0 && extdisplay_button_json(s, sizeof s, 280, 1, 0, 0) < 0);
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 1.5, 0) < 0);
     CHECK(extdisplay_pointer_input_json(s, sizeof s, NULL, 0, 1, 0, 0, 0) > 0 &&
           extdisplay_pointer_input_json(s, sizeof s, NULL, -0.1, 0, 0, 0, 0) < 0);
@@ -148,14 +148,14 @@ static void protocol(void)
     CHECK(strcmp(EXTDISPLAY_CANCEL_JSON, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
     /* capsLock is offered in hello.input (and only then), and the offer reads back exactly. */
     uint32_t offered = 0;
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m",
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, "h", "m",
                                 EXTDISPLAY_INPUT_CAPS_LOCK) > 0 &&
           strstr(s, "\"scroll\",\"capsLock\"]}") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 &&
           offered == EXTDISPLAY_INPUT_CAPS_LOCK);
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m", 0) > 0 &&
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, "h", "m", 0) > 0 &&
           !strstr(s, "capsLock") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 && offered == 0);
     /* screenState is offered the same way, after capsLock. */
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, "h", "m",
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, "h", "m",
                                 EXTDISPLAY_INPUT_ALL) > 0 &&
           strstr(s, "\"capsLock\",\"screenState\"]}") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 &&
           offered == EXTDISPLAY_INPUT_ALL);
@@ -165,7 +165,8 @@ static void protocol(void)
                                       sizeof "{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}" - 1,
                                       &offered) < 0);
     CHECK(strcmp(EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON, "{\"type\":\"capsLockToggle\"}") == 0);
-    CHECK(extdisplay_dimensions(4096, 4096, NULL) == 0 && extdisplay_dimensions(4097, 1, NULL) < 0);
+    CHECK(extdisplay_dimensions(8192, 4608, NULL) == 0 && extdisplay_dimensions(8193, 64, NULL) < 0 &&
+          extdisplay_dimensions(8192, 4610, NULL) < 0);
 }
 
 #ifdef CONFIG_EXTDISPLAY_VAAPI
@@ -743,7 +744,7 @@ static int rig_hello(const char *path, struct rig *w, uint32_t offer_caps, const
     uint32_t vcaps = (m.width & 1u) ? EXTDISPLAY_VCAP_H264 : (m.width & 2u) ? EXTDISPLAY_VCAP_HEVC : 0u;
     if (!vcaps) return -1;
     if (codec_out) *codec_out = (vcaps & EXTDISPLAY_VCAP_H264) ? "h264" : "hevc";
-    if (extdisplay_hello_full(hello, sizeof hello, 320, 240, 1.0, vcaps, "host", "model", offer_caps) < 0) return -1;
+    if (extdisplay_hello_full(hello, sizeof hello, 320, 240, 1.0, 60, vcaps, "host", "model", offer_caps) < 0) return -1;
     if (ipc_send_op(w, EXTDISPLAY_IPC_HELLO, hello, 0) < 0) return -1;
     return peer_next(w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, hello) == 0 ? 0 : -1;
 }

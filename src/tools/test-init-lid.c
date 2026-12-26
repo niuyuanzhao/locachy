@@ -669,7 +669,7 @@ int main(int argc, char **argv)
         ext->holding = 1;
         lid_changed(1);
         assert(sigterm_count == 1 && sigkill_count == 0 && file_number("extcg/cgroup.kill") == 0);
-        mono_s += (EXTDISPLAY_LID_STOP_MS / 1e3) + 0.1;
+        mono_s += (LINKS_STOP_MS / 1e3) + 0.1;
         lid_changed(0);
         assert(sigkill_count == 1 && last_killed_pid == 7778 && file_number("extcg/cgroup.kill") == 1);
         lid_changed(0);
@@ -735,9 +735,11 @@ int main(int argc, char **argv)
         ext->pid = 7782;
         ext->holding = 1;
         ext->screens = 1;
-        lid_changed(0); /* non-edge recheck: latches lock_due before stopping extdisplay */
-        assert(sigterm_count == 1 && locked && sleeps == 0);
+        lid_changed(0); /* docked, already closed: a device change leaves the live link alone */
+        assert(sigterm_count == 0 && !locked && sleeps == 0);
         file_text("drm/card0-HDMI-A-1/status", "disconnected\n");
+        lid_changed(0); /* undocked now: latch the idle lock before stopping the link */
+        assert(sigterm_count == 1 && locked && sleeps == 0);
 
         assert(unlink(cg_kill) == 0 && unlink(cg_freeze) == 0 && rmdir(cg) == 0);
         puts("PASS lid close force-stops extdisplay (graceful SIGTERM, bounded cgroup.kill, never frozen) and locks by union");

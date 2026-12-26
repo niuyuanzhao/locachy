@@ -7,11 +7,21 @@
 
 /* Same-version frontend → broker, one ASCII line per SOCK_SEQPACKET:
  *   snapshot (subscribes), pair NAME INDEX ADDRESS, choose SLOT,
- *   drop SLOT released, cancel (cable only), release, lan start, lan stop;
+ *   drop SLOT released, cancel (cable only), release, lan start, lan start wired
+ *   (without the option extdisplay_lan, which then adds the wireless
+ *   interfaces, live), lan stop;
+ *   send off (default), send on (paired hosts may also view this computer's
+ *   screen: the first that asks has it), send now (this computer shows its
+ *   screen and no other: hosts that ask to view it are the candidates, and
+ *   choose opens one; a host that offers a picture is held but no candidate,
+ *   and a cable session guest can only be remembered: choose does nothing, and
+ *   one that is declined or not saved is released), viewer-drop SLOT;
  *   pair open, pair cancel, pair accept, pair decline (the LAN pairing window);
  *   remember SLOT, remember accept SLOT, remember decline SLOT (a cable guest
  *   that authenticated with the session code).
  * Broker → frontend:
+ *   waiting (once, before any other line: another broker has not ended yet; the
+ *   commands are read when it has);
  *   iface NAME DRIVER CARRIER INDEX ADDRESS (zero or more), end, changed;
  *   preparing NAME STEP, host peer HOSTNAME, host code, ready NAME LINKLOCAL PORT;
  *   lan off, lan waiting, lan listening IFNAME[ IFNAME…], lan refused tor,
@@ -22,6 +32,12 @@
  *   best link (its held slot on a worse link goes first with candidate-gone);
  *   candidate-request SLOT, candidate-gone SLOT, paired (one SCM_RIGHTS stream),
  *   session-ended SLOT peer-closed|released|replaced|error;
+ *   viewer SLOT LINK PEERID NAME (one SCM_RIGHTS stream: a paired host is told
+ *   viewing and waits for this computer's screen; one at a time, also beside a
+ *   session; from here on its slot is no candidate, if it was one),
+ *   viewer-ended SLOT peer-closed|released|replaced|off|unpaired|error (once per
+ *   viewer: replaced by a newer view of the same host or by the one chosen, off
+ *   by send off, unpaired when its pairing is gone);
  *   ended REASON (cable only), error TEXT, error retry TEXT;
  *   pair code DIGITS SECONDS (the window is open: its 8 digits and the whole
  *   seconds left; sent again when a sender waiting for the person leaves),
@@ -31,7 +47,7 @@
  *   remember name SLOT NAME, remember saved SLOT PEERID NAME,
  *   remember failed SLOT TEXT.
  * Names at the end of a line may contain spaces. Pairing commands that cross
- * the end of a window or of their slot are ignored, like choose. */
+ * the end of a window or of their slot are ignored, like choose and viewer-drop. */
 #define EXTDISPLAY_BROKER_LINE_MAX 512
 #define EXTDISPLAY_BROKER_SCAN_MAX 16
 #define EXTDISPLAY_BROKER_SLOTS 8
@@ -58,9 +74,14 @@
 #define EXTDISPLAY_BROKER_GROUPS "X25519:P-256"
 #define EXTDISPLAY_BROKER_SESSION_IDENTITY "locachy-session"
 #define EXTDISPLAY_BROKER_IDENTITY_LABEL "locachy-extdisplay-identity"
+/* The first character of a paired identity is what its connection is for: to
+ * show the host's picture here, or to view this computer's screen. The receiver
+ * knows it from the handshake, before it does anything with the connection. */
+#define EXTDISPLAY_BROKER_IDENTITY_DISPLAY 'p'
+#define EXTDISPLAY_BROKER_IDENTITY_VIEW 'v'
 #define EXTDISPLAY_BROKER_TAG_LABEL "locachy-extdisplay-tag"
 #define EXTDISPLAY_BROKER_NONCE_BYTES 16
-#define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p + 32 nonce hex + 32 HMAC hex */
+#define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p or v + 32 nonce hex + 32 HMAC hex */
 #define EXTDISPLAY_BROKER_TAG_HEX_LEN 16
 #define EXTDISPLAY_BROKER_TAG_BYTES (EXTDISPLAY_BROKER_TAG_HEX_LEN / 2)
 #define EXTDISPLAY_DISCOVERY_SERVICE "_locachy-ext._tcp"
@@ -69,6 +90,10 @@
  * never on the cable. A sender ranks one receiver's endpoints cable, then
  * wired, then wireless. */
 #define EXTDISPLAY_DISCOVERY_WIRELESS "w=1"
+/* What the receiver does, in TXT o: display (d) and send its own screen (s).
+ * Absent: display only. n: it wants to be shown now. */
+#define EXTDISPLAY_DISCOVERY_DOES_BOTH "ds"
+#define EXTDISPLAY_DISCOVERY_DOES_NOW "sn"
 #define EXTDISPLAY_DISCOVERY_TAGS_PER_KEY 15
 #define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 
@@ -114,17 +139,18 @@ struct extdisplay_broker_key {
 };
 
 enum { EXTDISPLAY_BROKER_NO_MATCH = -1, EXTDISPLAY_BROKER_SESSION = -2 };
-/* Derive a NUL-terminated paired identity or the binary tag for a nonce.
- * Both return 0 on success, -1 on crypto failure. */
+/* Derive a NUL-terminated paired identity (kind: EXTDISPLAY_BROKER_IDENTITY_*)
+ * or the binary tag for a nonce. Both return 0 on success, -1 on crypto failure. */
 int extdisplay_broker_identity(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
-                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
+                               const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES], char kind,
                                char out[EXTDISPLAY_BROKER_IDENTITY_LEN + 1]);
 int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
                           const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
                           unsigned char out[EXTDISPLAY_BROKER_TAG_BYTES]);
 /* Return the matching peer index, SESSION for the enabled session key, or
- * NO_MATCH. A well-formed paired identity is compared against every peer. */
-int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity);
+ * NO_MATCH. A well-formed paired identity is compared against every peer; its
+ * kind goes to *kind, which is 0 for any other. */
+int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity, char *kind);
 
 /* Library setup without the system openssl.cnf. */
 int extdisplay_broker_tls_init(void);
@@ -136,7 +162,7 @@ int extdisplay_broker_tls_check(SSL *ssl);
  * fd, then step it with stable per-handshake storage until completion.
  * The step returns POLLIN/POLLOUT to retry, 0 when authenticated, -1 on
  * failure (with a reason that never contains data from the peer). */
-struct extdisplay_broker_handshake { int peer; size_t wire_len; };
+struct extdisplay_broker_handshake { int peer; char kind; size_t wire_len; };
 int extdisplay_broker_tls_begin(SSL *ssl, int fd, struct extdisplay_broker_handshake *handshake);
 int extdisplay_broker_tls_step(SSL *ssl, struct extdisplay_broker_handshake *handshake, const char **reason);
 #endif

@@ -101,8 +101,9 @@ name in the directory that takes precedence over it.
     wireless (`e0`), CDC (`02`, `0a`) or printer (`07`) keeps its parent on
     (`power/control=on`). The interface rules also run on `bind`, because udev
     does not order the events of different devices.
-  - SATA hosts get `link_power_management_policy=med_power`; the DIPM variant is
-    left out, as it causes I/O stalls on some SSDs.
+  - SATA hosts that report `link_power_management_supported=1` get
+    `link_power_management_policy=medium_power`; the DIPM variant is left out,
+    as it causes I/O stalls on some SSDs.
   - I2C devices are left alone: touch controllers and pens sit there.
   - To change one rule, put a file of the same name in `/etc/udev/rules.d`; to
     disable the whole file, link it to `/dev/null` there.

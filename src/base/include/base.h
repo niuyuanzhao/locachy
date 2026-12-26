@@ -557,8 +557,20 @@ struct panel_hit {
  * program (first, and again each time process 1 gives them back after a
  * switch). The picture is shown again as it was; check what needs it. */
 #define K_SHOWN 0x1FF
-/* Root-only host power socket owned by process 1 (power-dbus <-> PID 1). */
+/* Process 1's socket for other root programs: power requests (power-dbus),
+ * update scans, display holds, input at another computer (labwc-control). */
 #define LOCACHY_POWER_SOCK "/run/locachy/power.sock"
+/* Keep the shared display and its programs running, whatever has the screens
+ * (home, a direct program, the lock), and start it if it is not. It is for as
+ * long as the returned connection stays open; -1 with errno: not to be had
+ * (EPROTO: this process 1 has no holds, until the update has replaced it).
+ * Process 1 writes lines to it, one per packet, no newline: `ready` once
+ * programs can connect to the display, then `locked` or `unlocked` as it is,
+ * and again at each change. Its last one, before it closes the connection,
+ * says why: `gaming` (an exclusive session has the computer), `stopped` (the
+ * display ended or cannot start). A holder that does not read is dropped once
+ * its socket is full. */
+int base_display_hold(void);
 
 /* Generic Linux evdev gamepad navigation (base/gamepad.c, glibc and musl).
  * Matches standard BTN_SOUTH/BTN_GAMEPAD controllers (never keyboards), maps

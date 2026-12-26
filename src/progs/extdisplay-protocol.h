@@ -19,20 +19,28 @@
 #define EXTDISPLAY_WIRE_MAX (8u * 1024u * 1024u) /* one payload */
 #define EXTDISPLAY_CONTROL_MAX 32767u            /* OpenDisplay's control demux limit */
 #define EXTDISPLAY_PREFIX_MAX 256u               /* a telemetry prefix before the first start code */
-#define EXTDISPLAY_DIM_MAX 4096u
-#define EXTDISPLAY_PIXELS_MAX (16u * 1024u * 1024u)
-#define EXTDISPLAY_FPS_MAX 60
+#define EXTDISPLAY_DIM_MIN 64u
+#define EXTDISPLAY_DIM_MAX 8192u
+#define EXTDISPLAY_PIXELS_MAX (8192u * 4608u)
+#define EXTDISPLAY_FPS_MAX 240
 #define EXTDISPLAY_SENDER_VERSION 1
 #define EXTDISPLAY_REQUEST_JSON "{\"type\":\"request\"}" /* lobby requests must use these exact bytes */
 /* Receiver-paced frames (like RFB's pull pacing, RFC 6143 7.5.3): the receiver's
  * hello carries "frameAck":true, and it sends exactly one frameShown per video
  * message, in order, once that picture was presented (page flip or plane commit
  * done) or dropped (failed to decode, replaced by a newer one, screen off). A
+ * receiver nobody can see (its window is covered) holds them back until it can
+ * be seen, which pauses the pictures; there is no deadline for one. A
  * sender that saw frameAck keeps at most EXTDISPLAY_FRAME_WINDOW video messages
  * unacknowledged: the pipeline depth (one on the wire or decoding, one queued),
  * not a tuning value. Control messages are never paced. */
 #define EXTDISPLAY_FRAME_WINDOW 2u
 #define EXTDISPLAY_FRAME_SHOWN_JSON "{\"type\":\"frameShown\"}"
+/* The other direction (a view): the peer asks to see this computer's screen in
+ * its TLS identity (extdisplay-broker-protocol.h) and is the display from then on:
+ * its hello comes once viewing has gone out. refused ends the connection. */
+#define EXTDISPLAY_VIEWING_JSON "{\"type\":\"viewing\"}"
+#define EXTDISPLAY_REFUSED_JSON(reason) "{\"type\":\"refused\",\"reason\":\"" reason "\"}"
 #define EXTDISPLAY_CANCEL_JSON "{\"type\":\"cancel\",\"scope\":\"all\"}"
 /* Negotiated in hello/welcome: only the receiver sends capsLockToggle. */
 #define EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON "{\"type\":\"capsLockToggle\"}"
@@ -50,10 +58,12 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_CAP_TABLET_NAME "tablet"
 #define EXTDISPLAY_CAP_CAPS_LOCK_NAME "capsLock"
 #define EXTDISPLAY_CAP_SCREEN_STATE_NAME "screenState"
+#define EXTDISPLAY_CAP_MOTION_NAME "motion" /* {"type":"motion","dx":..,"dy":..}: relative, in stream pixels */
 #define EXTDISPLAY_INPUT_TOUCH        (1u << 0)
 #define EXTDISPLAY_INPUT_TABLET       (1u << 1)
 #define EXTDISPLAY_INPUT_CAPS_LOCK    (1u << 2)
 #define EXTDISPLAY_INPUT_SCREEN_STATE (1u << 3)
+#define EXTDISPLAY_INPUT_MOTION       (1u << 4) /* only a sender takes it: never in a receiver's offer here */
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
                               EXTDISPLAY_INPUT_SCREEN_STATE)
 
@@ -138,8 +148,9 @@ int extdisplay_hello_input_caps(const char *data, size_t size, uint32_t *caps);
 uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_mode);
 
 /* The receiver's messages: their length, or -1 (invalid or does not fit).
- * hello always announces frameAck (EXTDISPLAY_FRAME_WINDOW above). */
-int extdisplay_hello_full(char *out, size_t size, uint32_t width, uint32_t height, double scale,
+ * hello always announces frameAck (EXTDISPLAY_FRAME_WINDOW above). fps: the
+ * panel's refresh rate, the most pictures a second worth sending. */
+int extdisplay_hello_full(char *out, size_t size, uint32_t width, uint32_t height, double scale, uint32_t fps,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps);
 /* A label as hello carries it: printable ASCII without quotes or backslashes,
  * runs of spaces collapsed, trimmed. Returns its length (0: nothing left). */

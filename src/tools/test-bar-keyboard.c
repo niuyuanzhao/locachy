@@ -581,6 +581,129 @@ static void warning_targets(int base)
     puts("PASS own-Tor targets: held Enter/repeats cannot confirm; cancel/replacement/lock/timeout/disconnect close clients; confirmed target retained");
 }
 
+/* A key pressed at another computer that shows this desktop, as labwc sends it
+ * to the dialog with the focus. */
+static void view_key(int code)
+{
+    for (unsigned state = 0; state < 2; state++) /* first the release of one pressed before */
+        assert(view_keyboard_event(NULL, NULL, 3, NULL, (union wl_argument[]){
+            { .u = 1 }, { .u = 1 }, { .u = (uint32_t)code }, { .u = state } }) == 0);
+}
+
+/* What the bar's socket answers to a request. */
+static void request_is(const char *path, const char *request, const char *expected)
+{
+    int fd = base_unix_connect(path, SOCK_SEQPACKET, NULL);
+    assert(fd >= 0 && send(fd, request, strlen(request), 0) == (ssize_t)strlen(request));
+    socket_request(0);
+    reply_is(fd, expected);
+}
+
+/* The seat released while another computer shows the desktop on an EXTD-
+ * output: seen without being ours. Dialogs open and take the keys labwc
+ * gives them, the clock ticks, clients get their answers; the lent devices
+ * stay untouched. Without the view all is as on a release. */
+static void view_while_released(const char *directory)
+{
+    int surface = 1, screen[2] = { 1, 1 }, saved_watching = tray_watching, saved_changed = tray_changed, pair[2];
+    uint64_t saved_generation = host_notes.generation;
+    struct bar *saved_bars = bars;
+    struct bar view = { .l.watch.snapshot.name = "EXTD-1f", .shown = 1 };
+    struct bar here = { .l.watch.snapshot.name = "HDMI-A-1", .shown = 1 };
+    view.l.surf = here.l.surf = (struct wl_surface *)&surface;
+    view.output = (struct wl_output *)&screen[0];
+    here.output = (struct wl_output *)&screen[1];
+    char path[256];
+    snprintf(path, sizeof path, "%s/open", directory);
+    open_fd = base_unix_listen(path, SOCK_SEQPACKET, 0600);
+    assert(open_fd >= 0);
+    bars = &here;
+    on_bar_signal(SIGUSR2);
+    keyboard_signals();
+    /* No other deadline: the clock's alone is measured. */
+    tray_watching = 1;
+    tray_changed = toast_active = 0;
+    bars_dirty = launcher_dirty = question_dirty = quick_dirty = notes_center_dirty = 0;
+    host_notes.generation = 1;
+    assert(!active && !desktop_seen() && wait_ms() == -1);
+    request_is(path, "open /x", "error the shared display is not on the screen");
+
+    view.next = &here;
+    bars = &view;
+    assert(!active && desktop_seen() && wait_ms() > 0 && wait_ms() <= 5000);
+    assert(overlay_screen(&question) == view.output);
+    request_is(path, "other", "error unknown request"); /* past the refusal */
+
+    view_xkb.st = xkb_state_new(layouts[0].map);
+    assert(view_xkb.st);
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal == MODAL_LAUNCHER && !grabbed && !grabs[0]);
+    key(KEY_DOWN, 1); key(KEY_DOWN, 0); /* a device still lent is not the bar's */
+    assert(launcher.list.selected == 0 && !keys_down);
+    while (strcmp(launcher.items[launcher.list.selected].name, "files") != 0) view_key(KEY_DOWN);
+    xkb_state_update_key(view_xkb.st, KEY_LEFTALT + 8, XKB_KEY_DOWN);
+    signalled = asked = 0;
+    view_key(KEY_F);
+    assert(visible_modal == MODAL_LAUNCHER && !asked); /* a shortcut is not the F key */
+    xkb_state_update_key(view_xkb.st, KEY_LEFTALT + 8, XKB_KEY_UP);
+    keys_down = 1; /* a lent keyboard's key, read from the device */
+    view_key(KEY_F);
+    assert(visible_modal == MODAL_LAUNCHER && !asked);
+    keys_down = 0;
+    view_key(KEY_F);
+    assert(visible_modal == MODAL_NONE && asked == 1 && !grabbed && !grabs[0]);
+
+    modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_NOTES, .bar = &view });
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal == MODAL_NOTES);
+    view_key(KEY_ESC);
+    assert(visible_modal == MODAL_NONE);
+
+    /* A question is answered in the view, or ends with it as on a release. */
+    for (int gone = 0; gone < 2; gone++) {
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+        modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://view.invalid/" });
+        warning_tick();
+        assert(visible_modal == MODAL_WARNING);
+        if (gone) {
+            bars = &here;
+            warning_tick();
+        } else view_key(KEY_ESC);
+        assert(!question_active() && again.client == -1);
+        reply_is(pair[1], "error cancelled");
+    }
+    bars = &view;
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
+    assert(visible_modal == MODAL_LAUNCHER);
+    bars = &here;
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
+    assert(visible_modal == MODAL_NONE);
+    modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
+    assert(visible_modal == MODAL_NONE);
+    bars_dirty = launcher_dirty = question_dirty = quick_dirty = notes_center_dirty = 0;
+    assert(wait_ms() == -1);
+
+    /* The seat taken again: the focused window's screen decides, view or not. */
+    bars = &view;
+    on_bar_signal(SIGUSR1);
+    keyboard_signals();
+    question.pin = here.output;
+    assert(active && overlay_screen(&question) == here.output);
+    question.pin = NULL;
+    xkb_state_unref(view_xkb.st);
+    view_xkb.st = NULL;
+    bars = saved_bars;
+    tray_watching = saved_watching;
+    tray_changed = saved_changed;
+    host_notes.generation = saved_generation;
+    close(open_fd);
+    open_fd = -1;
+    unlink(path);
+    puts("PASS a view while the seat is released: dialogs open and take its keys, the clock ticks, clients are answered, "
+         "no device is grabbed; without it all is as on a release");
+}
+
 static void launcher_keys(void)
 {
     char fixdir[] = "/tmp/bar-launch-XXXXXX", cg[256], path[512];
@@ -1008,6 +1131,7 @@ static void launcher_keys(void)
     assert(active && visible_modal != MODAL_LAUNCHER);
     puts("PASS the launcher closes when another window gets the focus or the seat is released (home, the lock), "
          "and opens neither from a click nor from Alt+F1 while it is released");
+    if (!display) view_while_released(fixdir); /* its screens are made up */
 
     /* Cleanup temp fixture */
     for (size_t i = 0; i < sizeof bins / sizeof *bins; i++) {

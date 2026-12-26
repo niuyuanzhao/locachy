@@ -121,10 +121,10 @@ static void test_capabilities(void)
     /* Without optional inputs hello keeps the 5-entry input list; opted-in names are appended. */
     char s[1024];
     const uint32_t vcaps = EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC;
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, vcaps, NULL, NULL, 0) > 0 &&
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, vcaps, NULL, NULL, 0) > 0 &&
           strstr(s, "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"]") &&
           !strstr(s, "\"touch\"") && !strstr(s, "\"tablet\""));
-    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, vcaps, "yoga", "X1 Yoga",
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, vcaps, "yoga", "X1 Yoga",
                                 EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET) > 0 &&
           strstr(s, "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"touch\",\"tablet\"]"));
     printf("%s: capability negotiation and hello/welcome parsing\n", failures ? "FAIL" : "PASS");

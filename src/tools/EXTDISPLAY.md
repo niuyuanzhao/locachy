@@ -2,16 +2,24 @@
 
 `extdisplay` turns a LOCachy computer into an extended display for another computer over a Thunderbolt/USB4 link or the local network. The sender creates a virtual display, streams it to LOCachy, and forwards LOCachy keyboard, trackpad, mouse, multi-touch touchscreen, and stylus pen input back to the sender.
 
+It also works the other way round: a paired computer shows this computer's desktop and uses it. There are two entries on home, two ways to use it, and no third:
+
+- **Extended display** (`extdisplay`): this computer is a screen for the other one. While it is open, paired computers may also show this computer's screen, if you switch that on.
+- **Send screen** (`sendscreen`): this computer sends its picture to a paired computer, and its own screen becomes an information panel.
+
+While neither is open, nothing listens and nothing is sent (see [Showing This Computer on a Paired Computer](#showing-this-computer-on-a-paired-computer)).
+
 ## Components
 
 | File | Role |
 |---|---|
-| `progs/extdisplay.c` | Frontend: screen output (non-blocking DRM page-flip + multi-plane dma-buf), keyboard, pointer, multi-touch, and tablet pen forwarding, session lifecycle. |
+| `progs/extdisplay.c` | Frontend of both ways: setup screen and panel, screen output (non-blocking DRM page-flip + multi-plane dma-buf), keyboard, pointer, multi-touch, and tablet pen forwarding, session lifecycle. |
 | `progs/extdisplay-worker.c` | Sandboxed worker (`nobody`, Landlock, seccomp): framing, JSON, and video decoding. |
 | `progs/extdisplay-protocol.[ch]` | Framing, capability negotiation (`h264`/`hevc420`/`hevc444`/`hevc`, `touch`/`tablet`), and control/input messages. |
 | `progs/extdisplay-decode.[ch]` | FFmpeg (`libavcodec`, `libavutil`, `libswscale`) H.264/HEVC decoding, VA-API hardware capability probing, and multi-plane VPP dma-buf export. |
 | `progs/extdisplay-ipc.h`, `progs/extdisplay-client.c` | `SOCK_SEQPACKET` IPC with sealed read-only memfd frames. |
-| `progs/extdisplay-setup.[ch]` | Pairing and link status client. |
+| `progs/extdisplay-setup.[ch]` | The frontend's client of the broker: pairing and link status, and one engine per view of this computer's screen, with what it tells of the view. |
+| `progs/extdisplay-sender.c`, `extdisplay-encode.[ch]` (`locachy-extdisplay-send`) | The side that sends: the engine of one view (`--stream`), and the command that dials another LOCachy receiver. |
 | `progs/extdisplay-broker.c`, `extdisplay-broker-net.c`, `extdisplay-broker-pump.c`, `extdisplay-broker-tls.c`, `extdisplay-broker.h`, `extdisplay-broker-protocol.h` | Broker: Thunderbolt interface lease in an isolated network namespace, LAN listener in `locachy-net`, and one TLS 1.2 PSK lobby. |
 | `progs/extdisplay-pair.[ch]` | Pairing by code: SPAKE2+ (Botan's C FFI), the sealed messages after it, and the credential handed to a sender (also when remembered on the cable). |
 | `progs/extdisplay-advertise.c`, `extdisplay-discovery.[ch]` | Interface-scoped mDNS/DNS-SD discovery on the cable and eligible LAN links. |
@@ -41,7 +49,7 @@ When `extdisplay` is opened on LOCachy:
 
 1. `extdisplay-broker` moves the verified `thunderbolt-net` interface into an isolated network namespace, configures link-local IPv6, and starts `extdisplay-advertise` to publish `_locachy-ext._tcp.local.` on that link. While it waits, the screen names who may connect: each paired host by the name it was paired under (`locachy-pair`), and "a new host" while the link still offers the session code (`extdisplay_paired_only="0"`); with no paired host it says "a host".
 2. The macOS background service discovers the receiver on the Thunderbolt link and connects using a stored credential or the advertised session code, as described below.
-3. Once a host is selected to use the display, the receiver sends `hello` with its physical panel dimensions (`pixelsWide × pixelsHigh`), scale, sanitized `host` and `model` identifiers, exact hardware-backed video codecs (`h264`, `hevc420`, `hevc444`, `hevc`), and input capabilities (negotiating `"touch"`, `"tablet"`, `"capsLock"` and `"screenState"` alongside the five core input capabilities).
+3. Once a host is selected to use the display, the receiver sends `hello` with its physical panel dimensions (`pixelsWide × pixelsHigh`), scale, the panel's refresh rate (`displayMaxFrameRate`; a sender sends no more pictures than that), sanitized `host` and `model` identifiers, exact hardware-backed video codecs (`h264`, `hevc420`, `hevc444`, `hevc`), and input capabilities (negotiating `"touch"`, `"tablet"`, `"capsLock"` and `"screenState"` alongside the five core input capabilities).
 4. From the receiver's reported panel dimensions, the sender automatically computes HiDPI scaling presets and synthetic physical geometry for any mainstream aspect ratio and panel resolution (exposing 5 proportional steps in System Settings → Displays **Larger Text ↔ More Space**, with 1:1 HiDPI and 1:1 native modes), and persists each machine's choice by `(host, model, pixelsWide × pixelsHigh)` in `~/Library/Application Support/LOCachy/display-modes.json`. At `1:1` modes, frames stream untouched; at scaled modes, the sender captures at backing resolution and applies Apple `MetalPerformanceShaders` (`MPSImageLanczosScale`) downscaling before streaming at the panel's physical resolution.
 
 ### TLS v2 and DNS-SD
@@ -49,8 +57,8 @@ When `extdisplay` is opened on LOCachy:
 Update the sender and receiver together; v1 connections are refused. Both ends require TLS 1.2, `ECDHE-PSK-CHACHA20-POLY1305` (0xCCAC), groups `X25519:P-256`, and ALPN `locachy-extdisplay-v2`. There are no certificates, session tickets, resumption, renegotiation, or compression. Authentication uses a 16-byte PSK. Both ends check the negotiated profile before exchanging control or display messages.
 
 - **Cable session code:** the 26-symbol Base32 `code` is a fresh 16-byte key for the current attempt. When the receiver accepts it, the sender uses the TLS identity `locachy-session`.
-- **Paired host:** the sender generates a fresh 16-byte nonce for each connection. The TLS identity is `p` followed by the nonce and the first 16 bytes of `HMAC-SHA256(PSK, "locachy-extdisplay-identity" || nonce)`, both in lowercase hex (65 characters in total). The label has no separator or trailing NUL. The receiver compares the HMAC in constant time against all loaded peers and uses the matching PSK. The stored `extdisplay_identity` remains a record-format check; it is not sent.
-- The advertisement has `pv=4` and `n`, a fresh 16-byte nonce in lowercase hex, and only these optional fields: `t0`, `t1`, `t2` and `code`. Each paired host contributes a tag: the first 8 bytes of `HMAC-SHA256(PSK, "locachy-extdisplay-tag" || n_bytes)` in lowercase hex. The tags are shuffled and concatenated, up to 15 per field, starting with `t0` and omitting empty fields. `code` appears only while the receiver accepts it. The instance name is random per attempt; neither the advertisement nor the TLS identity exposes a stable host ID.
+- **Paired host:** the sender generates a fresh 16-byte nonce for each connection. The TLS identity is one letter, `p` when the host shows its own picture here (a display) or `v` when it asks for this computer's picture (a view), followed by the nonce and the first 16 bytes of `HMAC-SHA256(PSK, "locachy-extdisplay-identity" || nonce)`, both in lowercase hex (65 characters in total). The label has no separator or trailing NUL. The receiver compares the HMAC in constant time against all loaded peers and uses the matching PSK. The stored `extdisplay_identity` remains a record-format check; it is not sent.
+- The advertisement has `pv=4` and `n`, a fresh 16-byte nonce in lowercase hex, and only these optional fields: `t0`, `t1`, `t2`, `code` and `o`. `o` says what the receiver does: absent, it is a display only; `ds`, it is a display and may be shown; `sn` (Send screen), it is no display and wants to be shown now. Each paired host contributes a tag: the first 8 bytes of `HMAC-SHA256(PSK, "locachy-extdisplay-tag" || n_bytes)` in lowercase hex. The tags are shuffled and concatenated, up to 15 per field, starting with `t0` and omitting empty fields. `code` appears only while the receiver accepts it. The instance name is random per attempt; Send screen keeps the one it began with for as long as it is open, so that a host can tell this opening from the next. Neither the advertisement nor the TLS identity exposes a stable host ID.
 - Discovery ignores unknown, duplicate, or malformed TXT fields. A matching tag selects the stored credential even if a code is also present. Otherwise the sender uses the code on the cable, or ignores the advertisement if there is no code. The sender recognizes a paired receiver by the matched credential, and an unpaired receiver by the current instance name.
 
 ## Local Network
@@ -62,6 +70,7 @@ Enable **Extended display over the network** under **Settings → Input & Output
 - Full-system Tor blocks LAN listening, including during an existing LAN session. The setup screen shows the refusal; when Tor turns off, listening can resume automatically if still enabled.
 - Only hosts already paired for Extended display can connect over the network. The cable code is never published or accepted there. A new host can be paired there with an 8-digit code (see [Pairing a New Host](#pairing-a-new-host)).
 - If the same paired host is reachable several ways, the cable is preferred, then a wired network interface, then a wireless one (listed as **cable**, **network** and **wireless network**). A host already showing moves to its better link without another countdown; a different host on a better network interface does not take over, only one on the cable does.
+- **Send screen** needs no option for a wired network: it listens on Ethernet as soon as it is open. On wireless interfaces it listens only with `extdisplay_lan="1"`.
 - On a wireless interface (one with `phy80211` or `wireless` under `/sys/class/net/IF`) the receiver publishes under an instance name of its own and adds `w=1`, so a sender that reaches the same receiver several ways uses the cable first, then a wired interface, then a wireless one.
 - Every eligible network is used, including untrusted ones. Leave the switch off on networks where you do not want the receiver to advertise or accept connections.
 
@@ -87,7 +96,7 @@ A host without a stored credential can be paired from the receiver in two ways: 
 
 ### With a code over the network
 
-1. Turn on **Extended display over the network** and open `extdisplay`. Press `P` on the setup screen. If the receiver is not listening on the network, the screen says why instead of opening a window.
+1. Turn on **Extended display over the network** and open `extdisplay`; or open Send screen, which needs no option on a wired network. Press `P` on the setup screen. If the receiver is not listening on the network, the screen says why instead of opening a window.
 2. The screen shows an 8-digit code in large digits (for example `1234 5678`) and how long is left: "Type this code on the host within 1:59". The window is open for two minutes. While it is open, the network advertisement carries `pair=1` and the receiver's name; the code itself is never advertised or sent.
 3. On the host, choose the receiver and type the code, with or without the space: **Pair with NAME…** in the macOS sender's menu, or `locachy-extdisplay-send --pair-code - --peers-dir DIR` on a Linux host (the code on standard input).
 4. When the code matches, the receiver asks **Pair with NAME? Enter: pair   Esc: refuse**. `Enter` saves the host and sends it its credential; `Esc` refuses it and closes the window. Only one host at a time can wait for this answer; another host trying meanwhile is told to try again. If the host asking disconnects first, the code is shown again for the rest of the two minutes.
@@ -121,6 +130,70 @@ While a host is using the display:
 - Unplugging the cable ends only the cable session or attempt. An active LAN session keeps running, and the receiver prepares the cable again when it returns. If the sender restarts, the receiver returns to waiting when that session ends. The setup screen shows why the last session ended until the next session, `Enter` or `F5`. A final local refusal (for example, no hardware decoder in hardware-only mode) pauses both listeners; `Enter`, `F5`, or a change to the cable link resumes both. `Esc` stops waiting on both and requires `Enter` or `F5` to resume. While waiting, `Super+Esc` goes home and `Ctrl+Q` quits.
 - Closing one session returns to the waiting screen without ending the attempt. Rejecting a failed handshake does not end the wait. While `extdisplay` is open, an attempt that ends (for example, by cancelling or timing out without a waiting host) while the cable keeps carrier keeps the interface in its session namespace for the next attempt; quitting `extdisplay`, unplugging the cable, or a lease that fails while it is prepared returns it to `locachy-net`. The firewall's Thunderbolt port is the one `extdisplay-broker --print-port` prints, the same definition the listener uses. The broker classes each refusal: `error retry TEXT` is one the frontend repeats on its own in a short burst (a lease still settling, a link not ready yet), `error TEXT` is final and shown.
 - While `extdisplay` is open, its broker keeps the Thunderbolt/USB4 host controllers out of automatic suspend (`power/control` is `on`), so a replug is not missed while a controller sleeps; it returns them to `auto` when it exits. Nothing is held while `extdisplay` is closed. Separately, when a Type-C partner appears (`90-locachy-network.rules`) and a background Thunderbolt mode is on (`extdisplay_tb_shared="1"`, or `service_compute` with `compute_bind_tb="1"`), `network-client --wake-tb` makes one read-only wake of the host controllers through their sysfs attributes; it never writes `power/control`.
+
+## Showing This Computer on a Paired Computer
+
+There are two ways. In the first this computer is an extended display and may also be shown; in the second it only sends. Both use the same pairing: a computer paired for one is paired for the other. One of the two is open at a time: opening one ends the other. While neither is open, nothing listens for this and no computer can show this one. The shared display (desktop) must be installed for both.
+
+### While Extended Display Is Open
+
+Both directions work, also at the same time: this computer can be another one's extended display, and paired computers can open this computer's own desktop in a window and use it. For the second, switch on **Allow paired computers to show this screen** (`extdisplay_send`, off by default). It is remembered, and it only allows: the other computer decides whether it shows this screen, and this one sends nothing until it does. On a Mac with the companion that is the switch **Show NAME's screen**, remembered for each computer; the picture is sent while both switches are on.
+
+- **Switching it on.** Press `S` on `extdisplay`'s setup screen, or use the row in **Settings → Input & Output → Display & Monitor**: both are the same option. Switching it off ends a view that is open. The option is for this way only: Send screen neither needs it nor changes it.
+- **While nobody has it open**, `extdisplay` listens as it always does, and its advertisement also says that this computer may be shown. There is no virtual screen, no capture and no encoder, and its screens and locking are as without the option.
+- **Going home from `extdisplay`** ends nothing while the option is on: it listens and sends in the background until you quit it. With the option off, it is paused in the background like any other program; if you then switch the option on in Settings, it applies when you return to `extdisplay`.
+- **One at a time.** One computer has it open at a time, another is told that this one is busy. The same computer opening a new view replaces its older one.
+- **Over what.** The Thunderbolt/USB4 cable, and the local network if **Extended display over the network** is on, with the same interfaces, port, firewall openings and Tor rule as for the extended display.
+
+### Send Screen
+
+Open **Send screen** on home. Opening it is the command to send: the picture goes to a paired computer as soon as one is there, and this computer's own screen shows an information panel. No option has to be on. Quitting it ends the sending; going home or to another program does not.
+
+- **Cables.** A Thunderbolt/USB4 cable, or wired Ethernet: through a switch or router, or a network cable straight from one computer to the other. Wireless networks only if **Extended display over the network** (`extdisplay_lan`) is on. Under full-system Tor it does not listen on any network, only on the Thunderbolt/USB4 cable.
+- **The other computer** must be paired, and needs a program that can show this one: on a Mac, the companion. The Mac opens the picture by itself, whatever its switch **Show NAME's screen** says. Closing its window ends the picture; it then comes back only when you open Send screen again, or if that switch is on.
+- **Pairing a computer** works as in Extended display, from here: `P` shows a code for the network, and a new computer on the Thunderbolt/USB4 cable is listed as **not paired yet** and remembered with `R` (see [Pairing a New Host](#pairing-a-new-host)). It cannot show this screen before that.
+- **Several computers.** The panel lists those that are there and the paired ones that are not. The choice is made as in [Choosing a Host](#choosing-a-host), with the same countdown and the same default host (`D`, `extdisplay_default_host`). Select another one and press `Enter`: the picture goes there and ends where it was. A computer whose picture was cut off, by a pulled cable or a dropped connection, has it again as soon as it is back; the others wait ten seconds for that. One you moved the picture away from does not take it back while another one has it.
+- **The panel** says who shows this screen and over which link, the picture's size and scale, the pictures sent a second and how many both computers agreed on at most, the codec and what encodes it, the data rate, and the delay from taking a picture here until it is on the other screen. A value that is not known yet is shown as that. It is measured once a second, and only while the panel is on the screen.
+- **Keyboard and mouse.** When the picture starts, this computer's own keyboard, mouse and controllers go to the desktop that is sent; a pairing question that is open here is answered first. Touch screens and their pens stay with the panel. When the picture ends they come back to the panel, which says why, and Send screen waits for the next computer.
+- **Locking.** While this computer is locked, the lock screen has its screen, the other computer gets no picture, and what is typed there does not arrive. After unlocking, all goes on as before.
+
+| Key | On the panel |
+|---|---|
+| `Enter` | The keyboard and mouse go to the desktop; with another computer selected, the picture goes to that one |
+| `Super+Esc` | On the desktop: back to the panel. On the panel: home, and the sending goes on |
+| `Up`, `Down` | Select a computer |
+| `D`, `P`, `R` | Set or clear the default, pair by code, remember a new computer on the cable |
+| `F1` | All keys |
+| `Ctrl+Q` | Quit, asking first while a computer shows this screen |
+
+### In Both Ways
+
+- **Who can.** Only a computer paired for Extended display (see [Pairing a New Host](#pairing-a-new-host)); the cable's session code is not enough. Removing its pairing ends its view.
+- **Size and frame rate.** The picture has exactly the pixels of the window that shows it, one for one: nothing is scaled. Resizing the window resizes this desktop, and full screen takes that screen's pixels. The largest picture is 8192 pixels on a side and 8192 × 4608 in all; a larger window gets a smaller picture. There are never more pictures a second than the refresh rate of the screen that shows them, 240 at most.
+- **Input.** Keyboard, pointer, scrolling and touch come from the other computer; this computer's own keyboard, mouse and controllers go on working in what is shown.
+- **A locked computer shows and accepts nothing.** While this computer is locked the other one gets no picture, and what is typed there does not arrive. Unlock it here to go on. While the gaming session has this computer there is no desktop to show: the view ends, the other computer says so and asks again by itself.
+
+| `rc.conf` key | Default | What it controls |
+|---|---|---|
+| `extdisplay_send` | `"0"` | `"1"` allows paired computers to show this computer's screen while Extended display is open. |
+| `extdisplay_send_screens` | `"only"` | This computer's own screens while one has it open beside Extended display (**Screens while it is shown elsewhere**). `"only"`: they are off, the picture is only there, and they come back when the view ends, however it ends. `"extend"`: they stay on, and the picture is one more screen beside them. In Send screen this computer's screen shows the panel. |
+
+### A View on the Wire
+
+TLS, framing, the frame window (`frameAck`, `frameShown`) and `ping`/`pong` are those of the extended display. The viewer dials, as every host does, with an identity that begins with `v`; the receiver therefore knows a view from the handshake. It is never a candidate for the display, and a connection made with `p` never becomes one. A view and a display session are two connections, and neither waits for the other.
+
+1. With Extended display open the receiver answers the handshake with `{"type":"viewing"}`, or with `{"type":"refused","reason":"off"|"busy"}` and closes. In Send screen it holds the viewer first, as it holds hosts for the display: `{"type":"held"}`, with `"showing":NAME` while another computer has the picture, and again when that changes; `viewing` follows when this one is chosen here. The viewer sends nothing before `viewing`.
+2. The viewer then takes the display's part: it sends `hello` with the size and scale of its window, `"displayMaxFrameRate"` (the refresh rate of the screen the window is on, 1 to 240), `"frameAck":true` and `"displayConfig":true`, and may list `"motion"` in `input`. This computer answers `welcome`, which echoes `displayConfig` and the optional inputs both know, then `streamConfig` and video.
+3. `{"type":"displayConfig","pixelsWide":W,"pixelsHigh":H,"scale":S,"displayMaxFrameRate":R}`, sent by the viewer at any time after `welcome` (`scale` as in `hello`), asks for another size or rate. Each one is answered, in order, by exactly one `streamConfig`, also when nothing changed, and the next video message after it is a keyframe of that size. The viewer sends the next one only after that answer, so while a window is dragged only its newest size waits. `frameShown` goes on across it, one for every video message.
+4. `streamConfig` has even sizes, never larger than asked; `framesPerSecond` is the lower of the viewer's `displayMaxFrameRate` and what this computer's output and encoder do at that size.
+5. `{"type":"motion","dx":DX,"dy":DY}` moves the pointer by that many stream pixels, for a viewer that has captured its own pointer, as in games; `pointer` stays absolute. `button` takes the evdev codes 272 to 279.
+6. While this computer is locked it sends `{"type":"screenState","on":false}` and no video, and drops input.
+7. When this computer ends the view, or a newer view of the same host or another computer chosen here replaces it, the viewer gets `{"type":"closing"}`.
+8. When there is no desktop to show (an exclusive gaming session has this computer, or its shared display ended or cannot start), its last message is `{"type":"unavailable","reason":"gaming"|"stopped"}`, at any time after `viewing` and without `closing`. The viewer shows the reason and asks again by itself.
+
+`extdisplay-broker` has the port, the cable and the advertisement for both directions. After `send on` it passes each view to `extdisplay` as `viewer SLOT LINK PEERID NAME` with the decrypted stream attached, and reports its end once as `viewer-ended SLOT REASON` (`peer-closed`, `released`, `replaced`, `off`, `unpaired` or `error`). For Send screen the frontend says `send now` before anything else, and then `lan start wired`: viewers are then announced as candidates, like hosts for the display, `choose SLOT` opens one, and `viewer` and `viewer-ended` follow as above. One broker runs at a time; a second one says `waiting` and goes on when the first has ended.
+
+For each view `extdisplay` starts one engine, `locachy-extdisplay-send --stream 3 --viewer NAME --control 4`. On the control descriptor it answers `stats` with one line of what was agreed and sent (`stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS`, also unasked after every `streamConfig`), and says `state locked` or `state shown`, and `state gaming` or `state stopped` before it ends for want of the shared display; it never waits for the panel. Only the engine asks process 1 to keep the shared display running, makes the virtual output, captures and encodes, and it ends with its stream.
 
 ## Linux Host Sender (`locachy-extdisplay-send`)
 

@@ -76,6 +76,10 @@ if [ "$(uname -s)" = Linux ]; then
     $cc $cflags "$src/tools/test-extdisplay-setup.c" "$src/progs/extdisplay-setup.c" $link \
         -o "$out/test-extdisplay-setup"
     "$out/test-extdisplay-setup"
+    # extdisplay's side of showing this computer elsewhere: the option and the engines.
+    $cc $cflags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay-setup-send.c" "$src/progs/extdisplay-client.c" \
+        "$src/progs/extdisplay-protocol.c" $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay-setup-send"
+    "$out/test-extdisplay-setup-send"
     # Without its two channels the worker must refuse to run (exit 78), never decode.
     rc=0
     "$out/extdisplay-worker" 3<&- 4<&- </dev/null >/dev/null 2>&1 || rc=$?

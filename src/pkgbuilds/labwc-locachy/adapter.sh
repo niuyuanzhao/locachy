@@ -41,6 +41,7 @@ prepare() {
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/drop-gate.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/keyboard-locks.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/floating-usable-area.patch" || return
+    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/backend-lifetime.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/virtual-output-ipc.patch" || return
     cp -- "$srcdir/locachy-clipboard.c" "$srcdir/labwc/src/locachy-clipboard.c" || return
     cp -- "$srcdir/locachy-clipboard.h" "$srcdir/labwc/include/locachy-clipboard.h" || return

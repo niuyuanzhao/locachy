@@ -1605,15 +1605,15 @@ def host_snapshot():
 
 
 def plan(check_source=True, apps_commit=None):
-    """The plan: (target, kind, what, old, new) rows. A newer LOCachy source is
-    looked for first; when this updater then cannot check the host (its
-    recipes, contracts or mirrors fail), the plan still offers that source, and
-    the updater it brings checks the rest: an old updater never keeps a system
+    """The plan: (target, kind, what, old, new) rows. Look for newer LOCachy
+    source first. Even if this updater finds no host work, offer to check the
+    host again with the new recipes. If checking fails, still offer that source
+    and let the new updater check the rest: an old updater never keeps a system
     from the source that repairs it."""
     note = board_note()  # first: its layer is one of the inputs
     initial_inputs, rows = plan_inputs(), [("host", "note", f"{BOARD_KERNEL}: {' '.join(note.split())}", "", "")] if note else []
-    after_rows = lambda: [("host", "rebuild", CHECKED_AFTER_SOURCE, "", "")] + [
-        row for name in containers()
+    after_rows = lambda names=(): [("host", "rebuild", CHECKED_AFTER_SOURCE, "", "")] + [
+        row for name in names
         for row in ((name, "state", container_state(name), "", ""), (name, "rebuild", CHECKED_AFTER_SOURCE, "", ""))]
     src_rows = lambda u: [("locachy", "repo", "locachy-src", u[0], u[2]),
                           ("locachy", "rebuild", f"new source and recipes from branch {u[3]} (make.sh --boot)", u[0], u[1]),
@@ -1623,7 +1623,7 @@ def plan(check_source=True, apps_commit=None):
     if source_state() == "setup":
         rows = [("locachy", "rebuild", "finish the installed source setup, then check and apply", "", ""),
                 ("locachy", "note", "source setup did not finish; Apply retries it before checking the rest", "", "")]
-        return Plan(after_rows() + rows, initial_inputs)
+        return Plan(after_rows(containers()) + rows, initial_inputs)
     try:
         src_upd = check_source_update() if check_source else None
     except SourceNotChecked as e:
@@ -1706,7 +1706,7 @@ def plan(check_source=True, apps_commit=None):
         host_changes = any(r[0] == "host" and r[1] != "note" for r in rows)
         current = host_hash()
         if src_upd:
-            rows += src_rows(src_upd)
+            rows += src_rows(src_upd) + ([] if host_changes else after_rows())
         elif locachy_msg := (
             "its programs: not yet built from the installed LOCachy source (make.sh --boot)" if source_state() == "rebuild" else
             "its programs, against the updated host (make.sh --boot)" if host_changes else
@@ -1745,7 +1745,7 @@ def plan(check_source=True, apps_commit=None):
         why = str(e).replace("\t", " ").replace("\n", " ")
         print(f"locachy-pkg: this updater cannot check the host ({why}); the LOCachy source update comes first",
               file=sys.stderr)
-        rows = (src_rows(src_upd) + after_rows() +
+        rows = (src_rows(src_upd) + after_rows(containers()) +
                 [("host", "note", f"not checked by the installed updater: {why}", "", "")])
         return Plan(rows + apps_rows(check_source, apps_commit), initial_inputs)
 

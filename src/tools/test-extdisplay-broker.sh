@@ -3,21 +3,28 @@
 #   build    the broker with the production flags;
 #   code     pairing-code encoding and canonical decoding;
 #   tls      the cable TLS profile on loopback, through the broker's own
-#            server context against Python's ssl; code also runs the pump regression;
+#            server context against Python's ssl; code also runs the pump's own
+#            cases (a partial record, pairing, a view with pictures of the
+#            largest size beside a display session);
 #   lease    the broker itself through its control socket, in a user and
 #            network namespace of the test's own, with a veth pair as the
 #            cable and compile-time fixtures (driver name, namespace path,
 #            state directory, attempt timeout, pump probes): lease, session
 #            namespace contents, pairing, refusal, cancel, timeout, carrier
 #            loss, control EOF, protocol errors, a killed broker, a device
-#            that took the name meanwhile, the pump's sandbox, and remembering
-#            a cable session guest through locachy-pair;
+#            that took the name meanwhile, the pump's sandbox, remembering a
+#            cable session guest through locachy-pair, a paired host's view of
+#            this computer's screen (send on, viewer-drop, TXT o), send mode
+#            (send now: held views, choose, the changes between the three, a new
+#            computer paired by the cable's code, one instance), and a second
+#            broker that waits for the first one's end;
 #   lan      discovery, paired TLS, live policy and link changes, cable priority,
 #            wired and wireless publications on one segment (a fixture tree
 #            stands in for the sysfs wireless marks), idle rotation and the
 #            real inbound filter in isolated namespaces;
 #            pairing by code with the real Linux sender (window, wrong codes,
-#            limit, stale nonce, decline, timeout, lan stop, live peers).
+#            limit, stale nonce, decline, timeout, lan stop, live peers); a view
+#            over the LAN; send mode on wired interfaces without the option.
 # usage: test-extdisplay-broker.sh [WORK_DIRECTORY]
 # Without a directory a temporary one is used and removed. Nothing is
 # installed, and nothing outside the test's own namespaces is changed.
@@ -78,7 +85,8 @@ sender_pkgs="libavcodec libavutil libswscale json-c openssl botan-3 avahi-core x
 if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $sender_pkgs; then
     if gcc $cflags $(pkg-config --cflags $sender_pkgs) -o "$out/locachy-extdisplay-send" \
         "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" \
-        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" $BASE_TEST_LINK $(pkg-config --libs $sender_pkgs) \
+        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-setup.c" \
+        $BASE_TEST_LINK $(pkg-config --libs $sender_pkgs) \
         2>"$out/sender-build.log"; then
         note PASS "build: locachy-extdisplay-send builds with the production flags"
     else
@@ -244,6 +252,7 @@ else
 # Runs inside `unshare --user --map-auto --map-root-user --net --mount --uts`.
 # argv: WORK TCP_PORT MDNS_PORT ATTEMPT_SECONDS REFRESH_MS PAIR_SECONDS SCENARIOS...
 import base64
+import concurrent.futures
 import contextlib
 import hmac
 import json
@@ -373,8 +382,8 @@ class Broker:
         self.p.stdin.write("> " + text + "\n")
         self.p.stdin.flush()
 
-    def plain(self, text):
-        self.p.stdin.write("plain " + text + "\n")
+    def plain(self, text, stream="plain"):
+        self.p.stdin.write(stream + " " + text + "\n")
         self.p.stdin.flush()
 
     def line(self, timeout=10):
@@ -551,10 +560,11 @@ def tls_connect(addr, port, key, identity="locachy-session", source=None, iface=
         return ctx.wrap_socket(raw)
 
 
-def connect_peer(record, addr, port, iface="extdisplaypeer"):
+def connect_peer(record, addr, port, iface="extdisplaypeer", kind="p"):
+    """A paired host that shows its picture here (p) or views this computer's screen (v)."""
     _, key, _ = record
     nonce = os.urandom(16)
-    identity = "p" + nonce.hex() + hmac.digest(key, b"locachy-extdisplay-identity" + nonce, "sha256")[:16].hex()
+    identity = kind + nonce.hex() + hmac.digest(key, b"locachy-extdisplay-identity" + nonce, "sha256")[:16].hex()
     return tls_connect(addr, port, key, identity, iface=iface)
 
 
@@ -576,7 +586,14 @@ def frame(payload):
     return struct.pack("!I", len(payload)) + payload
 
 
-def tls_closed(conn, *, drain=False, probe=None):
+def tls_closed(conn, **how):
+    """In a thread of its own: OpenSSL can leave a dead connection's error in the
+    thread's queue, and the next read of a healthy one would raise that."""
+    with concurrent.futures.ThreadPoolExecutor(1) as alone:
+        return alone.submit(tls_ended, conn, **how).result()
+
+
+def tls_ended(conn, drain=False, probe=None):
     timeout = conn.gettimeout()
     deadline = time.monotonic() + 5
     try:
@@ -623,9 +640,27 @@ def select(b, name="extdisplay0", listing=None):
     b.send("pair " + " ".join((name, fields[5], fields[6])))
 
 
-def discovery_offer(iface, addr, port, seconds=5):
+def advertised(iface, seconds):
     prefix = ("nsenter", "--net=" + sender_ns, "--") if sender_ns else ()
-    reply = run(*prefix, W + "/discovery-peer", "lookup", iface, str(seconds))
+    return run(*prefix, W + "/discovery-peer", "lookup", iface, str(seconds))
+
+
+def does_until(iface, want, seconds=12):
+    """(TXT o or None, instance) on iface, once o is WANT or the time is up."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            lines = [x.split(" ", 1) for x in advertised(iface, 3).splitlines() if " " in x]
+        except RuntimeError:  # between the goodbye and the new announcement
+            lines = []
+        found = tuple(next((x[1] for x in lines if x[0] == word), None) for word in ("DOES", "INSTANCE"))
+        if (found[1] and found[0] == want) or time.monotonic() > deadline:
+            return found
+        time.sleep(0.3)
+
+
+def discovery_offer(iface, addr, port, seconds=5):
+    reply = advertised(iface, seconds)
     fields = next((x.split() for x in reply.splitlines() if x.startswith("FOUND ")), [])
     if len(fields) < 5 or fields[1:3] != [addr, port]:
         raise RuntimeError("no matching advertisement in scoped DNS-SD: " + reply)
@@ -780,7 +815,8 @@ def peer_records(records):
         yield
     finally:
         for path in paths:
-            os.unlink(path)
+            with contextlib.suppress(FileNotFoundError):  # a scenario forgot the host
+                os.unlink(path)
 
 
 def candidate_slot(line, link, record):
@@ -790,8 +826,13 @@ def candidate_slot(line, link, record):
     return slot
 
 
+def way_to(cable):
+    """LINK, the sender's interface and the listener: the cable's (its address and port), or the wired LAN's."""
+    return ("cable", "extdisplaypeer", cable) if cable else ("lan", "lanpeer", (LAN_ADDR, PORT))
+
+
 def open_peer(stack, b, record, cable=None):
-    link, iface, endpoint = ("cable", "extdisplaypeer", cable) if cable else ("lan", "lanpeer", (LAN_ADDR, PORT))
+    link, iface, endpoint = way_to(cable)
     conn = stack.enter_context(connect_peer(record, *endpoint, iface=iface))
     line = b.expect("< candidate ")
     slot = candidate_slot(line, link, record)
@@ -859,6 +900,306 @@ def scenario_lobby():
                 check("the ninth connection is immediately closed", tls_closed(extra))
             check("capacity refusal leaves discovery up", discovery_code(addr, port) == code)
             finish(b, "extdisplay0")
+
+
+def open_view(stack, b, record, cable=None):
+    """A view that is accepted: its slot, the connection and the broker's lines up to it."""
+    link, iface, endpoint = way_to(cable)
+    conn = stack.enter_context(connect_peer(record, *endpoint, iface=iface, kind="v"))
+    lines = b.collect("< viewer ")
+    slot = int(lines[-1].split()[2])
+    assert lines[-1] == f"< viewer {slot} {link} {record[0]} {record[2]} +fd", lines
+    assert json.loads(read_frame(conn)) == {"type": "viewing"}
+    return slot, conn, lines
+
+
+def hold_view(stack, b, record, cable=None, showing=None):
+    """A view that waits with send now, SHOWING (if any) having the picture: its slot and the connection."""
+    link, iface, endpoint = way_to(cable)
+    conn = stack.enter_context(connect_peer(record, *endpoint, iface=iface, kind="v"))
+    slot = candidate_slot(b.expect("< candidate "), link, record)
+    held = json.loads(read_frame(conn))
+    assert held == ({"type": "held", "showing": showing} if showing else {"type": "held"}), held
+    return slot, conn
+
+
+def choose_view(b, slot, conn, link, record):
+    """The broker's lines up to the chosen view's stream, whose viewer is told viewing."""
+    b.send(f"choose {slot}")
+    lines = [x for x in b.collect("< viewer ") if x.startswith("< ")]
+    assert lines[-1] == f"< viewer {slot} {link} {record[0]} {record[2]} +fd", lines
+    assert expect_frame(conn, "viewing") == {"type": "viewing"}
+    return lines
+
+
+def view_refused(record, endpoint, reason):
+    with connect_peer(record, *endpoint, kind="v") as conn:
+        return json.loads(read_frame(conn)) == {"type": "refused", "reason": reason} and tls_closed(conn)
+
+
+def view_closing(conn):
+    return expect_frame(conn, "closing") == {"type": "closing"} and tls_closed(conn)
+
+
+def check_view(b, conn, what):
+    conn.sendall(frame(b'{"type":"frameShown"}'))
+    heard = b.expect("view< ") == 'view< {"type":"frameShown"}'
+    b.plain('{"type":"test"}', "view")
+    check(what, heard and json.loads(read_frame(conn)) == {"type": "test"})
+
+
+def scenario_view():
+    guest = ("ef" * 8, bytes(range(32, 48)), "Host C")
+    with peer_records(RECORDS + [guest]), saved_hosts():
+        b = Broker()
+        addr, port, code = lease_and_code(b)
+        cable = (addr, port)
+        with contextlib.ExitStack() as stack:
+            # A held host keeps the empty lobby's deadline away until a view does.
+            kept, keeper = open_peer(stack, b, RECORDS[1], cable)
+            does, instance = does_until("extdisplaypeer", None)
+            check("without send the advertisement has no o", does is None and instance)
+            check("a view is refused while send is off", view_refused(RECORDS[0], cable, "off"))
+            b.send("send on")
+            check("send on: the same cable offer says o=ds", does_until("extdisplaypeer", "ds") == ("ds", instance) and
+                  discovery_code(addr, port) == code)
+            remember_slot, conn = remember_guest(b, addr, port, code, "New Viewer")
+            with conn:
+                assert b.expect("< remember ") == f"< remember name {remember_slot} New Viewer"
+                b.send(f"remember accept {remember_slot}")
+                saved = b.expect("< remember ", timeout=30)
+                peer = expect_frame(conn, "remembered")["peer"]
+                assert saved == f"< remember saved {remember_slot} {peer} New Viewer", saved
+            assert b.expect("< candidate-gone ") == f"< candidate-gone {remember_slot}"
+            stored = check_saved("send on", peer, "New Viewer")
+            after = discovery_offer("extdisplaypeer", addr, port)
+            check("send on: the cable offer has the new host's tag under the same instance and code",
+                  after[:2] == (instance, code) and tag_in(after, bytes.fromhex(stored["extdisplay_psk_hex"])), repr(after))
+            slot, first, lines = open_view(stack, b, RECORDS[0], cable)
+            check("a view goes to the frontend with its stream after viewing, never held and never a candidate",
+                  not any("candidate" in x for x in lines), str(lines))
+            check_view(b, first, "a view's frames pass both ways between the viewer and its engine")
+            keeper.close()
+            assert b.expect("< candidate-gone ") == f"< candidate-gone {kept}"
+            events = [x for x in b.during(ATTEMPT_SECONDS + 0.5) if x.startswith("< ")]
+            check("an open view keeps the attempt alive past the idle deadline", not events, str(events))
+            check("another host is refused while one views", view_refused(RECORDS[1], cable, "busy"))
+            shown, host = open_peer(stack, b, RECORDS[0], cable)
+            assert expect_frame(host, "held")["showing"] == ""
+            b.choose(shown)
+            check_stream(b, host)
+            check_view(b, first, "the viewing host shows its own picture at the same time")
+
+            again, second, lines = open_view(stack, b, RECORDS[0], cable)
+            check("a newer view of the same host replaces the older one, whose end is reported first",
+                  [x for x in lines if x.startswith("< ")][:-1] == [f"< viewer-ended {slot} replaced"], str(lines))
+            check("the replaced viewer gets closing", view_closing(first))
+            b.send(f"viewer-drop {slot}")  # stale: the newer view stays
+            check_view(b, second, "the newer view works, and a viewer-drop of the old slot does nothing")
+            b.send(f"viewer-drop {again}")
+            line = b.expect("< viewer-ended ")
+            check("viewer-drop ends the view: released, with closing for the viewer",
+                  line == f"< viewer-ended {again} released" and view_closing(second), line)
+            check_stream(b, host)
+
+            slot, conn, _ = open_view(stack, b, guest, cable)
+            os.unlink(os.path.join(PEERS, guest[0] + ".json"))
+            line = b.expect("< viewer-ended ")
+            check("forgetting the host ends its view: unpaired", line == f"< viewer-ended {slot} unpaired" and view_closing(conn), line)
+            with connect_peer(guest, addr, port, kind="v") as conn:
+                check("a forgotten host's view closes without an answer", tls_closed(conn))
+            slot, conn, _ = open_view(stack, b, RECORDS[1], cable)
+            b.send("send off")
+            line = b.expect("< viewer-ended ")
+            check("send off ends the view: off, with closing for the viewer", line == f"< viewer-ended {slot} off" and view_closing(conn), line)
+            check("after send off the advertisement has no o again", does_until("extdisplaypeer", None) == (None, instance))
+            check_stream(b, host)
+            host.close()
+            b.expect("< session-ended ")
+
+            waiting = stack.enter_context(connect_peer(RECORDS[1], addr, port))
+            held = candidate_slot(b.expect("< candidate "), "cable", RECORDS[1])
+            check("a host that offers a picture is held", json.loads(read_frame(waiting)) == {"type": "held", "showing": ""})
+            b.send("send on")
+            slot, conn, lines = open_view(stack, b, RECORDS[0], cable)
+            check("a view opens beside a held host", held != slot and not any("candidate" in x for x in lines), str(lines))
+            b.send("cancel")
+            lines = b.collect("< ended ")
+            check("the lease's end ends the view first: peer-closed", [x for x in lines if x.startswith("< ")] ==
+                  [f"< viewer-ended {slot} peer-closed", "< ended cancelled"], str(lines))
+            check("the viewer sees the end", tls_closed(conn, drain=True))
+        finish(b, "extdisplay0")
+
+
+def scenario_now():
+    """Send mode: views are held and chosen, and the changes between send off, on and now."""
+    host_a, host_b = RECORDS
+    guest = ("ef" * 8, bytes(range(32, 48)), "Host C")
+
+    def answers(count):
+        return [b.expect("< ") for _ in range(count)]
+
+    with peer_records(RECORDS + [guest]):
+        b = Broker()
+        addr, port, code = lease_and_code(b)
+        cable = (addr, port)
+        with contextlib.ExitStack() as stack:
+            shown, host = open_peer(stack, b, host_a, cable)
+            b.choose(shown)
+            # This one stays to the end, and with it the attempt.
+            offer, waiting = open_peer(stack, b, host_b, cable)
+            offered = f"< candidate {offer} cable {host_b[0]} {host_b[2]}"
+            assert expect_frame(waiting, "held")["showing"] == host_a[2]
+            _, instance = does_until("extdisplaypeer", None)
+            b.send("send now")
+            lines = sorted(answers(2))
+            check("send now ends the session that is shown and withdraws the candidate for one",
+                  lines == [f"< candidate-gone {offer}", f"< session-ended {shown} released"] and tls_closed(host, drain=True),
+                  str(lines))
+            check("the withdrawn host stays held", expect_frame(waiting, "held")["showing"] == "")
+            does, opening = does_until("extdisplaypeer", "sn")
+            check("send now: the cable offer says o=sn under an instance of this opening, and keeps its code",
+                  does == "sn" and opening != instance and discovery_code(addr, port) == code, repr((does, instance, opening)))
+            b.send(f"choose {offer}")  # withdrawn: must not start a session
+            lines = [x for x in b.during(0.5) if x.startswith("< ")]
+            check("a host that offers a picture cannot be chosen", not lines, str(lines))
+
+            first, one = hold_view(stack, b, host_a, cable)
+            second, two = hold_view(stack, b, host_b, cable)
+            check("views are held and announced as candidates, also of a host that is held for its picture",
+                  len({offer, first, second}) == 3)
+            lines = choose_view(b, first, one, "cable", host_a)
+            check("choose opens that view and says nothing else", len(lines) == 1, str(lines))
+            check_view(b, one, "the chosen view's frames pass both ways")
+            check("the view that waits is told who has the picture",
+                  json.loads(read_frame(two)) == {"type": "held", "showing": host_a[2]})
+            lines = choose_view(b, second, two, "cable", host_b)
+            check("choosing another one ends the open view first, with closing",
+                  lines[:-1] == [f"< viewer-ended {first} replaced"] and view_closing(one), str(lines))
+            check_view(b, two, "the view chosen second works")
+            back, one = hold_view(stack, b, host_a, cable, showing=host_b[2])  # the replaced viewer dials again
+            for spoken in (True, False):  # it speaks; its host is forgotten
+                slot, conn = hold_view(stack, b, guest, cable, showing=host_b[2])
+                if spoken:
+                    conn.sendall(frame(b'{"type":"hello"}'))
+                else:
+                    os.unlink(os.path.join(PEERS, guest[0] + ".json"))
+                line = b.expect("< candidate-gone ")
+                check("a held viewer that speaks before viewing is closed without an answer" if spoken else
+                      "forgetting the host ends its held view, with closing",
+                      line == f"< candidate-gone {slot}" and (tls_closed(conn) if spoken else view_closing(conn)), line)
+
+            b.send("send on")
+            lines = answers(2)
+            check("from now to on: a view that waits is refused busy while one is open, a host held for its picture is a candidate again",
+                  lines == [f"< candidate-gone {back}", offered] and
+                  expect_frame(one, "refused") == {"type": "refused", "reason": "busy"} and tls_closed(one), str(lines))
+            check_view(b, two, "from now to on: the open view stays")
+            check("from now to on: the same offer says o=ds", does_until("extdisplaypeer", "ds") == ("ds", opening))
+            b.send("send now")
+            lines = answers(1)
+            check("from on to now: the candidate is withdrawn", lines == [f"< candidate-gone {offer}"], str(lines))
+            check_view(b, two, "from on to now: the open view stays")
+            does, again = does_until("extdisplaypeer", "sn")
+            check("the next opening has another instance", does == "sn" and again not in (instance, opening), repr((does, again)))
+            b.send(f"viewer-drop {second}")
+            line = b.expect("< viewer-ended ")
+            check("viewer-drop ends the chosen view", line == f"< viewer-ended {second} released" and view_closing(two), line)
+
+            back, one = hold_view(stack, b, host_a, cable)
+            b.send("send on")
+            lines = [x for x in b.collect("< viewer ") if x.startswith("< ")]
+            check("from now to on with no view open: the one that waits is opened", lines ==
+                  [f"< candidate-gone {back}", offered, f"< viewer {back} cable {host_a[0]} {host_a[2]} +fd"] and
+                  expect_frame(one, "viewing") == {"type": "viewing"}, str(lines))
+            b.send("send now")
+            assert answers(1) == [f"< candidate-gone {offer}"]
+            again = does_until("extdisplaypeer", "sn")[1]
+            second, two = hold_view(stack, b, host_b, cable, showing=host_a[2])
+            b.send("send off")
+            lines = answers(3)
+            check("from now to off: the open view ends with closing, one that waits is refused off",
+                  lines == [f"< viewer-ended {back} off", f"< candidate-gone {second}", offered] and view_closing(one) and
+                  expect_frame(two, "refused") == {"type": "refused", "reason": "off"} and tls_closed(two), str(lines))
+            check("from now to off: the offer has no o", does_until("extdisplaypeer", None) == (None, again))
+        finish(b, "extdisplay0")
+
+
+def scenario_now_pair():
+    """Send mode and a computer that is not paired: the cable's code pairs it, nothing else."""
+    sh("ip", "link", "set", "dev", "extdisplay0", "up")
+    sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
+    with saved_hosts():
+        b = Broker()
+        b.send("send now")
+        addr, port, code = lease_and_code(b)
+        does, instance = does_until("extdisplaypeer", "sn")
+        check("send mode's cable offer carries the code", does == "sn", str(does))
+        slot, conn = remember_guest(b, addr, port, code, "New Viewer")
+        assert b.expect("< remember ") == f"< remember name {slot} New Viewer"
+        b.send(f"remember decline {slot}")
+        line = b.expect("< ")
+        check("a declined guest is released, to dial again", line == f"< candidate-gone {slot}" and tls_closed(conn), line)
+        slot, conn = remember_guest(b, addr, port, code, "New Viewer")
+        assert b.expect("< remember ") == f"< remember name {slot} New Viewer"
+        os.rename(PAIR_TOOL, PAIR_TOOL + ".off")
+        try:
+            b.send(f"remember accept {slot}")
+            lines = [b.expect("< ", timeout=30) for _ in range(2)]
+        finally:
+            os.rename(PAIR_TOOL + ".off", PAIR_TOOL)
+        check("so is one that could not be saved, after the reason", lines[0].startswith(f"< remember failed {slot} ") and
+              lines[1] == f"< candidate-gone {slot}" and tls_closed(conn), str(lines))
+        slot, conn = remember_guest(b, addr, port, code, "New Viewer")
+        line = b.expect("< remember ")
+        check("and it can be asked again when it has dialed again", line == f"< remember name {slot} New Viewer", line)
+        b.send(f"choose {slot}")
+        lines = [x for x in b.during(0.5) if x.startswith("< ")]
+        check("but not chosen: it is no view and no session", not lines, str(lines))
+        b.send(f"remember accept {slot}")
+        remembered = expect_frame(conn, "remembered")
+        record = (remembered["peer"], bytes.fromhex(remembered["psk"]), "New Viewer")
+        conn.close()
+        # At once, on the offer it knows, before that has the new host's tag.
+        with connect_peer(record, addr, port, kind="v") as view:
+            line = b.expect("< remember ", timeout=30)
+            check("the guest is saved", line == f"< remember saved {slot} {record[0]} New Viewer", line)
+            lines = sorted(b.expect("< candidate") for _ in range(2))
+            new = candidate_slot(lines[0], "cable", record)
+            check("it leaves as a guest and is held as a paired viewer", lines[1] == f"< candidate-gone {slot}", str(lines))
+            choose_view(b, new, view, "cable", record)
+            check_view(b, view, "the newly paired computer's view works on the same cable")
+        b.expect("< viewer-ended ")
+        after = discovery_offer("extdisplaypeer", addr, port)
+        check("the cable offer has the new host's tag, under the same instance and code",
+              after[:2] == (instance, code) and tag_in(after, record[1]), repr(after))
+        check("nobody dials: the attempt times out", b.expect("< ended ", timeout=25) == "< ended timeout")
+        _, _, other = lease_and_code(b)
+        does, later = does_until("extdisplaypeer", "sn")
+        check("the next attempt on the cable has a new code under the same instance",
+              other != code and (does, later) == ("sn", instance), repr((does, instance, later)))
+        finish(b, "extdisplay0")
+
+
+def scenario_handover():
+    """One broker at a time: the next one waits until the last has put everything back."""
+    sh("ip", "link", "set", "dev", "extdisplay0", "up")
+    sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
+    first = Broker()
+    lease_and_code(first)
+    second = Broker()
+    second.send("snapshot")
+    line = second.expect("< ")
+    check("a second broker says that it waits, and does nothing yet", line == "< waiting" and not second.during(0.5), line)
+    left = Broker()
+    assert left.expect("< ") == "< waiting"
+    left.p.stdin.close()
+    check("a waiting broker whose frontend leaves ends at once", left.expect("exit ") == "exit 0")
+    first.p.stdin.close()
+    listing = second.collect("< end")
+    check("once the first has ended the second answers, the cable's interface back in its place",
+          any(x.startswith("< iface extdisplay0 ") for x in listing) and first.expect("exit ") == "exit 0", str(listing))
+    finish(second)
 
 
 def scenario_timeout():
@@ -1357,6 +1698,10 @@ def scenario_remember():
         line = b.expect("< remember ")
         check("a guest that cannot store a credential gets remember failed with the reason",
               line == f"< remember failed {slot} the host cannot store a pairing", line)
+        b.send(f"remember {slot}")
+        line = b.expect("< remember ")
+        check("a second remember on one connection is answered, with the reason", line ==
+              f"< remember failed {slot} it was asked already, and can be again once it reconnects", line)
         conn.close()
         b.expect("< candidate-gone ")
         b.send("cancel")
@@ -1398,6 +1743,23 @@ def lan_listening(b):
 
 def lan_offer(seconds=5):
     return discovery_offer("lanpeer", LAN_ADDR, PORT, seconds)
+
+
+def tag_in(offer, psk):
+    """Whether the offer (discovery_offer) names the host that has this key."""
+    tag = hmac.digest(psk, b"locachy-extdisplay-tag" + bytes.fromhex(offer[2]), "sha256")[:8].hex()
+    return tag in [offer[3][i:i + 16] for i in range(0, len(offer[3]), 16)]
+
+
+def lan_interface(stack, name, address):
+    """One more LAN interface on the segment, for as long as the stack."""
+    # The same address for the same interface name in every scenario: the peer may still know the last one's.
+    mac = "02:00:00:00:00:" + address.rsplit(":", 1)[1].zfill(4)[-2:]
+    run("ip", "link", "add", "link", "lanlink", "name", name, "address", mac, "type", "macvlan", "mode", "bridge")
+    stack.callback(sh, "ip", "link", "del", name)
+    run("ip", "link", "set", "dev", name, "addrgenmode", "none")
+    run("ip", "link", "set", "dev", name, "up")
+    run("ip", "-6", "address", "add", address + "/64", "dev", name, "nodad")
 
 
 def check_stream(b, conn):
@@ -1483,11 +1845,7 @@ def scenario_lan_wireless():
         os.symlink("../phy0", phy)
         # The cable's interface is marked too: its advertisement never asks.
         os.makedirs(os.path.join(WIRELESS_SYSFS, "extdisplay0", "wireless"))
-        run("ip", "link", "add", "link", "lanlink", "name", "lan1", "type", "macvlan", "mode", "bridge")
-        stack.callback(sh, "ip", "link", "del", "lan1")
-        run("ip", "link", "set", "dev", "lan1", "addrgenmode", "none")
-        run("ip", "link", "set", "dev", "lan1", "up")
-        run("ip", "-6", "address", "add", LAN_WIRELESS_ADDR + "/64", "dev", "lan1", "nodad")
+        lan_interface(stack, "lan1", LAN_WIRELESS_ADDR)
         b = Broker()
         b.send("lan start")
         lines = b.collect("< lan ", timeout=12)
@@ -1635,6 +1993,122 @@ def scenario_lan_cable():
             candidate_slot(b.expect("< candidate "), "lan", record)
             check("LAN keeps accepting paired peers after cancel", expect_frame(lan_again, "held")["showing"] == "")
         finish(b, "extdisplay0")
+
+
+def scenario_lan_view():
+    with peer_records(RECORDS), contextlib.ExitStack() as stack:
+        b = Broker()
+        for command in ("send on", "lan start"):
+            b.send(command)
+        lan_listening(b)
+        does, instance = does_until("lanpeer", "ds")
+        check("the LAN offer says o=ds for a computer that does both", does == "ds", str(does))
+        slot, conn, _ = open_view(stack, b, RECORDS[0])
+        check_view(b, conn, "a view works over the LAN, on link lan")
+        b.send("send now")
+        does, opening = does_until("lanpeer", "sn")
+        check("send now renews the LAN offer silently", does == "sn" and opening != instance, repr((does, instance, opening)))
+        check_view(b, conn, "publishing the offer again leaves the view alone")
+        b.send("lan stop")
+        lines = b.collect("< lan ")
+        check("lan stop ends the view before lan off",
+              [x for x in lines if x.startswith("< ")] == [f"< viewer-ended {slot} peer-closed", "< lan off"], str(lines))
+        check("the viewer sees the LAN end", tls_closed(conn, drain=True))
+        finish(b)
+
+
+def scenario_lan_now():
+    """Send mode over the network with the option off: wired interfaces only. lan1 is a wireless one."""
+    host_a, host_b = RECORDS
+    rc_conf(False)
+    shutil.rmtree(WIRELESS_SYSFS, ignore_errors=True)
+    with peer_records(RECORDS), saved_hosts(), contextlib.ExitStack() as stack:
+        stack.callback(shutil.rmtree, WIRELESS_SYSFS, True)
+        os.makedirs(os.path.join(WIRELESS_SYSFS, "lan1", "wireless"))
+        lan_interface(stack, "lan1", LAN_WIRELESS_ADDR)
+        b = Broker()
+        b.send("send now")
+        b.send("lan start wired")
+        lan_listening(b)
+        check_lan_firewall("lan start wired with the option off opens the wired interface, not the wireless one", True)
+        instance = lan_offer()[0]
+        slot, conn = hold_view(stack, b, host_a)
+        choose_view(b, slot, conn, "lan", host_a)
+        check_view(b, conn, "a chosen view works over a wired network with the option off")
+        rc_conf(True, rename=True)
+        lines = b.collect("< lan ", timeout=12)
+        check("the option switched on adds the wireless interface, live", lines[-1] == "< lan listening lan0 lan1", str(lines))
+        found = {x["address"]: x["instance"] for x in publications("lanpeer")}
+        mark, _, token = instance.partition("-")
+        check("every interface publishes this opening's instance, the wireless one its complement",
+              found == {LAN_ADDR: instance, LAN_WIRELESS_ADDR: mark + "-" + bytes(0xff - x for x in bytes.fromhex(token)).hex()},
+              repr((instance, found)))
+        wireless = stack.enter_context(connect_peer(host_b, LAN_WIRELESS_ADDR, PORT, iface="lanpeer", kind="v"))
+        held = candidate_slot(b.expect("< candidate "), "wlan", host_b)
+        rc_conf(False)
+        lines = b.collect("< lan ", timeout=12)
+        check("the option switched off removes it and the view that waits there",
+              lines == [f"< candidate-gone {held}", "< lan listening lan0"] and tls_closed(wireless, drain=True), str(lines))
+        check_view(b, conn, "the view over the wired interface goes on through both")
+
+        rc_conf(False, tor=True)
+        lines = [x for x in b.collect("< lan ", timeout=12) if x.startswith("< ")]
+        check("full-system Tor ends the view and the wired network too",
+              lines == [f"< viewer-ended {slot} peer-closed", "< lan refused tor"], str(lines))
+        check_lan_firewall("refused for Tor, no interface is open", False)
+        rc_conf(False)
+        lan_listening(b)
+        before = lan_offer()
+        events = b.during(ATTEMPT_SECONDS + 0.5)
+        after = lan_offer()
+        check("the offer that comes back, and the one after an idle rotation, keep the instance", not events and
+              before[0] == after[0] == instance and before[2] != after[2], repr((instance, events, before, after)))
+
+        run("ip", "-6", "address", "del", LAN_ADDR + "/64", "dev", "lan0")
+        line = b.expect("< lan ", timeout=12)
+        b.send("pair open")
+        why = b.expect("< pair ")
+        check("without a wired network it waits, and pair open says what is missing", line == "< lan waiting" and why ==
+              "< pair failed not listening on the local network: no wired network with IPv6 is available, "
+              "and wireless ones are not allowed", line + " " + why)
+        run("ip", "-6", "address", "add", LAN_ADDR + "/64", "dev", "lan0", "nodad")
+        lan_listening(b)
+        if os.path.exists(SENDER):
+            pairing = pair_sender("New Viewer", open_window(b, published=True))
+            line = b.expect("< pair ", timeout=20)
+            b.send("pair accept")
+            saved = b.expect("< pair ", timeout=30).split()
+            rc, text = end_sender(pairing)
+            check("a new computer pairs by code in send mode", line == "< pair name New Viewer" and rc == 0 and
+                  saved[:3] == ["<", "pair", "saved"], f"{line} {saved} sender rc={rc}: {text}")
+            with open(os.path.join(PEERS, saved[3] + ".json")) as fp:
+                record = (saved[3], bytes.fromhex(json.load(fp)["extdisplay_psk_hex"]), "New Viewer")
+            slot, conn = hold_view(stack, b, record)
+            choose_view(b, slot, conn, "lan", record)
+            check_view(b, conn, "and its view works at once")
+            offer = lan_offer_until(lambda x: x[4] is None and tag_in(x, record[1]), "the new host's tag")
+            check("pairing renews the offer under the same instance", offer[0] == instance, repr((instance, offer)))
+        else:
+            print("SKIP: lan_now: pairing by code: the Linux sender was not built", flush=True)
+        finish(b)
+
+
+def scenario_lan_wired():
+    """As many wireless interfaces as there are listeners, all before the one wired interface."""
+    rc_conf(False)
+    shutil.rmtree(WIRELESS_SYSFS, ignore_errors=True)
+    with contextlib.ExitStack() as stack:
+        stack.callback(shutil.rmtree, WIRELESS_SYSFS, True)
+        os.makedirs(os.path.join(WIRELESS_SYSFS, "lan0", "wireless"))
+        for i in range(1, 4):
+            os.makedirs(os.path.join(WIRELESS_SYSFS, f"radio{i}", "wireless"))
+            lan_interface(stack, f"radio{i}", f"fe80::11{i}")
+        lan_interface(stack, "wired0", "fe80::120")
+        b = Broker()
+        b.send("lan start wired")
+        line = b.expect("< lan ", timeout=12)
+        check("wireless interfaces that are not wanted take no listener from a wired one", line == "< lan listening wired0", line)
+        finish(b)
 
 
 def check_lan_removal(b, state, active, held):
@@ -1954,11 +2428,9 @@ def scenario_lan_pair():
               f"{saved} sender rc={rc}: {text}")
         stored = check_saved("pairing", peer, "Test Sender")
         after = lan_offer_until(lambda offer: offer[4] is None and offer[2] != before[2], "a new nonce without pair=1")
-        tag = hmac.digest(bytes.fromhex(stored["extdisplay_psk_hex"]),
-                          b"locachy-extdisplay-tag" + bytes.fromhex(after[2]), "sha256")[:8].hex()
-        tags = {after[3][i:i + 16] for i in range(0, len(after[3]), 16)}
         check("after the save the LAN TXT has a new nonce, no pair=1 and the new host's tag, on the same instance",
-              after[0] == before[0] and tag in tags and len(tags) == 2, repr((before, after)))
+              after[0] == before[0] and tag_in(after, bytes.fromhex(stored["extdisplay_psk_hex"])) and len(after[3]) == 2 * 16,
+              repr((before, after)))
         held = start_sender("paired", "--sw", "--synthetic-frames", "2", "--peer", peer, "--peers-dir", SENDER_PEERS)
         try:
             line = b.expect("< candidate ", timeout=20)
@@ -2148,9 +2620,9 @@ EOF
             note FAIL "$group: the scenario driver did not finish (exit $run_rc): $(tail -n 8 "$log" | tr '\n' ' ')"
         fi
     }
-    run_group lease lease pair refuse lobby cancel_paired timeout carrier eof protocol watch kill rename hotplug carrier_kick tb_pm \
-        remember
-    run_group lan lan_listen lan_wireless lan_cable lan_iface lan_tor lan_rotate lan_setting lan_pair lan_pair_close lan_kill
+    run_group lease lease pair refuse lobby view now cancel_paired timeout carrier eof protocol watch kill rename hotplug carrier_kick \
+        tb_pm remember now_pair handover
+    run_group lan lan_listen lan_wireless lan_cable lan_view lan_now lan_wired lan_iface lan_tor lan_rotate lan_setting lan_pair lan_pair_close lan_kill
 fi
 echo "extdisplay-broker tests: $fails failed"
 [ "$fails" -eq 0 ]

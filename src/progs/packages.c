@@ -2133,7 +2133,7 @@ static void edit_container_with(const char *name, const struct form *seed)
 }
 
 struct search_hit {
-    char name[64], kind[16], package[128], extras[256], command[256], arguments[256];
+    char name[64], kind[16], package[128], extras[256], command[256], arguments[CONTAINER_ARGUMENTS];
     int network;
 };
 

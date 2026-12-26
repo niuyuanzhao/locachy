@@ -1,7 +1,9 @@
 #!/bin/bash
 # Start the installed compositor with no seat and verify that the LOCachy
-# clipboard guard initializes. The focused compositor contracts and broader
-# device/interaction regressions remain separate developer-only checks.
+# clipboard guard initializes and that a virtual output lasts as long as the
+# connection it was made for, also as the only screen. The focused compositor
+# contracts and broader device/interaction regressions remain separate
+# developer-only checks.
 set -euo pipefail
 out=${1:?usage: test-labwc-locachy.sh RESULT_DIRECTORY}
 rm -f -- "$out/gate.json"
@@ -33,11 +35,50 @@ if [ "$ready" != 1 ]; then
     tail -n 40 "$out/labwc.log" >&2
     exit 1
 fi
+if ! python3 -I - "$runtime/locachy-vout.sock" <<'PY'
+import socket, sys
+
+def ask(request, passed=()):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+        s.settimeout(5)
+        s.connect(sys.argv[1])
+        socket.send_fds(s, [request], passed) if passed else s.send(request)
+        return s.recv(128).decode()
+
+def expect(got, want):
+    if got != want:
+        sys.exit('FAIL virtual output: %r instead of %r' % (got, want))
+
+for mode in (b'extend', b'only', b'only'):
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    expect(ask(b'add EXTD-gate ' + mode, [theirs.fileno()]), 'ok EXTD-gate')
+    theirs.close()
+    expect(ask(b'add EXTD-gate'), 'error duplicate output name')
+    ours.close()
+    expect(ask(b'remove EXTD-gate'), 'error not found') # it went with its connection
+expect(ask(b'add EXTD-gate only'), 'error invalid output mode')
+expect(ask(b'add EXTD-gate'), 'ok EXTD-gate')
+expect(ask(b'remove EXTD-gate'), 'ok')
+PY
+then
+    tail -n 40 "$out/labwc.log" >&2
+    exit 1
+fi
+kill -TERM "$comp" || { echo 'FAIL labwc ended with its virtual outputs' >&2; exit 1; }
+status=0
+wait "$comp" || status=$?
+comp=
+if [ "$status" != 0 ]; then
+    printf 'FAIL labwc exited with status %s after SIGTERM\n' "$status" >&2
+    tail -n 40 "$out/labwc.log" >&2
+    exit 1
+fi
 python3 -I - "$out/gate.json" <<'PY'
 import json, sys
 with open(sys.argv[1], 'w') as output:
     json.dump({'name': 'labwc-locachy', 'id': 'labwc-locachy-update-smoke-v1',
                'scope': 'update-smoke', 'passed': True,
-               'tests': ['headless-start', 'clipboard-guard-socket']}, output, sort_keys=True)
+               'tests': ['headless-start', 'clipboard-guard-socket', 'virtual-output-lifetime',
+                         'clean-sigterm-exit']}, output, sort_keys=True)
 PY
-printf '%s\n' 'PASS labwc starts headlessly with the LOCachy clipboard guard'
+printf '%s\n' 'PASS labwc starts headlessly with the LOCachy clipboard guard and virtual outputs, then exits cleanly'

@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-23 14:08+0000\n"
+"POT-Creation-Date: 2026-12-25 04:11+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -1699,7 +1699,8 @@ msgstr "查找：%s"
 msgid "Name"
 msgstr "名称"
 
-#: progs/archive.c progs/files.c progs/packages.c progs/view.c
+#: progs/archive.c progs/extdisplay.c progs/files.c progs/packages.c
+#: progs/view.c
 msgid "Size"
 msgstr "大小"
 
@@ -1986,6 +1987,10 @@ msgid "Added with warnings."
 msgstr "已添加，但有警告。"
 
 #: progs/archive.c
+msgid "Nothing was added."
+msgstr "未添加任何内容。"
+
+#: progs/archive.c
 #, c-format
 msgid "%s added (%d warning)."
 msgid_plural "%s added (%d warnings)."
@@ -1997,10 +2002,6 @@ msgid "%s added."
 msgstr "已添加 %s。"
 
 #: progs/archive.c
-msgid "Nothing was added."
-msgstr "未添加任何内容。"
-
-#: progs/archive.c
 #, c-format
 msgid "Remove %d entry from the archive?"
 msgid_plural "Remove %d entries from the archive?"
@@ -2009,6 +2010,10 @@ msgstr[0] "从归档中移除 %d 项吗？"
 #: progs/archive.c
 msgid "Removing..."
 msgstr "正在移除…"
+
+#: progs/archive.c
+msgid "Nothing was removed."
+msgstr "未移除任何内容。"
 
 #: progs/archive.c
 msgid "Removed with warnings."
@@ -2025,10 +2030,6 @@ msgstr[0] "已移除，有 %d 条警告。"
 msgid "%d entry removed."
 msgid_plural "%d entries removed."
 msgstr[0] "已移除 %d 项。"
-
-#: progs/archive.c
-msgid "Nothing was removed."
-msgstr "未移除任何内容。"
 
 #: progs/archive.c
 msgid "Testing the archive..."
@@ -2142,12 +2143,12 @@ msgid "The archive could not be opened."
 msgstr "无法打开归档。"
 
 #: progs/archive.c
-msgid "The files to compress are to be in one folder."
-msgstr "要压缩的文件须在同一文件夹中。"
-
-#: progs/archive.c
 msgid "Nothing was compressed."
 msgstr "未压缩任何内容。"
+
+#: progs/archive.c
+msgid "The files to compress are to be in one folder."
+msgstr "要压缩的文件须在同一文件夹中。"
 
 #: progs/archive.c
 msgid "Compressing..."
@@ -2205,6 +2206,7 @@ msgstr "%s，需要注意"
 msgid "Win %d"
 msgstr "窗 %d"
 
+#. TRANSLATORS: compact taskbar button hint: opens window overview; keep short.
 #: progs/bar.c
 msgid "Switch"
 msgstr "切换"
@@ -2329,14 +2331,6 @@ msgstr "程序"
 msgid "System and hardware"
 msgstr "系统与硬件"
 
-#: progs/bar.c progs/home.c
-msgid "reboot"
-msgstr "重启"
-
-#: progs/bar.c progs/home.c
-msgid "power off"
-msgstr "关机"
-
 #: progs/bar.c
 msgid "full screen"
 msgstr "全屏"
@@ -2344,6 +2338,14 @@ msgstr "全屏"
 #: progs/bar.c
 msgid "window"
 msgstr "窗口"
+
+#: progs/bar.c progs/home.c
+msgid "reboot"
+msgstr "重启"
+
+#: progs/bar.c progs/home.c
+msgid "power off"
+msgstr "关机"
 
 #: progs/bar.c
 msgid "Nothing of it is in the tray to show one."
@@ -2956,11 +2958,6 @@ msgstr[0] ""
 "替换 %zu 处已勾选的匹配？\n"
 "已打开的文档会变为未保存的可撤销编辑。其他文件将原子保存，保留编码和换行符。"
 "查找后内容已变化的文件会被拒绝。"
-
-#: progs/edit-filesearch-ui.inc progs/edit-language.inc
-#: progs/edit-session-ui.inc progs/edit.c
-msgid "&Cancel"
-msgstr "取消(&C)"
 
 #: progs/edit-filesearch-ui.inc
 msgid "&Replace Checked"
@@ -4001,10 +3998,6 @@ msgid "Recovered unsaved documents and views"
 msgstr "已恢复未保存的文档和视图"
 
 #: progs/edit-session-ui.inc
-msgid "&Quit Without Replacing Recovery"
-msgstr "退出且不覆盖恢复点(&Q)"
-
-#: progs/edit-session-ui.inc
 msgid "Protected Recovery"
 msgstr "受保护的恢复点"
 
@@ -4016,6 +4009,10 @@ msgid ""
 msgstr ""
 "此会话先前的恢复点受保护。\n"
 "请在退出前使用“会话另存为”将当前工作保存到另一会话。"
+
+#: progs/edit-session-ui.inc
+msgid "&Quit Without Replacing Recovery"
+msgstr "退出且不覆盖恢复点(&Q)"
 
 #: progs/edit-session-ui.inc
 msgid "Session saved"
@@ -4080,10 +4077,6 @@ msgstr ""
 "请先关闭那个窗口。"
 
 #: progs/edit-session-ui.inc
-msgid "&Delete Session"
-msgstr "删除会话(&D)"
-
-#: progs/edit-session-ui.inc
 #, c-format
 msgid ""
 "Delete session '%s', including its unsaved recovery buffers?\n"
@@ -4091,6 +4084,10 @@ msgid ""
 msgstr ""
 "要删除会话“%s”（包括其未保存的恢复缓冲区）吗？\n"
 "这不会删除任何文档文件。"
+
+#: progs/edit-session-ui.inc
+msgid "&Delete Session"
+msgstr "删除会话(&D)"
 
 #: progs/edit-session-ui.inc
 msgid "Delete Session"
@@ -4349,6 +4346,10 @@ msgid_plural "%zu matches found"
 msgstr[0] "找到 %zu 处匹配"
 
 #: progs/edit.c
+msgid "&Cancel"
+msgstr "取消(&C)"
+
+#: progs/edit.c
 msgid "&OK"
 msgstr "确定(&O)"
 
@@ -4406,16 +4407,16 @@ msgid "Unknown encoding. Choose one of the encodings listed in the prompt."
 msgstr "未知编码。请选择提示中列出的编码之一。"
 
 #: progs/edit.c
-msgid "&Discard Changes and Reload"
-msgstr "放弃更改并重新加载(&D)"
-
-#: progs/edit.c
 msgid "Reloading discards unsaved changes. Continue?"
 msgstr "重新加载将放弃未保存的更改。要继续吗？"
 
 #: progs/edit.c
 msgid "Reopen with Encoding"
 msgstr "以编码重新打开"
+
+#: progs/edit.c
+msgid "&Discard Changes and Reload"
+msgstr "放弃更改并重新加载(&D)"
 
 #: progs/edit.c
 msgid "Possible Data Loss"
@@ -4432,10 +4433,6 @@ msgstr ""
 "此文档包含无效的编码字节或在加载时折行的行。\n"
 "保存可能会更改其内容。请改用正确的编码重新打开或提高行长度限制。\n"
 "仍要启用编辑吗？"
-
-#: progs/edit.c
-msgid "Save Nevertheless"
-msgstr "仍然保存"
 
 #: progs/edit.c
 #, c-format
@@ -4492,6 +4489,10 @@ msgid "Trying to Save Unmodified File"
 msgstr "尝试保存未修改的文件"
 
 #: progs/edit.c
+msgid "Save Nevertheless"
+msgstr "仍然保存"
+
+#: progs/edit.c
 #, c-format
 msgid ""
 "The document could not be saved, as it was not possible to write to %s.\n"
@@ -4505,10 +4506,6 @@ msgstr ""
 "原文件可能已丢失或损坏。在文件成功写入前，请勿退出程序。"
 
 #: progs/edit.c
-msgid "&Save Copy"
-msgstr "保存副本(&S)"
-
-#: progs/edit.c
 msgid ""
 "This document contains invalid encoded bytes or lines wrapped while "
 "loading.\n"
@@ -4519,6 +4516,10 @@ msgstr ""
 "保存的副本可能与原文件不同。如需完整副本，请使用正确的编码重新打开或提高行长"
 "度限制。要继续吗？"
 
+#: progs/edit.c
+msgid "&Save Copy"
+msgstr "保存副本(&S)"
+
 #. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
 #: progs/edit.c
 msgid "Save As: choose the folder (o), then type the name."
@@ -4527,10 +4528,6 @@ msgstr "另存为：选择文件夹（o），然后输入文件名。"
 #: progs/edit.c
 msgid "File name:"
 msgstr "文件名："
-
-#: progs/edit.c
-msgid "Close Other && Save"
-msgstr "关闭其他并保存"
 
 #: progs/edit.c
 #, c-format
@@ -4550,12 +4547,12 @@ msgstr ""
 "要关闭另一文档并保存吗？"
 
 #: progs/edit.c
-msgid "File Already Open"
-msgstr "文件已打开"
+msgid "Close Other && Save"
+msgstr "关闭其他并保存"
 
 #: progs/edit.c
-msgid "&Overwrite"
-msgstr "覆盖(&O)"
+msgid "File Already Open"
+msgstr "文件已打开"
 
 #: progs/edit.c
 #, c-format
@@ -4563,12 +4560,12 @@ msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
 msgstr "文件“%s”已存在。您要覆盖它吗？"
 
 #: progs/edit.c
-msgid "Overwrite File?"
-msgstr "覆盖文件？"
+msgid "&Overwrite"
+msgstr "覆盖(&O)"
 
 #: progs/edit.c
-msgid "Close Nevertheless"
-msgstr "仍然关闭"
+msgid "Overwrite File?"
+msgstr "覆盖文件？"
 
 #: progs/edit.c
 #, c-format
@@ -4591,6 +4588,10 @@ msgstr ""
 "磁盘上的文件“%s”已被修改。\n"
 "\n"
 "您确定要继续关闭此文件吗？可能会丢失数据。"
+
+#: progs/edit.c
+msgid "Close Nevertheless"
+msgstr "仍然关闭"
 
 #: progs/edit.c
 msgid "&Ignore Changes"
@@ -4788,8 +4789,113 @@ msgid "the receiver stopped listening on the network"
 msgstr "接收端已停止在网络上等待连接"
 
 #: progs/extdisplay-setup.c
+msgid "The other computer closed the window or disconnected."
+msgstr "另一台电脑关掉了窗口，或断开了连接。"
+
+#: progs/extdisplay-setup.c
+msgid "It was ended here."
+msgstr "在这台电脑上结束了。"
+
+#: progs/extdisplay-setup.c
+msgid "The picture went to another computer."
+msgstr "画面转到另一台电脑上了。"
+
+#: progs/extdisplay-setup.c
+msgid "Paired computers may not show this screen any more."
+msgstr "已不再允许已配对的电脑显示这个屏幕。"
+
+#: progs/extdisplay-setup.c
+msgid "That computer is not paired any more."
+msgstr "那台电脑已不再配对。"
+
+#: progs/extdisplay-setup.c
+msgid "The connection ended, or the program that sends the picture stopped."
+msgstr "连接已断开，或发送画面的程序已停止。"
+
+#: progs/extdisplay-setup.c
 msgid "The broker ended the pairing."
 msgstr "中转进程结束了配对。"
+
+#: progs/extdisplay-setup.c
+msgid "An exclusive gaming session has this computer."
+msgstr "这台电脑正被独占的游戏会话使用。"
+
+#: progs/extdisplay-setup.c
+msgid "The shared desktop has ended or cannot start."
+msgstr "共享桌面已退出，或无法启动。"
+
+#: progs/extdisplay.c
+msgid "Extended display keys"
+msgstr "扩展屏快捷键"
+
+#: progs/extdisplay.c
+msgid "Connect the selected link or show the selected host"
+msgstr "使用选中的连接，或显示选中主机的画面"
+
+#: progs/extdisplay.c
+msgid "Allow paired computers to show this screen, or no more"
+msgstr "允许或不再允许已配对的电脑显示这个屏幕"
+
+#: progs/extdisplay.c
+msgid "Connect a Thunderbolt/USB4 link to the host."
+msgstr "请连接通往主机的雷电／USB4 线缆。"
+
+#: progs/extdisplay.c
+msgid ""
+"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
+msgstr "连接雷电／USB4 线缆，或从同一网络中的主机连接。"
+
+#: progs/extdisplay.c
+msgid "Choose a host to show its display."
+msgstr "选择要显示哪台主机的画面。"
+
+#: progs/extdisplay.c
+msgid "Waiting for a host to connect automatically..."
+msgstr "正在等待主机自动连接……"
+
+#: progs/extdisplay.c
+msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
+msgstr "正在等待可用的局域网（以太网或 Wi-Fi，需 IPv6）。"
+
+#: progs/extdisplay.c
+msgid "Send screen"
+msgstr "发送屏幕"
+
+#: progs/extdisplay.c
+msgid "Send screen keys"
+msgstr "发送屏幕的按键"
+
+#: progs/extdisplay.c
+msgid "Connect the selected link, or show this screen on the selected computer"
+msgstr "使用选中的连接，或把这个屏幕显示到选中的电脑上"
+
+#: progs/extdisplay.c
+msgid "While it is shown there: the keyboard and mouse go to the desktop"
+msgstr "画面显示在那边时：把键盘和鼠标交给桌面"
+
+#: progs/extdisplay.c
+msgid "On the desktop: back to this panel; here: home, and the sending goes on"
+msgstr "在桌面上：回到这个面板；在面板上：回主页，画面继续发送"
+
+#: progs/extdisplay.c
+msgid "Connect a paired computer by Thunderbolt/USB4 or network cable."
+msgstr "用雷电／USB4 线或网线接上已配对的电脑。"
+
+#: progs/extdisplay.c
+msgid "This screen goes to a paired computer as soon as one is there."
+msgstr "有已配对的电脑出现，就把这个屏幕发送过去。"
+
+#: progs/extdisplay.c
+msgid "Choose a computer to show this screen on."
+msgstr "选择要把这个屏幕显示到哪台电脑上。"
+
+#: progs/extdisplay.c
+msgid "No computer is paired yet.  P: pair one by code"
+msgstr "还没有已配对的电脑。P：用配对码配对"
+
+#: progs/extdisplay.c
+msgid "No wired network yet. For Wi-Fi, see Settings, Input & Output."
+msgstr "还没有有线网络。要用 Wi-Fi，请到“设置”→“输入和输出”里打开。"
 
 #: progs/extdisplay.c
 msgid "Disconnected"
@@ -4834,6 +4940,12 @@ msgstr "解码沙箱或 FFmpeg 不可用。"
 #: progs/extdisplay.c
 msgid "The sender handshake or the stream failed."
 msgstr "与发送端的握手或画面流失败。"
+
+#: progs/extdisplay.c
+msgid ""
+"A paired computer asked for this screen, but the program that sends it did "
+"not start."
+msgstr "已配对的电脑请求显示这个屏幕，但发送程序未能启动。"
 
 #: progs/extdisplay.c
 msgid "The pairing helper stopped"
@@ -4888,13 +5000,93 @@ msgid "Could not release the display. Reopen Extended display to try again."
 msgstr "无法结束画面共享。请重新打开扩展屏后再试。"
 
 #: progs/extdisplay.c
-msgid ""
-"Connect a Thunderbolt/USB4 cable, or connect from a host on the same network."
-msgstr "连接雷电／USB4 线缆，或从同一网络中的主机连接。"
+msgid "Data"
+msgstr "数据量"
 
 #: progs/extdisplay.c
-msgid "Connect a Thunderbolt/USB4 link to the host."
-msgstr "请连接通往主机的雷电／USB4 线缆。"
+msgid "Delay"
+msgstr "延迟"
+
+#: progs/extdisplay.c
+msgid "Link"
+msgstr "连接"
+
+#: progs/extdisplay.c
+msgid "Pictures"
+msgstr "画面"
+
+#: progs/extdisplay.c
+msgid "Video"
+msgstr "视频"
+
+#: progs/extdisplay.c
+msgid "Thunderbolt/USB4 cable"
+msgstr "雷电／USB4 线"
+
+#: progs/extdisplay.c
+msgid "wired network"
+msgstr "有线网络"
+
+#: progs/extdisplay.c
+msgid "wireless network"
+msgstr "无线网络"
+
+#: progs/extdisplay.c
+msgid "on the CPU"
+msgstr "由 CPU 编码"
+
+#: progs/extdisplay.c
+msgid "not known yet"
+msgstr "还不知道"
+
+#. TRANSLATORS: the picture's pixels, wide and high, and its scale in per cent.
+#: progs/extdisplay.c
+#, c-format
+msgid "%u x %u at %u%%"
+msgstr "%u x %u，缩放 %u%%"
+
+#. TRANSLATORS: pictures sent a second, and how many both computers agreed on at most.
+#: progs/extdisplay.c
+#, c-format
+msgid "%.0f a second (at most %u)"
+msgstr "每秒 %.0f 张（最多 %u 张）"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "not known yet (at most %u a second)"
+msgstr "还不知道（每秒最多 %u 张）"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%.1f Mb/s"
+msgstr "%.1f Mb/s"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%d ms"
+msgstr "%d 毫秒"
+
+#: progs/extdisplay.c
+msgid "no change on the screen"
+msgstr "屏幕没有变化"
+
+#: progs/extdisplay.c
+msgid "Waiting until the other mode has ended here"
+msgstr "正在等这台电脑上的另一种方式退出"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s waits for this screen: this computer is locked."
+msgstr "%s 正在等这个屏幕：这台电脑已锁定。"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen."
+msgstr "%s 正在显示这台电脑的屏幕。"
+
+#: progs/extdisplay.c
+msgid "Paired computers"
+msgstr "已配对的电脑"
 
 #: progs/extdisplay.c
 #, c-format
@@ -4937,8 +5129,19 @@ msgid "network"
 msgstr "网络"
 
 #: progs/extdisplay.c
-msgid "wireless network"
-msgstr "无线网络"
+#, c-format
+msgid "%s · not paired yet"
+msgstr "%s · 尚未配对"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · default · shows this screen"
+msgstr "%s · 默认 · 正在显示这个屏幕"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s · shows this screen"
+msgstr "%s · 正在显示这个屏幕"
 
 #: progs/extdisplay.c
 #, c-format
@@ -4948,6 +5151,11 @@ msgstr "%s · 默认"
 #: progs/extdisplay.c
 msgid "New host"
 msgstr "新主机"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s  not connected"
+msgstr "%s  未连接"
 
 #: progs/extdisplay.c
 msgid "Looking for a Thunderbolt/USB4 network..."
@@ -5043,6 +5251,10 @@ msgid "Unknown"
 msgstr "未知"
 
 #: progs/extdisplay.c
+msgid "Sending this computer's screen"
+msgstr "正在发送这台电脑的屏幕"
+
+#: progs/extdisplay.c
 #, c-format
 msgid "Remember %s? Enter: remember   Esc: don't"
 msgstr "记住 %s？Enter：记住   Esc：不记住"
@@ -5069,12 +5281,20 @@ msgid "Connecting to %s in %d s — press any key to choose"
 msgstr "%2$d 秒后连接 %1$s，按任意键可手动选择"
 
 #: progs/extdisplay.c
-msgid "Choose a host to show its display."
-msgstr "选择要显示哪台主机的画面。"
-
-#: progs/extdisplay.c
 msgid "Connecting..."
 msgstr "正在连接……"
+
+#: progs/extdisplay.c
+msgid "New host on the cable.  R: remember it to show this screen there"
+msgstr "线缆上有新电脑。R：记住它，才能把这个屏幕显示过去"
+
+#: progs/extdisplay.c
+msgid "The keyboard and mouse work here."
+msgstr "键盘和鼠标现在用于这个面板。"
+
+#: progs/extdisplay.c
+msgid "The keyboard and mouse work on the desktop."
+msgstr "键盘和鼠标现在用于桌面。"
 
 #: progs/extdisplay.c
 #, c-format
@@ -5092,10 +5312,6 @@ msgid "Waiting for one of %s to connect automatically..."
 msgstr "正在等待 %s 中的一台自动连接……"
 
 #: progs/extdisplay.c
-msgid "Waiting for a host to connect automatically..."
-msgstr "正在等待主机自动连接……"
-
-#: progs/extdisplay.c
 #, c-format
 msgid "Interface %s   Address %s   Port %s"
 msgstr "接口 %s   地址 %s   端口 %s"
@@ -5105,13 +5321,25 @@ msgstr "接口 %s   地址 %s   端口 %s"
 msgid "Network: %s  Port %d"
 msgstr "网络：%s  端口 %d"
 
+#. TRANSLATORS: S is the S key; keep it.
+#: progs/extdisplay.c
+#, c-format
+msgid "Shown on %s   S: end it and allow no more"
+msgstr "正显示在 %s   S：结束并不再允许"
+
+#. TRANSLATORS: S is the S key; keep it.
+#: progs/extdisplay.c
+msgid "S: allow paired computers to show this screen (on)"
+msgstr "S：允许已配对的电脑显示这个屏幕（开）"
+
+#. TRANSLATORS: S is the S key; keep it.
+#: progs/extdisplay.c
+msgid "S: allow paired computers to show this screen (off)"
+msgstr "S：允许已配对的电脑显示这个屏幕（关）"
+
 #: progs/extdisplay.c
 msgid "Starting the local network listener."
 msgstr "正在启动局域网监听。"
-
-#: progs/extdisplay.c
-msgid "Waiting for a local network with IPv6 (Ethernet or Wi-Fi)."
-msgstr "正在等待可用的局域网（以太网或 Wi-Fi，需 IPv6）。"
 
 #: progs/extdisplay.c
 msgid "Also listening on the local network."
@@ -5181,6 +5409,18 @@ msgid "Esc don't   F1 help   Ctrl+Q quit"
 msgstr "Esc 不记住   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
+msgid "Super+Esc back to this panel"
+msgstr "Super+Esc 回到这个面板"
+
+#: progs/extdisplay.c
+msgid "Enter to the desktop   P pair by code   F1 help   Ctrl+Q quit"
+msgstr "Enter 交给桌面   P 用配对码配对   F1 帮助   Ctrl+Q 退出"
+
+#: progs/extdisplay.c
+msgid "Enter show it there   P pair by code   F1 help   Ctrl+Q quit"
+msgstr "Enter 显示到那台   P 用配对码配对   F1 帮助   Ctrl+Q 退出"
+
+#: progs/extdisplay.c
 msgid ""
 "Enter connect   D set or clear default   P pair by code   Esc cancel   F1 "
 "help   Ctrl+Q quit"
@@ -5198,10 +5438,6 @@ msgstr ""
 #: progs/extdisplay.c
 msgid "Select a cable interface or a waiting host"
 msgstr "选择线缆接口或正在等候的主机"
-
-#: progs/extdisplay.c
-msgid "Connect the selected link or show the selected host"
-msgstr "使用选中的连接，或显示选中主机的画面"
 
 #: progs/extdisplay.c
 msgid "Set or clear the selected paired host as default"
@@ -5238,8 +5474,31 @@ msgid "Rescan cable interfaces and listen on the network again"
 msgstr "重新扫描线缆接口并恢复网络监听"
 
 #: progs/extdisplay.c
-msgid "Extended display keys"
-msgstr "扩展屏快捷键"
+msgid "The keyboard and mouse cannot go to the desktop."
+msgstr "无法把键盘和鼠标交给桌面。"
+
+#: progs/extdisplay.c
+msgid ""
+"The program that sends the picture is not installed. It comes with the "
+"desktop: Settings, Software & Updates."
+msgstr "没有安装发送画面的程序。它随桌面一起安装：“设置”→“软件与更新”。"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen. Quitting ends that."
+msgstr "%s 正在显示这台电脑的屏幕。退出后就会结束。"
+
+#: progs/extdisplay.c
+msgid "Stop sending and quit?"
+msgstr "停止发送并退出？"
+
+#: progs/extdisplay.c
+msgid "Could not save the option. Try again in Settings."
+msgstr "无法保存这个选项。请到设置中重试。"
+
+#: progs/extdisplay.c
+msgid "Only a paired computer can show this screen. R: remember this one."
+msgstr "只有已配对的电脑才能显示这个屏幕。R：记住这台"
 
 #: progs/extdisplay.c
 msgid "Only a new host on the cable can be remembered."
@@ -7070,6 +7329,14 @@ msgid "Ctrl+Tab: page  Ctrl+Q: quit"
 msgstr "Ctrl+Tab: 切换页面  Ctrl+Q: 退出"
 
 #: progs/firmware.c
+msgid "BIOS settings reloaded."
+msgstr "已重新读取 BIOS 设置。"
+
+#: progs/firmware.c
+msgid "Machine firmware list reloaded."
+msgstr "已重新读取机型固件列表。"
+
+#: progs/firmware.c
 msgid "Install fwupd"
 msgstr "安装 fwupd"
 
@@ -7115,10 +7382,6 @@ msgstr "Y/N: 解锁设备 %.80s 以允许固件更新？"
 #: progs/firmware.c
 msgid "fwupd unlock"
 msgstr "fwupd 解锁设备"
-
-#: progs/firmware.c
-msgid "BIOS settings reloaded."
-msgstr "已重新读取 BIOS 设置。"
 
 #: progs/firmware.c
 #, c-format
@@ -7183,10 +7446,6 @@ msgstr "Y/N: 将 %.100s（%lld KiB）写入 %s [%s]？"
 #: progs/firmware.c
 msgid "SPI write & verify"
 msgstr "SPI 写入与校验"
-
-#: progs/firmware.c
-msgid "Machine firmware list reloaded."
-msgstr "已重新读取机型固件列表。"
 
 #: progs/firmware.c
 msgid "Choose stock firmware image to import (Enter):"
@@ -9179,6 +9438,11 @@ msgstr "Enter: 解锁   Esc: 清除"
 msgid "There is no user (uid 1000) to unlock for."
 msgstr "没有可解锁的用户 (uid 1000)。"
 
+#: progs/lock.c progs/packages.c
+#, c-format
+msgid "Cannot write %s: %s"
+msgstr "无法写入 %s：%s"
+
 #: progs/lock.c
 msgid "Not set; again."
 msgstr "未设置成功；请重试。"
@@ -9633,9 +9897,55 @@ msgid "After the update: no update state recorded (%s is missing)."
 msgstr "更新之后：没有记录更新状态（%s 不存在）。"
 
 #: progs/packages.c
+msgid "check for updates"
+msgstr "检查更新"
+
+#: progs/packages.c
+msgid "update LOCachy source"
+msgstr "更新 LOCachy 源码"
+
+#: progs/packages.c
+msgid "bring the host to its manifest"
+msgstr "同步宿主至软件清单"
+
+#: progs/packages.c
 #, c-format
-msgid "Cannot start %s."
-msgstr "无法启动 %s。"
+msgid "add %s to the host"
+msgstr "向宿主安装 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s from the host"
+msgstr "从宿主卸载 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "build %s"
+msgstr "构建 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "install %s on the host"
+msgstr "在宿主上安装 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "roll back %s"
+msgstr "回滚 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s"
+msgstr "卸载 %s"
+
+#: progs/packages.c
+#, c-format
+msgid "remove %s and its home"
+msgstr "卸载 %s 及其私有目录"
+
+#: progs/packages.c
+msgid "Apply:"
+msgstr "应用更新："
 
 #: progs/packages.c
 #, c-format
@@ -9670,57 +9980,6 @@ msgstr "来自 LOCachy 配方的 validpgpkeys：%s"
 #, c-format
 msgid "validpgpkeys of the AUR's recipe: %s"
 msgstr "来自 AUR 配方的 validpgpkeys：%s"
-
-#: progs/packages.c
-msgid "check for updates"
-msgstr "检查更新"
-
-#: progs/packages.c
-msgid "update LOCachy source"
-msgstr "更新 LOCachy 源码"
-
-#: progs/packages.c
-msgid "bring the host to its manifest"
-msgstr "同步宿主至软件清单"
-
-#: progs/packages.c
-#, c-format
-msgid "add %s to the host"
-msgstr "向宿主安装 %s"
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s from the host"
-msgstr "从宿主卸载 %s"
-
-#: progs/packages.c
-#, c-format
-msgid "roll back %s"
-msgstr "回滚 %s"
-
-#: progs/packages.c
-msgid "Apply:"
-msgstr "应用更新："
-
-#: progs/packages.c
-#, c-format
-msgid "build %s"
-msgstr "构建 %s"
-
-#: progs/packages.c
-#, c-format
-msgid "install %s on the host"
-msgstr "在宿主上安装 %s"
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s"
-msgstr "卸载 %s"
-
-#: progs/packages.c
-#, c-format
-msgid "remove %s and its home"
-msgstr "卸载 %s 及其私有目录"
 
 #: progs/packages.c
 #, c-format
@@ -10786,11 +11045,6 @@ msgid ""
 msgstr ""
 "上下键: 选择行   Enter: 编辑、选择或切换   Delete: 移除目录   Esc: 返回（不保"
 "存）"
-
-#: progs/lock.c progs/packages.c
-#, c-format
-msgid "Cannot write %s: %s"
-msgstr "无法写入 %s：%s"
 
 #. TRANSLATORS: g is the g key; keep it.
 #: progs/packages.c
@@ -14537,6 +14791,26 @@ msgid ""
 msgstr "扩展屏仅使用纯 CPU 沙箱解码；下次连接生效。"
 
 #: progs/settings.c
+msgid ""
+"While this computer is shown elsewhere, its own screens are off; they come "
+"back when that ends."
+msgstr "在别处显示期间，本机屏幕关闭，结束后恢复。"
+
+#: progs/settings.c
+msgid "off: the picture is only there"
+msgstr "关闭：画面只在对方那里"
+
+#: progs/settings.c
+msgid ""
+"While this computer is shown elsewhere, that is one more screen beside its "
+"own."
+msgstr "在别处显示期间，对方那里是多出来的一块屏幕。"
+
+#: progs/settings.c
+msgid "on: one more screen there"
+msgstr "开启：对方那里多一块屏幕"
+
+#: progs/settings.c
 msgid "Auto (battery power-saving)"
 msgstr "自动（电池节能）"
 
@@ -17134,6 +17408,24 @@ msgid "Enter: choose a paired host or None."
 msgstr "按 Enter 选择已配对的主机，或不指定。"
 
 #: progs/settings.c
+msgid "Allow paired computers to show this screen"
+msgstr "允许已配对的电脑显示这个屏幕"
+
+#: progs/settings.c
+msgid "Paired computers cannot show this computer's screen."
+msgstr "已配对的电脑不能显示这台电脑的屏幕。"
+
+#: progs/settings.c
+msgid ""
+"While Extended display is open, paired computers may show this computer's "
+"screen and use it."
+msgstr "扩展屏打开期间，已配对的电脑可以显示并操作这台电脑的屏幕。"
+
+#: progs/settings.c
+msgid "Screens while it is shown elsewhere"
+msgstr "在别处显示时，本机屏幕"
+
+#: progs/settings.c
 msgid "This machine has no tablet mode"
 msgstr "本机不支持平板模式"
 
@@ -18349,6 +18641,11 @@ msgstr "网络经由 Tor：不向 ipinfo.io 查询。Enter：选择时区。"
 
 #: progs/settings.c
 msgid ""
+"Only while Extended display is open. Nothing is sent until one of them asks."
+msgstr "仅在扩展屏打开期间有效；对方提出之前，不发送任何画面。"
+
+#: progs/settings.c
+msgid ""
 "Typed where a password is asked, it wipes the encrypted disk at once and "
 "powers off."
 msgstr "在要求输入密码的地方输入此密码，会立即擦除加密磁盘并关机。"
@@ -19383,7 +19680,8 @@ msgstr "Enter: 安装并选择此内核；保留之前的内核。"
 msgid ""
 "Enter: install and select this kernel. It has no headers package: drivers "
 "built on this machine are not available with it."
-msgstr "Enter：安装并选用这个内核。它没有头文件包，在本机编译的驱动无法配合它使用。"
+msgstr ""
+"Enter：安装并选用这个内核。它没有头文件包，在本机编译的驱动无法配合它使用。"
 
 #: progs/settings.c
 msgid ""
@@ -21556,6 +21854,10 @@ msgid "No annotations"
 msgstr "无批注"
 
 #, c-format
+#~ msgid "Cannot start %s."
+#~ msgstr "无法启动 %s。"
+
+#, c-format
 #~ msgid ""
 #~ "The document \"%s\" has been modified.\n"
 #~ "Do you want to save your changes or discard them?"
@@ -22721,10 +23023,6 @@ msgstr "无批注"
 #, c-format
 #~ msgid "%.1f KiB"
 #~ msgstr "%.1f KiB"
-
-#, c-format
-#~ msgid "%.1f MiB"
-#~ msgstr "%.1f MiB"
 
 #, c-format
 #~ msgid "%.1f GiB"

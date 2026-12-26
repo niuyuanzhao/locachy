@@ -2,8 +2,9 @@
  * The pairing client (progs/extdisplay-setup.c) against a stub broker on a real
  * SOCK_SEQPACKET channel: the reply sequences, the refusals, the descriptor
  * rules, the clearing of endpoint diagnostics, the lobby policy, the pairing
- * window and remembering a cable guest. Linux only (the client uses MSG_NOSIGNAL and
- * SOCK_CLOEXEC). Build and run by tools/test-extdisplay.sh.
+ * window, remembering a cable guest, the views beside all of them, and the
+ * views as what the lobby is for (send now). Linux only (the client uses
+ * MSG_NOSIGNAL and SOCK_CLOEXEC). Build and run by tools/test-extdisplay.sh.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -332,7 +333,9 @@ static void refusals(void)
         CHECK(extdisplay_setup_line(&s, line, NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     }
     CHECK(s.host_count == EXTDISPLAY_SETUP_HOSTS + 2 && s.host_code == 0);
-    CHECK(strcmp(s.hosts[EXTDISPLAY_SETUP_HOSTS - 1], "h3") == 0);
+    char last_host[32];
+    snprintf(last_host, sizeof last_host, "h%d", EXTDISPLAY_SETUP_HOSTS - 1);
+    CHECK(strcmp(s.hosts[EXTDISPLAY_SETUP_HOSTS - 1], last_host) == 0);
     CHECK(extdisplay_setup_line(&s, "host peer 0123456789012345678901234567890123456789012345678901234567890123", NULL, 0) ==
           EXTDISPLAY_SETUP_EV_NONE);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_CANCELLING;
@@ -1506,6 +1509,29 @@ static void remember_guest(void)
     CHECK(s.trust.state == TRUST_IDLE && s.trust.kind == TRUST_NONE && s.trust.slot == -1);
     CHECK(extdisplay_auto_step(&a, &s, 14) == 0 && !*request(sv[1]));
 
+    /* A guest that goes right after leaves what came of it to be read, whether
+     * the policy has stepped in between or not, and nothing about its slot. */
+    for (int i = 0; i < 4; i++) {
+        const int saved = i & 1, stepped = i >> 1;
+        guest_lobby(&s, &a, sv[0]);
+        a.paired_only = 1;
+        CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_REMEMBER, 3) == 0 && !strcmp(request(sv[1]), "remember 3"));
+        auto_reply(&a, &s, "remember name 3 Lab Mac", EXTDISPLAY_SETUP_EV_TRUST, 12);
+        CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_REMEMBER_ACCEPT, -1) == 0 && !strcmp(request(sv[1]), "remember accept 3"));
+        auto_reply(&a, &s, saved ? "remember saved 3 " PEER_X " Lab Mac" : "remember failed 3 the peer store is full",
+                   EXTDISPLAY_SETUP_EV_TRUST, 20);
+        if (stepped) auto_request(&a, &s, sv[1], 20, "");
+        auto_reply(&a, &s, "candidate-gone 3", EXTDISPLAY_SETUP_EV_CANDIDATES, 21);
+        CHECK(s.trust.state == TRUST_IDLE && s.trust.outcome == (saved ? TRUST_SAVED : TRUST_FAILED) &&
+              s.trust.slot == -1 && !s.trust.show);
+        CHECK(!strcmp(s.trust.name, "Lab Mac") && (saved || !strcmp(s.trust.text, "the peer store is full")));
+        auto_request(&a, &s, sv[1], 22, "");
+        /* The next guest in that slot can be asked. */
+        auto_reply(&a, &s, "candidate 3 cable session", EXTDISPLAY_SETUP_EV_CANDIDATE, 23);
+        CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_REMEMBER, 3) == 0 && !strcmp(request(sv[1]), "remember 3") &&
+              s.trust.slot == 3 && s.trust.outcome == TRUST_NO_OUTCOME);
+    }
+
     /* Only an unpaired guest on the cable, with nothing being chosen. */
     guest_lobby(&s, &a, sv[0]);
     auto_reply(&a, &s, CABLE_B, EXTDISPLAY_SETUP_EV_CANDIDATE, 11);
@@ -1587,6 +1613,352 @@ static void bad_trust_lines(void)
     CHECK(extdisplay_setup_line(&s, "pair closed lan-off", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE && s.trust.state == TRUST_IDLE);
 }
 
+/* This computer's picture on a paired computer (a view), beside a display
+ * session: its lines change neither the lobby nor how the session ended. */
+static void views(void)
+{
+    int sv[2], pair[2];
+    char unused;
+    struct extdisplay_setup s;
+    struct extdisplay_auto a;
+    CHECK(channel(sv) == 0);
+    if (failures) return;
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_auto_init(&a);
+    CHECK(s.viewer_slot == -1 && s.send == EXTDISPLAY_SEND_UNASKED && !s.views);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SEND_ON, -1) == 0 && !strcmp(request(sv[1]), "send on"));
+    /* No such view: refused here, nothing sent, the channel stays. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_VIEWER_DROP, 3) == -1 && !*request(sv[1]) &&
+          s.state == EXTDISPLAY_SETUP_IDLE);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_VIEWER_DROP, -1) == -1 &&
+          extdisplay_setup_request(&s, EXTDISPLAY_SETUP_VIEWER_DROP, EXTDISPLAY_BROKER_SLOTS) == -1);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_LAN_START, -1) == 0 && !strcmp(request(sv[1]), "lan start"));
+    CHECK(extdisplay_setup_line(&s, "lan listening eth0", NULL, 0) == EXTDISPLAY_SETUP_EV_LAN);
+    CHECK(extdisplay_setup_line(&s, "candidate 0 lan " HOST_A " Office Host", NULL, 0) == EXTDISPLAY_SETUP_EV_CANDIDATE);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 0) == 0 && !strcmp(request(sv[1]), "choose 0"));
+    CHECK(stream_pair(pair) == 0);
+    CHECK(extdisplay_setup_line(&s, "paired", &pair[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.lobby == LOBBY_PAIRED);
+    close(pair[0]);
+    close(pair[1]);
+
+    CHECK(stream_pair(pair) == 0);
+    CHECK(reply_len(sv[1], "viewer 3 wlan " HOST_B " Lab Host", strlen("viewer 3 wlan " HOST_B " Lab Host"), &pair[1], 1) == 0);
+    close(pair[1]);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_VIEWER && s.viewer_slot == 3 && s.views == 1u << 3);
+    CHECK(s.viewer.link == EXTDISPLAY_LINK_WLAN && !strcmp(s.viewer.peer_id, HOST_B) && !strcmp(s.viewer.name, "Lab Host"));
+    CHECK(s.stream >= 0 && fcntl(s.stream, F_GETFD) == FD_CLOEXEC);
+    CHECK(s.lobby == LOBBY_PAIRED && s.active_slot == 0 && s.candidate_slot == 0 && !s.candidates[3].link &&
+          s.lan == EXTDISPLAY_LAN_LISTENING && s.state == EXTDISPLAY_SETUP_IDLE);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_VIEWER_DROP, 3) == 0 && !strcmp(request(sv[1]), "viewer-drop 3"));
+    if (s.stream >= 0) close(s.stream);
+    close(pair[0]);
+    /* The session ends, then the view: the session's late release is still found. */
+    CHECK(extdisplay_setup_line(&s, "session-ended 0 peer-closed", NULL, 0) == EXTDISPLAY_SETUP_EV_SESSION_ENDED);
+    CHECK(extdisplay_setup_line(&s, "viewer-ended 3 replaced", NULL, 0) == EXTDISPLAY_SETUP_EV_VIEWER_ENDED &&
+          s.viewer_slot == 3 && !s.views && !strcmp(s.session_reason, "replaced") && s.lobby == LOBBY_WAITING);
+    CHECK(extdisplay_auto_release(&a, &s, 0) == 0 && a.n_excluded == 1 && !strcmp(s.session_reason, "released"));
+    CHECK(extdisplay_auto_release(&a, &s, 0) == 0 && a.n_excluded == 1);
+
+    /* A view that crossed "send off" is not taken; its end report still comes. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SEND_OFF, -1) == 0 && !strcmp(request(sv[1]), "send off"));
+    CHECK(stream_pair(pair) == 0);
+    CHECK(extdisplay_setup_line(&s, "viewer 4 lan " HOST_A " Office Host", &pair[1], 1) == EXTDISPLAY_SETUP_EV_NONE);
+    CHECK(recv(pair[0], &unused, 1, MSG_DONTWAIT) == 0);
+    close(pair[0]);
+    CHECK(extdisplay_setup_line(&s, "viewer-ended 4 off", NULL, 0) == EXTDISPLAY_SETUP_EV_VIEWER_ENDED && !s.views);
+    /* The same once the client releases the broker. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SEND_ON, -1) == 0 &&
+          extdisplay_setup_request(&s, EXTDISPLAY_SETUP_RELEASE, -1) == 0);
+    CHECK(stream_pair(pair) == 0);
+    CHECK(extdisplay_setup_line(&s, "viewer 5 lan " HOST_A " Office Host", &pair[1], 1) == EXTDISPLAY_SETUP_EV_NONE);
+    CHECK(recv(pair[0], &unused, 1, MSG_DONTWAIT) == 0);
+    close(pair[0]);
+    CHECK(extdisplay_setup_line(&s, "viewer-ended 5 error", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SEND_ON, -1) == -1); /* nothing after release */
+    free(a.excluded);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void bad_view_lines(void)
+{
+    static const struct { const char *line; int stream; } bad[] = {
+        { "viewer 5 lan " HOST_B " Lab Host", 0 },         /* no stream */
+        { "viewer 5 lan " HOST_B, 1 },                     /* no name */
+        { "viewer 5 lan nothex0123456789 Lab Host", 1 },
+        { "viewer 5 cable " HOST_B " Lab Host", 1 },       /* the cable is not ready */
+        { "viewer 5 cable session", 1 },                   /* the session code never views */
+        { "viewer 8 lan " HOST_B " Lab Host", 1 },
+        { "viewer 0 lan " HOST_B " Lab Host", 1 },         /* a display candidate's slot */
+        { "viewer 3 lan " HOST_B " Lab Host", 1 },         /* a view is open there */
+        { "candidate 3 lan " HOST_B " Lab Host", 0 },
+        { "viewer-ended 5 released", 0 }, { "viewer-ended 3 bogus", 0 }, { "viewer-ended 3", 0 },
+        { "viewer-ended 3 released", 1 },
+    };
+    struct extdisplay_setup s;
+    int pair[2];
+    for (size_t i = 0; i <= sizeof bad / sizeof bad[0]; i++) {
+        int unasked = i == sizeof bad / sizeof bad[0]; /* a viewer before "send on" */
+        extdisplay_setup_init(&s, -1);
+        s.lobby = LOBBY_WAITING;
+        s.lan = EXTDISPLAY_LAN_LISTENING;
+        s.lan_listening = s.lan_requested = 1;
+        s.candidates[0].link = EXTDISPLAY_LINK_LAN;
+        s.send = unasked ? EXTDISPLAY_SEND_UNASKED : EXTDISPLAY_SEND_TAKING;
+        s.views = 1u << 3;
+        const char *line = unasked ? "viewer 5 lan " HOST_B " Lab Host" : bad[i].line;
+        int stream = unasked || bad[i].stream;
+        CHECK(stream_pair(pair) == 0);
+        CHECK(extdisplay_setup_line(&s, line, &pair[1], stream) == EXTDISPLAY_SETUP_EV_BROKEN);
+        if (s.state != EXTDISPLAY_SETUP_BROKEN) printf("  accepted: %s\n", line);
+        CHECK(!stream || fcntl(pair[1], F_GETFD) == -1); /* the stream does not leak */
+        if (!stream) close(pair[1]);
+        close(pair[0]);
+    }
+}
+
+/* The viewer line of a slot with its stream; the event it makes, the policy told. */
+static enum extdisplay_setup_event viewer(struct extdisplay_auto *a, struct extdisplay_setup *s, const char *line, double now)
+{
+    int pair[2];
+    CHECK(stream_pair(pair) == 0);
+    enum extdisplay_setup_event ev = extdisplay_setup_line(s, line, &pair[1], 1);
+    if (ev == EXTDISPLAY_SETUP_EV_PAIRED) {
+        CHECK(s->stream >= 0 && fcntl(s->stream, F_GETFD) == FD_CLOEXEC);
+        close(s->stream);
+        s->stream = -1;
+    }
+    close(pair[0]);
+    extdisplay_auto_on_event(a, s, ev, now);
+    return ev;
+}
+
+/* "send now": the lobby, its countdown, the default and the exclusions are for
+ * views, a chosen host's one by one; the cable's session code only pairs. */
+static void send_now(void)
+{
+    int sv[2];
+    struct extdisplay_setup s;
+    struct extdisplay_auto a;
+    CHECK(channel(sv) == 0);
+    if (failures) return;
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_auto_init(&a);
+    s.lan_wired = a.paired_only = 1;
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SEND_NOW, -1) == 0 && !strcmp(request(sv[1]), "send now"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_LAN_START, -1) == 0 && !strcmp(request(sv[1]), "lan start wired"));
+    auto_reply(&a, &s, "waiting", EXTDISPLAY_SETUP_EV_PROGRESS, 0); /* the last broker is still ending */
+    CHECK(s.waiting && s.lan == EXTDISPLAY_LAN_STARTING);
+    auto_reply(&a, &s, "host peer Office Host", EXTDISPLAY_SETUP_EV_NONE, 1);
+    CHECK(!s.waiting);
+    auto_reply(&a, &s, "lan listening eth0", EXTDISPLAY_SETUP_EV_LAN, 1);
+    auto_reply(&a, &s, "candidate 0 lan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 1);
+    CHECK(extdisplay_auto_step(&a, &s, 1) == 1 && a.countdown.slot == 0 && !*request(sv[1]));
+    auto_request(&a, &s, sv[1], 1 + EXTDISPLAY_CHOOSE_SECONDS_DEFAULT, "choose 0");
+    CHECK(viewer(&a, &s, "viewer 0 lan " HOST_A " Office Host", 5) == EXTDISPLAY_SETUP_EV_PAIRED);
+    CHECK(s.lobby == LOBBY_PAIRED && s.active_slot == 0 && s.viewer_slot == 0 && s.views == 1u && s.pending_slot == -1);
+
+    /* Another one waits; the person moves the picture there. */
+    auto_reply(&a, &s, "candidate 1 lan " HOST_B " Lab Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 6);
+    auto_request(&a, &s, sv[1], 60, "");
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 0) == -1 && !*request(sv[1]));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 1) == 0 && !strcmp(request(sv[1]), "choose 1"));
+    auto_reply(&a, &s, "viewer-ended 0 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 61);
+    CHECK(s.lobby == LOBBY_WAITING && !s.views && s.viewer_slot == 0 && !s.candidates[0].link && !s.handoff);
+    CHECK(a.n_excluded == 1 && !strcmp(a.excluded[0], HOST_A));
+    CHECK(viewer(&a, &s, "viewer 1 lan " HOST_B " Lab Host", 61) == EXTDISPLAY_SETUP_EV_PAIRED && s.views == 1u << 1);
+    auto_reply(&a, &s, "candidate 0 lan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 62);
+    auto_request(&a, &s, sv[1], 90, ""); /* it dials again and waits */
+
+    /* The person picks the first again, which is excluded no more; with a new window it takes its own place. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 0) == 0 && !strcmp(request(sv[1]), "choose 0"));
+    auto_reply(&a, &s, "viewer-ended 1 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 90);
+    CHECK(viewer(&a, &s, "viewer 0 lan " HOST_A " Office Host", 90) == EXTDISPLAY_SETUP_EV_PAIRED &&
+          a.n_excluded == 1 && !strcmp(a.excluded[0], HOST_B));
+    auto_reply(&a, &s, "candidate 5 lan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 90);
+    auto_request(&a, &s, sv[1], 90, "choose 5");
+    auto_reply(&a, &s, "viewer-ended 0 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 90);
+    CHECK(s.handoff && a.n_excluded == 1);
+    CHECK(viewer(&a, &s, "viewer 5 lan " HOST_A " Office Host", 90) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 5);
+
+    /* A guest on the cable is no reason to move the picture, and cannot have it. */
+    s.cable_ready = 1;
+    auto_reply(&a, &s, "candidate 3 cable session", EXTDISPLAY_SETUP_EV_CANDIDATE, 91);
+    auto_request(&a, &s, sv[1], 100, "");
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 3) == -1 && s.state != EXTDISPLAY_SETUP_BROKEN);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_REMEMBER, 3) == 0 && !strcmp(request(sv[1]), "remember 3"));
+    auto_reply(&a, &s, "remember name 3 New Host", EXTDISPLAY_SETUP_EV_TRUST, 101);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_REMEMBER_ACCEPT, -1) == 0 && !strcmp(request(sv[1]), "remember accept 3"));
+    auto_reply(&a, &s, "remember saved 3 " HOST_C " New Host", EXTDISPLAY_SETUP_EV_TRUST, 102);
+    CHECK(s.host_count == 2 && !strcmp(s.hosts[1], "New Host"));
+    auto_request(&a, &s, sv[1], 103, "");
+    auto_reply(&a, &s, "candidate-gone 3", EXTDISPLAY_SETUP_EV_CANDIDATES, 104);
+
+    /* The viewer's own better link moves the view; nobody is excluded for it. */
+    auto_reply(&a, &s, "candidate 4 cable " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 105);
+    auto_request(&a, &s, sv[1], 105, "choose 4");
+    auto_reply(&a, &s, "viewer-ended 5 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 105);
+    CHECK(s.handoff && a.n_excluded == 1);
+    CHECK(viewer(&a, &s, "viewer 4 cable " HOST_A " Office Host", 105) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 4);
+
+    /* An engine that cannot run ends its view; its host is not tried again at once. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_VIEWER_DROP, 4) == 0 && !strcmp(request(sv[1]), "viewer-drop 4"));
+    auto_reply(&a, &s, "viewer-ended 4 released", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 106);
+    CHECK(a.n_excluded == 2 && !a.last[0]);
+    auto_reply(&a, &s, "candidate 4 cable " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 107);
+    auto_request(&a, &s, sv[1], 107, "");
+    auto_request(&a, &s, sv[1], 106 + EXTDISPLAY_SETUP_GRACE_SECONDS, "choose 4");
+    auto_reply(&a, &s, "candidate-gone 4", EXTDISPLAY_SETUP_EV_CANDIDATES, 117);
+
+    /* Listening stopped and resumed keeps its kind. */
+    s.cable_ready = 0;
+    extdisplay_auto_wait(&a, &s, EXTDISPLAY_WAIT_PAUSE);
+    CHECK(!strcmp(request(sv[1]), "lan stop"));
+    auto_reply(&a, &s, "lan off", EXTDISPLAY_SETUP_EV_LAN, 107);
+    extdisplay_auto_wait(&a, &s, EXTDISPLAY_WAIT_RESUME);
+    auto_request(&a, &s, sv[1], 108, "snapshot");
+    CHECK(!strcmp(request(sv[1]), "lan start wired") && s.send == EXTDISPLAY_SEND_NOW);
+    free(a.excluded);
+
+    /* What ends the channel: a view nobody chose, a display session, an end of no view. */
+    static const struct { const char *line; int stream; } bad[] = {
+        { "viewer 1 lan " HOST_B " Lab Host", 1 }, { "viewer 5 lan " HOST_B " Lab Host", 1 }, { "paired", 1 },
+        { "viewer-ended 1 replaced", 0 }, { "session-ended 0 replaced", 0 },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        int pair[2];
+        extdisplay_setup_init(&s, -1);
+        s.send = EXTDISPLAY_SEND_NOW;
+        s.lobby = i < 4 ? LOBBY_WAITING : LOBBY_PAIRED;
+        s.lan_listening = 1;
+        s.candidates[0] = s.candidates[1] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_LAN, .peer_id = HOST_A };
+        if (i < 4) s.pending_slot = 0;
+        else s.active_slot = 0, s.views = 1u;
+        CHECK(stream_pair(pair) == 0);
+        CHECK(extdisplay_setup_line(&s, bad[i].line, &pair[1], bad[i].stream) == EXTDISPLAY_SETUP_EV_BROKEN);
+        if (!bad[i].stream) close(pair[1]);
+        close(pair[0]);
+    }
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* The person's choice of a slot, from the command to its view. */
+static void pick(struct extdisplay_auto *a, struct extdisplay_setup *s, int broker, int slot, const char *view, double now)
+{
+    char line[64];
+    snprintf(line, sizeof line, "choose %d", slot);
+    CHECK(extdisplay_setup_request(s, EXTDISPLAY_SETUP_CHOOSE, slot) == 0 && !strcmp(request(broker), line));
+    if (s->active_slot >= 0) {
+        snprintf(line, sizeof line, "viewer-ended %d replaced", s->active_slot);
+        auto_reply(a, s, line, EXTDISPLAY_SETUP_EV_SESSION_ENDED, now);
+    }
+    CHECK(viewer(a, s, view, now) == EXTDISPLAY_SETUP_EV_PAIRED && s->active_slot == slot);
+}
+
+/* Two viewers and no default: whose view was cut off has it again at once, and
+ * the one that gave way to the other has it again when that has left. */
+static void view_again(void)
+{
+    static const char *const cut_off[] = { "viewer-ended 0 peer-closed", "viewer-ended 0 error" };
+#define A_LAN(slot) #slot " lan " HOST_A " Office Host"
+#define A_CABLE(slot) #slot " cable " HOST_A " Office Host"
+#define B_LAN(slot) #slot " lan " HOST_B " Lab Host"
+    int sv[2];
+    struct extdisplay_setup s;
+    struct extdisplay_auto a;
+    CHECK(channel(sv) == 0);
+    if (failures) return;
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_auto_init(&a);
+    s.send = EXTDISPLAY_SEND_NOW;
+    s.lobby = LOBBY_WAITING;
+    a.paired_only = s.cable_ready = s.lan_listening = 1;
+    auto_reply(&a, &s, "candidate " A_LAN(0), EXTDISPLAY_SETUP_EV_CANDIDATE, 1);
+    auto_reply(&a, &s, "candidate " B_LAN(1), EXTDISPLAY_SETUP_EV_CANDIDATE, 1);
+    auto_request(&a, &s, sv[1], 10, ""); /* the person decides */
+    pick(&a, &s, sv[1], 0, "viewer " A_LAN(0), 10);
+    for (int i = 0; i < 2; i++) {
+        double now = 20 + i;
+        auto_reply(&a, &s, cut_off[i], EXTDISPLAY_SETUP_EV_SESSION_ENDED, now);
+        auto_request(&a, &s, sv[1], now, "");
+        auto_reply(&a, &s, "candidate " A_LAN(0), EXTDISPLAY_SETUP_EV_CANDIDATE, now + 0.3);
+        auto_request(&a, &s, sv[1], now + 0.3, "choose 0");
+        CHECK(viewer(&a, &s, "viewer " A_LAN(0), now + 0.4) == EXTDISPLAY_SETUP_EV_PAIRED && !a.last[0]);
+    }
+
+    /* B is picked and keeps it, also when A comes by the better link, and when its own is cut off. */
+    pick(&a, &s, sv[1], 1, "viewer " B_LAN(1), 30);
+    auto_reply(&a, &s, "candidate " A_CABLE(3), EXTDISPLAY_SETUP_EV_CANDIDATE, 30);
+    auto_request(&a, &s, sv[1], 30, "");
+    auto_reply(&a, &s, "viewer-ended 1 peer-closed", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 31);
+    auto_request(&a, &s, sv[1], 31, "");
+    auto_reply(&a, &s, "candidate " B_LAN(1), EXTDISPLAY_SETUP_EV_CANDIDATE, 31.3);
+    auto_request(&a, &s, sv[1], 31.3, "choose 1");
+    CHECK(viewer(&a, &s, "viewer " B_LAN(1), 31.4) == EXTDISPLAY_SETUP_EV_PAIRED && a.n_excluded == 1);
+
+    /* It leaves for good: A comes back. */
+    auto_reply(&a, &s, "viewer-ended 1 peer-closed", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 40);
+    auto_request(&a, &s, sv[1], 49.9, "");
+    auto_request(&a, &s, sv[1], 40 + EXTDISPLAY_SETUP_GRACE_SECONDS, "choose 3");
+    CHECK(viewer(&a, &s, "viewer " A_CABLE(3), 50) == EXTDISPLAY_SETUP_EV_PAIRED && !a.n_excluded);
+
+    /* Picked again after B, A is excluded no more: its cable out and in, it is
+     * chosen, even if B has it by then. */
+    auto_reply(&a, &s, "candidate " B_LAN(1), EXTDISPLAY_SETUP_EV_CANDIDATE, 51);
+    auto_request(&a, &s, sv[1], 51, "");
+    pick(&a, &s, sv[1], 1, "viewer " B_LAN(1), 52);
+    auto_reply(&a, &s, "candidate " A_CABLE(3), EXTDISPLAY_SETUP_EV_CANDIDATE, 52);
+    auto_request(&a, &s, sv[1], 52, "");
+    pick(&a, &s, sv[1], 3, "viewer " A_CABLE(3), 53);
+    auto_reply(&a, &s, "candidate " B_LAN(1), EXTDISPLAY_SETUP_EV_CANDIDATE, 53);
+    auto_reply(&a, &s, "viewer-ended 3 peer-closed", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 60);
+    auto_request(&a, &s, sv[1], 61, "");
+    auto_reply(&a, &s, "candidate " A_CABLE(3), EXTDISPLAY_SETUP_EV_CANDIDATE, 65);
+    auto_request(&a, &s, sv[1], 65, "choose 3");
+    CHECK(viewer(&a, &s, "viewer " A_CABLE(3), 65) == EXTDISPLAY_SETUP_EV_PAIRED);
+    auto_reply(&a, &s, "viewer-ended 3 peer-closed", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 70);
+    auto_request(&a, &s, sv[1], 70 + EXTDISPLAY_SETUP_GRACE_SECONDS, "choose 1");
+    CHECK(viewer(&a, &s, "viewer " B_LAN(1), 80) == EXTDISPLAY_SETUP_EV_PAIRED && !a.n_excluded);
+    auto_reply(&a, &s, "candidate " A_CABLE(3), EXTDISPLAY_SETUP_EV_CANDIDATE, 85);
+    auto_request(&a, &s, sv[1], 85, "choose 3");
+#undef A_LAN
+#undef A_CABLE
+#undef B_LAN
+    free(a.excluded);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* Running on in the background, the frontend shows nobody by itself; back on
+ * a screen, the countdown starts where the person sees it. */
+static void hidden_policy(void)
+{
+    int sv[2];
+    struct extdisplay_setup s;
+    struct extdisplay_auto a;
+    CHECK(channel(sv) == 0);
+    if (failures) return;
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_auto_init(&a);
+    s.lobby = LOBBY_WAITING;
+    s.lan_listening = 1;
+    extdisplay_auto_shown(&a, &s, 0, 1);
+    s.candidates[1] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_LAN, .peer_id = HOST_A, .name = "Office Host", .seen_at = 1 };
+    CHECK(extdisplay_auto_step(&a, &s, 100) == 0 && a.countdown.slot == -1 && !*request(sv[1]));
+    s.candidates[1].requested = 1; /* not even one that asks to take over */
+    CHECK(extdisplay_auto_step(&a, &s, 100) == 0 && !*request(sv[1]));
+    s.candidates[1].requested = 0;
+    extdisplay_auto_shown(&a, &s, 1, 200);
+    CHECK(extdisplay_auto_step(&a, &s, 200) == 1 && a.countdown.slot == 1 &&
+          a.countdown.deadline == 200 + EXTDISPLAY_CHOOSE_SECONDS_DEFAULT && !*request(sv[1]));
+    extdisplay_auto_shown(&a, &s, 1, 201); /* shown all along: the countdown goes on */
+    CHECK(s.candidates[1].seen_at == 200);
+    CHECK(extdisplay_auto_step(&a, &s, 200 + EXTDISPLAY_CHOOSE_SECONDS_DEFAULT) == 1 && !strcmp(request(sv[1]), "choose 1"));
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--control-fd") == 0 && strcmp(argv[2], "3") == 0) return stub();
@@ -1613,6 +1985,11 @@ int main(int argc, char **argv)
     pairing_window();
     remember_guest();
     bad_trust_lines();
+    views();
+    bad_view_lines();
+    send_now();
+    view_again();
+    hidden_policy();
     spawned(argv[0]);
     printf("%s: extdisplay pairing client against a stub broker\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

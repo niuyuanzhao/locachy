@@ -10,10 +10,11 @@
  void keyboard_cancel_all_keybind_repeats(struct seat *seat);
 --- a/src/input/keyboard.c
 +++ b/src/input/keyboard.c
-@@ -47,6 +47,99 @@ struct keyinfo {
+@@ -46,7 +46,108 @@
+ };
  
  static bool should_cancel_cycling_on_next_key_release;
- 
++
 +/*
 + * LOCachy: one Caps Lock and one Num Lock for the seat. Its physical keyboards
 + * share them (wlr_keyboard_group), and a new one joins with them. A host
@@ -25,7 +26,7 @@
 + */
 +static const char *const lock_names[] = { XKB_MOD_NAME_CAPS, XKB_MOD_NAME_NUM };
 +#if WLR_HAS_SESSION
-+static struct wl_listener session_active;
++static struct wl_listener session_active, session_destroy;
 +#endif
 +
 +static unsigned int
@@ -90,7 +91,7 @@
 +	}
 +	set_locks(group, locks);
 +}
-+
+ 
 +void
 +keyboard_take_seat_locks(struct seat *seat, struct wlr_keyboard *keyboard)
 +{
@@ -105,12 +106,20 @@
 +		seat_set_locks(&server.seat, 0);
 +	}
 +}
++
++static void
++handle_session_destroy(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&session_active.link);
++	wl_list_remove(&session_destroy.link);
++	session_active.notify = NULL;
++}
 +#endif
 +
  static struct keybind *cur_keybind;
  
  /* Called on --reconfigure to prevent segfault when handling release keybinds */
-@@ -140,6 +233,12 @@ handle_modifiers(struct wl_listener *listener, void *data)
+@@ -140,6 +241,12 @@
  	struct seat *seat = keyboard->base.seat;
  	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
  
@@ -123,7 +132,7 @@
  	key_state_indicator_update(seat);
  
  	if (server.input_mode == LAB_INPUT_STATE_MOVE) {
-@@ -832,6 +931,12 @@ keyboard_group_init(struct seat *seat)
+@@ -826,6 +933,14 @@
  	seat->keyboard_group = wlr_keyboard_group_create();
  	keyboard_configure(seat, &seat->keyboard_group->keyboard,
  		/* is_virtual */ false);
@@ -131,19 +140,20 @@
 +	if (server.session) {
 +		session_active.notify = handle_session_active;
 +		wl_signal_add(&server.session->events.active, &session_active);
++		session_destroy.notify = handle_session_destroy;
++		wl_signal_add(&server.session->events.destroy, &session_destroy);
 +	}
 +#endif
  }
  
  void
-@@ -849,6 +954,12 @@ keyboard_group_finish(struct seat *seat)
+@@ -843,6 +958,11 @@
  	 * free
  	 */
  	if (seat->keyboard_group) {
 +#if WLR_HAS_SESSION
 +		if (session_active.notify) {
-+			wl_list_remove(&session_active.link);
-+			session_active.notify = NULL;
++			handle_session_destroy(&session_destroy, NULL);
 +		}
 +#endif
  		wlr_keyboard_group_destroy(seat->keyboard_group);

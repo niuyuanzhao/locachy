@@ -9,7 +9,9 @@
 #   2. "show NAME" raises a minimized window of container NAME; "focused"
 #      names the container of the focused window
 #   3. monitors.conf: fractional scales and placement, applied at start, on
-#      request, and by itself when the file changes
+#      request, and by itself when the file changes; an output for a view:
+#      its mode and exact frame rate, the only screen while its client lives,
+#      and the others as they were once that is killed
 #   4. locachy-bar: Ctrl+Space, "nihao" + 1 types its first candidate into a plain
 #      wl_keyboard client without resizing it; back in direct mode nothing is
 #      grabbed; released (home on screen) it ignores keys; key_home while
@@ -20,10 +22,20 @@
 #      draws the wallpaper under the windows
 #      (screenshots: $out/shot-OUTPUT.ppm, clicks: a virtual pointer)
 #   5. locachy-seat, as process 1 starts it (a stand-in at its control
-#      socket), starts labwc and swaybg with rc.conf's wallpaper: on every
+#      socket), is ready without the screens when told "background"; it
+#      starts labwc and swaybg with rc.conf's wallpaper: on every
 #      screen, changed while released (as settings and files write it) at
 #      the next take, started again if it exited, ended with no wallpaper;
-#      the touchpad's swipes (labwc-control --action) reach process 1
+#      the touchpad's swipes (labwc-control --action) reach process 1; told
+#      "input" it asks for no screen
+#   6. only with --screens, and then nothing else: on the running system, with
+#      its own process 1, home, screens and keyboard. For a virtual machine
+#      with this LOCachy and labwc-locachy installed, the keys as they come
+#      with it, unlocked, with no program open; LOCACHY_TEST_PASSWORD is its
+#      user's password (letters and digits), without it the lock is left out.
+#      A stand-in for the program that sends the desktop (test-labwc-vout.c)
+#      is on the screen, a view holds the desktop, and keyboard and mouse work
+#      there without its screens
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=/tmp/locachy-labwc-test
@@ -50,6 +62,314 @@ $cc -o wayland-check "$src/tools/wayland-check.c" $BASE_TEST_LINK || exit 1
 $cc -o test-uinput "$src/tools/test-uinput.c" $BASE_TEST_LINK || exit 1
 $cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
 $cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
+$cc -o output-state "$src/tools/test-output-state.c" $BASE_TEST_LINK || exit 1
+$cc -o test-labwc-vout "$src/tools/test-labwc-vout.c" $BASE_TEST_LINK || exit 1
+# Part 6: the file names are in $out, where this runs.
+screens_part() {
+    if [ "$(id -u)" != 0 ] || [ ! -S /run/locachy/power.sock ] || [ ! -e /dev/uinput ]; then
+        echo "FAIL this needs root, LOCachy's process 1 and uinput"
+        return 1
+    fi
+    if [ -e /run/locachy/locked ]; then echo "FAIL the computer is locked"; return 1; fi
+    export XDG_RUNTIME_DIR=/run/user/0
+    mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug
+    conf=/etc/locachy/rc.conf
+    spool=/run/locachy/open-request
+    view= client= forced= hold=
+    run=$(date +%s%N)
+    mark() { echo "<6>test-labwc: mark $run $1" >/dev/kmsg; }
+    # logged MARK PATTERN: how many lines since then
+    logged() { dmesg | sed -n "/test-labwc: mark $run $1\$/,\$p" | grep -c "$2"; }
+    # waits SECONDS COMMAND...: until it is true
+    waits() {
+        local n=$(($1 * 10))
+        shift
+        while [ $n -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done
+        return 1
+    }
+    # keyboard NAME FD: one whose keys are written to FD
+    keyboard() {
+        mkfifo "$1.in"
+        ./test-uinput <"$1.in" >"$1.out" 2>"$1.log" &
+        eval "exec $2>$1.in"
+        waits 5 test -s "$1.out"
+    }
+    key() { for k in "$@"; do echo "$k" >&6; done; sleep 0.4; }
+    code() { # the key of a letter or a digit
+        case $1 in
+        1) echo 2;; 2) echo 3;; 3) echo 4;; 4) echo 5;; 5) echo 6;; 6) echo 7;; 7) echo 8;; 8) echo 9;; 9) echo 10;; 0) echo 11;;
+        q) echo 16;; w) echo 17;; e) echo 18;; r) echo 19;; t) echo 20;; y) echo 21;; u) echo 22;; i) echo 23;; o) echo 24;;
+        p) echo 25;; a) echo 30;; s) echo 31;; d) echo 32;; f) echo 33;; g) echo 34;; h) echo 35;; j) echo 36;; k) echo 37;;
+        l) echo 38;; z) echo 44;; x) echo 45;; c) echo 46;; v) echo 47;; b) echo 48;; n) echo 49;; m) echo 50;;
+        esac
+    }
+    word() {
+        local i c
+        for ((i = 0; i < ${#1}; i++)); do
+            c=${1:i:1}
+            case $c in
+            [[:upper:]]) key +42 "$(code "${c,,}")" -42;;
+            *) key "$(code "$c")";;
+            esac
+        done
+    }
+    home_key() { key +125 1 -125; }
+    held() { [ "$(grep "^hold" panel.log | tail -n 1)" = "hold $1" ]; }
+    # What gets the input opens its devices then: what is typed at once is nobody's.
+    to_panel() { home_key; waits 3 held 2 || return 1; sleep 0.5; }
+    to_desktop() { key 28; waits 3 held 3 || return 1; sleep 1; }
+    shown() { grep -c "^shown" panel.log; }
+    typed() { grep -qx "$1" typed; }
+    has() { grep -q "$2" "$1"; }
+    unlocked() { [ ! -e /run/locachy/locked ]; }
+    # ask NAME: home runs its program NAME, as the desktop's launcher asks it to
+    ask() {
+        install -d -m 700 "$spool"
+        (umask 077; printf "program:%s\n\n" "$1" >"$spool/.tmp-test")
+        mv "$spool/.tmp-test" "$spool/req-$(date +%s%N)-$$-test"
+    }
+    outputs() { WAYLAND_DISPLAY=wayland-0 ./output-state 2>>client.log; }
+    names() { outputs | cut -d" " -f1; }
+    no_view() { ! names | grep -q ^EXTD-; }
+    # Whose pictures the screens show, as the kernel has it.
+    drawn_by() { grep -hs "allocated by" /sys/kernel/debug/dri/*/state | sort -u; }
+    lit() { drawn_by | grep -q labwc && outputs | grep -v ^EXTD- | awk '$2 == 1 { on = 1 } END { exit !on }'; }
+    dark() { ! drawn_by | grep -q labwc; }
+    view_open() { # [only|extend]; its next sizes are written to fd 8
+        rm -f size.in
+        mkfifo size.in
+        ./test-labwc-vout --hold EXTD-test "${1:-only}" 1000 600 60000 <size.in >view.out 2>>client.log &
+        view=$!
+        exec 8>size.in
+        waits 60 has view.out "^mode ok"
+    }
+    sized() { [ "$(grep -c "^mode ok" view.out)" = 2 ] && outputs | grep -q "^EXTD-test 1 .* $1 $2 "; }
+    client_open() {
+        rm -f typed typed.keys
+        WAYLAND_DISPLAY=wayland-0 ./test-ime-client typed >>client.log 2>&1 &
+        client=$!
+        sleep 1
+    }
+    tidy() {
+        [ -z "$forced" ] || echo detect >"$forced"
+        exec 6>&- 7>&- 8>&- 9>&-
+        for p in $view $client $hold $(sed -n "s/^pid //p" panel.log | tail -n 1); do kill -KILL "$p" 2>/dev/null; done
+        rm -f "$spool/.tmp-test" "$spool"/req-*-$$-test
+        if [ -e rc.conf.before ]; then cp -p rc.conf.before $conf.test && mv $conf.test $conf; fi
+    }
+    trap tidy EXIT
+
+    : >panel.log
+    cp -p $conf rc.conf.before
+    cp test-labwc-vout extdisplay # the name of the program for links: its hold is taken by that
+    cp -p $conf $conf.test
+    {
+        grep -v "^program_test" rc.conf.before
+        echo "program_testpanel=\"$out/extdisplay --panel $out/panel.log\""
+        echo "program_testdesktop=\"/usr/local/bin/locachy-seat /usr/bin/labwc\""
+    } >$conf.test
+    mv $conf.test $conf
+    keyboard first 6
+    sleep 2 # udev describes it, process 1 opens it
+    home_key
+    home_key
+
+    echo "== 6. the desktop's input without screens"
+    ask testpanel
+    check "home starts the stand-in for the sending program" "waits 20 has panel.log ^shown"
+    key 30 # a
+    check "asked for before a view, the keyboard stays there" "has panel.log '^key a' && ! has panel.log ^hold"
+    mark first
+    check "a view of the desktop opens behind it" view_open
+    check "keyboard and mouse go to the desktop with it" "waits 5 held 3"
+    client_open
+    key 48 # b
+    check "keys are typed there, and not on the panel" "waits 3 typed b && ! has panel.log '^key b'"
+    check "the desktop has the view's output and no other ($(names | tr '\n' ' '))" "[ \"\$(names)\" = EXTD-test ]"
+    check "the screens show the panel's pictures, undisturbed ($(drawn_by | tr -s ' \t\n' ' '))" \
+        "drawn_by | grep -q . && dark && [ \$(shown) = 1 ]"
+
+    check "Super+Esc: back to the panel, which stays on the screen" "to_panel && [ \$(shown) = 1 ]"
+    key 46 # c
+    check "keys are the panel's again, once each" "[ \$(grep -c '^key c' panel.log) = 1 ] && typed b"
+    check "Enter there: the desktop again" to_desktop
+    key 17 # w: Super+w is the overview's, if Super stayed down
+    check "no modifier stayed down in the desktop" "waits 3 typed bw"
+    check "it went to and fro once each" \
+        "[ \$(logged first 'keyboard and mouse: the desktop') = 2 ] && [ \$(logged first 'keyboard and mouse: extdisplay') = 1 ]"
+
+    mark search
+    key +125 57 -125
+    sleep 2
+    check "Super+Space: one search, a window of the desktop" \
+        "[ \$(logged search 'init: window search:') = 1 ] && [ \$(logged search 'init: started search') = 0 ] && held 3"
+    key 1
+    sleep 1
+    key +56 59 -56 # Alt+F1: the launcher, for which the bar takes the keyboard from everybody
+    sleep 1
+    check "Super+Esc while the bar has the keyboard: the panel, not home" "to_panel && [ \$(shown) = 1 ]"
+    to_desktop
+    key 35 # h
+    check "the desktop's window has the keyboard afterwards" "waits 3 typed bwh"
+    key +33 # f stays down
+    to_panel
+    key -33
+    to_desktop
+    key 34 # g
+    check "a key held down on the way to the panel is let go in the desktop" "waits 3 typed bwhfg"
+
+    keyboard second 7
+    sleep 2
+    echo 50 >&7 # m
+    check "a keyboard that comes meanwhile types in the desktop" "waits 3 typed bwhfgm"
+    exec 7>&-
+    sleep 1
+    key 49 # n
+    check "one that goes takes nothing along" "waits 3 typed bwhfgmn && held 3"
+    mkfifo mouse.in
+    python3 -I mouse.py <mouse.in 2>>client.log &
+    exec 9>mouse.in
+    sleep 2
+    echo "40 30" >&9
+    echo "40 30" >&9
+    check "a mouse that comes meanwhile moves the desktop's pointer, not the panel's" \
+        "waits 3 has view.out ^pointer && ! has panel.log ^pointer"
+    to_panel
+    moved=$(grep -c ^pointer view.out)
+    echo "40 30" >&9
+    echo "40 30" >&9
+    check "and the panel's after Super+Esc" "waits 3 has panel.log ^pointer && [ \$(grep -c ^pointer view.out) = $moved ]"
+    to_desktop
+    mark output
+    for c in /sys/class/drm/card*-*/status; do
+        [ "$(cat "$c")" = disconnected ] || continue
+        forced=$c
+        echo on >"$c"
+        break
+    done
+    refreshed() { [ "$(logged output "init: outputs: .*refreshed")" != 0 ]; }
+    if [ -n "$forced" ] && waits 10 refreshed; then
+        sleep 1
+        key 24 # o
+        check "a screen that comes is set up, and the desktop has the keyboard afterwards" \
+            "waits 3 typed bwhfgmno && [ \"\$(names)\" = EXTD-test ]"
+    else
+        echo "SKIP a screen that comes: no connector is free here, or its driver reports no change"
+    fi
+    [ -z "$forced" ] || echo detect >"$forced"
+    forced=
+    sleep 3
+
+    if [ -n "${LOCACHY_TEST_PASSWORD:-}" ]; then
+        before=$(cat typed)
+        mark lock
+        key +125 38 -125
+        check "Super+L locks, once" \
+            "waits 5 test -e /run/locachy/locked && sleep 2 && [ \$(logged lock 'init: locking') = 1 ]"
+        check "the view hears it" "waits 3 has view.out ^locked"
+        word "$LOCACHY_TEST_PASSWORD"
+        key 28
+        check "the password unlocks, and reached no window of the desktop" "waits 10 unlocked && typed $before"
+        again() { [ "$(logged lock "keyboard and mouse: the desktop")" = 1 ]; }
+        check "the desktop has the keyboard again" "waits 5 again"
+        sleep 1
+        key 25 # p
+        check "and types" "waits 3 typed ${before}p"
+    else
+        echo "SKIP the lock: LOCACHY_TEST_PASSWORD is not set"
+    fi
+
+    kill -KILL "$view"
+    check "the view is killed: the panel has the keyboard, and hears it" "waits 5 held 2"
+    sleep 0.5
+    key 23 # i
+    check "and gets the keys" "waits 3 has panel.log '^key i'"
+    check "the next view opens" view_open
+    client_open
+    key 36 # j
+    check "and takes no key before the panel asks" "has panel.log '^key j' && held 2"
+    check "Enter: the desktop of the new view" to_desktop
+    key 37 # k
+    check "which has the keys" "waits 3 typed k"
+
+    # The display kept without a view: with its screens it is as ever.
+    python3 -I hold.py 2>>client.log &
+    hold=$!
+    sleep 1
+    kill -KILL "$view"
+    waits 3 no_view
+    to_panel
+    home_key
+    ask testdesktop
+    check "opened from home the desktop has the screens as ever" "waits 20 lit"
+    sleep 1
+    key 49 # n
+    check "and the keyboard" "waits 3 typed kn"
+    home_key
+    check "Super+Esc there is home" "waits 3 dark"
+
+    # From here on labwc knows the screens it does not have.
+    for how in only extend; do
+        before=$(shown)
+        ask testpanel
+        again() { [ "$(shown)" -gt "$before" ]; }
+        check "$how: a view after that opens behind the panel" "waits 20 again && view_open $how && dark"
+        check "$how: the desktop has the keyboard again" to_desktop
+        kill -0 "$view" && echo "800 500 60000" >&8
+        check "$how: a new size is answered" "waits 10 sized 800 500"
+        key 46 # c
+        check "$how: the window from before has the keys" "waits 3 has typed 'c$' && dark"
+        kill -KILL "$view"
+        waits 3 no_view
+        to_panel
+        home_key
+        ask testdesktop
+        check "$how: opened from home the desktop has its screens" "waits 20 lit"
+        sleep 1
+        key 49 # n
+        check "$how: and its window the keyboard" "waits 3 has typed 'cn$'"
+        home_key
+        waits 3 dark
+    done
+
+    check "only: a view opens while home is on the screen" "view_open only && dark"
+    ask testdesktop
+    hides_physical() {
+        outputs | awk '$1 !~ /^EXTD-/ && $2 == 0 { hidden = 1 } END { exit !hidden }'
+    }
+    check "only: labwc has a physical head but the view is still its only output" "waits 20 hides_physical"
+    kill -KILL "$view"
+    check "only: the physical screen lights when the view ends in front" "waits 20 lit"
+    home_key
+    waits 3 dark
+}
+if [ "${1:-}" = --screens ]; then
+    cat >mouse.py <<'EOF'
+# A mouse made with uinput, moved by the "DX DY" lines of standard input.
+import fcntl, os, struct, sys
+fd = os.open("/dev/uinput", os.O_WRONLY)
+for request, value in ((0x40045564, 1), (0x40045564, 2), (0x40045565, 0x110), (0x40045565, 0x111),
+                       (0x40045566, 0), (0x40045566, 1)):  # EV_KEY, EV_REL, BTN_LEFT, BTN_RIGHT, REL_X, REL_Y
+    fcntl.ioctl(fd, request, value)
+fcntl.ioctl(fd, 0x405c5503, struct.pack("HHHH80sI", 6, 1, 9, 1, b"locachy test mouse", 0))  # UI_DEV_SETUP
+fcntl.ioctl(fd, 0x5501)  # UI_DEV_CREATE
+for line in sys.stdin:
+    x, y = map(int, line.split())
+    for kind, code, value in ((2, 0, x), (2, 1, y), (0, 0, 0)):
+        os.write(fd, struct.pack("llHHi", 0, 0, kind, code, value))
+EOF
+    cat >hold.py <<'EOF'
+# The shared display held, as base_display_hold() does, with no view of it.
+import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.connect("/run/locachy/power.sock")
+s.send(b"display-hold")
+time.sleep(600)
+EOF
+    screens_part || fail=1
+    [ $fail = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
+    exit $fail
+fi
 # pixel.py FILE X Y RRGGBB: is the pixel of the screenshot that colour?
 cat >pixel.py <<'EOF'
 import sys
@@ -129,7 +449,7 @@ png("wall-b.png", (0x20, 0x40, 0xc0))
 EOF
 modprobe uinput 2>/dev/null || true
 
-export out
+export out src
 exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
 set -u
 fail=0
@@ -143,6 +463,9 @@ printf "[Desktop Entry]\nName=Demo\nStartupWMClass=locachy-test-window\n" \
     >/var/lib/locachy/containers/demo/upper/usr/share/applications/demo.desktop
 mkdir -p $out/etc $out/rime-upper $out/rime-work
 cp -a /etc/locachy/. $out/etc/
+# What the checks count on, whatever is set on this computer.
+sed -i -E "/^(accent_color|ime_chinese|ime_english)=/d" $out/etc/rc.conf
+printf "accent_color=\"default\"\nime_chinese=\"1\"\nime_english=\"1\"\n" >>$out/etc/rc.conf
 rm -rf $out/etc/containers && mkdir $out/etc/containers
 echo "command=\"true\"" >$out/etc/containers/demo.conf
 printf "HEADLESS-1=origin,1280x720,1.25\nHEADLESS-2=right,preferred,1.5\n" >$out/etc/monitors.conf
@@ -222,77 +545,181 @@ mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
 sleep 1
 check "transform=90 swaps logical width for neighbour placement" "since rotate | grep -q \"HEADLESS-1 1280x720 scale 1.00 transform 1 at 0,0\" && since rotate | grep -q \"HEADLESS-2 1280x720 scale 1.00 transform 0 at 720,0\" && since rotate | grep -q \"screens configured\""
 
+printf "HEADLESS-1=origin,1280x720,1.25\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf
+request reload-monitors >/dev/null
+sleep 0.5
+state() { $out/output-state | sort; }
+before=$(state)
+same() { [ "$(state)" = "$before" ]; }
+beside() { [ "$(state | grep -v ^EXTD-)" = "$before" ]; }
+alone() { [ "$(state | grep -c "^HEADLESS-[12] 0 ")" = 2 ] && state | grep -q "^EXTD-test 1 .* $1 $2 "; }
+view() { : >$out/view.out; $out/test-labwc-vout "$@" >>$out/view.out 2>>$out/client.log & view=$!; }
+prints() { for i in $(seq 100); do grep -q "^$1" $out/view.out && return 0; kill -0 $view || return 1; sleep 0.1; done; return 1; }
+gone() { kill -KILL $view; wait $view 2>/dev/null; for i in $(seq 50); do same && return 0; sleep 0.1; done; return 1; }
+for rate in 60000 144000 240000; do
+    view EXTD-test only 1000 600 $rate 2
+    check "a view at $((rate / 1000)) Hz gets that many frames, and no more" "prints \"rate .* ok\""
+    check "it is the only screen" "alone 1000 600"
+    check "its client killed, the others are as they were" gone
+    cat $out/view.out
+done
+view EXTD-test only 8192 4608 240000
+check "the largest mode is taken" "prints \"mode ok\" && alone 8192 4608"
+gone
+view EXTD-test extend 800 600 60000
+check "extend: beside the others" "prints \"mode ok\" && beside"
+check "and it goes with its client" gone
+
 echo "== 4. locachy-bar"
+# Wait for complete matching lines in the log, after an optional line count.
+# Subscribe before reading: an event before the watch is already in the file.
+await_lines() { python3 -I - "$@" <<\PY
+import ctypes, os, pathlib, re, select, sys, time
+path = pathlib.Path(sys.argv[1])
+pattern = re.compile(sys.argv[2])
+skip = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+count = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(os.O_CLOEXEC)
+# IN_MODIFY | IN_CLOSE_WRITE; the caller creates each log before the writer.
+if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(path), 0x0a) < 0:
+    sys.exit(f"cannot watch {path}: {os.strerror(ctypes.get_errno())}")
+end = time.monotonic() + 60
+while True:
+    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")[skip:-1]
+    if sum(bool(pattern.search(line)) for line in lines) >= count:
+        sys.exit(0)
+    remaining = end - time.monotonic()
+    if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+        sys.exit(f"timed out waiting for {pattern.pattern!r} in {path} after line {skip}")
+    os.read(fd, 65536)
+PY
+}
+# Each screencopy waits for a fresh compositor frame. Inspect the frame for
+# the requested state, with a deadline only to report a hung/missing update.
+await_frame() {
+    local end=$((SECONDS + 60)) remaining
+    while (( (remaining = end - SECONDS) > 0 )); do
+        timeout "$remaining" "$out/test-screenshot" "$out/shot" 2>>"$out/client.log" && "$@" && return 0
+    done
+    return 1
+}
+need() { "$@" || { echo "FAIL $*"; exit 1; }; }
+: >"$out/bar.messages"
+: >"$out/bar.pid"
+: >"$out/bar.log"
+: >"$out/client.log"
+: >"$out/home"
+: >"$out/typed.keys"
+
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1\n" >/etc/locachy/monitors.conf
 request reload-monitors >/dev/null
 coproc KEYS { $out/test-uinput 2>$out/uinput.log; }
-read -r dev <&${KEYS[0]}
+need read -r -t 60 dev <&${KEYS[0]}
 mount -t tmpfs -o mode=0755 tmpfs /dev/input
 mknod /dev/input/event0 c ${dev%%:*} ${dev##*:}
-key() { for k in "$@"; do echo "$k" >&${KEYS[1]}; done; sleep 0.4; }
+key() { local k; for k in "$@"; do echo "$k" >&${KEYS[1]}; done; }
 # The bar first: a headless labwc has no keyboard but the virtual one of the bar.
-( trap "echo home >>$out/home" USR1; python3 $src/tools/test-bar-keys.py /dev/input/event0 -- $out/locachy-bar & bar=$!; echo $bar >$out/bar.pid
-  while kill -0 $bar 2>/dev/null; do wait $bar; done ) >$out/bar.log 2>&1 &
-sleep 2
-bar=$(cat $out/bar.pid)
-WAYLAND_DISPLAY=wayland-0 $out/test-ime-client $out/typed >$out/client.log 2>&1 &
+( trap "echo home >>$out/home" USR1
+  LOCACHY_TEST_BAR_MESSAGES="$out/bar.messages" WAYLAND_DEBUG=client \
+      python3 "$src/tools/test-bar-keys.py" /dev/input/event0 -- "$out/locachy-bar" &
+  bar=$!; echo "$bar" >"$out/bar.pid"
+  while kill -0 "$bar" 2>/dev/null; do wait "$bar"; done ) >"$out/bar.log" 2>&1 &
+need await_lines "$out/bar.messages" "^desktop-wait[?]$"
+need await_lines "$out/bar.pid" "^[0-9]+$"
+bar=$(<"$out/bar.pid")
+# The first keymap is from startup, the second from taking the lent device
+# after draining its old evdev events. Do not type into that initial drain.
+need await_lines "$out/bar.log" "zwp_virtual_keyboard_v1[^. ]+\.keymap\(" 0 2
+WAYLAND_DEBUG=client WAYLAND_DISPLAY=wayland-0 "$out/test-ime-client" "$out/typed" >"$out/client.log" 2>&1 &
 client=$!
-sleep 0.5
+# Keyboard focus means that labwc has mapped the window and can route keys.
+need await_lines "$out/client.log" "wl_keyboard[^. ]+\.enter\("
+need await_lines "$out/client.log" "^activated$"
 check "the bar and a plain wl_keyboard client are running" "kill -0 $bar && kill -0 $client"
 swaybg -c "#c03020" >$out/swaybg.log 2>&1 &
-sleep 2
-$out/test-screenshot $out/shot 2>>$out/client.log
-wallpaper() { for i in $(seq 10); do $out/test-screenshot $out/shot 2>>$out/client.log
-    python3 $out/pixel.py $out/shot-HEADLESS-1.ppm 10 700 c03020 2>>$out/pixel.log && return 0; sleep 0.5; done
-    return 1; }
-check "the wallpaper (swaybg) is under the windows" wallpaper
+wallpaper_pixel() { python3 "$out/pixel.py" "$out/shot-HEADLESS-1.ppm" 10 700 c03020 2>>"$out/pixel.log"; }
+check "the wallpaper (swaybg) is under the windows" "await_frame wallpaper_pixel"
+bar_is() { drawing=$(python3 "$out/bar-check.py" "$out/shot-$1.ppm" "$2"); }
+check_frame() {
+    local label=$1 result=0
+    shift
+    drawing=
+    await_frame "$@" || result=$?
+    check "$label ($drawing)" "[ $result = 0 ]"
+}
 for o in HEADLESS-1 HEADLESS-2; do
-    check "$o: the top bar, two rows of text in 27 pixels ($(python3 $out/bar-check.py $out/shot-$o.ppm))" \
-        "python3 $out/bar-check.py $out/shot-$o.ppm >/dev/null"
+    check_frame "$o: the top bar, two rows of text in 27 pixels" bar_is "$o" 27
 done
 : >$out/typed
 key +29 57 -29                 # Ctrl+Space: direct -> Chinese
+# The first key reports the initial locks. Consume that report before a
+# release can send an identical packet; none of the later keys changes them.
+need await_lines "$out/bar.messages" "^locks [0-9]+$"
 key 49 23 35 30 24 2           # n i h a o, candidate 1
-check "Chinese mode types 你好 into a plain wl_keyboard client" "grep -qx 你好 $out/typed"
+check "Chinese mode types 你好 into a plain wl_keyboard client" "await_lines \"$out/typed\" \"^你好$\""
 # Chromium drops a character typed on Esc (1); Backspace, Tab, Enter have
-# meanings of their own too.
+# meanings of their own too. The client logs each key after writing the text.
 check "the text came on plain character keys, not Esc/Backspace/Tab/Enter" \
-    "[ -s $out/typed.keys ] && ! grep -qE \"^(1|14|15|28) \" $out/typed.keys"
+    "await_lines \"$out/typed.keys\" . 0 2 && [ -s $out/typed.keys ] && ! grep -qE \"^(1|14|15|28) \" $out/typed.keys"
 check "the candidate overlay did not resize the window" "! grep -q reconfigured $out/typed"
 key +125 1 -125                # Super+Esc (key_home) while grabbed
-sleep 0.3
-check "key_home while grabbed asks locachy-seat for home" "grep -q home $out/home 2>/dev/null"
-key +29 57 -29 +29 57 -29      # Ctrl+Space twice: Chinese -> English -> direct
+check "key_home while grabbed asks locachy-seat for home" "await_lines \"$out/home\" \"^home$\""
 : >$out/typed
+key +29 57 -29 +29 57 -29      # Ctrl+Space twice: Chinese -> English -> direct
 key 44                         # z: direct mode, labwc (headless: no keyboard) gets it
+# Num Lock twice is a marker after z on the same evdev queue. Wait for both
+# lock reports; this restores the initial lock state without typing text.
+lines=$(wc -l <"$out/bar.messages")
+key 69 69
+need await_lines "$out/bar.messages" "^locks [0-9]+$" "$lines" 2
 check "direct mode leaves the keyboard to labwc (nothing typed by the bar)" "[ ! -s $out/typed ]"
-kill -USR2 $bar; sleep 0.2     # locachy-seat released the seat: home is on the screen
+bar_signal() {
+    local lines=$(wc -l <"$out/bar.messages")
+    need kill "-$1" "$bar"
+    need await_lines "$out/bar.messages" "$2" "$lines"
+}
+bar_signal USR2 "^(released|locks [0-9]+)$" # reset and release acknowledged
 key +29 57 -29 49 23 2
+# Short observation window: inactive evdev input has no acknowledgement.
+# The cumulative text assertion below also catches stray or delayed text.
+sleep 0.4
 check "released, it ignores the keyboard (no mode switch, nothing typed)" "[ ! -s $out/typed ]"
-kill -USR1 $bar; sleep 0.2
+# Resuming rebuilds the keymaps before the query; the remaining EVIOCGRAB is
+# synchronous on the same loop, before it can consume any queued evdev keys.
+bar_signal USR1 "^desktop-wait[?]$"
 key +29 57 -29 49 23 35 30 24 2
 # The client writes all the text it has received: the first word and this one.
-check "back on the screen, it works again" "grep -qx 你好你好 $out/typed"
+check "back on the screen, it works again" "await_lines \"$out/typed\" \"^你好你好$\""
 check "the client is still running" "kill -0 $client"
-button() { $out/test-screenshot $out/shot 2>>$out/client.log; python3 $out/bar-check.py $out/shot-HEADLESS-1.ppm | grep -o "BUTTON.*"; }
-b=$(button)
-check "the window list shows the client, focused ($b)" "[ \"${b##* }\" = on ]"
-x=$(echo "$b" | cut -d" " -f2)
-$out/test-click $x 18 2560 720 2>>$out/client.log; sleep 0.5
-b=$(button)
-check "a click on the focused window minimizes it ($b)" "[ \"${b##* }\" = off ]"
-$out/test-click $x 18 2560 720 2>>$out/client.log; sleep 0.5
-b=$(button)
-check "a click on the minimized one brings it back, focused ($b)" "[ \"${b##* }\" = on ]"
+button_is() {
+    drawing=$(python3 "$out/bar-check.py" "$out/shot-HEADLESS-1.ppm" | grep -o "BUTTON.*")
+    [ "${drawing##* }" = "$1" ]
+}
+check_frame "the window list shows the client, focused" button_is on
+x=$(echo "$drawing" | cut -d" " -f2)
+need timeout 60 "$out/test-click" "$x" 18 2560 720 2>>"$out/client.log"
+check_frame "a click on the focused window minimizes it" button_is off
+need timeout 60 "$out/test-click" "$x" 18 2560 720 2>>"$out/client.log"
+check_frame "a click on the minimized one brings it back, focused" button_is on
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf
-sleep 1.5
-$out/test-screenshot $out/shot 2>>$out/client.log
-check "at scale 1.5 the bar is 42 pixels (one and a half rows of 28), drawn at that size ($(python3 $out/bar-check.py $out/shot-HEADLESS-2.ppm 42))" \
-    "python3 $out/bar-check.py $out/shot-HEADLESS-2.ppm 42 >/dev/null"
+check_frame "at scale 1.5 the bar is 42 pixels (one and a half rows of 28), drawn at that size" bar_is HEADLESS-2 42
 
-kill $bar $client $control 2>/dev/null
-sleep 0.3
-check "labwc-control removed its sockets" "[ ! -e /run/user/0/locachy-0 ] && [ ! -e /run/user/0/locachy-control.sock ]"
+# The controller unlinks both sockets on exit. Subscribe before sending TERM
+# so the exit cannot be missed, even if it is faster than the first check.
+stop_control() { python3 -I - "$control" <<\PY
+import os, select, signal, sys
+try:
+    fd = os.pidfd_open(int(sys.argv[1]))
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+except ProcessLookupError:
+    sys.exit(0)
+if not select.select([fd], [], [], 60)[0]:
+    sys.exit("timed out waiting for labwc-control to exit")
+PY
+}
+kill $bar $client 2>/dev/null
+check "labwc-control removed its sockets" "stop_control && [ ! -e /run/user/0/locachy-0 ] && [ ! -e /run/user/0/locachy-control.sock ]"
 kill $labwc 2>/dev/null
 wait $labwc 2>/dev/null
 
@@ -320,9 +747,16 @@ mkfifo $out/p1.in
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=2 \
     python3 $out/p1.py $out/locachy-seat /usr/bin/labwc <$out/p1.in >$out/p1.out 2>$out/seat.log &
 exec 8>$out/p1.in
+echo background >&8
+check "told background it is ready, and asked for no screens" "said display-ready 1 && ! grep -qx master $out/p1.out"
 echo take >&8
-said display-ready 1 && echo release >&8 # as process 1 does: home stays on the screen
-check "display-ready, then released" "said released 1"
+said master 1 && echo release >&8 # as process 1 does: home stays on the screen
+check "taken, then released" "said released 1"
+echo input >&8
+sleep 0.5
+echo release >&8
+check "told input it asks for no screens, and gives the input back" \
+    "said released 2 && [ \$(grep -cx master $out/p1.out) = 1 ]"
 check "rc.conf wallpaper is drawn by its swaybg on both screens" "shows 30a050"
 wallpaper $out/wall-b.png
 echo take >&8
@@ -331,16 +765,16 @@ check "one chosen while released is drawn at the next take, on both screens" "sa
 for a in home lock next prev; do $out/labwc-control --action $a >>$out/client.log 2>&1 || echo "action $a: $?" >>$out/client.log; done
 check "swipes: labwc-control --action home, lock, next, prev reach process 1" \
     "said home 1 && said lock 1 && said \"switch next\" 1 && said \"switch prev\" 1"
-pkill -f "^swaybg -m fill"
+swaybg_pid=$(pgrep -x swaybg)
+[ -z "$swaybg_pid" ] || kill "$swaybg_pid"
 sleep 0.3
-echo release >&8; said released 2; echo take >&8
+echo release >&8; said released 3; echo take >&8
 check "a swaybg that exited is started again at the next take" "said master 3 && shows 2040c0"
 wallpaper ""
-echo release >&8; said released 3; echo take >&8
+echo release >&8; said released 4; echo take >&8
 said master 4; sleep 0.5
-check "no wallpaper: its swaybg is ended" "! pgrep -f \"^swaybg -m fill\" >/dev/null"
+check "no wallpaper: its swaybg is ended" "! pgrep -x swaybg >/dev/null"
 exec 8>&-
-pkill -x labwc
 eval "exec ${KEYS[1]}>&-"
 wait 2>/dev/null
 [ $fail = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"

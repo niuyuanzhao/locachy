@@ -10,7 +10,7 @@
    'debug.c',
 --- a/src/server.c
 +++ b/src/server.c
-@@ -65,6 +65,7 @@
+@@ -68,6 +68,7 @@
  #include "labwc.h"
  #include "locachy-clipboard.h"
  #include "locachy-drop.h"
@@ -18,22 +18,22 @@
  #include "layers.h"
  #include "magnifier.h"
  #include "menu/menu.h"
-@@ -492,6 +493,7 @@
- 	wl_display_set_global_filter(server.wl_display, server_global_filter, NULL);
- 	server.wl_event_loop = wl_display_get_event_loop(server.wl_display);
- 	locachy_clipboard_init();
+@@ -867,6 +868,7 @@
+ 	server.tablet_manager = wlr_tablet_v2_create(server.wl_display);
+ 
+ 	layers_init();
 +	locachy_vout_init(server.wl_event_loop);
-
- 	wlr_fixes_create(server.wl_display, 1);
-
-@@ -890,6 +892,7 @@
+ 
+ 	/* These get cleaned up automatically on display destroy */
+ 	struct wlr_xdg_foreign_registry *registry =
+@@ -928,6 +930,7 @@
  	wl_event_source_remove(server.sigchld_source);
-
+ 
  	locachy_drop_finish();
 +	locachy_vout_finish();
  	locachy_clipboard_finish();
  	wl_display_destroy_clients(server.wl_display);
-
+ 
 --- a/src/seat.c
 +++ b/src/seat.c
 @@ -1,6 +1,8 @@
@@ -45,7 +45,7 @@
  #include <strings.h>
  #include <wlr/config.h>
  #include <wlr/types/wlr_cursor.h>
-@@ -642,6 +644,9 @@ handle_new_virtual_pointer(struct wl_listener *listener, void *data)
+@@ -643,6 +645,9 @@
  	device->data = input;
  	seat_add_device(seat, input);
  	if (event->suggested_output) {
@@ -55,3 +55,145 @@
  		wlr_cursor_map_input_to_output(seat->cursor, device,
  			event->suggested_output);
  	}
+--- a/include/output.h
++++ b/include/output.h
+@@ -7,6 +7,8 @@
+ 
+ #define LAB_NR_LAYERS (4)
+ 
++struct wlr_output_configuration_v1;
++
+ struct output {
+ 	struct wl_list link; /* server.outputs */
+ 	struct wlr_output *wlr_output;
+@@ -44,6 +46,7 @@
+ 
+ void output_init(void);
+ void output_finish(void);
++bool output_apply_configuration(struct wlr_output_configuration_v1 *config);
+ struct output *output_from_wlr_output(struct wlr_output *wlr_output);
+ struct output *output_from_name(const char *name);
+ struct output *output_nearest_to(int lx, int ly);
+--- a/src/output.c
++++ b/src/output.c
+@@ -31,6 +31,7 @@
+ #include "config/rcxml.h"
+ #include "labwc.h"
+ #include "layers.h"
++#include "locachy-vout.h"
+ #include "node.h"
+ #include "output-state.h"
+ #include "output-virtual.h"
+@@ -263,11 +264,16 @@
+ #if WLR_HAS_SESSION
+ 	/*
+ 	 * skip painting the session when it exists but is not active.
++	 * Only its own screens: a virtual output goes on without the seat.
+ 	 */
+-	if (server.session && !server.session->active) {
++	if (server.session && !server.session->active
++			&& wlr_output_is_drm(output->wlr_output)) {
+ 		return;
+ 	}
+ #endif
++	if (!locachy_vout_frame_due(output->wlr_output)) {
++		return;
++	}
+ 
+ 	struct wlr_scene_output *scene_output = output->scene_output;
+ 	struct wlr_output_state *pending = &output->pending;
+@@ -281,6 +287,8 @@
+ 	wlr_scene_output_send_frame_done(output->scene_output, &now);
+ }
+ 
++static struct wlr_output_configuration_v1 *create_output_config(void);
++
+ static void
+ handle_output_destroy(struct wl_listener *listener, void *data)
+ {
+@@ -338,8 +346,19 @@
+ 	 * set_gamma.
+ 	 */
+ 	output->wlr_output->data = NULL;
++	locachy_vout_output_destroy(output->wlr_output);
+ 
+ 	/*
++	 * Its head has ended for the clients of the output management. If it was
++	 * switched off, no layout changes with it, and they would wait for the
++	 * "done" that belongs to that.
++	 */
++	struct wlr_output_configuration_v1 *config = create_output_config();
++	if (config) {
++		wlr_output_manager_v1_set_configuration(server.output_manager, config);
++	}
++
++	/*
+ 	 * On nested backends (X11/Wayland), outputs correspond to
+ 	 * windows and cannot be reconnected. Exit the compositor
+ 	 * when the last one is destroyed.
+@@ -633,6 +652,10 @@
+ 	 */
+ 	struct wlr_output *wlr_output = data;
+ 
++	if (wlr_output_is_drm(wlr_output) && !locachy_vout_master(wlr_output)) {
++		return;
++	}
++
+ 	struct output *output;
+ 	wl_list_for_each(output, &server.outputs, link) {
+ 		if (output->wlr_output == wlr_output) {
+@@ -753,7 +776,8 @@
+ 	 * it would result in no outputs being enabled at all. This check
+ 	 * might need tweaking if wlroots adds other output backends.
+ 	 */
+-	if (rc.auto_enable_outputs || !wlr_output_is_drm(wlr_output)) {
++	bool auto_enable = rc.auto_enable_outputs || !wlr_output_is_drm(wlr_output);
++	if (!locachy_vout_configure(wlr_output, auto_enable) && auto_enable) {
+ 		configure_new_output(output);
+ 	}
+ 
+@@ -1001,14 +1025,11 @@
+ 	wlr_output_configuration_v1_destroy(config);
+ }
+ 
+-static void
+-handle_output_manager_apply(struct wl_listener *listener, void *data)
++bool
++output_apply_configuration(struct wlr_output_configuration_v1 *config)
+ {
+-	struct wlr_output_configuration_v1 *config = data;
+-
+-	bool config_is_good = verify_output_config_v1(config);
+-
+-	if (config_is_good && output_config_apply(config)) {
++	bool applied = verify_output_config_v1(config) && output_config_apply(config);
++	if (applied) {
+ 		wlr_output_configuration_v1_send_succeeded(config);
+ 	} else {
+ 		wlr_output_configuration_v1_send_failed(config);
+@@ -1023,8 +1044,15 @@
+ 	/* Re-set cursor image in case scale changed */
+ 	cursor_update_focus();
+ 	cursor_update_image(&server.seat);
++	return applied;
+ }
+ 
++static void
++handle_output_manager_apply(struct wl_listener *listener, void *data)
++{
++	output_apply_configuration(data);
++}
++
+ /*
+  * Take the way outputs are currently configured/laid out and turn that into
+  * a struct that we send to clients via the wlr_output_configuration v1
+@@ -1310,7 +1338,8 @@
+ 		output_state_commit(output);
+ 		break;
+ 	case ZWLR_OUTPUT_POWER_V1_MODE_ON:
+-		if (event->output->enabled) {
++		/* One taken out of the layout is off by configuration. */
++		if (event->output->enabled || !output->scene_output) {
+ 			return;
+ 		}
+ 		wlr_output_state_set_enabled(&output->pending, true);

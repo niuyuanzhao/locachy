@@ -165,6 +165,21 @@ int main(void)
     assert(notes_stats(NULL, NULL) == 0 && nnotes == 1 && !notes[0].popup && closed_id == id && closed_reason == 1);
     puts("PASS host notification expiry pauses across resume and retains history in Notification Center");
 
+    /* The seat released, the desktop in a view of another computer: its time runs from the view's beginning. */
+    struct bar view = { .l.watch.snapshot.name = "EXTD-1" };
+    closed_id = closed_reason = 0;
+    id = notify(client, 0, 100, 0, "Seen in a view");
+    notes[0].shown_at = uptime() - 1.0;
+    bars = &view;
+    notes_tick();
+    assert(notes_stats(NULL, NULL) == 1);
+    notes[0].shown_at = uptime() - 1.0;
+    notes_tick();
+    bars = NULL;
+    for (int i = 0; !closed_id && i < 2000; i++) pump();
+    assert(!active && notes_stats(NULL, NULL) == 0 && closed_id == id && closed_reason == 1);
+    puts("PASS a notification's time runs in a view while the seat is released");
+
     /* Markup sanitizer preserves non-HTML angle brackets and strips real notification tags. */
     char clean[128];
     note_plain_body(clean, sizeof clean, "<b>Hi</b> <Alice> a < b &amp; c > d<br/>line2");

@@ -343,6 +343,7 @@ int main(void)
     assert(setting_dispatch('\n'));
     assert(test_rc("program_extdisplay") &&
            strcmp(test_rc("program_extdisplay"), module_rc_value("extdisplay", "program_extdisplay")) == 0);
+    assert(test_rc("program_sendscreen") && strcmp(test_rc("program_sendscreen"), test_rc("program_extdisplay")) != 0);
     assert(!strncmp(jobs_double_last, "pkg-install ", 12) && job_has_module("extdisplay") && reloads == 1);
     assert(module_installed(extm) && !strcmp(pkg_module, "extdisplay") && !strcmp(pkg_title(), module_label(extm)));
     puts("PASS Enter on it then writes the program line, asks for the package job and reloads process 1");
@@ -355,10 +356,10 @@ int main(void)
     assert(setting_dispatch(K_DEL) && strstr(notice, "Delete again") && reloads == 1);
     ui_repeat_clear(&settings_repeat);
     fixture_commit(+1);
-    assert(!test_rc("program_extdisplay"));
+    assert(!test_rc("program_extdisplay") && !test_rc("program_sendscreen"));
     assert(!strncmp(jobs_double_last, "pkg-remove ", 11) && job_has_module("extdisplay") && reloads == 2);
     fake_module(extm, 1);
-    rc_set("program_extdisplay", module_rc_value("extdisplay", "program_extdisplay"));
+    for (int i = 0; i < extm->nrc; i++) rc_set(extm->rc_keys[i], extm->rc_vals[i]);
     pkg_job = 0;
     assert(setting_dispatch(K_DEL) && test_rc("program_extdisplay"));
     assert(setting_dispatch(K_DEL) && !test_rc("program_extdisplay") && reloads == 3);

@@ -1,9 +1,11 @@
 /* Rootless loopback regression: run the actual sender and broker TLS profile,
- * the held-phase remember exchange, and --pair-code against a verifier built
- * from the same extdisplay-pair.c as the receiver's pump. */
+ * the held-phase remember exchange, --pair-code against a verifier built from
+ * the same extdisplay-pair.c as the receiver's pump, and --stream as a viewer
+ * on the other end of a socket pair. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,6 +27,7 @@
 #include "extdisplay-protocol.h"
 #include "file-io.h"
 #include "json-helpers.h"
+#include "session.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -77,7 +80,7 @@ struct server {
     struct base_deadline deadline;
     struct extdisplay_parser parser;
     unsigned frames;
-    int welcome, config, requested, sent_inputs, pong, idr, sent_closing, closed, named;
+    int welcome, caps_lock, config, requested, sent_inputs, pong, idr, sent_closing, closed, named;
     int64_t blocked_ms; /* PACED: how long the full window held frames back */
     const char *failure;
     char identity[EXTDISPLAY_BROKER_IDENTITY_LEN + 1];
@@ -189,9 +192,12 @@ static int check_frame(void *data, const unsigned char *payload, size_t len)
     if (s->scenario == STOP_HELD || s->scenario == BAD_HELD || (s->scenario == TAKEOVER && !s->requested))
         return fail(s, "unexpected lobby payload");
     if (!s->welcome) {
-        if (c.type != EXTDISPLAY_MSG_WELCOME || c.input_caps != EXTDISPLAY_INPUT_TOUCH)
-            return fail(s, "expected extended welcome with core input and touch only");
+        if (c.type != EXTDISPLAY_MSG_WELCOME || c.input_caps != (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_CAPS_LOCK))
+            return fail(s, "expected extended welcome with core input, touch and capsLock only");
         s->welcome = 1;
+    } else if (!s->caps_lock) {
+        if (c.type != EXTDISPLAY_MSG_CAPS_LOCK_STATE || c.caps_lock) return fail(s, "expected Caps Lock off before the streamConfig");
+        s->caps_lock = 1;
     } else if (!s->config) {
         if (c.type != EXTDISPLAY_MSG_CONFIG || c.codec != EXTDISPLAY_CODEC_H264 ||
             c.width != 320 || c.height != 240 || c.fps != 30)
@@ -542,7 +548,7 @@ static int run_case(char *binary, enum scenario kind, char *tmp, char *peer_iden
     if (!s.failure && ((kind == TAKEOVER && !strstr(log, "Receiver switched to another host\n")) ||
                        (kind == REPLACE && !strstr(log, "Receiver switched to Desk B\n"))))
         s.failure = "missing replacement message";
-    if (!s.failure && kind == CODE && !strstr(log, "synthetic input: pointer=1 button=0 scroll=0 touch=1 key=1 cancel=1\n"))
+    if (!s.failure && kind == CODE && !strstr(log, "synthetic input: pointer=1 button=0 scroll=0 touch=1 key=1 cancel=1 motion=0 released=2\n"))
         s.failure = "sender did not accept the expected input events";
     if (!s.failure && kind == REMEMBER) s.failure = check_record(tmp, &remembered, "Desk Host");
     if (s.failure) {
@@ -760,9 +766,578 @@ static int pairing_cases(char *binary)
     return r;
 }
 
+/* --stream: this test is the viewer, its stream a socket pair as the broker's
+ * is; where a case has them, process 1's display hold and the panel are others. */
+enum { OUTPUT_RATE = 120 };
+enum { HOLD = 1, PANEL = 2, NO_WAYLAND = 4 };
+struct viewer {
+    int fd, hold, panel, log_fd, acks; /* hold, panel: -1 without; acks: every frame is acknowledged at once */
+    pid_t engine;
+    struct base_deadline deadline;
+    const char *failure;
+    const unsigned char *data; /* the last message, and what it says */
+    size_t size;
+    struct extdisplay_control c;
+    uint32_t width, height; /* the last streamConfig's, and no frame of it yet (fresh) */
+    int fresh;
+    unsigned frames;
+    uint64_t bytes; /* of video */
+};
+
+static int view_fail(struct viewer *v, const char *message)
+{
+    if (!v->failure) v->failure = message;
+    return -1;
+}
+
+struct bits { const unsigned char *data; size_t size, at; };
+static unsigned one_bit(struct bits *b)
+{
+    unsigned v = b->at / 8 < b->size ? b->data[b->at / 8] >> (7 - b->at % 8) & 1u : 0;
+    b->at++;
+    return v;
+}
+static unsigned golomb(struct bits *b)
+{
+    int zeros = 0;
+    while (zeros < 31 && b->at / 8 < b->size && !one_bit(b)) zeros++;
+    unsigned v = 1;
+    while (zeros-- > 0) v = v << 1 | one_bit(b);
+    return v - 1;
+}
+
+/* The picture size an H.264 access unit's own parameter set gives (ITU-T H.264 7.3.2.1.1); 0 without one. */
+static int h264_size(const unsigned char *data, size_t len, uint32_t *width, uint32_t *height)
+{
+    unsigned char sps[128];
+    size_t n = 0, at = 0;
+    while (at + 4 < len && (memcmp(data + at, "\0\0\0\1", 4) || (data[at + 4] & 31) != 7)) at++;
+    if (at + 4 >= len) return 0;
+    for (at += 5; at < len && n < sizeof sps; at++) {
+        if (at + 3 < len && !memcmp(data + at, "\0\0\0\1", 4)) break;
+        if (data[at] == 3 && n >= 2 && !sps[n - 1] && !sps[n - 2]) continue; /* emulation prevention */
+        sps[n++] = data[at];
+    }
+    if (n < 4) return 0;
+    struct bits b = { sps, n, 24 };
+    (void)golomb(&b);
+    if (sps[0] == 100 || sps[0] == 110 || sps[0] == 122 || sps[0] == 244) {
+        if (golomb(&b) == 3) (void)one_bit(&b);
+        (void)golomb(&b);
+        (void)golomb(&b);
+        (void)one_bit(&b);
+        if (one_bit(&b)) return 0; /* scaling lists: not from these encoder settings */
+    }
+    (void)golomb(&b);
+    unsigned order = golomb(&b);
+    if (order == 1) return 0;
+    if (!order) (void)golomb(&b);
+    (void)golomb(&b);
+    (void)one_bit(&b);
+    *width = (golomb(&b) + 1) * 16;
+    *height = (golomb(&b) + 1) * 16;
+    if (!one_bit(&b)) return 0; /* interlaced */
+    (void)one_bit(&b);
+    if (one_bit(&b)) {
+        for (int i = 0; i < 2; i++) *width -= 2 * golomb(&b);
+        for (int i = 0; i < 2; i++) *height -= 2 * golomb(&b);
+    }
+    return 1;
+}
+
+/* Whole messages in one write. */
+static int view_send(struct viewer *v, const char *const *messages, size_t n)
+{
+    unsigned char buffer[4096];
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t len = strlen(messages[i]);
+        if (sizeof buffer - used < len + 4) return view_fail(v, "test message batch overflow");
+        uint32_t prefix = htonl((uint32_t)len);
+        memcpy(buffer + used, &prefix, 4);
+        memcpy(buffer + used + 4, messages[i], len);
+        used += len + 4;
+    }
+    return base_write_all(v->fd, buffer, used, 1) == 0 ? 0 : view_fail(v, "the engine closed the stream");
+}
+
+static int view_say(struct viewer *v, const char *message) { return view_send(v, &message, 1); }
+
+static int view_read(struct viewer *v, void *out, size_t n)
+{
+    for (size_t got = 0; got < n;) {
+        if (wait_event(&v->deadline, v->fd, POLLIN) < 0) return view_fail(v, "the engine sent nothing in time");
+        ssize_t r = recv(v->fd, (char *)out + got, n - got, 0);
+        if (r <= 0) return view_fail(v, "the engine ended the stream");
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* The next message but a ping: 1, 0 when none comes within ms, or -1. A frame is
+ * held against the last streamConfig: the first after it a keyframe of its size. */
+static int view_next(struct viewer *v, int ms)
+{
+    static unsigned char data[1 << 20];
+    const struct base_deadline until = { CLOCK_MONOTONIC, base_monotonic_ms() + ms };
+    do {
+        uint32_t size;
+        if (wait_event(&until, v->fd, POLLIN) < 0) return 0;
+        if (view_read(v, &size, sizeof size) < 0) return -1;
+        size = ntohl(size);
+        if (!size || size > sizeof data) return view_fail(v, "a message of an impossible size");
+        if (view_read(v, data, size) < 0) return -1;
+        if (extdisplay_control_parse(data, size, &v->c) < 0) return view_fail(v, "invalid message from the engine");
+        v->data = data;
+        v->size = size;
+    } while (v->c.type == EXTDISPLAY_MSG_PING);
+    if (v->c.type == EXTDISPLAY_MSG_CONFIG) {
+        v->width = v->c.width;
+        v->height = v->c.height;
+        v->fresh = 1;
+    } else if (v->c.type == EXTDISPLAY_MSG_VIDEO) {
+        uint32_t width = 0, height = 0;
+        int key = h264_size(data, v->size, &width, &height);
+        if (!v->width) return view_fail(v, "video before the streamConfig");
+        if (v->fresh && !key) return view_fail(v, "the first video after a streamConfig is not a keyframe");
+        if (key && (width != v->width || height != v->height))
+            return view_fail(v, "a frame of another size than the streamConfig before it");
+        v->fresh = 0;
+        v->frames++;
+        v->bytes += v->size;
+        if (v->acks && view_say(v, EXTDISPLAY_FRAME_SHOWN_JSON) < 0) return -1;
+    }
+    return 1;
+}
+
+/* The next message that is no video; frames before it are of the stream so far. */
+static int view_expect(struct viewer *v, enum extdisplay_message type, const char *failure)
+{
+    int r;
+    while ((r = view_next(v, 5000)) > 0 && v->c.type == EXTDISPLAY_MSG_VIDEO && type != EXTDISPLAY_MSG_VIDEO) {}
+    return r > 0 && v->c.type == type ? 0 : view_fail(v, failure);
+}
+
+static int view_config(struct viewer *v, uint32_t width, uint32_t height, uint32_t fps, const char *failure)
+{
+    if (view_expect(v, EXTDISPLAY_MSG_CONFIG, failure) < 0) return -1;
+    return v->c.codec == EXTDISPLAY_CODEC_H264 && v->c.width == width && v->c.height == height && v->c.fps == fps ? 0 :
+        view_fail(v, failure);
+}
+
+static int view_screen(struct viewer *v, int on, const char *failure)
+{
+    return view_expect(v, EXTDISPLAY_MSG_SCREEN_STATE, failure) == 0 && v->c.screen_on == on ? 0 : view_fail(v, failure);
+}
+
+static int view_silent(struct viewer *v, const char *failure)
+{
+    int r = view_next(v, QUIET_MS);
+    return !r ? 0 : r < 0 ? -1 : view_fail(v, failure);
+}
+
+#define DISPLAY(w, h, scale, fps) "\"pixelsWide\":" #w ",\"pixelsHigh\":" #h ",\"scale\":" #scale ",\"displayMaxFrameRate\":" #fps
+#define DISPLAY_CONFIG(w, h, scale, fps) "{\"type\":\"displayConfig\"," DISPLAY(w, h, scale, fps) "}"
+#define VIEW_HELLO(more, fps) "{\"type\":\"hello\",\"pv\":3,\"locachy\":1,\"frameAck\":true," more DISPLAY(320, 240, 1.0, fps) \
+    ",\"videoCaps\":[{\"codec\":\"h264\"}],\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"touch\"," \
+    "\"capsLock\",\"screenState\",\"motion\"]}"
+#define RESIZABLE "\"displayConfig\":true,"
+
+static int view_caps(struct viewer *v, int on, const char *failure)
+{
+    return view_expect(v, EXTDISPLAY_MSG_CAPS_LOCK_STATE, failure) == 0 && v->c.caps_lock == on ? 0 : view_fail(v, failure);
+}
+
+/* What answers a hello before the streamConfig: the welcome, then Caps Lock. */
+static int view_welcome(struct viewer *v, int resizable)
+{
+    if (view_expect(v, EXTDISPLAY_MSG_WELCOME, "the hello is not answered by a welcome first") < 0) return -1;
+    if (v->c.input_caps != (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_CAPS_LOCK | EXTDISPLAY_INPUT_SCREEN_STATE |
+                            EXTDISPLAY_INPUT_MOTION))
+        return view_fail(v, "the welcome does not echo touch, capsLock, screenState and motion");
+    if ((memmem(v->data, v->size, "\"displayConfig\":true", 20) != NULL) != resizable)
+        return view_fail(v, "the welcome's displayConfig is not what the hello asked for");
+    return view_caps(v, 0, "Caps Lock is not said to be off before the streamConfig");
+}
+
+/* hello, and what answers it up to the first streamConfig: 60 of the output's 120 pictures for a 60 Hz viewer. */
+static int view_start(struct viewer *v)
+{
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_welcome(v, 1) < 0) return -1;
+    return view_config(v, 320, 240, 60, "the streamConfig is not 320x240 at min(viewer 60, output 120)");
+}
+
+static int view_close(struct viewer *v)
+{
+    v->acks = 0; /* the engine reads no more */
+    if (view_say(v, "{\"type\":\"closing\"}") < 0) return -1;
+    return view_expect(v, EXTDISPLAY_MSG_CLOSING, "closing is not answered");
+}
+
+static int sizes_case(struct viewer *v)
+{
+    if (view_start(v) < 0 || view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+    /* The window fills with two frames of the old size; a new size is answered all the same. */
+    while (v->frames < EXTDISPLAY_FRAME_WINDOW)
+        if (view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after the streamConfig") < 0) return -1;
+    if (view_say(v, DISPLAY_CONFIG(640, 360, 2.0, 60)) < 0 ||
+        view_config(v, 640, 360, 60, "a displayConfig is not answered while the frame window is full") < 0 ||
+        view_silent(v, "a frame went out beyond the window after a change of size") < 0) return -1;
+    if (view_say(v, EXTDISPLAY_FRAME_SHOWN_JSON) < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_VIDEO, "an acknowledgement of an old frame does not count after the change") < 0 ||
+        view_silent(v, "one frameShown released two frames across the change") < 0) return -1;
+    v->acks = 1;
+    const char *const shown[] = { EXTDISPLAY_FRAME_SHOWN_JSON, EXTDISPLAY_FRAME_SHOWN_JSON };
+    if (view_send(v, shown, COUNT(shown)) < 0) return -1;
+    /* The same again, an odd size, and more pictures than the output has. */
+    static const struct { const char *ask; uint32_t width, height, fps; const char *failure; } asks[] = {
+        { DISPLAY_CONFIG(640, 360, 2.0, 60), 640, 360, 60, "an unchanged displayConfig is not answered" },
+        { DISPLAY_CONFIG(333, 201, 1.0, 60), 332, 200, 60, "an odd size is not made even, downwards" },
+        { DISPLAY_CONFIG(332, 200, 1.0, 240), 332, 200, OUTPUT_RATE, "the rate is not min(viewer 240, output 120)" },
+    };
+    for (size_t i = 0; i < COUNT(asks); i++)
+        if (view_say(v, asks[i].ask) < 0 || view_config(v, asks[i].width, asks[i].height, asks[i].fps, asks[i].failure) < 0 ||
+            view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after an answered displayConfig") < 0) return -1;
+    /* Two at once: both are answered, in order, and only the last has pictures. */
+    const char *const two[] = { DISPLAY_CONFIG(400, 300, 1.0, 60), DISPLAY_CONFIG(480, 320, 1.0, 60) };
+    if (view_send(v, two, COUNT(two)) < 0 || view_config(v, 400, 300, 60, "the first of two displayConfigs is not answered") < 0)
+        return -1;
+    if (view_next(v, 5000) != 1 || v->c.type != EXTDISPLAY_MSG_CONFIG || v->c.width != 480 || v->c.height != 320)
+        return view_fail(v, "the second of two displayConfigs is not answered right after the first");
+    return view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after two displayConfigs") < 0 ? -1 : view_close(v);
+}
+
+static int input_case(struct viewer *v)
+{
+    char press[BTN_TASK - BTN_LEFT + 1][96], pointer[96], scroll[2][160];
+    const char *batch[COUNT(press) + 4];
+    size_t n = 0;
+    v->acks = 1;
+    if (view_start(v) < 0 || view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+    if (extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.5, 0.5, 0, 0, 0) < 0 ||
+        extdisplay_scroll_json(scroll[0], sizeof scroll[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL) < 0 ||
+        extdisplay_scroll_json(scroll[1], sizeof scroll[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) < 0)
+        return view_fail(v, "cannot format input");
+    const char *const toggle = EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON;
+    if (view_say(v, toggle) < 0 || view_caps(v, 1, "capsLockToggle does not turn Caps Lock on") < 0 ||
+        view_say(v, toggle) < 0 || view_caps(v, 0, "a second capsLockToggle does not turn it off") < 0) return -1;
+    batch[n++] = pointer;
+    /* Two wheel steps up and one to the right, then a finger's two and a half pixels down. */
+    batch[n++] = scroll[0];
+    batch[n++] = scroll[1];
+    batch[n++] = "{\"type\":\"motion\",\"dx\":-12.5,\"dy\":3}";
+    for (unsigned i = 0; i < COUNT(press); i++) {
+        if (extdisplay_button_json(press[i], sizeof press[i], BTN_LEFT + i, 1, 0.5, 0.5) < 0)
+            return view_fail(v, "cannot format input");
+        batch[n++] = press[i];
+    }
+    return view_send(v, batch, n) < 0 ? -1 : view_close(v);
+}
+
+static int hold_say(struct viewer *v, const char *line)
+{
+    return base_packet_send(v->hold, line, strlen(line), NULL, 0, 0) == 0 ? 0 : view_fail(v, "the engine dropped the display hold");
+}
+
+static int lock_case(struct viewer *v)
+{
+    char press[96], key[160], pointer[96];
+    v->acks = 1;
+    if (extdisplay_button_json(press, sizeof press, BTN_LEFT, 1, 0.5, 0.5) < 0 ||
+        extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.25, 0.25, 0, 0, 0) < 0 ||
+        extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0) return view_fail(v, "cannot format input");
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_silent(v, "an answer before the display is ready") < 0 ||
+        hold_say(v, "ready") < 0 || view_silent(v, "an answer before it is known whether the computer is locked") < 0 ||
+        hold_say(v, "locked") < 0 || view_welcome(v, 1) < 0 ||
+        view_config(v, 320, 240, 60, "no streamConfig while locked") < 0 ||
+        view_screen(v, 0, "a locked computer does not say that its screen is off") < 0 ||
+        view_silent(v, "a locked computer showed something") < 0) return -1;
+    /* A new size is answered while locked; its picture comes with the unlocking. */
+    if (view_say(v, DISPLAY_CONFIG(400, 300, 1.0, 60)) < 0 ||
+        view_config(v, 400, 300, 60, "no answer to a displayConfig while locked") < 0 ||
+        view_silent(v, "a locked computer showed something of the new size") < 0 || hold_say(v, "unlocked") < 0 ||
+        view_screen(v, 1, "the unlocking is not said") < 0 || view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after the unlocking") < 0)
+        return -1;
+    /* A key and a button held when it is locked are let go; what comes then is dropped. */
+    const char *const held[] = { key, press, "{\"type\":\"ping\",\"t\":1}" };
+    const char *const locked[] = { pointer, key, press, EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON };
+    if (view_send(v, held, COUNT(held)) < 0 || view_expect(v, EXTDISPLAY_MSG_PONG, "no pong") < 0 || hold_say(v, "locked") < 0 ||
+        view_screen(v, 0, "the locking is not said") < 0 || view_send(v, locked, COUNT(locked)) < 0 ||
+        view_silent(v, "a frame went out after the locking, or Caps Lock was toggled") < 0 || hold_say(v, "unlocked") < 0 ||
+        view_screen(v, 1, "the second unlocking is not said") < 0) return -1;
+    v->fresh = 1; /* a keyframe, as after a streamConfig */
+    return view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after the second unlocking") < 0 ? -1 : view_close(v);
+}
+
+/* More than 60 a second when both ends do, and never more than was agreed. */
+static int rate_case(struct viewer *v)
+{
+    int64_t times[70] = { 0 };
+    v->acks = 1;
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 240)) < 0 || view_welcome(v, 1) < 0 ||
+        view_config(v, 320, 240, OUTPUT_RATE, "the streamConfig is not at min(viewer 240, output 120)") < 0 ||
+        view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+    int64_t first = base_monotonic_ms();
+    for (;;) {
+        if (view_expect(v, EXTDISPLAY_MSG_VIDEO, "the stream stopped before 70 frames came within a second") < 0) return -1;
+        int64_t now = base_monotonic_ms(), *slot = &times[v->frames % COUNT(times)];
+        if (v->frames > (now - first) * OUTPUT_RATE / 1000 + 4) return view_fail(v, "more frames than the streamConfig's rate");
+        if (*slot && now - *slot < 1000) return view_close(v);
+        *slot = now;
+    }
+}
+
+static int unnegotiated_case(struct viewer *v)
+{
+    if (view_say(v, VIEW_HELLO("", 60)) < 0 || view_welcome(v, 0) < 0) return -1;
+    return view_say(v, DISPLAY_CONFIG(640, 360, 2.0, 60));
+}
+
+/* The last message of a view that ends for want of a desktop: a message this side has no name for. */
+static int view_unavailable(struct viewer *v, const char *reason)
+{
+    char expected[96];
+    int n = snprintf(expected, sizeof expected, "{\"type\":\"unavailable\",\"reason\":\"%s\"}", reason);
+    v->acks = 0; /* the engine reads no more */
+    if (view_expect(v, EXTDISPLAY_MSG_UNKNOWN, "the viewer is not told why there is no desktop") < 0) return -1;
+    if (v->size != (size_t)n || memcmp(v->data, expected, v->size)) return view_fail(v, "the viewer is told another reason");
+    char extra;
+    return wait_event(&v->deadline, v->fd, POLLIN) == 0 && recv(v->fd, &extra, 1, 0) == 0 ? 0 :
+        view_fail(v, "the stream did not end after unavailable");
+}
+
+static int stopped_case(struct viewer *v)
+{
+    v->acks = 1;
+    if (hold_say(v, "ready") < 0 || hold_say(v, "unlocked") < 0 || view_start(v) < 0 ||
+        view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+    return hold_say(v, "stopped") < 0 ? -1 : view_unavailable(v, "stopped");
+}
+
+static int gaming_case(struct viewer *v)
+{
+    /* Wait for the hello to be read before the hold can end the stream. */
+    const char *const hello[] = { VIEW_HELLO(RESIZABLE, 60), "{\"type\":\"ping\",\"t\":1}" };
+    if (view_send(v, hello, COUNT(hello)) < 0 || view_expect(v, EXTDISPLAY_MSG_PONG, "no pong before gaming") < 0 ||
+        hold_say(v, "gaming") < 0) return -1;
+    return view_unavailable(v, "gaming");
+}
+
+static int panel_ask(struct viewer *v)
+{
+    return base_packet_send(v->panel, "stats", 5, NULL, 0, 0) == 0 ? 0 : view_fail(v, "the engine dropped a panel that reads");
+}
+
+/* The panel's next line is expected, or begins with it when rest is given (what follows). */
+static int panel_line(struct viewer *v, const char *expected, long long *rest, const char *failure)
+{
+    char line[160], *end;
+    ssize_t n = wait_event(&v->deadline, v->panel, POLLIN) == 0 ? recv(v->panel, line, sizeof line - 1, 0) : -1;
+    size_t size = strlen(expected);
+    line[n > 0 ? n : 0] = '\0';
+    if (n <= 0 || strncmp(line, expected, size) || (!rest && line[size])) return view_fail(v, failure);
+    if (!rest) return 0;
+    *rest = strtoll(line + size, &end, 10);
+    return end > line + size && !*end ? 0 : view_fail(v, failure);
+}
+
+static int no_wayland_case(struct viewer *v)
+{
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || hold_say(v, "ready") < 0 || hold_say(v, "unlocked") < 0 ||
+        view_unavailable(v, "stopped") < 0) return -1;
+    return v->panel < 0 ? 0 : panel_line(v, "state stopped", NULL, "the panel is not told the desktop could not start");
+}
+
+/* The line of counters: what was agreed on, every frame so far (all have come here: the window is
+ * full), and the delay: at least ms, or -1 while nothing is acknowledged. */
+static int panel_stats(struct viewer *v, const char *agreed, int ms, const char *failure)
+{
+    char line[160];
+    long long delay = 0;
+    snprintf(line, sizeof line, "stats %s %u %llu ", agreed, v->frames, (unsigned long long)(v->bytes / 1000));
+    if (panel_line(v, line, &delay, failure) < 0) return -1;
+    return ms < 0 ? delay == -1 ? 0 : view_fail(v, "a delay before the first frameShown") :
+        delay >= ms && delay < 15000 ? 0 : view_fail(v, "the delay is not from the picture's capture to its frameShown");
+}
+
+/* How often the engine has slept, and so been woken. */
+static long view_sleeps(struct viewer *v)
+{
+    static const char key[] = "\nvoluntary_ctxt_switches:";
+    char path[48], text[8192] = "";
+    snprintf(path, sizeof path, "/proc/%d/status", (int)v->engine);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && base_read_regular_fd(fd, text, sizeof text) < 0) text[0] = '\0';
+    base_close(fd);
+    const char *at = strstr(text, key);
+    return at ? strtol(at + sizeof key - 1, NULL, 10) : -1;
+}
+
+static int panel_case(struct viewer *v)
+{
+    static const char small[] = "320 240 1000 60 h264 software", large[] = "640 360 2000 60 h264 software";
+    if (panel_ask(v) < 0 || hold_say(v, "ready") < 0 || hold_say(v, "locked") < 0 || view_start(v) < 0 ||
+        view_screen(v, 0, "a locked computer does not say that its screen is off") < 0 ||
+        panel_stats(v, small, -1, "the first streamConfig, or the question before it, is not answered by one line") < 0 ||
+        panel_line(v, "state locked", NULL, "the panel is not told after the first streamConfig that the computer is locked") < 0)
+        return -1;
+    long slept = view_sleeps(v);
+    if (view_silent(v, "a locked computer showed something") < 0) return -1;
+    if (slept < 0 || view_sleeps(v) - slept > 3)
+        return view_fail(v, "the engine is woken with nothing to show and a panel that does not ask");
+    if (hold_say(v, "unlocked") < 0 || view_screen(v, 1, "the unlocking is not said") < 0 ||
+        panel_line(v, "state shown", NULL, "the panel is not told of the unlocking") < 0) return -1;
+    /* The viewer's window is hidden: nothing is acknowledged, and in that state the size changes. */
+    while (v->frames < EXTDISPLAY_FRAME_WINDOW)
+        if (view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after the unlocking") < 0) return -1;
+    if (panel_ask(v) < 0 || panel_stats(v, small, -1, "the counters are not the frames and bytes sent") < 0 ||
+        view_silent(v, "a frame went out beyond the window") < 0 || view_say(v, DISPLAY_CONFIG(640, 360, 2.0, 60)) < 0 ||
+        view_config(v, 640, 360, 60, "a displayConfig is not answered while the window is full") < 0 ||
+        panel_stats(v, large, -1, "a later streamConfig is not told to the panel") < 0 ||
+        view_silent(v, "a frame of the new size went out beyond the window") < 0) return -1;
+    /* Shown again: the picture is of the new size, and the first had waited through both silences. */
+    if (view_say(v, EXTDISPLAY_FRAME_SHOWN_JSON) < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video of the new size once a frame is acknowledged") < 0 ||
+        panel_ask(v) < 0 || panel_stats(v, large, 2 * QUIET_MS, "the counters do not run on across a change of size") < 0)
+        return -1;
+    /* Only a change is told; what is not a question is not answered. */
+    if (base_packet_send(v->panel, "status", 6, NULL, 0, 0) < 0 || hold_say(v, "unlocked") < 0 || hold_say(v, "locked") < 0 ||
+        view_screen(v, 0, "the locking is not said") < 0 ||
+        panel_line(v, "state locked", NULL, "the panel is not told of the locking, or of something else first") < 0 ||
+        hold_say(v, "unlocked") < 0 || view_screen(v, 1, "the second unlocking is not said") < 0 ||
+        panel_line(v, "state shown", NULL, "the panel is not told of the second unlocking") < 0) return -1;
+    base_close(v->panel);
+    v->panel = -1;
+    v->acks = 1;
+    const char *const shown[] = { EXTDISPLAY_FRAME_SHOWN_JSON, EXTDISPLAY_FRAME_SHOWN_JSON };
+    if (view_send(v, shown, COUNT(shown)) < 0 || view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after the panel has gone") < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_VIDEO, "the video stops after the panel has gone") < 0) return -1;
+    return view_close(v);
+}
+
+/* A panel that asks and never reads is dropped once its end is full. */
+static int deaf_case(struct viewer *v)
+{
+    const struct iovec ask = { (void *)"stats", 5 };
+    const struct base_packet_spec spec = { .max_bytes = 5, .deadline = &v->deadline };
+    v->acks = 1;
+    if (view_start(v) < 0 || view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+    while (base_packet_sendv(v->panel, &ask, 1, NULL, 0, &spec) == 0) {}
+    if (errno != EPIPE && errno != ECONNRESET) return view_fail(v, "a panel that does not read is not dropped");
+    if (view_expect(v, EXTDISPLAY_MSG_VIDEO, "no video after a panel that does not read") < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_VIDEO, "the video stops after a panel that does not read") < 0) return -1;
+    return view_close(v);
+}
+
+static int gone_case(struct viewer *v)
+{
+    return view_start(v) < 0 ? -1 : shutdown(v->fd, SHUT_WR) == 0 ? 0 : view_fail(v, "cannot end the stream");
+}
+
+static const struct {
+    const char *description, *log;
+    int (*run)(struct viewer *);
+    int flags, status; /* HOLD, PANEL, NO_WAYLAND */
+    const char *malformed; /* without run: sent once the stream runs, and refused */
+} view_cases[] = {
+    { "--stream: every displayConfig is answered in order by one streamConfig, then a keyframe of that size and none of "
+      "the old; the frame window runs on across it; 60 pictures of a 120 Hz output for a 60 Hz viewer", NULL, sizes_case, 0, 0, NULL },
+    { "--stream: Caps Lock toggled and answered; scrolling in Wayland's directions; motion and the eight mouse buttons, let go "
+      "at the end", "synthetic input: pointer=1 button=8 scroll=2 touch=0 key=0 cancel=0 motion=1 released=8\n"
+      "synthetic scroll: right=15 down=-27.5 steps right=1 down=-2\n", input_case, 0, 0, NULL },
+    { "--stream: nothing before the display is ready; locked it shows nothing, takes no input and lets go what was held",
+      "synthetic input: pointer=0 button=1 scroll=0 touch=0 key=1 cancel=0 motion=0 released=2\n", lock_case, HOLD, 0, NULL },
+    { "--stream: above 60 pictures a second, never above the agreed rate", NULL, rate_case, 0, 0, NULL },
+    { "--stream: a displayConfig that was not negotiated ends the view with the reason",
+      "Receiver sent displayConfig without negotiating it\n", unnegotiated_case, 0, 1, NULL },
+    { "--stream: the end of the shared display ends the view with the reason",
+      "The shared display has ended or cannot start\n", stopped_case, HOLD, 1, NULL },
+    { "--stream: failure to open the shared display tells the viewer and the panel it stopped",
+      "Cannot connect to the host Wayland display\n", no_wayland_case, HOLD | PANEL | NO_WAYLAND, 1, NULL },
+    { "--stream: an exclusive gaming session is reported before the view starts",
+      "An exclusive gaming session has this computer\n", gaming_case, HOLD, 1, NULL },
+    { "--control: the panel is told the counters after every streamConfig and when it asks, and each change of the lock; it "
+      "wakes nothing by itself, also while the viewer's window is hidden and changes its size; the view outlives it",
+      NULL, panel_case, HOLD | PANEL, 0, NULL },
+    { "--control: a panel that does not read is dropped, and the view goes on", NULL, deaf_case, PANEL, 0, NULL },
+    { "--stream: the end of the stream ends the engine",
+      "Test Mac sees this computer: 320x240 at 60 a second\n", gone_case, 0, 0, NULL },
+#define REFUSED(what, message) { "--stream: refused: " what, "Invalid displayConfig from the receiver\n", NULL, 0, 1, message }
+    REFUSED("a displayConfig without a height",
+            "{\"type\":\"displayConfig\",\"pixelsWide\":640,\"scale\":1.0,\"displayMaxFrameRate\":60}"),
+    REFUSED("a displayConfig of no width", DISPLAY_CONFIG(0, 360, 1.0, 60)),
+    REFUSED("a displayConfig of a scale out of range", DISPLAY_CONFIG(640, 360, 4.5, 60)),
+    REFUSED("a displayConfig of no pictures", DISPLAY_CONFIG(640, 360, 1.0, 0)),
+    REFUSED("a displayConfig with text for a number", DISPLAY_CONFIG("640", 360, 1.0, 60)),
+#undef REFUSED
+    { "--stream: refused: a mouse button after the eighth", "Malformed or unserviceable receiver frame\n", NULL, 0, 1,
+      "{\"type\":\"button\",\"button\":280,\"state\":1,\"x\":0.5,\"y\":0.5}" },
+};
+
+static int view_case(char *binary, size_t kind)
+{
+    char rate[16], log[8192] = "";
+    int status = -1, raw;
+    int flags = view_cases[kind].flags;
+    struct viewer v = { .hold = -1, .panel = -1, .log_fd = memfd_create("extdisplay-sender-test-log", MFD_CLOEXEC) };
+    struct { char *option; int wanted, type, *mine, theirs; char fd[16]; } ends[] = {
+        { "--stream", 1, SOCK_STREAM, &v.fd, -1, "" },
+        { "--hold", flags & HOLD, SOCK_SEQPACKET, &v.hold, -1, "" },
+        { "--control", flags & PANEL, SOCK_SEQPACKET, &v.panel, -1, "" },
+    };
+    char *argv[7 + 2 * COUNT(ends)] = { binary, "--viewer", "Test Mac", "--sw" };
+    size_t used = 4;
+    if (!(flags & NO_WAYLAND)) {
+        snprintf(rate, sizeof rate, "%d", OUTPUT_RATE);
+        argv[used++] = "--synthetic-rate";
+        argv[used++] = rate;
+    }
+    for (size_t i = 0; i < COUNT(ends); i++) {
+        int pair[2];
+        if (!ends[i].wanted) continue;
+        if (v.log_fd < 0 || socketpair(AF_UNIX, ends[i].type, 0, pair) < 0) {
+            perror("set up a --stream case");
+            return -1;
+        }
+        (void)fcntl(*ends[i].mine = pair[0], F_SETFD, FD_CLOEXEC);
+        snprintf(ends[i].fd, sizeof ends[i].fd, "%d", ends[i].theirs = pair[1]);
+        argv[used++] = ends[i].option;
+        argv[used++] = ends[i].fd;
+    }
+    const struct base_child_setup setup = {
+        .fd = { BASE_CHILD_NULL, v.log_fd, v.log_fd }, .flags = BASE_CHILD_GROUP,
+        .env_name = flags & NO_WAYLAND ? "WAYLAND_DISPLAY" : NULL, .env_value = "/dev/null/wayland-0",
+    };
+    v.deadline = (struct base_deadline){ CLOCK_MONOTONIC, base_monotonic_ms() + 15000 };
+    v.engine = base_child_spawn(NULL, argv, &setup);
+    for (size_t i = 0; i < COUNT(ends); i++) base_close(ends[i].theirs);
+    if (v.engine < 0) v.failure = "cannot spawn the engine";
+    else if (view_cases[kind].run) (void)view_cases[kind].run(&v);
+    else if (view_start(&v) == 0) (void)view_say(&v, view_cases[kind].malformed);
+    if (v.engine > 0 && base_child_wait(v.engine, 3000, BASE_CHILD_GROUP, &raw) == 0)
+        status = WIFEXITED(raw) ? WEXITSTATUS(raw) : WIFSIGNALED(raw) ? 128 + WTERMSIG(raw) : -1;
+    if (lseek(v.log_fd, 0, SEEK_SET) < 0 || base_read_regular_fd(v.log_fd, log, sizeof log) < 0)
+        view_fail(&v, "cannot read the engine's output");
+    if (status != view_cases[kind].status) view_fail(&v, "unexpected exit status of the engine");
+    if (view_cases[kind].log && !strstr(log, view_cases[kind].log))
+        view_fail(&v, "the engine's output lacks the expected line");
+    close(v.fd);
+    base_close(v.hold);
+    base_close(v.panel);
+    close(v.log_fd);
+    if (v.failure) {
+        fprintf(stderr, "FAIL %s: %s (engine exit %d)\n%s", view_cases[kind].description, v.failure, status, log);
+        return -1;
+    }
+    printf("PASS %s\n", view_cases[kind].description);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "Usage: %s PATH-TO-LOCACHY-EXTDISPLAY-SEND\n", argv[0]); return 2; }
+    /* An inherited socket would bypass the Wayland pathname in the failure case. */
+    if (unsetenv("WAYLAND_SOCKET") < 0) { perror("FAIL cannot clear WAYLAND_SOCKET"); return 1; }
     if (setenv("LOCACHY_LANG", "C", 1) < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR || extdisplay_broker_tls_init() < 0) {
         fputs("FAIL cannot initialize test TLS server\n", stderr);
         return 1;
@@ -775,5 +1350,6 @@ int main(int argc, char **argv)
     for (size_t i = PACED; i <= UNASKED; i++)
         if (run_case(argv[1], i, NULL, NULL) < 0) r = -1;
     if (pairing_cases(argv[1]) < 0) r = -1;
+    for (size_t i = 0; i < COUNT(view_cases); i++) if (view_case(argv[1], i) < 0) r = -1;
     return r < 0;
 }

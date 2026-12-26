@@ -25,6 +25,10 @@ struct extdisplay_encoder {
     int64_t pts;
 };
 
+const char *const extdisplay_enc_names[] = {
+    [EXTDISPLAY_ENC_VAAPI] = "VA-API", [EXTDISPLAY_ENC_NVENC] = "NVENC", [EXTDISPLAY_ENC_SW] = "software",
+};
+
 void extdisplay_encode_close(struct extdisplay_encoder *enc)
 {
     if (!enc) return;
@@ -35,6 +39,42 @@ void extdisplay_encode_close(struct extdisplay_encoder *enc)
     av_frame_free(&enc->surface);
     avcodec_free_context(&enc->ctx);
     free(enc);
+}
+
+/* What a codec's level carries, in blocks of 16x16 luma samples: in one picture, and in a second. */
+static const struct { uint32_t picture, second; } level_limits[] = {
+    /* Level 5.2 (ITU-T H.264 table A-1), the highest that hardware decoders commonly take. */
+    [EXTDISPLAY_CODEC_H264] = { 36864, 2073600 },
+    /* Level 6.2 (ITU-T H.265 table A.8): 35651584 samples, 4278190080 a second. */
+    [EXTDISPLAY_CODEC_HEVC] = { 139264, 16711680 },
+};
+
+void extdisplay_encode_fit(struct extdisplay_encode_cfg *cfg)
+{
+    const uint32_t w = FFMIN(cfg->width, EXTDISPLAY_DIM_MAX), h = FFMIN(cfg->height, EXTDISPLAY_DIM_MAX);
+    uint32_t blocks;
+    /* The largest n/256 of the size that fits, its proportions kept. */
+    for (uint32_t n = 256;; n--) {
+        cfg->width = FFMAX(w * n / 256, EXTDISPLAY_DIM_MIN) & ~1u;
+        cfg->height = FFMAX(h * n / 256, EXTDISPLAY_DIM_MIN) & ~1u;
+        blocks = ((cfg->width + 15) / 16) * ((cfg->height + 15) / 16);
+        if (n == 1 || (blocks <= level_limits[cfg->codec].picture &&
+                       extdisplay_dimensions(cfg->width, cfg->height, NULL) == 0)) break;
+    }
+    cfg->fps = FFMIN(FFMIN(cfg->fps, EXTDISPLAY_FPS_MAX), level_limits[cfg->codec].second / blocks);
+}
+
+uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg)
+{
+    /* The law of Moonlight's default (moonlight-qt, StreamingPreferences::getDefaultBitrate):
+     * in proportion to the pixels, and to the rate up to 60 a second, above that to its square
+     * root. Its scale here is 35 Mb/s for H.264 at 1920x1080 and 60: a desktop's small text
+     * needs more than a game's picture. HEVC needs three quarters of it. */
+    uint32_t rate = cfg->fps;
+    if (rate > 60) for (rate = 60; rate * rate < 60 * cfg->fps;) rate++;
+    uint64_t kbps = (uint64_t)cfg->width * cfg->height * rate * 35000 / (1920 * 1080 * 60);
+    if (cfg->codec == EXTDISPLAY_CODEC_HEVC) kbps = kbps * 3 / 4;
+    return (uint32_t)av_clip64((int64_t)kbps, 4000, 200000);
 }
 
 static int open_backend(const struct extdisplay_encode_cfg *cfg, enum extdisplay_enc_backend backend,
@@ -53,11 +93,7 @@ static int open_backend(const struct extdisplay_encode_cfg *cfg, enum extdisplay
     int r = AVERROR(ENOMEM);
     AVCodecContext *ctx = enc->ctx = avcodec_alloc_context3(codec);
     if (!ctx) goto fail;
-    int kbps = (int)cfg->bitrate_kbps;
-    if (!kbps) {
-        kbps = av_clip((int)((uint64_t)cfg->width * cfg->height * cfg->fps / 2400), 4000, 35000);
-        if (hevc) kbps = kbps * 3 / 4;
-    }
+    int kbps = (int)(cfg->bitrate_kbps ? cfg->bitrate_kbps : extdisplay_encode_kbps(cfg));
     enum AVPixelFormat staging = backend == EXTDISPLAY_ENC_SW ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
     ctx->width = (int)cfg->width;
     ctx->height = (int)cfg->height;
@@ -69,7 +105,9 @@ static int open_backend(const struct extdisplay_encode_cfg *cfg, enum extdisplay
     ctx->pix_fmt = backend == EXTDISPLAY_ENC_VAAPI ? AV_PIX_FMT_VAAPI : staging;
     ctx->colorspace = AVCOL_SPC_BT709;
     ctx->color_range = AVCOL_RANGE_MPEG;
-    ctx->bit_rate = ctx->rc_max_rate = ctx->rc_buffer_size = kbps * 1000;
+    ctx->bit_rate = ctx->rc_max_rate = kbps * 1000;
+    /* No picture outgrows this buffer, and each must fit one payload. */
+    ctx->rc_buffer_size = FFMIN(kbps * 1000, (int)(EXTDISPLAY_WIRE_MAX / 2 * 8));
 
     const char *opts;
     if (backend == EXTDISPLAY_ENC_VAAPI) {
@@ -138,11 +176,14 @@ int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg, struct extdi
     if (!cfg || !out) why = "Encoder configuration and output are required";
     else if (cfg->codec != EXTDISPLAY_CODEC_H264 && cfg->codec != EXTDISPLAY_CODEC_HEVC)
         why = "Encoder codec must be H.264 or HEVC";
-    else if (cfg->width < 64 || cfg->height < 64 || ((cfg->width | cfg->height) & 1u) ||
-             extdisplay_dimensions(cfg->width, cfg->height, NULL) < 0)
-        why = "Encoder dimensions must be even and within the extended-display limits";
     else if (!cfg->fps || cfg->fps > EXTDISPLAY_FPS_MAX) why = "Encoder frame rate is outside the supported range";
-    else if (cfg->bitrate_kbps > INT_MAX / 1000u) why = "Encoder bit rate is too large";
+    else {
+        struct extdisplay_encode_cfg fit = *cfg;
+        extdisplay_encode_fit(&fit);
+        if (fit.width != cfg->width || fit.height != cfg->height || fit.fps != cfg->fps)
+            why = "Encoder dimensions must be even and, with the frame rate, within the codec's limits";
+        else if (cfg->bitrate_kbps > INT_MAX / 1000u) why = "Encoder bit rate is too large";
+    }
     if (why) {
         if (err && err_size) snprintf(err, err_size, "%s", why);
         return -1;
@@ -151,16 +192,19 @@ int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg, struct extdi
     if (!cfg->software_only) {
 #ifdef ENCODE_VAAPI
         r = AVERROR(ENODEV);
-        for (int i = 128; i <= 135; i++) {
+        for (int i = 128; i <= (cfg->device ? 128 : 135); i++) {
             char node[32];
             snprintf(node, sizeof node, "/dev/dri/renderD%d", i);
-            if (access(node, F_OK) < 0 && errno == ENOENT) continue;
-            if ((r = open_backend(cfg, EXTDISPLAY_ENC_VAAPI, node, out)) == 0) return EXTDISPLAY_ENC_VAAPI;
+            const char *device = cfg->device ? cfg->device : node;
+            if (access(device, F_OK) < 0 && errno == ENOENT) continue;
+            if ((r = open_backend(cfg, EXTDISPLAY_ENC_VAAPI, device, out)) == 0) return EXTDISPLAY_ENC_VAAPI;
         }
-        av_log(NULL, AV_LOG_WARNING, "Extended display: VA-API unavailable (%s); trying NVENC\n", av_err2str(r));
+        av_log(NULL, AV_LOG_WARNING, "Extended display: %s unavailable (%s); trying %s\n",
+               extdisplay_enc_names[EXTDISPLAY_ENC_VAAPI], av_err2str(r), extdisplay_enc_names[EXTDISPLAY_ENC_NVENC]);
 #endif
         if ((r = open_backend(cfg, EXTDISPLAY_ENC_NVENC, NULL, out)) == 0) return EXTDISPLAY_ENC_NVENC;
-        av_log(NULL, AV_LOG_WARNING, "Extended display: NVENC unavailable (%s); trying software\n", av_err2str(r));
+        av_log(NULL, AV_LOG_WARNING, "Extended display: %s unavailable (%s); trying %s\n",
+               extdisplay_enc_names[EXTDISPLAY_ENC_NVENC], av_err2str(r), extdisplay_enc_names[EXTDISPLAY_ENC_SW]);
     }
     r = open_backend(cfg, EXTDISPLAY_ENC_SW, NULL, out);
     if (r < 0 && err && err_size)

@@ -134,7 +134,8 @@
       "botan"
     ],
     "rc": {
-      "program_extdisplay": "/usr/local/bin/extdisplay"
+      "program_extdisplay": "/usr/local/bin/extdisplay",
+      "program_sendscreen": "/usr/local/bin/extdisplay --send"
     },
     "default_standalone": true,
     "default_wizard": false

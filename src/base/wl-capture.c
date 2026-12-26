@@ -174,8 +174,13 @@ int wl_image_from_shm(const uint32_t *src, int w, int h, int stride, uint32_t fo
     int64_t offset = ox + (int64_t)oy * stride;
     for (int dy = 0; dy < dh; dy++, offset += row_step) {
         uint32_t *out = dst->px + (size_t)dy * (size_t)dw;
+        const uint32_t *row = src + offset;
+        if (!bgr && col_step == 1) { /* an upright XRGB picture: the usual one, and a live capture has many */
+            for (int dx = 0; dx < dw; dx++) out[dx] = row[dx] | 0xFF000000u;
+            continue;
+        }
         for (int dx = 0; dx < dw; dx++) {
-            uint32_t p = src[(size_t)(offset + dx * col_step)];
+            uint32_t p = row[dx * col_step];
             out[dx] = bgr ? (0xFF000000u | (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu))
                           : (p | 0xFF000000u);
         }
@@ -304,6 +309,7 @@ static int capture_event(const void *impl, void *target, uint32_t opcode, const 
     (void)msg;
     if (impl) {
         if (opcode == 0) c->transform = a[0].u;
+        else if (opcode == 2) c->at_ms = (int64_t)((uint64_t)a[0].u << 32 | a[1].u) * 1000 + a[2].u / 1000000;
         else if (opcode == 3) frame_ready(c, target);
         else if (opcode == 4) frame_failed(c, target, a[0].u);
     } else if (opcode == 0) {
@@ -326,11 +332,13 @@ void wl_capture_start(struct wl_capture *c, struct ext_image_copy_capture_manage
 {
     memset(c, 0, sizeof *c);
     c->into = into;
-    c->live = live;
+    c->live = live & WL_CAPTURE_LIVE;
     c->ctx = ctx;
     c->ops = ops;
     c->shm = shm;
-    if (source && copier) c->session = ext_image_copy_capture_manager_v1_create_session(copier, source, 0);
+    if (source && copier)
+        c->session = ext_image_copy_capture_manager_v1_create_session(copier, source, live & WL_CAPTURE_CURSOR ?
+            EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0);
     if (source) ext_image_capture_source_v1_destroy(source); /* the session keeps what it needs */
     if (c->session) wl_proxy_add_dispatcher((struct wl_proxy *)c->session, capture_event, NULL, c);
     else c->done = 1;

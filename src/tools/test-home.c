@@ -739,6 +739,25 @@ int main(int argc, char **argv)
     action_error[0] = '\0';
     puts("PASS home program exit: last nonblank log detail, or exit status when no detail is available");
 
+    /* Two entries with one program are told apart by their whole command, as
+     * process 1 names its tasks. */
+    use_rc((const char *const[]){ "program_extdisplay", "/usr/local/bin/extdisplay",
+                                  "program_sendscreen", "/usr/local/bin/extdisplay --send", NULL });
+    load();
+    assert(nentries == 4 && !strcmp(entries[2].name, "extdisplay") && !strcmp(entries[3].name, "sendscreen"));
+    snprintf(tasks, sizeof tasks, "/usr/local/bin/extdisplay --send: waits behind\n");
+    page = HOME_GRID; selected = napps + 3; test_cols = 120; test_rows = 40;
+    draw(0);
+    hit_cell(HIT_ROW + napps + 2, &x0, &y0);
+    hit_cell(HIT_ROW + napps + 3, &x1, &y1);
+    assert(!strncmp(&canvas[y0 + 1][x0 + 1], "not running", 11) && !strncmp(&canvas[y1 + 1][x1 + 1], "waits behind", 12));
+    open_entry(3);
+    assert(!strcmp(opened_task, "/usr/local/bin/extdisplay --send"));
+    open_entry(2);
+    assert(!strcmp(opened_task, "/usr/local/bin/extdisplay"));
+    tasks[0] = '\0';
+    puts("PASS two modes of one program: two tiles, each with its own state and command");
+
     /* Sections: Containers, Programs, System and hardware, each under a title
      * that has no hit and is never selected. program_sections places
      * rc.conf's programs: Graphical Session and files first, rc.conf's order
