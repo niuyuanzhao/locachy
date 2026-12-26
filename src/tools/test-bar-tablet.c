@@ -56,8 +56,8 @@ int base_status_fields(struct status_fields *s)
     snprintf(s->swap, sizeof s->swap, "Swap 0.0/20.0G");
     snprintf(s->cpu, sizeof s->cpu, "CPU 12%%");
     snprintf(s->temp, sizeof s->temp, "52C");
-    snprintf(s->time, sizeof s->time, "03:18:51");
-    snprintf(s->date, sizeof s->date, "Tue 2026-10-20");
+    snprintf(s->time, sizeof s->time, "03:18 Tue");
+    snprintf(s->date, sizeof s->date, "2026-10-20");
     return 0;
 }
 
@@ -209,7 +209,12 @@ int main(void)
     panel_snapshot_draw(&snap_rot1, px, 1920, 36, 1920, 0, &layout);
     int ri = find_block(&layout, PANEL_BLOCK_ROTATE);
     oi = find_block(&layout, PANEL_BLOCK_OSK);
+    const struct panel_font *rf0 = panel_font(36 / 2, 0);
+    int rw0 = 0, rh0 = 0;
+    panel_font_size(rf0, &rw0, &rh0);
     assert(ri >= 0 && oi >= 0 && layout.hits[ri].x0 < layout.hits[ri].x1);
+    assert(layout.hits[oi].x1 - layout.hits[oi].x0 == 3 * rw0); /* "Kbd" / "off" fits actual text (no 4-cell floor) */
+    assert(layout.hits[ri].x1 - layout.hits[ri].x0 == 6 * rw0); /* "Rotate" / "auto" fits actual text */
     fake_accel = fake_rotate_on = 0;
     puts("PASS tablet mode shows the Kbd shortcut, and the Rotate shortcut (auto/lock) only with an accelerometer and Control Center");
 

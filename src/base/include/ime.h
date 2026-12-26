@@ -120,7 +120,10 @@ static inline int ime_action(int key, const char **notice)
 
 /* 1 while composing (*m filled), 0 when idle or built without an input method. */
 int ime_get_menu(struct ime_menu *m);
-/* Candidate idx of the menu's page, chosen by pointer or touch (the on-screen
+/* Read up to max candidates starting at global index start from Rime's active
+ * composition; sets *more = 1 when further candidates follow. Returns count. */
+int ime_get_candidates(int start, char (*out)[48], int max, int *more);
+/* Candidate at global index idx, chosen by pointer or touch (the on-screen
  * keyboard's candidate bar): committed as Rime's select keys commit it, in
  * either mode; 1 if it was (ime_get_commit has it). */
 int ime_select(int idx);

@@ -517,41 +517,40 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
      * routine status. The compact layout uses the same badge and hit box. */
     const struct {
         const char *top, *bottom;
-        int side, min, max, visible, essential; /* min/max in cells (0 = uncapped) */
+        int side, max, visible, essential; /* max in cells (0 = uncapped) */
         enum panel_block id;
     } blocks[] = {
-        { f->periph, compact ? "" : f->periph_detail, RIGHT, 0, 18, (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
-        { s->compact, "", RIGHT, 0, 0, compact && s->compact[0], 0, PANEL_BLOCK_NONE },
-        { f->time, f->date, RIGHT, 14, 0, full, 0, PANEL_BLOCK_TIME },
+        { f->periph, compact ? "" : f->periph_detail, RIGHT, 18, (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
+        { s->compact, "", RIGHT, 0, compact && s->compact[0], 0, PANEL_BLOCK_NONE },
+        { f->time, f->date, RIGHT, 0, full, 0, PANEL_BLOCK_TIME },
         /* An update taking effect, while not idle; the compact line carries it itself. */
-        { f->update, f->update_detail, RIGHT, 0, 18, full && f->update[0], 0, PANEL_BLOCK_UPDATE },
-        { f->battery, f->power, RIGHT, 12, 0, full, 0, PANEL_BLOCK_BATTERY },
-        { f->network, f->address, RIGHT, 14, 18, full, 0, PANEL_BLOCK_NETWORK },
-        { f->bluetooth, f->bt_device, RIGHT, 7, 0, full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
-        { f->volume, f->mic, RIGHT, 9, 0, full, 1, PANEL_BLOCK_VOLUME },
+        { f->update, f->update_detail, RIGHT, 18, full && f->update[0], 0, PANEL_BLOCK_UPDATE },
+        { f->battery, f->power, RIGHT, 0, full, 0, PANEL_BLOCK_BATTERY },
+        { f->network, f->address, RIGHT, 18, full, 0, PANEL_BLOCK_NETWORK },
+        { f->bluetooth, f->bt_device, RIGHT, 0, full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
+        { f->volume, f->mic, RIGHT, 0, full, 1, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
-        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, 0, full && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
+        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 0, full && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
         /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
-        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 6, 0, full && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
-        { _("IME"), s->ime, RIGHT, 3, 0, !compact && s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
-        { s->title, s->sub, LEFT, 0, 18, !compact && (s->title[0] || s->sub[0]), 0, PANEL_BLOCK_NONE },
-        { res_top, res_bot, LEFT, 0, 32, full && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
+        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 0, full && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
+        { _("IME"), s->ime, RIGHT, 0, !compact && s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
+        { s->title, s->sub, LEFT, 18, !compact && (s->title[0] || s->sub[0]), 0, PANEL_BLOCK_NONE },
+        { res_top, res_bot, LEFT, 32, full && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
     };
-    int left_start = left, widths[sizeof blocks / sizeof *blocks], essential_reserve = 0;
+    int left_start = left, widths[sizeof blocks / sizeof *blocks] = {0}, essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         if (!blocks[i].visible) continue;
-        int bw_i = blocks[i].min * rw, tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
-        if (tw_i > bw_i) bw_i = tw_i;
+        int bw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
         if (bw_b > bw_i) bw_i = bw_b;
         if (blocks[i].max > 0 && bw_i > blocks[i].max * rw) bw_i = blocks[i].max * rw;
         widths[i] = bw_i;
-        if ((s->tablet_on || reserve > 0) && blocks[i].essential)
+        if (bw_i > 0 && (s->tablet_on || reserve > 0) && blocks[i].essential)
             essential_reserve += (essential_reserve ? gap : 0) + bw_i;
     }
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         int side = blocks[i].side;
-        if (!blocks[i].visible || blocked[side]) continue;
+        if (!blocks[i].visible || !widths[i] || blocked[side]) continue;
         enum panel_block id = blocks[i].id;
         int sharing = id == PANEL_BLOCK_PERIPH;
         int width = widths[i], cap = blocks[i].max > 0 ? blocks[i].max * rw : 0;

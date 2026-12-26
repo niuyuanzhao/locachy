@@ -196,6 +196,16 @@ static Bool rd_get_context(RimeSessionId s, RimeContext *ctx)
 
 static Bool rd_free_context(RimeContext *ctx) { (void)ctx; return True; }
 
+static Bool rd_select_global(RimeSessionId s, size_t index)
+{
+    (void)s;
+    int n;
+    candidates(&n);
+    if (!rd.input[0] || (int)index >= n) return False;
+    rd_select((int)index);
+    return True;
+}
+
 static Bool rd_select_on_page(RimeSessionId s, size_t index)
 {
     (void)s;
@@ -207,6 +217,28 @@ static Bool rd_select_on_page(RimeSessionId s, size_t index)
     rd_select(abs_idx);
     return True;
 }
+
+static Bool rd_cand_from_index(RimeSessionId s, RimeCandidateListIterator *it, int index)
+{
+    (void)s;
+    memset(it, 0, sizeof *it);
+    if (!rd.input[0] || index < 0) return False;
+    it->index = index - 1;
+    return True;
+}
+
+static Bool rd_cand_next(RimeCandidateListIterator *it)
+{
+    int n;
+    const char *const *c = candidates(&n);
+    int next = it->index + 1;
+    if (!rd.input[0] || next < 0 || next >= n) return False;
+    it->index = next;
+    it->candidate.text = (char *)c[next];
+    return True;
+}
+
+static void rd_cand_end(RimeCandidateListIterator *it) { memset(it, 0, sizeof *it); }
 
 static Bool rd_process_key(RimeSessionId s, int sym, int mask)
 {
@@ -260,7 +292,9 @@ static RimeApi api = {
     .clear_composition = rd_clear, .get_commit = rd_get_commit, .free_commit = rd_free_commit,
     .get_context = rd_get_context, .free_context = rd_free_context, .set_option = rd_set_option,
     .get_option = rd_get_option, .select_schema = rd_schema, .get_input = rd_input,
-    .select_candidate_on_current_page = rd_select_on_page,
+    .select_candidate = rd_select_global, .select_candidate_on_current_page = rd_select_on_page,
+    .candidate_list_from_index = rd_cand_from_index, .candidate_list_next = rd_cand_next,
+    .candidate_list_end = rd_cand_end,
 };
 
 RimeApi *rime_get_api(void)
@@ -463,6 +497,19 @@ int main(void)
     tapped = ime_select(2) ? ime_get_commit() : NULL;
     check("CN tap on the third candidate commits it", tapped && !strcmp(tapped, "\xe6\xb3\xa5"));
     check("a tap past the page commits nothing", !ime_select(5) && ime_get_commit() == NULL);
+    /* Flat candidate iteration and global-index selection past page 0 (continuous OSK bar). */
+    direct_text("pg");
+    char chunk[12][48];
+    int more = 0;
+    int got = ime_get_candidates(20, chunk, 12, &more);
+    check("ime_get_candidates reads past page 0 without paging Rime",
+          got == 12 && more == 1 && !strcmp(chunk[0], "p2-01") && !strcmp(chunk[11], "p2-12"));
+    got = ime_get_candidates(32, chunk, 12, &more);
+    check("ime_get_candidates reports end of candidate list accurately",
+          got == 3 && more == 0 && !strcmp(chunk[2], "p2-15"));
+    tapped = ime_select(22) ? ime_get_commit() : NULL;
+    check("ime_select commits global index 22 directly from page 0",
+          tapped && !strcmp(tapped, "p2-03") && !ime_get_menu(&menu));
     ime_set_mode(IME_MODE_EN);
     /* BackSpace edits the word; with none, it passes. */
     typed[0] = '\0';

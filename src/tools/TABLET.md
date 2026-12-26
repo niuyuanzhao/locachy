@@ -157,16 +157,17 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   (`@ # $ _ & - + ( ) /` and `* " ' : ; ! ?`), with the same bottom row as the
   letters (`,`, space and `.`); `#+` holds the rest of ASCII, starting with the
   shifted digit row of a hardware keyboard (`! @ # $ % ^ & * ( )`).
-- **Rime candidate strip:** when the Rime input method is active, the preedit
-  and candidate pages replace the top accessory strip in-place (keeping the
-  right-side collapse and hide buttons pinned) so total keyboard height,
-  `exclusive_zone`, and main key positions never change or trigger window
-  reflows while composing. Candidates are shown whole, without digit labels
-  (a tap chooses one, in Chinese and English mode alike). When a Rime page
-  (`menu/page_size` candidates) is wider than the strip, the strip shows as many whole
-  candidates as fit and `<`/`>` step through the rest of the page before they
-  turn Rime's page; `<` onto the previous page starts at its last candidates.
-  `<` and `>` appear only when there is something before or after.
+- **Rime candidate strip:** when the Rime input method is active, the candidate
+  strip replaces the top accessory strip in-place (keeping the right-side
+  collapse and hide buttons pinned) so total keyboard height, `exclusive_zone`,
+  and main key positions never change or trigger window reflows while composing.
+  The preedit text sits right-aligned beside the pinned buttons (tail-fitted
+  when long) so candidates always start at the fixed left edge and never shift
+  as you type. Candidates are shown whole without digit labels (a tap chooses
+  one, in Chinese and English mode alike) as one continuous horizontally
+  draggable strip (also scrollable by pointer wheel), lazily preloading further
+  Rime candidates in a sliding window as you drag with no visible page breaks
+  or arrow buttons.
 - **Direct KMS and lock screen:** direct framebuffer programs (including the
   lock screen) share the same layout and modifier model, so passphrases and
   prompts remain usable without a physical keyboard. They show what Rime is

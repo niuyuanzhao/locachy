@@ -56,8 +56,8 @@ int base_status_fields(struct status_fields *s)
     snprintf(s->swap, sizeof s->swap, "Swap 0.0/20.0G");
     snprintf(s->cpu, sizeof s->cpu, "CPU 12%%");
     snprintf(s->temp, sizeof s->temp, "52C");
-    snprintf(s->time, sizeof s->time, "03:18:51");
-    snprintf(s->date, sizeof s->date, "Tue 2026-10-20");
+    snprintf(s->time, sizeof s->time, "03:18 Tue");
+    snprintf(s->date, sizeof s->date, "2026-10-20");
     struct periph_status ps;
     base_periph_status(NULL, NULL, &ps);
     base_copy_z(s->periph, sizeof s->periph, ps.label);
@@ -211,11 +211,25 @@ int main(void)
     int rw = 0, rh = 0;
     panel_font_size(rf, &rw, &rh);
     assert(rw > 0);
-    /* Wide bar: NET hit width is capped at 18 * rw. */
+    /* Wide bar: NET hit width is capped at 18 * rw, and right-side blocks fit their
+     * actual strings with no hardcoded minimum padding (TIME 10, BT 5, VOL 8). */
     struct panel_layout net_lay;
     panel_snapshot_draw(&res_snap, px, 1920, 36, 1920, 0, &net_lay);
     int net_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_NETWORK);
+    int time_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_TIME);
+    int bt_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_BLUETOOTH);
+    int vol_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_VOLUME);
     assert(net_i >= 0 && net_lay.hits[net_i].x1 - net_lay.hits[net_i].x0 == 18 * rw);
+    assert(time_i >= 0 && net_lay.hits[time_i].x1 - net_lay.hits[time_i].x0 == 10 * rw);
+    assert(bt_i >= 0 && net_lay.hits[bt_i].x1 - net_lay.hits[bt_i].x0 == 5 * rw);
+    assert(vol_i >= 0 && net_lay.hits[vol_i].x1 - net_lay.hits[vol_i].x0 == 8 * rw);
+    snprintf(res_snap.status_fields.battery, sizeof res_snap.status_fields.battery, "AC on");
+    res_snap.status_fields.power[0] = '\0';
+    panel_snapshot_draw(&res_snap, px, 1920, 36, 1920, 0, &net_lay);
+    int bat_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_BATTERY);
+    assert(bat_i >= 0 && net_lay.hits[bat_i].x1 - net_lay.hits[bat_i].x0 == 5 * rw);
+    snprintf(res_snap.status_fields.battery, sizeof res_snap.status_fields.battery, "Bat 80%%");
+    snprintf(res_snap.status_fields.power, sizeof res_snap.status_fields.power, "7.5 W, 3h20m");
 
     /* With reserve = 32 * rw (3 open windows): 600px, 800px, 960px all keep >= 16 * rw
      * taskbar width and keep LOCachy + Volume clickable. */

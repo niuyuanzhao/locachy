@@ -9,7 +9,7 @@
 struct ime_menu {
     char preedit[96];
     char cand[IME_MENU_MAX][48];
-    int n, page, last_page, highlighted;
+    int n, page, page_size, last_page, highlighted;
 };
 
 #endif /* BASE_IME_MENU_H */

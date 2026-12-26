@@ -4208,13 +4208,17 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
         const char *commit = ime_get_commit();
         if (commit && commit[0]) vkbd_type_utf8(commit);
         if (epoch == input_epoch) { struct ime_menu m; osk_set_ime(&osk, ime_mode_label(), ime_get_menu(&m) ? &m : NULL); }
-    } else if (ev->action == OSK_ACT_CAND_PREV || ev->action == OSK_ACT_CAND_NEXT) {
-        ime_dispatch(ev->action == OSK_ACT_CAND_PREV ? K_PGUP : K_PGDN, 0, 0, 1);
     } else if (ev->action == OSK_ACT_DOCK_TOGGLE || ev->action == OSK_ACT_VIS_CHANGED) {
         if (ev->action == OSK_ACT_DOCK_TOGGLE) osk_set_dock(&osk, ev->arg);
         else osk_hide_due = -1;
         osk_sync_surface();
     }
+}
+
+static int bar_ime_fetch(int start, char (*out)[48], int max, int *more, void *arg)
+{
+    (void)arg;
+    return ime_get_candidates(start, out, max, more);
 }
 
 static void osk_toggle_focus(int nav)
@@ -4931,7 +4935,7 @@ static void handle_kbd_event(int fd)
                 forward_key(dl, (uint32_t)base_monotonic_ms(), ev.code, 1);
                 wl_display_flush(display);
             }
-            if (bot_ime_shown || osk.menu.preedit[0] || ime_get_menu(&(struct ime_menu){ 0 })) {
+            if (bot_ime_shown || osk.cand_preedit[0] || ime_get_menu(&(struct ime_menu){ 0 })) {
                 render_bot_bar(&ime_bar);
                 if (display) wl_display_flush(display);
             }
@@ -4986,7 +4990,7 @@ static void handle_kbd_event(int fd)
             } else if (ev.value == 2 && kbd_forwarded[device][ev.code]) {
                 vkbd_key(use_layout(kbd_forwarded[device][ev.code] - 1), t, ev.code, VKBD_REPEAT);
             }
-            if (bot_ime_shown || osk.menu.preedit[0] || ime_get_menu(&(struct ime_menu){ 0 })) render_bot_bar(&ime_bar);
+            if (bot_ime_shown || osk.cand_preedit[0] || ime_get_menu(&(struct ime_menu){ 0 })) render_bot_bar(&ime_bar);
             wl_display_flush(display);
         }
     }
@@ -5202,6 +5206,7 @@ int main(int argc, char **argv)
     ime_init(NULL, NULL);
     base_tablet_state(TABLET_STATE, &bar_tablet_capable, &bar_tablet_on);
     osk_init(&osk, osk_dock_pref);
+    osk_set_ime_fetch(&osk, bar_ime_fetch, NULL);
     osk_config_reload();
     if (keys_link >= 0) control_send_fields(keys_link, (const char *const[]){ "desktop-wait?", NULL });
     app_states_query();   /* and process 1's container states it last passed on */

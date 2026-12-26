@@ -64,9 +64,7 @@ enum osk_ev_kind {
 enum osk_action {
     OSK_ACT_NONE = 0,
     OSK_ACT_IME_TOGGLE,
-    OSK_ACT_CANDIDATE,   /* arg = the candidate's index on the menu's page (ime_select) */
-    OSK_ACT_CAND_PREV,   /* the menu's previous page (the bar showed the first of this one) */
-    OSK_ACT_CAND_NEXT,   /* the menu's next page (the bar showed the last of this one) */
+    OSK_ACT_CANDIDATE,   /* arg = candidate's global index in Rime's candidate list (ime_select) */
     OSK_ACT_VOL_DOWN,
     OSK_ACT_VOL_MUTE,
     OSK_ACT_VOL_UP,
@@ -90,9 +88,13 @@ struct osk_event {
     uint8_t repeat;         /* 1 when emitted by hold-repeat timer */
 };
 
-#define OSK_SLOTS_MAX 8
-#define OSK_CANDS_MAX IME_MENU_MAX
-#define OSK_STRIP_MAX 24
+#define OSK_SLOTS_MAX  8
+#define OSK_CAND_WIN   64
+#define OSK_CAND_CHUNK 24
+#define OSK_CANDS_MAX  IME_MENU_MAX
+#define OSK_STRIP_MAX  24
+
+typedef int (*osk_cand_fetch_fn)(int start, char (*out)[48], int max, int *more, void *arg);
 
 struct osk_slot {
     int active;
@@ -101,7 +103,7 @@ struct osk_slot {
     int cur_x, cur_y;
     int region;       /* 0 = none, 1 = cand, 2 = strip, 3 = pinned, 4 = main */
     int key_idx;      /* index inside region, -1 if disarmed */
-    int scrolling;    /* 1 while horizontally dragging the accessory strip */
+    int scrolling;    /* 1 while horizontally dragging row 0 */
     int armed;        /* 1 while finger stayed within tap slop */
     int fired;        /* 1 once hold-repeat has already emitted */
     int mod_used;     /* 1 if another key fired while this finger held a modifier */
@@ -134,11 +136,17 @@ struct osk {
     int cand_h;           /* candidate bar height (equals row_h while composing, else 0) */
 
     char ime_label[16];
-    struct ime_menu menu; /* what is being composed (ime_get_menu); no candidates: the accessory strip */
-    int cand_first, cand_end; /* the page's candidates on the bar now: [first, end) */
-    int cand_until;       /* > 0: the next layout shows the candidates that end there (<) */
-    int cand_page_back;   /* the previous page was asked for: its last candidates come first */
-    int cand_x0[OSK_CANDS_MAX + 2], cand_x1[OSK_CANDS_MAX + 2]; /* +2: prev, next (empty: none) */
+    char cand_preedit[96]; /* active composition text, right-aligned beside pinned controls */
+    char cand_text[OSK_CAND_WIN][48]; /* sliding window starting at global index cand_base */
+    int cand_base, cand_n, cand_more; /* global start index, loaded count, 1 if more follow */
+    int cand_highlighted; /* global highlighted candidate index, or -1 */
+    int cand_scroll;      /* horizontal scroll offset in buffer px within loaded window */
+    int cand_content_w;   /* pixel width of loaded candidate window */
+    int cand_vp_x0, cand_vp_x1; /* visible candidate viewport [x0, x1) in buffer px */
+    int cand_pre_x0, cand_pre_x1; /* right-aligned preedit box [x0, x1) in buffer px */
+    int cand_x0[OSK_CAND_WIN], cand_x1[OSK_CAND_WIN]; /* content-space x before scroll */
+    osk_cand_fetch_fn cand_fetch;
+    void *cand_fetch_arg;
 
     struct osk_slot slots[OSK_SLOTS_MAX];
     int nav_active;       /* 1 when navigated by keyboard/gamepad focus highlight */
@@ -164,7 +172,8 @@ int osk_text_input(struct osk *osk, int active, enum osk_policy policy, int tabl
 enum osk_vis_cmd { OSK_VIS_COLLAPSE, OSK_VIS_EXPAND, OSK_VIS_HIDE, OSK_VIS_TOGGLE };
 int osk_set_visibility(struct osk *osk, enum osk_vis_cmd cmd);
 
-/* IME label and Rime candidate strip updates. */
+/* IME label and Rime candidate strip updates + lazy incremental candidate provider. */
+void osk_set_ime_fetch(struct osk *osk, osk_cand_fetch_fn fetch, void *arg);
 void osk_set_ime(struct osk *osk, const char *mode_label, const struct ime_menu *menu);
 
 /* Preferred height in buffer/physical pixels for a screen of (screen_w, screen_h)

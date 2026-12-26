@@ -458,6 +458,36 @@ static struct ime_menu menu_of(const char *preedit, int page, int last_page, int
     return m;
 }
 
+static int cand_item_x(const struct osk *osk, int idx)
+{
+    return osk->cand_vp_x0 + (osk->cand_x0[idx] + osk->cand_x1[idx]) / 2 - osk->cand_scroll;
+}
+
+static int cand_center_y(const struct osk *osk)
+{
+    return scale_px(4, osk->scale120) + osk->cand_h / 2;
+}
+
+struct fake_cand_src {
+    int total;
+    int calls;
+    const char *prefix;
+};
+
+static int fake_fetch_cands(int start, char (*out)[48], int max, int *more, void *arg)
+{
+    struct fake_cand_src *src = arg;
+    src->calls++;
+    if (more) *more = 0;
+    if (start < 0 || start >= src->total || max <= 0) return 0;
+    int n = src->total - start;
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++)
+        snprintf(out[i], sizeof out[0], "%s%02d", src->prefix, start + i);
+    if (more && start + n < src->total) *more = 1;
+    return n;
+}
+
 static void test_rime_candidates(void)
 {
     struct osk osk;
@@ -466,106 +496,163 @@ static void test_rime_candidates(void)
     int base_h = osk_height(&osk, 1280, 800, 120);
     int base_row_h = osk.row_h;
     int base_q_y = main_row_y(&osk, 0);
+    int pad = scale_px(4, osk.scale120);
 
-    /* Rime's second page of three candidates, more after it. Height, row_h and
-     * main key Y coordinates stay invariant when candidates appear. */
+    /* Right-aligned preedit keeps candidate X positions fixed as typed input grows. */
     static const char *const nihao[] = { "你好", "拟好", "泥嚎" };
-    struct ime_menu m = menu_of("ni'hao", 1, 0, 3, nihao);
+    struct ime_menu p_short = menu_of("n", 0, 1, 3, nihao);
+    struct ime_menu p_mid   = menu_of("ni'hao", 0, 1, 3, nihao);
+    struct ime_menu p_long  = menu_of("zhong'hua'ren'min'gong'he'guo'wan'sui", 0, 1, 3, nihao);
+    osk_set_ime(&osk, "CN", &p_short);
+    int c0_x0 = osk.cand_vp_x0 + osk.cand_x0[0];
+    int c1_x0 = osk.cand_vp_x0 + osk.cand_x0[1];
+    assert(c0_x0 == pad && osk.cand_pre_x0 >= osk.cand_vp_x1 && osk.cand_pre_x1 <= osk.width - osk.pinned_w);
+    int pre_w_short = osk.cand_pre_x1 - osk.cand_pre_x0;
+    osk_set_ime(&osk, "CN", &p_mid);
+    assert(osk.cand_vp_x0 + osk.cand_x0[0] == c0_x0 && osk.cand_vp_x0 + osk.cand_x0[1] == c1_x0);
+    assert(osk.cand_pre_x1 - osk.cand_pre_x0 > pre_w_short);
+    osk_set_ime(&osk, "CN", &p_long);
+    assert(osk.cand_vp_x0 + osk.cand_x0[0] == c0_x0 && osk.cand_vp_x0 + osk.cand_x0[1] == c1_x0);
+    assert(osk.cand_pre_x0 >= osk.cand_vp_x1 && osk.cand_pre_x1 <= osk.width - osk.pinned_w);
+
+    /* Fallback without a fetch callback: uses menu->cand directly, height/row_h/main key Y invariant. */
+    struct ime_menu m = menu_of("ni'hao", 0, 1, 3, nihao);
     osk_set_ime(&osk, "CN", &m);
     assert(osk_height(&osk, 1280, 800, 120) == base_h);
     assert(osk.row_h == base_row_h && main_row_y(&osk, 0) == base_q_y);
-    assert(strcmp(osk.ime_label, "CN") == 0 && strcmp(osk.menu.preedit, "ni'hao") == 0 && osk.menu.n == 3);
-    assert(strcmp(osk.menu.cand[2], "泥嚎") == 0 && osk.cand_first == 0 && osk.cand_end == 3);
-    assert(osk.cand_h == osk.row_h && osk.cand_x1[1] > osk.cand_x0[1]);
-    assert(osk.cand_x1[OSK_CANDS_MAX] > osk.cand_x0[OSK_CANDS_MAX]);
-    assert(osk.cand_x1[OSK_CANDS_MAX + 1] > osk.cand_x0[OSK_CANDS_MAX + 1]);
-    assert(osk.cand_x1[OSK_CANDS_MAX + 1] <= osk.width - osk.pinned_w);
+    assert(strcmp(osk.ime_label, "CN") == 0 && strcmp(osk.cand_preedit, "ni'hao") == 0 && osk.cand_n == 3);
+    assert(strcmp(osk.cand_text[2], "泥嚎") == 0 && osk.cand_scroll == 0);
+    assert(osk.cand_h == osk.row_h && osk.cand_vp_x0 + osk.cand_x0[0] == pad);
 
-    /* Redundant identical IME update leaves dirty clear. */
+    /* Redundant identical IME update leaves dirty clear; wheel scroll when all fit leaves strip_scroll at 0. */
     osk.dirty = 0;
     osk_set_ime(&osk, "CN", &m);
     assert(osk.dirty == 0);
-    /* Wheel scroll over accessory strip is suppressed while candidates occupy row 0. */
-    assert(osk_scroll_strip(&osk, 40) == 0);
+    assert(osk_scroll_strip(&osk, 40) == 0 && osk.strip_scroll == 0);
 
-    /* A tap chooses by the page's index; < and > ask Rime for its pages when the bar shows all of this one. */
-    int cy = scale_px(4, osk.scale120) + osk.cand_h / 2;
-    tap(&osk, 1, (osk.cand_x0[1] + osk.cand_x1[1]) / 2, cy, 100, &log);
-    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 200, &log);
-    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX + 1] + osk.cand_x1[OSK_CANDS_MAX + 1]) / 2, cy, 300, &log);
-    assert(log.n == 3);
-    assert(log.ev[0].kind == OSK_EV_ACTION && log.ev[0].action == OSK_ACT_CANDIDATE && log.ev[0].arg == 1);
-    assert(log.ev[1].kind == OSK_EV_ACTION && log.ev[1].action == OSK_ACT_CAND_PREV);
-    assert(log.ev[2].kind == OSK_EV_ACTION && log.ev[2].action == OSK_ACT_CAND_NEXT);
+    /* Tap selects by global index; tapping inside right-side preedit selects nothing. */
+    int cy = cand_center_y(&osk);
+    tap(&osk, 1, cand_item_x(&osk, 1), cy, 100, &log);
+    assert(log.n == 1 && log.ev[0].kind == OSK_EV_ACTION && log.ev[0].action == OSK_ACT_CANDIDATE && log.ev[0].arg == 1);
+    log.n = 0;
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, (osk.cand_pre_x0 + osk.cand_pre_x1) / 2, cy, 150, record_ev, &log) == 0);
+    assert(log.n == 0);
 
     /* Pinned collapse/hide buttons remain clickable on row 0 while candidates are visible. */
-    log.n = 0;
-    tap(&osk, 1, pinned_key_x(&osk, 0), cy, 350, &log);
+    tap(&osk, 1, pinned_key_x(&osk, 0), cy, 200, &log);
     assert(osk.vis == OSK_BAR && log.n == 1 && log.ev[0].action == OSK_ACT_VIS_CHANGED);
     osk_set_visibility(&osk, OSK_VIS_EXPAND);
     osk_set_size(&osk, 1280, osk_height(&osk, 1280, 800, 120), 120);
 
-    /* A page that fits, Rime's only one: every candidate, no < or >. */
-    struct ime_menu one = menu_of("nihao", 0, 1, 2, nihao);
-    osk_set_ime(&osk, "CN", &one);
-    assert(osk.cand_end == 2 && osk.cand_x1[OSK_CANDS_MAX] == osk.cand_x0[OSK_CANDS_MAX]);
-    assert(osk.cand_x1[OSK_CANDS_MAX + 1] == osk.cand_x0[OSK_CANDS_MAX + 1]);
+    /* Free continuous drag with lazy incremental preloading over 100 candidates:
+     * only the first chunks load up front, then dragging forward slides the
+     * OSK_CAND_WIN window seamlessly without shifting any visible candidate on screen. */
+    struct fake_cand_src src = { .total = 100, .calls = 0, .prefix = "候选" };
+    osk_set_ime_fetch(&osk, fake_fetch_cands, &src);
+    struct ime_menu big = menu_of("houxuan", 0, 0, 3, nihao);
+    big.page_size = 20;
+    osk_set_ime(&osk, "CN", &big);
+    assert(osk.cand_base == 0 && osk.cand_n >= OSK_CAND_CHUNK && osk.cand_n < 100 && osk.cand_more == 1);
+    assert(osk.cand_scroll == 0 && osk.cand_vp_x0 + osk.cand_x0[0] == pad);
+    assert(src.calls <= 2); /* lazy: did not eagerly load all 100 */
 
-    /* Rime's page of 20, wider than the bar: a bar of whole candidates at a
-     * time (none cut short: equal words, equal keys), > through all of them in
-     * order without Rime, then Rime's next page; < back a bar at a time. */
-    static const char *const words[20] = {
-        "候选词语一", "候选词语二", "候选词语三", "候选词语四", "候选词语五", "候选词语六", "候选词语七",
-        "候选词语八", "候选词语九", "候选词语十", "候选词语甲", "候选词语乙", "候选词语丙", "候选词语丁",
-        "候选词语戊", "候选词语己", "候选词语庚", "候选词语辛", "候选词语壬", "候选词语癸",
-    };
-    struct ime_menu wide = menu_of("houxuan", 0, 0, 20, words);
-    osk_set_ime(&osk, "CN", &wide);
-    int seen = 0, screens = 0, key_w = osk.cand_x1[0] - osk.cand_x0[0], prev_end[8];
-    assert(osk.cand_end < 20 && osk.cand_x1[OSK_CANDS_MAX] == osk.cand_x0[OSK_CANDS_MAX]);
-    for (log.n = 0; log.n == 0 && screens < 8; screens++) {
-        assert(osk.cand_first == seen && osk.cand_end > seen);
-        for (int i = osk.cand_first; i < osk.cand_end; i++) {
-            assert(osk.cand_x1[i] - osk.cand_x0[i] == key_w);
-            assert(osk.cand_x1[i] <= osk.cand_x0[OSK_CANDS_MAX + 1]);
-        }
-        prev_end[screens] = seen = osk.cand_end;
-        tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX + 1] + osk.cand_x1[OSK_CANDS_MAX + 1]) / 2, cy, 400 + screens, &log);
-    }
-    assert(seen == 20 && screens > 1 && log.n == 1 && log.ev[0].action == OSK_ACT_CAND_NEXT);
+    /* One continuous finger drag across 80+ candidates (no page walls, no lift). */
     log.n = 0;
-    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 500, &log);
-    assert(log.n == 0 && osk.cand_end == prev_end[screens - 2] && osk.dirty);
-    while (osk.cand_first > 0) tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 510, &log);
-    assert(log.n == 0 && osk.cand_end == prev_end[0]);
+    int vp_w = osk.cand_vp_x1 - osk.cand_vp_x0;
+    int drag_x = osk.cand_vp_x0 + vp_w - 20;
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, drag_x, cy, 300, record_ev, &log) == 1);
+    int cur_x = drag_x, saw_slide = 0;
+    for (int step = 0; step < 90 && osk.cand_base + osk.cand_n < 95; step++) {
+        /* Track one visible candidate before this move to prove 0-pixel jump on window slide. */
+        int anchor_g = -1, anchor_sx = 0;
+        for (int i = 0; i < osk.cand_n; i++) {
+            int sx = osk.cand_vp_x0 + osk.cand_x0[i] - osk.cand_scroll;
+            if (sx >= osk.cand_vp_x0 && sx < osk.cand_vp_x1) { anchor_g = osk.cand_base + i; anchor_sx = sx; break; }
+        }
+        int prev_base = osk.cand_base;
+        cur_x -= 70;
+        assert(osk_touch(&osk, OSK_TOUCH_MOVE, 1, cur_x, cy, 310 + step * 10, record_ev, &log) == 1);
+        assert(osk.cand_n <= OSK_CAND_WIN && log.n == 0);
+        if (osk.cand_base > prev_base) {
+            saw_slide = 1;
+            int idx = anchor_g - osk.cand_base;
+            assert(idx >= 0 && idx < osk.cand_n);
+            int new_sx = osk.cand_vp_x0 + osk.cand_x0[idx] - osk.cand_scroll;
+            assert(new_sx == anchor_sx - 70); /* exact 1:1 finger tracking across slide */
+        }
+    }
+    assert(saw_slide && osk.cand_base > 0 && osk.cand_base + osk.cand_n >= 80);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 1500, record_ev, &log) == 1);
+    assert(log.n == 0);
 
-    /* < on Rime's second page from its first bar asks for the first page, which then shows its last bar. */
-    struct ime_menu second = menu_of("houxuan", 1, 1, 20, words);
-    osk_set_ime(&osk, "CN", &second);
-    tap(&osk, 1, (osk.cand_x0[OSK_CANDS_MAX] + osk.cand_x1[OSK_CANDS_MAX]) / 2, cy, 600, &log);
-    assert(log.n == 1 && log.ev[0].action == OSK_ACT_CAND_PREV);
-    osk_set_ime(&osk, "CN", &wide);
-    assert(osk.cand_end == 20 && osk.cand_first > 0);
-    /* The highlighted candidate (Tab, arrows) stays on the bar. */
-    wide.highlighted = 19;
-    osk_set_ime(&osk, "CN", &wide);
-    assert(osk.cand_end == 20);
-    wide.highlighted = 0;
-    osk_set_ime(&osk, "CN", &wide);
-    assert(osk.cand_first == 0);
-    /* New pinyin always starts at the first candidate. */
-    struct ime_menu typed = menu_of("houxuanc", 0, 0, 20, words);
+    /* Tap a visible candidate deep in the list: emits its true global Rime index. */
+    int pick_i = -1;
+    for (int i = 0; i < osk.cand_n; i++) {
+        int sx0 = osk.cand_vp_x0 + osk.cand_x0[i] - osk.cand_scroll;
+        int sx1 = osk.cand_vp_x0 + osk.cand_x1[i] - osk.cand_scroll;
+        if (sx0 >= osk.cand_vp_x0 && sx1 <= osk.cand_vp_x1) { pick_i = i; break; }
+    }
+    assert(pick_i >= 0 && osk.cand_base + pick_i >= 40);
+    tap(&osk, 1, cand_item_x(&osk, pick_i), cy, 1600, &log);
+    assert(log.n == 1 && log.ev[0].action == OSK_ACT_CANDIDATE && log.ev[0].arg == osk.cand_base + pick_i);
+
+    /* Continuous drag back right returns smoothly all the way to candidate 0 with exact tracking. */
+    log.n = 0;
+    assert(osk_touch(&osk, OSK_TOUCH_DOWN, 1, osk.cand_vp_x0 + 20, cy, 1700, record_ev, &log) == 1);
+    cur_x = osk.cand_vp_x0 + 20;
+    int saw_back_slide = 0;
+    for (int step = 0; step < 120 && (osk.cand_base > 0 || osk.cand_scroll > 0); step++) {
+        int anchor_g = -1, anchor_sx = 0;
+        for (int i = 0; i < osk.cand_n; i++) {
+            int sx = osk.cand_vp_x0 + osk.cand_x0[i] - osk.cand_scroll;
+            if (sx >= osk.cand_vp_x0 && sx < osk.cand_vp_x1) { anchor_g = osk.cand_base + i; anchor_sx = sx; break; }
+        }
+        int prev_base = osk.cand_base;
+        cur_x += 70;
+        osk_touch(&osk, OSK_TOUCH_MOVE, 1, cur_x, cy, 1710 + step * 10, record_ev, &log);
+        if (osk.cand_base < prev_base) {
+            saw_back_slide = 1;
+            int idx = anchor_g - osk.cand_base;
+            assert(idx >= 0 && idx < osk.cand_n);
+            int new_sx = osk.cand_vp_x0 + osk.cand_x0[idx] - osk.cand_scroll;
+            if (osk.cand_scroll > 0) assert(new_sx == anchor_sx + 70);
+        }
+    }
+    assert(saw_back_slide && osk.cand_base == 0 && osk.cand_scroll == 0 && strcmp(osk.cand_text[0], "候选00") == 0);
+    assert(osk_touch(&osk, OSK_TOUCH_UP, 1, 0, 0, 3000, record_ev, &log) == 1);
+    assert(log.n == 0);
+
+    /* Wheel scroll preloads all the way to the final candidate (#99) and stops cleanly. */
+    for (int step = 0; step < 30 && osk_scroll_strip(&osk, 400); step++) {}
+    assert(osk.cand_more == 0 && osk.cand_base + osk.cand_n == 100 && osk.strip_scroll == 0);
+    assert(strcmp(osk.cand_text[osk.cand_n - 1], "候选99") == 0);
+    assert(osk_scroll_strip(&osk, 400) == 0);
+    log.n = 0;
+    tap(&osk, 1, cand_item_x(&osk, osk.cand_n - 1), cy, 3100, &log);
+    assert(log.n == 1 && log.ev[0].action == OSK_ACT_CANDIDATE && log.ev[0].arg == 99);
+
+    /* External keyboard highlight jump (page 1, idx 15 -> global 35) scrolls into view. */
+    big.page = 1;
+    big.highlighted = 15;
+    osk_set_ime(&osk, "CN", &big);
+    assert(osk.cand_highlighted == 35 && 35 >= osk.cand_base && 35 < osk.cand_base + osk.cand_n);
+    int hi35 = 35 - osk.cand_base;
+    assert(osk.cand_x0[hi35] >= osk.cand_scroll && osk.cand_x1[hi35] <= osk.cand_scroll + vp_w);
+
+    /* New pinyin resets back to candidate 0. */
+    struct ime_menu typed = menu_of("houxuanc", 0, 0, 3, nihao);
     osk_set_ime(&osk, "CN", &typed);
-    assert(osk.cand_first == 0);
+    assert(osk.cand_base == 0 && osk.cand_scroll == 0);
 
-    /* A pinyin with no candidates still shows on the bar. */
+    /* A pinyin with no candidates still shows right-aligned preedit on the bar. */
+    osk_set_ime_fetch(&osk, NULL, NULL);
     struct ime_menu none = menu_of("zzzz", 0, 1, 0, NULL);
     osk_set_ime(&osk, "CN", &none);
-    assert(osk.cand_h == osk.row_h && osk.cand_x1[OSK_CANDS_MAX + 1] == osk.cand_x0[OSK_CANDS_MAX + 1]);
+    assert(osk.cand_h == osk.row_h && osk.cand_pre_x0 == pad && osk.cand_pre_x1 > pad && osk.cand_content_w == 0);
 
     /* Nothing composed: the accessory strip again. */
     osk_set_ime(&osk, "RAW", NULL);
-    assert(osk.menu.n == 0 && osk.cand_h == 0 && strcmp(osk.ime_label, "RAW") == 0);
+    assert(osk.cand_n == 0 && osk.cand_h == 0 && strcmp(osk.ime_label, "RAW") == 0);
     assert(osk_height(&osk, 1280, 800, 120) == base_h && osk.row_h == base_row_h);
 
     /* Configurable row height: smaller, taller, and clamped cleanly to [MIN, MAX]. */
@@ -578,7 +665,7 @@ static void test_rime_candidates(void)
     assert(osk.row_px == OSK_ROW_HEIGHT_MIN);
     osk_set_row_height(&osk, 999);
     assert(osk.row_px == OSK_ROW_HEIGHT_MAX);
-    puts("PASS osk Rime in-place candidate strip (invariant height, whole candidates a bar at a time, then Rime's pages) and configurable row height");
+    puts("PASS osk Rime candidate strip (right-aligned preedit, free drag/wheel with seamless sliding-window preload) and row height");
 }
 
 static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
@@ -586,8 +673,10 @@ static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
     struct osk osk;
     osk_init(&osk, 1);
     osk_set_visibility(&osk, OSK_VIS_EXPAND);
-    static const char *const nihao[] = { "你好", "拟好", "泥嚎" };
-    struct ime_menu m = menu_of("nihao", 1, 0, 3, nihao);
+    static const char *const nihao[] = {
+        "你好", "拟好", "泥嚎", "你哈", "逆号", "霓虹", "泥壕", "你好啊", "拟好吗", "泥豪",
+    };
+    struct ime_menu m = menu_of("zhong'hua'ren'min'gong'he'guo", 1, 0, 10, nihao);
     if (with_cands) osk_set_ime(&osk, "CN", &m);
     osk.mod_state[OSK_MOD_CTRL] = OSK_MOD_ARMED;
     osk.mod_state[OSK_MOD_SHIFT] = OSK_MOD_LOCKED;
@@ -595,6 +684,7 @@ static void check_draw_surface(int w, int screen_h, int sc, int with_cands)
     int kh = osk_height(&osk, w, screen_h, sc);
     assert(kh > 0);
     osk_set_size(&osk, w, kh, sc);
+    if (with_cands) osk_scroll_strip(&osk, 40);
 
     const int guard_rows = 8, guard_cols = 16;
     const int stride = w + guard_cols;

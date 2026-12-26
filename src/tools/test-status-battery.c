@@ -170,6 +170,8 @@ static void update_cases(const char *root)
     struct status_fields fl;
     (void)base_status_fields(&fl);
     assert(!strcmp(fl.update, "Update") && !strcmp(fl.update_detail, "waiting for 2"));
+    assert(strlen(fl.date) == 10 && fl.date[4] == '-' && fl.date[7] == '-');
+    assert(strlen(fl.time) > 6 && fl.time[2] == ':' && fl.time[5] == ' ' && fl.time[6] != '\0');
     f = fopen(update_fixture, "w");
     assert(f && fputs("state=idle\n", f) >= 0 && fclose(f) == 0);
     base_status(NULL, out, sizeof out);

@@ -1061,8 +1061,8 @@ int base_status_fields(struct status_fields *out)
     poll_status();
     struct tm tm_buf, *tm = local_now(&tm_buf);
     if (tm) {
-        strftime(fields.time, sizeof fields.time, "%H:%M", tm);
-        strftime(fields.date, sizeof fields.date, "%a %Y-%m-%d", tm);
+        strftime(fields.time, sizeof fields.time, "%H:%M %a", tm);
+        strftime(fields.date, sizeof fields.date, "%Y-%m-%d", tm);
     }
     *out = fields;
     struct periph_status ps = {0};

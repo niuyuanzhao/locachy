@@ -588,6 +588,7 @@ int ime_get_menu(struct ime_menu *m)
         m->n = base_clamp(ctx.menu.num_candidates, 0, IME_MENU_MAX);
         for (int i = 0; i < m->n; i++) base_copy_z(m->cand[i], sizeof m->cand[i], ctx.menu.candidates[i].text);
         m->page = ctx.menu.page_no;
+        m->page_size = ctx.menu.page_size;
         m->last_page = ctx.menu.is_last_page != 0;
         m->highlighted = current_mode == IME_MODE_EN ? en_pick : ctx.menu.highlighted_candidate_index;
     }
@@ -596,12 +597,48 @@ int ime_get_menu(struct ime_menu *m)
     return active;
 }
 
+int ime_get_candidates(int start, char (*out)[48], int max, int *more)
+{
+    if (more) *more = 0;
+#ifdef CONFIG_IME
+    if (!rime || !session || current_mode == IME_MODE_RAW || start < 0 || max <= 0 || !out) return 0;
+    int got = 0;
+    if (rime->candidate_list_from_index && rime->candidate_list_next && rime->candidate_list_end) {
+        RimeCandidateListIterator it = { 0 };
+        if (rime->candidate_list_from_index(session, &it, start)) {
+            while (got < max && rime->candidate_list_next(&it)) {
+                base_copy_z(out[got], sizeof out[0], it.candidate.text ? it.candidate.text : "");
+                got++;
+            }
+            if (more && got == max && rime->candidate_list_next(&it)) *more = 1;
+            rime->candidate_list_end(&it);
+        }
+        return got;
+    }
+    struct ime_menu m;
+    if (!ime_get_menu(&m)) return 0;
+    int base = m.page * (m.page_size > 0 ? m.page_size : m.n);
+    for (int i = start - base; i >= 0 && i < m.n && got < max; i++)
+        base_copy_z(out[got++], sizeof out[0], m.cand[i]);
+    if (more && (!m.last_page || start - base + got < m.n)) *more = 1;
+    return got;
+#else
+    (void)start; (void)out; (void)max;
+    return 0;
+#endif
+}
+
 int ime_select(int idx)
 {
 #ifdef CONFIG_IME
     if (!rime || !session || current_mode == IME_MODE_RAW || idx < 0) return 0;
     size_t before = strlen(commit_buf);
-    rime_collect(idx, menu_count());
+    if (rime->select_candidate) {
+        if (!rime->select_candidate(session, (size_t)idx)) return 0;
+        rime_collect(-1, 0);
+    } else {
+        rime_collect(idx, menu_count());
+    }
     en_pick = -1;
     return strlen(commit_buf) > before;
 #else

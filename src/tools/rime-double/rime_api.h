@@ -44,6 +44,12 @@ typedef struct rime_candidate_t {
     void *reserved;
 } RimeCandidate;
 
+typedef struct rime_candidate_list_iterator_t {
+    void *ptr;
+    int index;
+    RimeCandidate candidate;
+} RimeCandidateListIterator;
+
 typedef struct {
     int page_size;
     int page_no;
@@ -86,7 +92,11 @@ typedef struct rime_api_t {
     Bool (*get_option)(RimeSessionId session_id, const char *option);
     Bool (*select_schema)(RimeSessionId session_id, const char *schema_id);
     const char *(*get_input)(RimeSessionId session_id);
+    Bool (*select_candidate)(RimeSessionId session_id, size_t index);
     Bool (*select_candidate_on_current_page)(RimeSessionId session_id, size_t index);
+    Bool (*candidate_list_from_index)(RimeSessionId session_id, RimeCandidateListIterator *iterator, int index);
+    Bool (*candidate_list_next)(RimeCandidateListIterator *iterator);
+    void (*candidate_list_end)(RimeCandidateListIterator *iterator);
     const char *(*get_version)(void);
 } RimeApi;
 

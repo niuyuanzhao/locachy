@@ -54,7 +54,7 @@ struct status_fields {
     char update[24], update_detail[48];/* "Update"          "waiting for 2" (empty when idle, update-state.h) */
     char memory[32], swap[32];         /* "RAM 3.1/15.4G"   "Swap 0.0/20.0G" */
     char cpu[16], temp[16];            /* "CPU 12%"         "52°C" */
-    char time[16], date[24];           /* "03:18:51"        "Tue 2026-10-20" */
+    char time[24], date[16];           /* "03:18 Tue"       "2026-10-20" */
 };
 struct pollfd;
 #define BASE_STATUS_POLL_MAX 66
