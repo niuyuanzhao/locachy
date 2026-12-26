@@ -86,6 +86,10 @@
 #define ANNO_YEL   0x80FDBC4Bu
 #define ANNO_TEXT  0xFFFCFCFCu
 #define HANDLE_R   5
+/* Touch dimensions are in logical pixels. */
+#define TOUCH_HANDLE_R      9
+#define TOUCH_HANDLE_HIT_R 24
+#define TOUCH_SLOP          6
 #define MAX_ANNOS  256
 #define MAX_PTS    2048
 #define MAX_HITS   32
@@ -115,10 +119,10 @@ enum drag_kind {
     DRAG_NW, DRAG_N, DRAG_NE,
     DRAG_E,  DRAG_SE, DRAG_S,
     DRAG_SW, DRAG_W,
-    DRAG_ANNO,
+    DRAG_ANNO, DRAG_HUD,
 };
 
-enum hit_id { HIT_OUTSIDE = -2, HIT_PADDING, HIT_ESCAPE, HIT_COPY, HIT_SAVE, HIT_VIEW, HIT_CANCEL };
+enum hit_id { HIT_ESCAPE, HIT_COPY, HIT_SAVE, HIT_VIEW, HIT_CANCEL };
 
 /* HUD order and keyboard bindings share the same command ids. Esc has no
  * button: the Cancel button leaves immediately, but Esc clears in stages. */
@@ -160,7 +164,7 @@ struct output {
     struct wl_image scaled;  /* captured output image scaled to drawn WxH */
     struct hit hits[MAX_HITS];
     int nhits, hovered_hit;
-    int hud_x, hud_y, hud_w, hud_h; /* in buffer pixels */
+    int hud_y, touch_handles; /* top of the HUD in buffer pixels; last drawn handle style */
 };
 
 struct pt {
@@ -219,6 +223,7 @@ static struct {
     struct pt start, current;
     int moved, x, y, w, h; /* original selection for move/resize */
     struct { uint32_t ms; int valid; double x, y; } click;
+    struct hit button; /* touch keeps the originally pressed bounds */
 } gesture;
 
 /* Annotations */
@@ -497,7 +502,13 @@ static int export_shot(enum finish how, char *saved_path, size_t size)
     int r;
     if (how == FINISH_COPY) {
         r = base_screenshot_copy_rgb(exp.px, exp.w, exp.w, exp.h);
-        if (r < 0) say("locachy-shot: could not copy the image to the clipboard");
+        if (r == 0) {
+            int pub = clipboard_published_wayland();
+            if (pub != CLIPBOARD_OK) {
+                r = -1;
+                say("locachy-shot: clipboard did not publish the image to Wayland: %s", clipboard_error(pub));
+            }
+        } else say("locachy-shot: could not copy the image to the clipboard");
     } else {
         saved_path[0] = '\0';
         r = base_screenshot_save_rgb(request.output, exp.px, exp.w, exp.w, exp.h, saved_path, size);
@@ -580,8 +591,8 @@ static struct pt handle_center(enum drag_kind handle)
  * the annotation tools and the keys, each group from a new row. Every item is
  * measured first; a row that does not fit the screen wraps, and the panel is
  * as wide as its widest row, so nothing is drawn outside it. Under the
- * selection, else over it, else inside it at the bottom; with no selection,
- * at the bottom of the screen. */
+ * selection, else over it, else inside it away from the handles;
+ * with no selection, at the bottom of the screen. */
 struct hud_item {
     const char *label;
     int id; /* HIT_*; 0: text */
@@ -659,6 +670,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
     if (acquired < 0) say("%s: no %dx%d overlay buffer: %s", spec.label, W, H, strerror(errno));
     if (acquired) return;
     uint32_t *px = frame.px;
+    o->touch_handles = ptr.touch;
 
     /* Base image with annotations */
     struct wl_image annotated = { 0 };
@@ -692,8 +704,8 @@ static void draw(struct wl_layer_output *lo, void *arg)
 
         /* Selection border and 8 resize handles */
         wl_draw_round_rect(px, W, H, target.x - line, target.y - line, target.w + 2 * line, target.h + 2 * line, 0, line, HIGHLIGHT);
-        int hr = HANDLE_R * (s120 >= 180 ? 2 : 1);
-        for (enum drag_kind i = DRAG_NW; i <= DRAG_W; i++) {
+        int hr = ptr.touch ? wl_scale_pixels(TOUCH_HANDLE_R, s120) : HANDLE_R * (s120 >= 180 ? 2 : 1);
+        for (enum drag_kind i = DRAG_NW; active_tool == TOOL_NONE && i <= DRAG_W; i++) {
             struct pt p = handle_center(i);
             wl_draw_round_rect(px, W, H, p.x - hr - 1, p.y - hr - 1, 2 * hr + 3, 2 * hr + 3,
                                hr + 1, 0, theme_argb(THEME_BG, 0xFFFFFFFFu));
@@ -716,7 +728,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
 
     /* Magnifier loupe while dragging a new selection or resizing handles */
     if (src && src->px && target.out == o && pointer_output == o &&
-        (gesture.kind == DRAG_NEW || (gesture.kind >= DRAG_NW && gesture.kind <= DRAG_W))) {
+        (gesture.kind == DRAG_NEW || ((!ptr.touch || gesture.moved) && gesture.kind >= DRAG_NW && gesture.kind <= DRAG_W))) {
         int cells = 9, zoom = 6, box = cells * zoom, cx = gesture.current.x, cy = gesture.current.y;
         int lx = cx + 24, ly = cy + 24;
         if (lx + box + 8 > W) lx = cx - box - 24;
@@ -743,7 +755,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
     }
     wl_image_free(&annotated);
 
-    if (gesture.kind == DRAG_NONE) {
+    if (gesture.kind == DRAG_NONE || gesture.kind == DRAG_HUD) {
         enum { PICK = 1, SELECTED = 2, REGION = 4 };
         static const struct { const char *label; int group, row_break; } hints[] = {
             { N_("Click a window to capture it"), PICK, 1 },
@@ -791,14 +803,19 @@ static void draw(struct wl_layer_output *lo, void *arg)
         }
         int pw = widest + 2 * pad, ph = y + item_h + 2 * pad, px0, py0;
         if (target.has_rect && target.out == o) {
-            int below = target.y + target.h + margin, above = target.y - margin - ph;
-            py0 = below + ph <= H - margin ? below : above >= margin ? above : H - margin - ph;
+            /* Leave room for a finger before its first touch, without moving the HUD on down. */
+            int clearance = wl_scale_pixels(TOUCH_HANDLE_HIT_R, s120) + 1;
+            if (clearance < margin) clearance = margin;
+            int below = target.y + target.h + clearance, above = target.y - clearance - ph;
+            int inset = target.h - ph - clearance;
+            if (inset < clearance) inset = (target.h - ph) / 2;
+            py0 = below + ph <= H - margin ? below : above >= margin ? above : target.y + inset;
             px0 = target.x + target.w / 2 - pw / 2;
         } else { px0 = (W - pw) / 2; py0 = H - ph - row; }
         /* On an output smaller than the HUD, its top-left (title, buttons) stays shown. */
         px0 = base_clamp(px0, margin, W - margin - pw > margin ? W - margin - pw : margin);
         py0 = base_clamp(py0, margin, H - margin - ph > margin ? H - margin - ph : margin);
-        o->hud_x = px0; o->hud_y = py0; o->hud_w = pw; o->hud_h = ph;
+        o->hud_y = py0;
         wl_draw_round_rect(px, W, H, px0, py0, pw, ph, ch / 3, 0, HUD_BG);
         wl_draw_round_rect(px, W, H, px0, py0, pw, ph, ch / 3, 1, HIGHLIGHT);
         for (int i = 0; i < n; i++) {
@@ -809,14 +826,15 @@ static void draw(struct wl_layer_output *lo, void *arg)
                 wl_draw_text_over(px, W, H, bx, by + ch / 4, it[i].label, fg, f, ch, it[i].w);
                 continue;
             }
-            uint32_t bg = it[i].active ? HIGHLIGHT : (o->hovered_hit == it[i].id ? BTN_HOVER : BTN_BG);
-            uint32_t fg = it[i].active ? theme_argb(THEME_ON_ACCENT, 0xFF000000u) : TEXT;
+            int pressed = gesture.kind == DRAG_HUD && pointer_output == o && gesture.button.id == it[i].id;
+            uint32_t bg = pressed ? BTN_HOVER : it[i].active ? HIGHLIGHT : o->hovered_hit == it[i].id ? BTN_HOVER : BTN_BG;
+            uint32_t fg = it[i].active && !pressed ? theme_argb(THEME_ON_ACCENT, 0xFF000000u) : TEXT;
             wl_draw_round_rect(px, W, H, bx, by, it[i].w, item_h, ch / 4, 0, bg);
             wl_draw_text_over(px, W, H, bx + pad, by + ch / 4, it[i].label, fg, f, ch, it[i].w - 2 * pad);
             if (o->nhits < MAX_HITS)
                 o->hits[o->nhits++] = (struct hit){ .id = it[i].id, .x = bx, .y = by, .w = it[i].w, .h = item_h };
         }
-    } else o->hud_w = o->hud_h = 0;
+    }
     if (target.mode == MODE_UNDERCURSOR) window_picker(o, 0, 0, px, font, ch);
 
     wl_shm_frame_end(&frame, NULL);
@@ -841,16 +859,13 @@ static void draw(struct wl_layer_output *lo, void *arg)
 
 /* Input handling */
 
-/* Padding consumes clicks without dispatching an action. */
-static int hud_hit(const struct output *o, int x, int y)
+static const struct hit *hud_hit(const struct output *o, int x, int y)
 {
-    if (x < o->hud_x || x >= o->hud_x + o->hud_w || y < o->hud_y || y >= o->hud_y + o->hud_h)
-        return HIT_OUTSIDE;
     for (int i = 0; i < o->nhits; i++) {
         const struct hit *h = &o->hits[i];
-        if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) return h->id;
+        if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) return h;
     }
-    return HIT_PADDING;
+    return NULL;
 }
 
 static void cancel_stage(void)
@@ -904,10 +919,11 @@ static void dispatch_action(int id, enum key_action action, int shortcut)
 
 static void pointer_reset(void)
 {
-    if (pointer_output && pointer_output->hovered_hit >= 0) {
-        pointer_output->hovered_hit = -1;
+    if (pointer_output && pointer_output->hovered_hit) {
+        pointer_output->hovered_hit = 0;
         pointer_output->lo.dirty = 1;
     }
+    if (target.has_rect && target.out && target.out->touch_handles != ptr.touch) target.out->lo.dirty = 1;
     ptr.out = NULL;
     if (gesture.kind != DRAG_NONE) end_gesture(0);
     else gesture.click.valid = 0;
@@ -925,19 +941,29 @@ static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
     struct output *o = (struct output *)lp->out;
     if (!o) return;
     double sc = wl_layer_scale(&o->lo) / 120.0;
-    int bx = (int)lround(lp->x * sc), by = (int)lround(lp->y * sc);
-    int W, H;
-    buffer_size(o, &W, &H);
-    /* During a drag there is no toolbar: every motion moves the drag. */
-    int h = HIT_PADDING;
-    if (!lp->touch && gesture.kind == DRAG_NONE)
-        h = hud_hit(o, (int)floor(lp->x * sc), (int)floor(lp->y * sc));
-    if (h < 0) h = HIT_PADDING;
-    if (h != o->hovered_hit) {
-        o->hovered_hit = h;
+    if (target.has_rect && target.out && target.out->touch_handles != lp->touch) target.out->lo.dirty = 1;
+    if (gesture.kind == DRAG_HUD) {
+        const struct hit *h = &gesture.button;
+        double x = lp->x * sc, y = lp->y * sc, slop = TOUCH_SLOP * sc;
+        if (h->id && (!lp->touch || x < h->x - slop || x >= h->x + h->w + slop ||
+                      y < h->y - slop || y >= h->y + h->h + slop)) {
+            gesture.button.id = 0; /* sliding off disarms this press until the next down */
+            o->lo.dirty = 1;
+        }
+        return;
+    }
+
+    const struct hit *h = !lp->touch && gesture.kind == DRAG_NONE ?
+                          hud_hit(o, (int)floor(lp->x * sc), (int)floor(lp->y * sc)) : NULL;
+    int hover = h ? h->id : 0;
+    if (hover != o->hovered_hit) {
+        o->hovered_hit = hover;
         o->lo.dirty = 1;
     }
     if (gesture.kind == DRAG_NONE) return;
+    int bx = (int)lround(lp->x * sc), by = (int)lround(lp->y * sc);
+    int W, H;
+    buffer_size(o, &W, &H);
     gesture.current = (struct pt){ bx, by };
 
     if (gesture.kind == DRAG_ANNO && nannos > 0) {
@@ -955,6 +981,8 @@ static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
     }
 
     if (target.out != o) return;
+    if (lp->touch && !gesture.moved && gesture.kind != DRAG_NEW &&
+        hypot(lp->x - gesture.click.x, lp->y - gesture.click.y) < TOUCH_SLOP) return;
     gesture.moved |= bx != gesture.start.x || by != gesture.start.y;
 
     int dx = bx - gesture.start.x, dy = by - gesture.start.y;
@@ -997,15 +1025,21 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
 {
     (void)serial;
     struct output *o = (struct output *)lp->out;
+    if (target.has_rect && target.out && target.out->touch_handles != lp->touch) target.out->lo.dirty = 1;
     if (lp->touch && o) {
         for (struct output *p = OUTPUTS; p; p = (struct output *)p->lo.next) {
-            if (p->hovered_hit < 0) continue;
-            p->hovered_hit = HIT_PADDING;
+            if (!p->hovered_hit) continue;
+            p->hovered_hit = 0;
             p->lo.dirty = 1;
         }
     }
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (button == BTN_LEFT && gesture.kind != DRAG_NONE) {
+        if (button == BTN_LEFT && gesture.kind == DRAG_HUD) {
+            if (lp->touch_active) return;
+            int id = lp->touch && o ? gesture.button.id : 0;
+            end_gesture(0);
+            if (id) dispatch_action(id, ACT_NONE, 0);
+        } else if (button == BTN_LEFT && gesture.kind != DRAG_NONE) {
             end_gesture(gesture.kind == DRAG_MOVE && !gesture.moved && o && o == target.out &&
                         lp->x >= 0 && lp->y >= 0 && lp->x < o->lo.w && lp->y < o->lo.h);
             gesture.click.ms = time;
@@ -1014,15 +1048,22 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
     }
     if (finished || !o || gesture.kind != DRAG_NONE || lp->x < 0 || lp->y < 0 || lp->x >= o->lo.w || lp->y >= o->lo.h) return;
     wl_layer_keyboard_to(g.outputs, &o->lo);
-    double sc = wl_layer_scale(&o->lo) / 120.0;
+    uint32_t s120 = wl_layer_scale(&o->lo);
+    double sc = s120 / 120.0;
     int bx = (int)lround(lp->x * sc), by = (int)lround(lp->y * sc);
     gesture.current = (struct pt){ bx, by };
 
     int hx = (int)floor(lp->x * sc), hy = (int)floor(lp->y * sc);
-    int hit = hud_hit(o, hx, hy);
-    if (hit != HIT_OUTSIDE) {
+    const struct hit *hit = hud_hit(o, hx, hy);
+    if (hit) {
         gesture.click.valid = 0;
-        if (button == BTN_LEFT && hit != HIT_PADDING) dispatch_action(hit, ACT_NONE, 0);
+        if (button == BTN_LEFT) {
+            if (lp->touch) {
+                gesture.kind = DRAG_HUD;
+                gesture.button = *hit;
+                o->lo.dirty = 1;
+            } else dispatch_action(hit->id, ACT_NONE, 0);
+        }
         return;
     }
     if (button == BTN_RIGHT) {
@@ -1032,8 +1073,7 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
     if (button != BTN_LEFT) return;
 
     if (target.mode == MODE_UNDERCURSOR) {
-        uint32_t s120 = wl_layer_scale(&o->lo);
-        int row = text_px(s120 / 120.0), cw = row / 2, ch = row;
+        int row = text_px(sc), cw = row / 2, ch = row;
         panel_font_size(panel_font(row, 0), &cw, &ch);
         struct wl_overlay_window *w = window_picker(o, hx, hy, NULL, NULL, ch);
         if (w) {
@@ -1069,9 +1109,15 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
         return;
     }
 
+    /* On small boxes the handle hit circles can cover the whole selection.
+     * Reserve a patch at the centre without making any edge a move target. */
+    int slop = lp->touch ? wl_scale_pixels(TOUCH_SLOP, s120) : 0;
+    int move_centre = lp->touch && inside &&
+        abs(bx - (target.x + target.w / 2)) <= base_clamp(target.w / 4, 0, slop) &&
+        abs(by - (target.y + target.h / 2)) <= base_clamp(target.h / 4, 0, slop);
     enum drag_kind handle = DRAG_NONE;
-    if (target.has_rect && target.out == o) {
-        int r = lp->touch ? (int)lround(24 * sc) : (HANDLE_R + 4) * (wl_layer_scale(&o->lo) >= 180 ? 2 : 1);
+    if (target.has_rect && target.out == o && !move_centre) {
+        int r = lp->touch ? wl_scale_pixels(TOUCH_HANDLE_HIT_R, s120) : (HANDLE_R + 4) * (s120 >= 180 ? 2 : 1);
         int64_t best_d2 = (int64_t)r * r + 1;
         for (enum drag_kind i = DRAG_NW; i <= DRAG_W; i++) {
             struct pt p = handle_center(i);
@@ -1138,7 +1184,6 @@ static int shot_ready(struct wl_overlay_globals *globals, void *arg)
         char path[PATH_MAX];
         return export_shot(request.copy_image && !request.output ? FINISH_COPY : FINISH_SAVE, path, sizeof path) < 0;
     }
-    for (struct output *o = OUTPUTS; o; o = (struct output *)o->lo.next) o->hovered_hit = -1;
     return 0;
 }
 

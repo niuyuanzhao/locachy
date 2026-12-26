@@ -211,6 +211,20 @@ next line
     r=$(ask get png)
     check "[[ \$r == *data=89504e470d0a1a0a000102ff ]]" "another client'"'"'s image/png is read exactly" "$r"
 
+    ask key >/dev/null
+    r=$(ask set-get files 6375740a66696c653a2f2f2f746d702f61253230622543332541390a)
+    check "[[ \$r == \"set status=0 confirmed=1; get status=0 \"*\" sealed=1 data=6375740a66696c653a2f2f2f746d702f61253230622543332541390a\" ]]" \
+        "a file list selection sets and reads back exact gnome-copied-files bytes" "$r"
+    r=$(ask get uri)
+    check "[[ \$r == \"get status=0 \"*\" sealed=1 data=66696c653a2f2f2f746d702f61253230622543332541390d0a\" ]]" \
+        "our own file list selection also answers text/uri-list locally" "$r"
+    got=$(client read text/uri-list | od -An -tx1 | tr -d " \n" || true)
+    check "[[ \$got == 66696c653a2f2f2f746d702f61253230622543332541390d0a ]]" \
+        "another client reads text/uri-list from our file list selection" "$got"
+    got=$(client read x-special/gnome-copied-files | od -An -tx1 | tr -d " \n" || true)
+    check "[[ \$got == 6375740a66696c653a2f2f2f746d702f61253230622543332541390a ]]" \
+        "another client reads x-special/gnome-copied-files from our file list selection" "$got"
+
     start_source regular "$out/src4.log" --hang stall
     hang=$source_pid
     r=$(ask get)

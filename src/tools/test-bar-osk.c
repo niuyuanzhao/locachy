@@ -25,7 +25,7 @@ static int fake_win_calls = 0;
 static int fake_overview_calls = 0, fake_shot_calls = 0;
 static int fake_roundtrip_calls, fake_roundtrip_fail;
 static uint32_t fake_key_code, fake_key_mods, fake_depressed;
-static int fake_key_presses, fake_key_releases;
+static int fake_key_presses, fake_key_releases, fake_text_keymaps, fake_layout_keymaps;
 static int fake_sig_last = 0;
 static int fake_set_size_calls = 0;
 static int fake_set_excl_calls = 0;
@@ -115,12 +115,14 @@ static void test_shot_spawn(void);
 #include "wl-layer.h"
 static int test_roundtrip(struct wl_display *d);
 static void test_layer_close(struct wl_layer_output *o);
+static void test_vkbd_keymap(struct zwp_virtual_keyboard_v1 *k, uint32_t format, int32_t fd, uint32_t size);
 static void test_vkbd_key(struct zwp_virtual_keyboard_v1 *k, uint32_t time, uint32_t code, uint32_t state);
 static void test_vkbd_modifiers(struct zwp_virtual_keyboard_v1 *k, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp);
 static int test_display_flush(struct wl_display *d) { (void)d; return 0; }
 #define wl_display_roundtrip test_roundtrip
 #define wl_display_flush test_display_flush
 #define wl_layer_surface_close test_layer_close
+#define zwp_virtual_keyboard_v1_keymap test_vkbd_keymap
 #define zwp_virtual_keyboard_v1_key test_vkbd_key
 #define zwp_virtual_keyboard_v1_modifiers test_vkbd_modifiers
 static void test_layer_set_size(struct zwlr_layer_surface_v1 *l, uint32_t w, uint32_t h)
@@ -185,7 +187,8 @@ static void test_shot_spawn(void)
 
 static int test_roundtrip(struct wl_display *d)
 {
-    assert(d == display && !quick_ovl.l.surf && !osk_ovl.l.surf);
+    assert(d == display);
+    if (!text_vkbd) assert(!quick_ovl.l.surf && !osk_ovl.l.surf);
     fake_roundtrip_calls++;
     if (fake_roundtrip_fail) { errno = EPIPE; return -1; }
     return 0;
@@ -197,9 +200,25 @@ static void test_layer_close(struct wl_layer_output *o)
     o->configured = 0;
 }
 
+static void test_vkbd_keymap(struct zwp_virtual_keyboard_v1 *k, uint32_t format, int32_t fd, uint32_t size)
+{
+    assert(format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && fd >= 0 && size);
+    if (k == text_vkbd) {
+        char map[8192];
+        assert(size <= sizeof map && pread(fd, map, size, 0) == (ssize_t)size);
+        assert(map[size - 1] == '\0' && strstr(map, "U4E2D"));
+        fake_text_keymaps++;
+    } else {
+        assert(k == layouts[0].vkbd && fd == layouts[0].keymap_fd);
+        fake_layout_keymaps++;
+    }
+}
+
 static void test_vkbd_key(struct zwp_virtual_keyboard_v1 *k, uint32_t time, uint32_t code, uint32_t state)
 {
-    (void)k; (void)time;
+    (void)time;
+    if (k == text_vkbd) assert(fake_text_keymaps && code == KEY_1 && !fake_depressed);
+    else assert(k == layouts[0].vkbd && layouts[0].keymap_sent);
     if (code == KEY_SYSRQ) {
         assert(osk.vis == OSK_HIDDEN && !osk_ovl.l.surf && fake_roundtrip_calls > 0);
     } else {
@@ -477,13 +496,13 @@ static void test_input_method_transitions(void)
     /* Tablet mode: activate -> OSK_FULL; password/PIN purpose flags im_password. */
     bar_tablet_on = 1;
     im_step("activate", 0);
-    im_step("content_type", BAR_TEXT_PURPOSE_PASSWORD);
+    im_step("content_type", ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD);
     im_step("done", 0);
     assert(osk.vis == OSK_FULL && im_password == 1 && fake_osk_panel_state == OSK_FULL);
 
     /* PIN purpose also sets im_password; normal clears it. */
     im_step("activate", 0);
-    im_step("content_type", BAR_TEXT_PURPOSE_PIN);
+    im_step("content_type", ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN);
     im_step("done", 0);
     assert(im_password == 1);
     im_step("activate", 0);
@@ -847,10 +866,17 @@ static void test_osk_pointer_leave_and_shortcuts(void)
     xkb_mod_index_t shift = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT);
     xkb_mod_index_t super = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_LOGO);
     assert(ctrl < 32 && shift < 32 && super < 32);
-    int vkbd_token, display_token;
+    char *layout_text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+    assert(layout_text);
+    size_t layout_len = strlen(layout_text) + 1;
+    int fd = base_memfd_sealed("test-osk-layout", layout_len, layout_text);
+    free(layout_text);
+    assert(fd >= 0);
+    int vkbd_token, text_token, display_token;
     assert(nlayouts == 0);
     nlayouts = 1;
-    layouts[0] = (struct layout){ .map = map, .st = state, .keymap_sent = 1,
+    active_layout = 0;
+    layouts[0] = (struct layout){ .map = map, .st = state, .keymap_fd = fd, .keymap_len = layout_len,
                                   .vkbd = (struct zwp_virtual_keyboard_v1 *)&vkbd_token };
     display = (struct wl_display *)&display_token;
     fake_roundtrip_calls = fake_key_presses = fake_key_releases = 0;
@@ -862,6 +888,22 @@ static void test_osk_pointer_leave_and_shortcuts(void)
     assert(fake_key_mods == ((1u << ctrl) | (1u << shift)));
     assert(fake_key_code == KEY_C && fake_key_presses == 2 && fake_key_releases == 2);
     assert(!fake_depressed && !fake_roundtrip_calls && osk.vis == OSK_FULL);
+    assert(fake_layout_keymaps == 1 && layouts[0].keymap_sent);
+
+    ev = (struct osk_event){ .kind = OSK_EV_KEY, .code = KEY_V, .key = 22, .mods = KEYS_CTRL };
+    osk_emit_cb(&ev, NULL);
+    assert(fake_key_code == KEY_V && fake_key_mods == (1u << ctrl) && !fake_depressed);
+
+    text_vkbd = (struct zwp_virtual_keyboard_v1 *)&text_token;
+    osk_emit_cb(&(struct osk_event){ .kind = OSK_EV_TEXT, .text = "中" }, NULL);
+    assert(fake_text_keymaps == 1 && fake_roundtrip_calls == 1 && fake_layout_keymaps == 2);
+    assert(layouts[0].keymap_sent && fake_key_code == KEY_1 && !fake_key_mods);
+    osk_emit_cb(&ev, NULL);
+    assert(fake_key_code == KEY_V && fake_key_mods == (1u << ctrl) && !fake_depressed);
+    assert(layouts[0].keymap_sent && fake_layout_keymaps == 2);
+    assert(fake_key_presses == 5 && fake_key_releases == 5);
+    text_vkbd = NULL;
+    fake_roundtrip_calls = 0;
 
     static const unsigned int print_mods[] = { 0, KEYS_SHIFT, KEYS_META };
     const uint32_t wire_mods[] = { 0, 1u << shift, 1u << super };
@@ -875,14 +917,15 @@ static void test_osk_pointer_leave_and_shortcuts(void)
         assert(osk_hide_due < 0 && fake_osk_panel_state == OSK_HIDDEN);
         assert(fake_roundtrip_calls == (int)i + 1);
     }
-    assert(fake_key_presses == 5 && fake_key_releases == 5);
+    assert(fake_key_presses == 8 && fake_key_releases == 8);
     display = NULL;
     nlayouts = 0;
     layouts[0] = (struct layout){ 0 };
+    close(fd);
     xkb_state_unref(state);
     xkb_keymap_unref(map);
     xkb_context_unref(ctx);
-    puts("PASS Wayland OSK pointer leave retains touch, Ctrl+C chords stay visible, and PrtSc unmaps before forwarding");
+    puts("PASS Wayland OSK retains touch on pointer leave, sends Ctrl+C and Ctrl+V after UTF-8, and unmaps before PrtSc");
 }
 
 static void test_overlay_stability_and_wait(void)
@@ -925,6 +968,17 @@ static void test_overlay_stability_and_wait(void)
      * a dirty but unconfigured OSK leaves the wait as it is without it. Other
      * deadlines (bars from earlier cases, the clock) are held out. */
     struct bar *saved_bars = bars;
+    int output1, output2;
+    struct bar second = { .output = (struct wl_output *)&output2 };
+    struct bar first = { .output = (struct wl_output *)&output1, .next = &second };
+    struct wl_output *target = NULL;
+    bars = &first;
+    pointer_bar = &second;
+    overlay_prepare(&osk_ovl, &target);
+    assert(target == second.output);
+    pointer_bar = NULL;
+    overlay_prepare(&osk_ovl, &target);
+    assert(target == NULL); /* not the arbitrary first output: compositor picks */
     bars = NULL;
     bars_dirty = launcher_dirty = question_dirty = quick_dirty = 0;
     toast_active = 0;

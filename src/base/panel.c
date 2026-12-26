@@ -92,6 +92,151 @@ void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw,
     panel_fill(px, w, h, stride, x + bw - t, y, t, bh, color);
 }
 
+struct icon_seg { uint8_t x0, y0, x1, y1; }; /* 0..48 half-grid on a 24x24 icon box */
+
+/* Anti-aliased round-cap segment into a single-channel coverage map (no libm). */
+static void icon_cov_seg(uint8_t *cov, int sz, float ax, float ay, float bx, float by, float r)
+{
+    float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+    float outer = r + 0.5f, inner = r > 0.5f ? r - 0.5f : 0.0f;
+    float out2 = outer * outer, in2 = inner * inner, span = out2 - in2;
+    int x0 = (int)((ax < bx ? ax : bx) - outer), x1 = (int)((ax > bx ? ax : bx) + outer) + 1;
+    int y0 = (int)((ay < by ? ay : by) - outer), y1 = (int)((ay > by ? ay : by) + outer) + 1;
+    x0 = base_clamp(x0, 0, sz - 1); x1 = base_clamp(x1, 0, sz - 1);
+    y0 = base_clamp(y0, 0, sz - 1); y1 = base_clamp(y1, 0, sz - 1);
+    for (int y = y0; y <= y1; y++) {
+        float py = (float)y + 0.5f;
+        for (int x = x0; x <= x1; x++) {
+            float px = (float)x + 0.5f, t = 0.0f;
+            if (len2 > 1e-6f) {
+                t = ((px - ax) * dx + (py - ay) * dy) / len2;
+                if (t < 0.0f) t = 0.0f;
+                else if (t > 1.0f) t = 1.0f;
+            }
+            float qx = ax + t * dx - px, qy = ay + t * dy - py, d2 = qx * qx + qy * qy;
+            if (d2 >= out2) continue;
+            uint8_t a = d2 <= in2 || span <= 1e-6f ? 255u : (uint8_t)((out2 - d2) * 255.0f / span + 0.5f);
+            if (a > cov[y * sz + x]) cov[y * sz + x] = a;
+        }
+    }
+}
+
+/* 4x4 supersampled filled upward Shift arrow (tip_y .. wing_y .. base_y on 0..48 grid). */
+static void icon_cov_shift(uint8_t *cov, int sz, float tip_y, float wing_y, float base_y)
+{
+    float scale = (float)sz / 48.0f, cx = 24.0f * scale, hw = 16.0f * scale, sw = 6.0f * scale;
+    float ty = tip_y * scale, wy = wing_y * scale, by = base_y * scale, hh = wy - ty;
+    if (hh <= 0.0f) return;
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                float fy = (float)y + (float)(2 * sy + 1) * 0.125f;
+                if (fy < ty || fy > by) continue;
+                float lim = fy <= wy ? hw * (fy - ty) / hh : sw;
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = (float)x + (float)(2 * sx + 1) * 0.125f - cx;
+                    if (fx >= -lim && fx <= lim) hits++;
+                }
+            }
+            if (!hits) continue;
+            uint8_t a = (uint8_t)(hits * 255 / 16);
+            if (a > cov[y * sz + x]) cov[y * sz + x] = a;
+        }
+    }
+}
+
+void panel_icon(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh,
+                enum panel_icon icon, uint32_t fg)
+{
+    if (!px || icon == PANEL_ICON_NONE || bw <= 0 || bh <= 0 || w <= 0 || h <= 0) return;
+    int side = bw < bh ? bw : bh;
+    int sz = side * 58 / 100;
+    if (sz > side - 4) sz = side - 4;
+    if (sz > 48) sz = 48;
+    if (sz < 8) return;
+
+    static const struct icon_seg s_left[] = { {38,24,10,24}, {10,24,22,12}, {10,24,22,36} };
+    static const struct icon_seg s_right[] = { {10,24,38,24}, {38,24,26,12}, {38,24,26,36} };
+    static const struct icon_seg s_up[] = { {24,38,24,10}, {24,10,12,22}, {24,10,36,22} };
+    static const struct icon_seg s_down[] = { {24,10,24,38}, {24,38,12,26}, {24,38,36,26} };
+    static const struct icon_seg s_return[] = { {38,12,38,28}, {38,28,10,28}, {10,28,20,18}, {10,28,20,38} };
+    static const struct icon_seg s_bksp[] = {
+        {6,24,16,12}, {16,12,41,12}, {41,12,41,36}, {41,36,16,36}, {16,36,6,24},
+        {23,19,33,29}, {33,19,23,29},
+    };
+    static const struct icon_seg s_shift[] = {
+        {24,8,8,26}, {8,26,18,26}, {18,26,18,39}, {18,39,30,39}, {30,39,30,26}, {30,26,40,26}, {40,26,24,8},
+    };
+    static const struct icon_seg s_lockbar[] = { {14,41,34,41} };
+    static const struct icon_seg s_tab[] = { {8,24,32,24}, {32,24,22,14}, {32,24,22,34}, {38,12,38,36} };
+    static const struct icon_seg s_cleft[] = { {30,10,16,24}, {16,24,30,38} };
+    static const struct icon_seg s_cright[] = { {18,10,32,24}, {32,24,18,38} };
+    static const struct icon_seg s_cdown[] = { {10,17,24,31}, {24,31,38,17} };
+    static const struct icon_seg s_close[] = { {12,12,36,36}, {36,12,12,36} };
+    static const struct icon_seg s_kbd[] = {
+        {5,12,43,12}, {43,12,43,36}, {43,36,5,36}, {5,36,5,12},
+        {11,19,15,19}, {22,19,26,19}, {33,19,37,19},
+        {11,25,15,25}, {22,25,26,25}, {33,25,37,25},
+        {16,31,32,31},
+    };
+    const struct icon_seg *segs = NULL;
+    size_t nsegs = 0;
+    #define ICON_SEGS(a) do { segs = (a); nsegs = sizeof(a) / sizeof((a)[0]); } while (0)
+    switch (icon) {
+    case PANEL_ICON_LEFT:          ICON_SEGS(s_left); break;
+    case PANEL_ICON_RIGHT:         ICON_SEGS(s_right); break;
+    case PANEL_ICON_UP:            ICON_SEGS(s_up); break;
+    case PANEL_ICON_DOWN:          ICON_SEGS(s_down); break;
+    case PANEL_ICON_RETURN:        ICON_SEGS(s_return); break;
+    case PANEL_ICON_BACKSPACE:     ICON_SEGS(s_bksp); break;
+    case PANEL_ICON_SHIFT:         ICON_SEGS(s_shift); break;
+    case PANEL_ICON_SHIFT_LOCK:    ICON_SEGS(s_lockbar); break;
+    case PANEL_ICON_TAB:           ICON_SEGS(s_tab); break;
+    case PANEL_ICON_CHEVRON_LEFT:  ICON_SEGS(s_cleft); break;
+    case PANEL_ICON_CHEVRON_RIGHT: ICON_SEGS(s_cright); break;
+    case PANEL_ICON_CHEVRON_DOWN:  ICON_SEGS(s_cdown); break;
+    case PANEL_ICON_CLOSE:         ICON_SEGS(s_close); break;
+    case PANEL_ICON_KEYBOARD:      ICON_SEGS(s_kbd); break;
+    default: break;
+    }
+    #undef ICON_SEGS
+
+    uint8_t cov[48 * 48] = {0};
+    float scale = (float)sz / 48.0f;
+    float r = (float)sz * (icon == PANEL_ICON_KEYBOARD ? 0.045f : 0.055f);
+    if (r < 0.72f) r = 0.72f;
+    if (icon == PANEL_ICON_SHIFT_FILL) icon_cov_shift(cov, sz, 8.0f, 26.0f, 39.0f);
+    else if (icon == PANEL_ICON_SHIFT_LOCK) icon_cov_shift(cov, sz, 6.0f, 22.0f, 34.0f);
+    for (size_t i = 0; i < nsegs; i++) {
+        icon_cov_seg(cov, sz, segs[i].x0 * scale, segs[i].y0 * scale,
+                     segs[i].x1 * scale, segs[i].y1 * scale, r);
+    }
+
+    int ox = x0 + (bw - sz) / 2, oy = y0 + (bh - sz) / 2;
+    uint32_t fr = (fg >> 16) & 0xFFu, fg_g = (fg >> 8) & 0xFFu, fb = fg & 0xFFu;
+    for (int iy = 0; iy < sz; iy++) {
+        int dy = oy + iy;
+        if (dy < 0 || dy >= h) continue;
+        uint32_t *row = px + (size_t)dy * (size_t)stride;
+        for (int ix = 0; ix < sz; ix++) {
+            uint8_t a = cov[iy * sz + ix];
+            int dx = ox + ix;
+            if (!a || dx < 0 || dx >= w) continue;
+            uint32_t dst = row[dx];
+            if (a == 255u) {
+                row[dx] = (dst & 0xFF000000u) | (fg & 0xFFFFFFu);
+            } else {
+                uint32_t ia = 255u - a;
+                uint32_t rr = (fr * a + ((dst >> 16) & 0xFFu) * ia + 127u) / 255u;
+                uint32_t gg = (fg_g * a + ((dst >> 8) & 0xFFu) * ia + 127u) / 255u;
+                uint32_t bb = (fb * a + (dst & 0xFFu) * ia + 127u) / 255u;
+                row[dx] = (dst & 0xFF000000u) | (rr << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+}
+
 size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
 {
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *cut = p;

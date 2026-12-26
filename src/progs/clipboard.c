@@ -203,6 +203,24 @@ static const struct ext_data_control_source_v1_listener source_listener = {
     .send = source_send, .cancelled = source_drop,
 };
 
+static int add_file_uri_format(struct contents *c, const struct blob *gnome)
+{
+    const char *data = base_memfd_map_sealed(gnome->fd, gnome->size, F_SEAL_WRITE, 0);
+    if (!data) return -1;
+    size_t size;
+    char *uris = clipboard_gnome_to_uris(data, gnome->size, &size);
+    munmap((void *)data, gnome->size);
+    int fd = uris && size <= limit - gnome->size ? base_memfd_sealed("clipboard-uris", size, uris) : -1;
+    free(uris);
+    if (fd < 0) return -1;
+    struct blob *b = malloc(sizeof *b);
+    if (!b) { close(fd); return -1; }
+    *b = (struct blob){ .fd = fd, .size = size, .refs = 1 };
+    int status = add_format(c, CLIPBOARD_MIME_URI, b);
+    blob_drop(b);
+    return status;
+}
+
 static void publish(int which, int force);
 
 /* Shared wl_callback listener: either a selection's published sync (data points
@@ -849,17 +867,26 @@ int main(int argc, char **argv)
                 struct selection *sel = &selections[c->message.selection];
                 uint32_t op = c->message.operation;
                 int png = op == CLIPBOARD_GET_PNG || op == CLIPBOARD_SET_PNG;
+                int files = op == CLIPBOARD_SET_FILES || op == CLIPBOARD_GET_FILES || op == CLIPBOARD_HAS_FILES;
                 if (png) op = op == CLIPBOARD_GET_PNG ? CLIPBOARD_GET : CLIPBOARD_SET;
+                else if (files && op != CLIPBOARD_HAS_FILES) op = op == CLIPBOARD_GET_FILES ? CLIPBOARD_GET : CLIPBOARD_SET;
                 int status = CLIPBOARD_OK, replied = 0, response_fd = -1;
+                if (files && c->message.selection != CLIPBOARD_REGULAR) op = UINT32_MAX;
                 switch (op) {
+                case CLIPBOARD_HAS_FILES:
                 case CLIPBOARD_GET:
+                    if (files) c->message.generation = sel->revision;
                     if (sel->offer) status = CLIPBOARD_BUSY;
                     else if (sel->failed) status = CLIPBOARD_FAILED;
                     else if (!sel->present) status = CLIPBOARD_EMPTY;
                     else {
-                        struct blob *b = find_format(&sel->saved, png ? "image/png" : NULL);
+                        struct blob *b = find_format(&sel->saved, files ? CLIPBOARD_MIME_GNOME : png ? "image/png" : NULL);
+                        if (files) {
+                            c->message.selection = b ? CLIPBOARD_FILE_GNOME : CLIPBOARD_FILE_URIS;
+                            if (!b) b = find_format(&sel->saved, CLIPBOARD_MIME_URI);
+                        }
                         if (!b) status = CLIPBOARD_NO_TEXT;
-                        else { c->message.length = b->size; response_fd = b->fd; }
+                        else if (op == CLIPBOARD_GET) { c->message.length = b->size; response_fd = b->fd; }
                     }
                     break;
                 case CLIPBOARD_SET: {
@@ -874,13 +901,15 @@ int main(int argc, char **argv)
                     if (!b) { status = CLIPBOARD_FAILED; break; }
                     *b = (struct blob){ .fd = data, .size = (size_t)c->message.length, .refs = 1 };
                     data = -1;
-                    const char *const image_mimes[] = { "image/png", NULL };
-                    const char *const *mimes = png ? image_mimes : clipboard_text_mimes;
+                    const char *const one_mime[] = { files ? CLIPBOARD_MIME_GNOME : "image/png", NULL };
+                    const char *const *mimes = png || files ? one_mime : clipboard_text_mimes;
                     int added = 0;
                     for (; *mimes && added == 0; mimes++) added = add_format(&next_c, *mimes, b);
+                    if (files && added == 0) added = add_file_uri_format(&next_c, b);
                     blob_drop(b); /* each format holds its own reference */
                     if (added < 0) { contents_replace(&next_c, NULL); status = CLIPBOARD_FAILED; break; }
                     selection_commit((int)c->message.selection, &next_c, 1, SELECTION_LOCAL);
+                    if (files) c->message.generation = sel->revision;
                     break;
                 }
                 case CLIPBOARD_CLEAR:

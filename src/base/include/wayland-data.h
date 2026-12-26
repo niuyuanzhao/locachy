@@ -32,6 +32,9 @@ WL_DATA_WEAK int wl_data_active(void);
 WL_DATA_WEAK int wl_data_clipboard_get(int primary, const char *mime, int *fd, size_t *size);
 WL_DATA_WEAK int wl_data_clipboard_set(int primary, const char *mime, const void *data, size_t size);
 WL_DATA_WEAK int wl_data_clipboard_clear(int primary);
+/* A metadata-only query, never receiving clipboard bytes. */
+WL_DATA_WEAK int wl_data_clipboard_has_files(void);
+WL_DATA_WEAK uint64_t wl_data_clipboard_revision(void);
 /* The serial of the last pointer button event (the press of a held button
  * while a drag is in progress), from the window backend; 0 if none. */
 WL_DATA_WEAK uint32_t wl_data_press_serial(void);

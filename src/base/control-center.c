@@ -338,7 +338,12 @@ int cc_paint(struct cc_state *cc, uint32_t *px, int buf_w, int buf_h, int stride
         cc_button(&v, edit_x0, y, edit_x1, y + title_h, CC_HIT_EDIT, 0, _("Edit"), 0, 0, v.f);
         title_x1 = edit_x0 - gap / 2;
     }
-    cc_button(&v, close_x0, y, right, y + title_h, CC_HIT_CLOSE, 0, "X", 0, 0, v.fb);
+    int close_lit = cc_button(&v, close_x0, y, right, y + title_h, CC_HIT_CLOSE, 0, NULL, 0, 0, v.fb);
+    if (v.px) {
+        uint32_t c_fg = close_lit ? theme_argb(THEME_ON_ACCENT, 0xFFFFFFFFu) : fg;
+        panel_icon(v.px, v.bw, v.bh, v.stride, v.ox + close_x0, v.oy + y, right - close_x0, title_h,
+                   PANEL_ICON_CLOSE, c_fg);
+    }
     cc_text(&v, y, title_h, _("Control Center"), title_x1 - pad, accent_t, v.fb);
     cc_fill(&v, pad, y + title_h + gap / 2, right - pad, 1, border);
     y += title_h + gap;

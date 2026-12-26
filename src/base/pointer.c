@@ -153,7 +153,7 @@ static double pinch_last;            /* finger distance (mm), or libinput's scal
  * tests and process 1 link cleanly without screen.c. */
 __attribute__((weak)) int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
 static uint32_t osk_touch_slots;     /* touch slots currently owned by direct OSK */
-static uint32_t osk_mouse_grab;      /* the button (BTN_LEFT, BTN_MIDDLE) whose press the screen took */
+static uint32_t osk_mouse_grab;      /* button bits whose presses the direct overlay took */
 #define OSK_MOUSE_SLOT 30            /* synthetic slot id for mouse testing of direct OSK */
 
 /* The cell at (x, y) and its output: when extended, the output's own cells
@@ -361,18 +361,19 @@ static void pointer_hover(void)
  * internal panel) in desktop coordinates, its native pixels over its scale,
  * whatever output is drawn on. *transform (optional) receives that output's
  * wl_output transform (0..3) so normalized device coordinates turn to match. */
-__attribute__((unused))
 static void absolute_area(int *x, int *y, int *w, int *h, int *transform)
 {
     struct screen_output o;
     int got = screen_output_get(0, &o) == 0;
     if (transform) *transform = got ? (o.transform & 3) : 0;
-    if (screen_is_extended() && got) {
-        *x = o.x; *y = o.y; *w = o.width; *h = o.height;
-        return;
-    }
     *x = *y = 0;
-    screen_pixels(w, h);
+    if (got && screen_is_extended()) {
+        *x = o.x; *y = o.y; *w = o.width; *h = o.height;
+    } else if (got) {
+        *w = o.pixel_width; *h = o.pixel_height;
+    } else {
+        screen_pixels(w, h);
+    }
 }
 
 /* Map normalized device coordinates (nx, ny in [0, 1]) through the target
@@ -405,9 +406,10 @@ static void moved_delta(double dx, double dy)
     if (screen_is_extended()) {
         keep_on_outputs();
     } else {
-        screen_pixels(&w, &h);
-        px = px < 0 ? 0 : px > w - 1 ? w - 1 : px;
-        py = py < 0 ? 0 : py > h - 1 ? h - 1 : py;
+        int x, y;
+        absolute_area(&x, &y, &w, &h, NULL);
+        px = px < 0 || w < 1 ? 0 : px > w - 1 ? w - 1 : px;
+        py = py < 0 || h < 1 ? 0 : py > h - 1 ? h - 1 : py;
     }
     if (crossing) {
         /* Process 1 hands the devices to the other program. */
@@ -426,7 +428,7 @@ static void moved_delta(double dx, double dy)
     int ix = (int)px, iy = (int)py;
     cursor_move_to(ix, iy);
     pointer_hover();
-    if (osk_mouse_grab == BTN_LEFT && screen_osk_pointer) {
+    if ((osk_mouse_grab & 1u) && screen_osk_pointer) {
         screen_osk_pointer(SCREEN_OSK_MOVE, OSK_MOUSE_SLOT, ix, iy);
         return;
     }
@@ -472,6 +474,22 @@ static void press(int code, int pressed, int slack)
 
 void pointer_window_button(int code, int pressed)
 {
+    /* A press the direct overlays take keeps its matching release. */
+    if (!raw_direct && screen_osk_pointer) {
+        int x = (int)px, y = (int)py;
+        uint32_t grab = code == BTN_LEFT ? 1u : code == BTN_MIDDLE ? 2u : 0;
+        if (pressed) {
+            if (code == BTN_RIGHT && screen_osk_pointer(SCREEN_OSK_HOVER, OSK_MOUSE_SLOT, x, y)) return;
+            if (grab && screen_osk_pointer(code == BTN_LEFT ? SCREEN_OSK_DOWN : SCREEN_OSK_MIDDLE, OSK_MOUSE_SLOT, x, y)) {
+                osk_mouse_grab |= grab;
+                return;
+            }
+        } else if (osk_mouse_grab & grab) {
+            osk_mouse_grab &= ~grab;
+            if (code == BTN_LEFT) screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, x, y);
+            return;
+        }
+    }
     press(code, pressed, 4 * (int)(screen_scale() + 0.5));
 }
 
@@ -1002,19 +1020,6 @@ static void handle(struct libinput_event *ev, enum libinput_event_type type)
         struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
         int code = (int)libinput_event_pointer_get_button(p);
         int pressed = libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
-        /* A press the screen's bar, keyboard or Control Center takes keeps its release. */
-        if (!raw_direct && screen_osk_pointer && (code == BTN_LEFT || code == BTN_MIDDLE)) {
-            if (pressed && screen_osk_pointer(code == BTN_LEFT ? SCREEN_OSK_DOWN : SCREEN_OSK_MIDDLE, OSK_MOUSE_SLOT,
-                                              (int)px, (int)py)) {
-                osk_mouse_grab = (uint32_t)code;
-                break;
-            }
-            if (!pressed && osk_mouse_grab == (uint32_t)code) {
-                osk_mouse_grab = 0;
-                if (code == BTN_LEFT) screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, (int)px, (int)py);
-                break;
-            }
-        }
         pointer_window_button(code, pressed);
         break;
     }
@@ -1245,9 +1250,9 @@ void pointer_resume(void)
 int pointer_open(void)
 {
     if (!wanted) {
-        int w, h;
-        screen_pixels(&w, &h);
-        px = w / 2; py = h / 2;
+        int x, y, w, h;
+        absolute_area(&x, &y, &w, &h, NULL);
+        px = x + w / 2; py = y + h / 2;
         last_cursor_valid = 0;
         cursor_move_to((int)px, (int)py); /* shown there before any motion */
     }

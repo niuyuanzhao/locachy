@@ -30,6 +30,7 @@
 #include "clipboard.h"
 #include "file-io.h"
 #include "ui-form.h"
+#include "wayland-backend.h"
 
 /* The high byte distinguishes default/indexed colors from literal RGB.
  * Store these in the grid and history; only resolve them when drawing. */
@@ -840,6 +841,7 @@ int main(int argc, char **argv)
     }
 
     screen_open(BASE_FONT);
+    if (wl_backend_text_input) wl_backend_text_input(1, 0);
     const char *keymap = getenv("LOCACHY_KEYMAP_TABLE");
     if (keymap && (keymap[0] != '/' || keys_layout_load(keymap) < 0)) {
         say("term: cannot load the explicit keyboard table");

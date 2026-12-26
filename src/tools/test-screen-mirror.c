@@ -28,6 +28,15 @@ static int mock_open(const char *path, int flags, ...);
 #define monitor_conf(n, o) test_monitor_conf(n, o)
 #define monitor_internal test_monitor_internal
 #define keys_inject test_keys_inject
+#define osk_init test_osk_init
+#define osk_set_row_height test_osk_set_row_height
+#define osk_set_visibility test_osk_set_visibility
+#define osk_height test_osk_height
+#define osk_set_size test_osk_set_size
+#define osk_draw test_osk_draw
+#define osk_touch test_osk_touch
+#define base_screenshot_save_rgb test_screenshot_save_rgb
+#define cc_layout_size test_cc_layout_size
 #include "base.h"
 #undef TABLET_STATE
 #define TABLET_STATE tablet_state
@@ -39,6 +48,15 @@ static char tablet_state[64] = "/run/locachy/tablet";
 #undef monitor_profiles_select_sysfs
 #undef monitor_internal
 #undef keys_inject
+#undef cc_layout_size
+#undef base_screenshot_save_rgb
+#undef osk_touch
+#undef osk_draw
+#undef osk_set_size
+#undef osk_height
+#undef osk_set_visibility
+#undef osk_set_row_height
+#undef osk_init
 #undef monitor_conf
 #undef ioctl
 #undef mmap
@@ -150,7 +168,59 @@ const struct panel_font *panel_font(int h, int bold)
     return NULL;
 }
 /* The bar's status (test_live_bar): its text is the status's version. */
-static int status_version, status_events, snapshot_draws, audio_held = -1, tablet_mode, repaints;
+static int status_version, status_events, snapshot_draws, audio_held = -1, tablet_mode, repaints, shown_keys;
+static int osk_fixture, osk_touches;
+static uint32_t screenshot_height;
+
+/* Keyboard raster and input stand-ins; test-osk exercises the real key layout. */
+void test_osk_init(struct osk *k, int dock) { *k = (struct osk){ .dock = dock }; }
+void test_osk_set_row_height(struct osk *k, int h) { k->row_px = h; }
+int test_osk_set_visibility(struct osk *k, enum osk_vis_cmd cmd)
+{
+    enum osk_vis v = cmd == OSK_VIS_HIDE ? OSK_HIDDEN : cmd == OSK_VIS_COLLAPSE ? OSK_BAR : OSK_FULL;
+    if (v == k->vis) return 0;
+    k->vis = v;
+    return k->dirty = 1;
+}
+int test_osk_height(const struct osk *k, int w, int h, int scale)
+{
+    (void)w; (void)h; (void)scale;
+    return osk_fixture && k->vis ? (k->vis == OSK_FULL ? 3 : 1) : 0;
+}
+void test_osk_set_size(struct osk *k, int w, int h, int s)
+{
+    k->dirty |= k->width != w || k->height != h || k->scale120 != s;
+    k->width = w; k->height = h; k->scale120 = s;
+}
+void test_osk_draw(struct osk *k, uint32_t *p, int w, int h, int stride, int y0)
+{
+    assert(k->width == w && k->height == h - y0);
+    for (int y = y0; y < h; y++) for (int x = 0; x < w; x++) p[y * stride + x] = 0xABCDEF;
+}
+int test_osk_touch(struct osk *k, enum osk_touch_ev ev, int slot, int x, int y, long long now,
+                   osk_emit_fn emit, void *arg)
+{
+    (void)slot; (void)now; (void)emit; (void)arg;
+    if (ev == OSK_TOUCH_DOWN) {
+        assert(x >= 0 && x < k->width && y >= 0 && y < k->height);
+        osk_touches++;
+    }
+    return 0;
+}
+int test_screenshot_save_rgb(const char *path, const uint32_t *p, size_t stride, uint32_t w, uint32_t h,
+                             char *saved, size_t size)
+{
+    (void)path; (void)saved; (void)size;
+    assert(stride == w && p[(h - 1) * stride] != 0xABCDEF);
+    screenshot_height = h;
+    errno = EIO; /* no clipboard or disk writes in this fixture */
+    return -1;
+}
+void test_cc_layout_size(const struct cc_state *cc, uint32_t scale, int w, int h, int *rw, int *rh)
+{
+    (void)cc; (void)scale;
+    *rw = w; *rh = h;
+}
 static char sent[4][64];
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
 {
@@ -164,6 +234,7 @@ void test_keys_inject(int key, int value, const char *text)
 {
     (void)value; (void)text;
     repaints += key == K_REPAINT;
+    shown_keys += key == K_SHOWN;
 }
 void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
                          int reserve, struct panel_layout *layout)
@@ -240,6 +311,7 @@ static int mock_ioctl(int fd, unsigned long request, ...)
             if (lower_resolution) {
                 modes[0].hdisplay = 4; modes[0].vdisplay = 3;
             }
+            if (osk_fixture && id == 102) modes[0].vdisplay = modes[1].vdisplay = 12;
             memcpy((void *)(uintptr_t)c->modes_ptr, modes, sizeof modes);
         }
         if (c->count_encoders >= 2) {
@@ -1414,9 +1486,98 @@ static void test_pictures(void)
     assert(darkened == 2 && closefb_lines == 1 && !frames && !buffers && !mappings);
     puts("PASS without CLOSEFB the framebuffers are removed as before, said once");
     forget_canvases();
+    direct_osk = (struct osk){ 0 };
+    direct_osk_ready = 0;
     live = 0;
     memset(crtcs, 0, sizeof crtcs);
     unlink(test_font);
+}
+
+static void check_dock_output(int output, int is_input, void *arg)
+{
+    int *visits = arg, w, h;
+    struct screen_output info;
+    assert(screen_output_current() == output && screen_output_get(output, &info) == 0);
+    screen_pixels(&w, &h);
+    assert(w == info.pixel_width && h == info.pixel_height - (is_input ? screen_osk_height() : 0));
+    assert(screen_rows() == info.rows);
+    *visits |= 1 << output;
+}
+
+static void test_dock_osk(void)
+{
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    test_osk_init(&direct_osk, 1);
+    direct_osk_ready = 1;
+    osk_fixture = 1;
+    assert(screen_take(8));
+    struct output_surface *c = drawing_surface;
+    int w = c->width, h = c->height, full_rows = screen_rows(), pw, ph;
+    screen_fill_px(0, 0, w, h, 0x112233);
+    screen_flush();
+    int shown = shown_keys, repainted = repaints;
+    screen_osk_set(OSK_FULL);
+    screen_pixels(&pw, &ph);
+    assert(pw == w && ph == h - screen_osk_height() && ph < h);
+    assert(c->height == (uint32_t)h && screen_rows() < full_rows && shown_keys == shown + 1);
+    struct screen_output info;
+    assert(screen_output_get(0, &info) == 0 && info.pixel_height == h && info.rows == screen_rows());
+    assert(direct_cc_geometry(c).y + direct_cc_geometry(c).h <= ph);
+    screen_fill(0, 0, screen_cols(), full_rows, 0x445566);
+    assert(c->pixels[(ph - 1) * w] == 0x445566);
+    uint32_t src[] = { 0x123456, 0x789ABC };
+    screen_blit(0, ph - 1, 1, 2, src, 1);
+    screen_text(0, screen_rows(), "A", 0xFFFFFF, 0xFFFFFF);
+    screen_flush();
+    assert(c->pixels[(ph - 1) * w] == src[0] && c->pixels[ph * w] == 0x112233);
+    assert(*(uint32_t *)(outputs[0].map + ph * outputs[0].pitch) == 0xABCDEF);
+    assert(!screen_osk_pointer(SCREEN_OSK_HOVER, 0, 0, ph - 1));
+    assert(screen_osk_pointer(SCREEN_OSK_HOVER, 0, 0, ph));
+    assert(!screen_osk_pointer(SCREEN_OSK_DOWN, 0, 0, ph - 1));
+    assert(screen_osk_pointer(SCREEN_OSK_DOWN, 0, 0, ph) && osk_touches == 1);
+    screen_osk_set(OSK_FULL);
+    assert(shown_keys == shown + 1 && repaints == repainted);
+    screen_osk_set(OSK_BAR);
+    assert(screen_osk_height() == 1 && shown_keys == shown + 2);
+    direct_take_screenshot(0);
+    assert(screenshot_height == (uint32_t)h - 1 && screen_rows() == full_rows && shown_keys == shown + 3);
+    assert(*(uint32_t *)(outputs[0].map + (h - 1) * outputs[0].pitch) == 0x112233);
+
+    direct_osk.dock = 0;
+    screen_osk_set(OSK_FULL);
+    screen_pixels(&pw, &ph);
+    assert(ph == h && screen_rows() == full_rows && repaints == repainted + 1);
+    screen_fill_px(0, 0, w, h, 0x665544);
+    screen_flush();
+    assert(c->pixels[(h - 1) * w] == 0x665544);
+    assert(*(uint32_t *)(outputs[0].map + (h - 1) * outputs[0].pitch) == 0xABCDEF);
+    direct_take_screenshot(0);
+    assert(screenshot_height == (uint32_t)h && repaints == repainted + 2 && shown_keys == shown + 3);
+    assert(*(uint32_t *)(outputs[0].map + (h - 1) * outputs[0].pitch) == 0x665544);
+
+    assert(screen_extended(1) && screen_output_count() == 2);
+    direct_osk.dock = 1;
+    screen_osk_set(OSK_FULL);
+    shown = shown_keys;
+    int visited = 0;
+    screen_draw_outputs(0, check_dock_output, &visited);
+    assert(visited == 3 && shown_keys == shown);
+    visited = 0;
+    screen_draw_outputs(1, check_dock_output, &visited);
+    assert(visited == 3 && shown_keys == shown + 1 && screen_output_current() == 1);
+    screen_flush();
+    assert(shown_keys == shown + 1);
+    direct_osk.dock = 0;
+    direct_osk_emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_DOCK_TOGGLE }, NULL);
+    assert(!drawing_surface->reserved_h && shown_keys == shown + 2);
+    screen_osk_set(OSK_HIDDEN);
+    screen_release();
+    forget_canvases();
+    mirrored = (struct output_surface){ .glyph_mag = 1, .bar_h = PANEL_H };
+    direct_osk_ready = osk_fixture = 0;
+    unlink(test_font);
+    puts("PASS direct OSK docks only on the active canvas, clips app paint, redraws once, and preserves Float screenshots");
 }
 
 int main(void)
@@ -1494,6 +1655,7 @@ int main(void)
     test_pictures();
     test_live_bar();
     test_tablet_repaint();
+    test_dock_osk();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");
     return 0;

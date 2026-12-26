@@ -36,12 +36,12 @@
 /* Text is one kind under every name of clipboard_text_mimes (matched by
  * clipboard_text_mime_rank, as the host service matches it); the other
  * types are matched exactly. */
-enum { M_TEXT = 1, M_PNG = 2, M_URI = 4, M_TRANSFER = 8, M_FILES = 16 };
+enum { M_TEXT = 1, M_PNG = 2, M_URI = 4, M_TRANSFER = 8, M_FILES = 16, M_GNOME = 32 };
 #define M_KEY (M_TRANSFER | M_FILES) /* a document-portal file transfer key */
 static const struct { const char *name; unsigned bit; } mime_names[] = {
     { "image/png", M_PNG },
     { "application/vnd.portal.filetransfer", M_TRANSFER }, { "application/vnd.portal.files", M_FILES },
-    { "text/uri-list", M_URI },
+    { CLIPBOARD_MIME_GNOME, M_GNOME }, { CLIPBOARD_MIME_URI, M_URI },
 };
 #define NMIMES (sizeof mime_names / sizeof mime_names[0])
 
@@ -102,7 +102,7 @@ static void blob_put(struct blob *b)
 /* What this client offers: a selection (regular, primary) or a drag. */
 struct offered {
     void *source; /* wl_data_source, or zwp_primary_selection_source_v1 */
-    struct blob *blob, *key; /* key: what M_KEY types get (a drag with one) */
+    struct blob *blob, *key, *uris; /* alternate payloads: portal key, URI list */
     unsigned kind;
     int primary;
 };
@@ -190,6 +190,7 @@ static void offered_clear(struct offered *o)
     }
     blob_put(o->blob);
     blob_put(o->key);
+    blob_put(o->uris);
     memset(o, 0, sizeof *o);
     if (o == &ds.drag) {
         ds.drag_active = ds.drag_dropped = 0;
@@ -221,6 +222,11 @@ static void selection_observed(int which, void *offer)
 
 /* --- What we offer --- */
 
+static struct blob *offered_blob(const struct offered *o, unsigned bit)
+{
+    return bit & M_KEY ? o->key : (bit & M_URI) && o->uris ? o->uris : o->blob;
+}
+
 static void source_send(void *data, void *src, const char *mime, int32_t fd)
 {
     struct offered *o = data;
@@ -237,7 +243,7 @@ static void source_send(void *data, void *src, const char *mime, int32_t fd)
             }
             probe->served = 1;
         }
-        queue_write(fd, !o->primary && (bit & M_KEY) ? o->key : o->blob);
+        queue_write(fd, offered_blob(o, bit));
         /* Before version 3 nothing else says a drop was read (a drag with a
          * key needs version 3: receivers ask for it on entering). */
         if (!o->primary && o == &ds.drag && !o->key && wl_proxy_get_version((struct wl_proxy *)src) < 3) {
@@ -471,6 +477,22 @@ static void selection_receive(int which, void *offer, const char *name, int fd)
     else wl_data_offer_receive(offer, name, fd);
 }
 
+static int selection_payload(struct offered *o, unsigned kind, const void *data, size_t size)
+{
+    o->kind = kind;
+    o->blob = blob_new(data, size);
+    if (!o->blob) return -1;
+    if (kind & M_GNOME) {
+        size_t uris_size;
+        char *uris = clipboard_gnome_to_uris(data, size, &uris_size);
+        if (uris && uris_size <= CLIPBOARD_DEFAULT_LIMIT - size) o->uris = blob_new(uris, uris_size);
+        free(uris);
+        if (!o->uris) return -1;
+        o->kind |= M_URI;
+    }
+    return 0;
+}
+
 static int selection_change(int which, unsigned kind, const void *data, size_t size)
 {
     unsigned focus = wl_backend_keyboard_focus_generation();
@@ -492,10 +514,9 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
     }
     if (kind) {
         o = &ds.slots[which][ds.own[which] == &ds.slots[which][0]];
-        o->blob = blob_new(data, size);
-        o->kind = kind;
         o->primary = which == CLIPBOARD_PRIMARY;
-        if (!o->blob) goto out;
+        if (selection_payload(o, kind, data, size) < 0) goto out;
+        kind = o->kind;
         o->source = o->primary ? (void *)zwp_primary_selection_device_manager_v1_create_source(ds.primary_manager) :
                                  wl_data_device_manager_create_data_source(ds.manager);
         if (!o->source || wl_proxy_add_dispatcher(o->source, source_event, NULL, o) < 0) goto out;
@@ -581,7 +602,8 @@ out:
 int wl_data_clipboard_set(int primary, const char *mime, const void *data, size_t size)
 {
     unsigned kind = kind_of(mime);
-    return kind ? selection_change(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, kind, data, size) : CLIPBOARD_FAILED;
+    if (!kind || (size && !data) || (primary && (kind & (M_GNOME | M_URI)))) return CLIPBOARD_FAILED;
+    return selection_change(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, kind, data, size);
 }
 
 int wl_data_clipboard_clear(int primary)
@@ -596,14 +618,20 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     unsigned want = kind_of(mime);
     int which = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR;
     if (!ds.display || !want || (primary ? !ds.primary_device : !ds.device)) return CLIPBOARD_FAILED;
+    if (want & (M_URI | M_GNOME)) {
+        /* Dispatch already queued selection changes before consulting ds.own. */
+        if (wl_display_dispatch_pending(ds.display) < 0) return CLIPBOARD_FAILED;
+    }
     /* Our own selection is read here: asking the compositor for it would
      * wait for this very loop to answer. */
     struct offered *o = ds.own[which];
     if (o) {
         if (!(o->kind & want)) return CLIPBOARD_NO_TEXT;
-        *out_fd = base_memfd_sealed("clipboard-data", o->blob->size, o->blob->data);
+        struct blob *b = offered_blob(o, want);
+        if (!b) return CLIPBOARD_NO_TEXT;
+        *out_fd = base_memfd_sealed("clipboard-data", b->size, b->data);
         if (*out_fd < 0) return CLIPBOARD_FAILED;
-        *out_size = o->blob->size;
+        *out_size = b->size;
         return CLIPBOARD_OK;
     }
     void *offer = selection_offer(which);
@@ -654,6 +682,15 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     free(buf);
     return status;
 }
+
+int wl_data_clipboard_has_files(void)
+{
+    unsigned want = M_URI | M_GNOME;
+    struct offered *o = ds.own[CLIPBOARD_REGULAR];
+    return o ? (o->kind & want) != 0 : selection_mime(ds.offer, want) != NULL;
+}
+
+uint64_t wl_data_clipboard_revision(void) { return ds.observed_revision[CLIPBOARD_REGULAR]; }
 
 uint32_t wl_data_press_serial(void) { return wl_backend_press_serial(); }
 
@@ -715,6 +752,8 @@ int wl_data_active(void) { return 0; }
 int wl_data_clipboard_get(int p, const char *m, int *f, size_t *s) { (void)p;(void)m;*f=-1;*s=0; return CLIPBOARD_FAILED; }
 int wl_data_clipboard_set(int p, const char *m, const void *d, size_t s) { (void)p;(void)m;(void)d;(void)s; return CLIPBOARD_FAILED; }
 int wl_data_clipboard_clear(int p) { (void)p; return CLIPBOARD_FAILED; }
+int wl_data_clipboard_has_files(void) { return 0; }
+uint64_t wl_data_clipboard_revision(void) { return 0; }
 uint32_t wl_data_press_serial(void) { return 0; }
 int wl_data_drag_start(const char *u, size_t s, const char *k, uint32_t ser, void (*e)(int, void *), void *d)
 { (void)u;(void)s;(void)k;(void)ser;(void)e;(void)d; return -1; }

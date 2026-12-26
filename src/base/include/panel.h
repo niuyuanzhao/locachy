@@ -5,6 +5,28 @@
 
 void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, int t, uint32_t color);
 
+enum panel_icon {
+    PANEL_ICON_NONE = 0,
+    PANEL_ICON_LEFT,
+    PANEL_ICON_RIGHT,
+    PANEL_ICON_UP,
+    PANEL_ICON_DOWN,
+    PANEL_ICON_RETURN,
+    PANEL_ICON_BACKSPACE,
+    PANEL_ICON_SHIFT,
+    PANEL_ICON_SHIFT_FILL,
+    PANEL_ICON_SHIFT_LOCK,
+    PANEL_ICON_TAB,
+    PANEL_ICON_CHEVRON_LEFT,
+    PANEL_ICON_CHEVRON_RIGHT,
+    PANEL_ICON_CHEVRON_DOWN,
+    PANEL_ICON_CLOSE,
+    PANEL_ICON_KEYBOARD,
+};
+
+void panel_icon(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh,
+                enum panel_icon icon, uint32_t fg);
+
 #define PANEL_HITS_MAX 16
 
 struct panel_snapshot {

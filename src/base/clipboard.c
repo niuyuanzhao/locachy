@@ -5,15 +5,19 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "clipboard.h"
+#include "internal.h"
 #include "include/session.h"
 #include "include/wayland-data.h"
 #include "include/tty-backend.h"
@@ -144,6 +148,203 @@ int clipboard_set_png(const void *png, size_t size)
     return set_as("image/png", CLIPBOARD_SET_PNG, 0, png, size);
 }
 
+char *clipboard_uri_list(const char *const *paths, size_t count, size_t *size)
+{
+    *size = 0;
+    if (!paths || !count) return NULL;
+    char *data = NULL;
+    size_t len = 0;
+    FILE *out = open_memstream(&data, &len);
+    if (!out) return NULL;
+    int ok = 1;
+    size_t total = 0;
+    for (size_t i = 0; i < count && ok; i++) {
+        char encoded[3 * PATH_MAX];
+        ok = paths[i] && paths[i][0] == '/' &&
+             base_percent_path_encode(paths[i], encoded, sizeof encoded) == 0;
+        if (!ok) break;
+        size_t line = sizeof "file://\r\n" - 1 + strlen(encoded);
+        ok = line <= CLIPBOARD_DEFAULT_LIMIT - total && fprintf(out, "file://%s\r\n", encoded) >= 0;
+        total += line;
+    }
+    if (fclose(out) < 0 || !ok) { free(data); return NULL; }
+    *size = len;
+    return data;
+}
+
+/* An x-special/gnome-copied-files header followed by local URI lines. */
+static size_t gnome_header(const char *data, size_t size, int *cut)
+{
+    *cut = size >= 4 && memcmp(data, "cut\n", 4) == 0;
+    return *cut ? 4 : size >= 5 && memcmp(data, "copy\n", 5) == 0 ? 5 : 0;
+}
+
+/* Returns one decoded local path, a blank/comment line, or a malformed URI.
+ * The authority may be absent or localhost, never a remote machine. */
+static int uri_path(const char *line, size_t len, char path[PATH_MAX])
+{
+    if (!len || *line == '#') return 0;
+    if (len < 8 || strncasecmp(line, "file://", 7)) return -1;
+    line += 7; len -= 7;
+    if (len >= 10 && !strncasecmp(line, "localhost/", 10)) { line += 9; len -= 9; }
+    char encoded[3 * PATH_MAX];
+    if (line[0] != '/' || len >= sizeof encoded) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)line[i];
+        if (c <= ' ' || c == 127 || c == '#' || c == '?') return -1;
+        if (c == '%') {
+            if (len - i < 3 || base_hex_nibble(line[i + 1]) < 0 || base_hex_nibble(line[i + 2]) < 0) return -1;
+            i += 2;
+        }
+    }
+    memcpy(encoded, line, len);
+    encoded[len] = '\0';
+    return base_percent_path_decode(encoded, path, PATH_MAX) == 0 ? 1 : -1;
+}
+
+/* Walk one format without duplicating decoding or line validation. For output,
+ * keep the original encoded URI spelling and use RFC 2483 CRLF separators. */
+static int file_list_walk(const char *data, size_t size, int gnome, int *cut,
+                          char ***paths, size_t *count, FILE *uris)
+{
+    if (!size || size > CLIPBOARD_DEFAULT_LIMIT || memchr(data, '\0', size)) return -1;
+    size_t off = gnome ? gnome_header(data, size, cut) : 0;
+    if (gnome && !off) return -1;
+    int cap = 0;
+    size_t n = 0, written = 0;
+    while (off < size) {
+        const char *line = data + off, *lf = memchr(line, '\n', size - off);
+        size_t len = lf ? (size_t)(lf - line) : size - off;
+        off += len + (lf != NULL);
+        if (len && line[len - 1] == '\r') len--;
+        char path[PATH_MAX];
+        int valid = uri_path(line, len, path);
+        if (valid < 0) return -1;
+        if (!valid) continue;
+        if (uris) {
+            if (len + 2 > CLIPBOARD_DEFAULT_LIMIT - written ||
+                fwrite(line, 1, len, uris) != len || fputs("\r\n", uris) < 0) return -1;
+            written += len + 2;
+        }
+        if (paths) {
+            if (!base_grow(paths, &cap, n + 1, sizeof **paths) || !((*paths)[n] = strdup(path))) return -1;
+            *count = n + 1;
+        }
+        n++;
+    }
+    return n ? 0 : -1;
+}
+
+char *clipboard_gnome_to_uris(const char *data, size_t size, size_t *out_size)
+{
+    char *uris = NULL;
+    *out_size = 0;
+    FILE *out = open_memstream(&uris, out_size);
+    if (!out) return NULL;
+    int cut, ok = file_list_walk(data, size, 1, &cut, NULL, NULL, out) == 0;
+    if (fclose(out) < 0 || !ok) { free(uris); *out_size = 0; return NULL; }
+    return uris;
+}
+
+int clipboard_set_files_tracked(const char *const *paths, size_t count, int cut, uint64_t *revision)
+{
+    if (revision) *revision = 0;
+    size_t size;
+    char *uris = clipboard_uri_list(paths, count, &size);
+    if (!uris) return CLIPBOARD_FAILED;
+    const char *header = cut ? "cut\n" : "copy\n";
+    size_t head = strlen(header), used = head;
+    char *data = malloc(head + size);
+    if (!data) { free(uris); return CLIPBOARD_FAILED; }
+    memcpy(data, header, head);
+    for (size_t i = 0; i < size; i++) if (uris[i] != '\r') data[used++] = uris[i];
+    free(uris);
+    int result = CLIPBOARD_FAILED;
+    if (used <= CLIPBOARD_DEFAULT_LIMIT && wayland_selection()) {
+        result = wl_data_clipboard_set(0, CLIPBOARD_MIME_GNOME, data, used);
+        if (result == CLIPBOARD_OK && revision && wl_data_clipboard_revision)
+            *revision = wl_data_clipboard_revision() * 2 + 1;
+    } else if (used <= CLIPBOARD_DEFAULT_LIMIT) {
+        int fd = base_memfd_sealed("clipboard-files", used, data);
+        if (fd >= 0) {
+            struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_SET_FILES,
+                .length = used };
+            int sent = fd;
+            result = clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS);
+            if (fd >= 0 && fd != sent) close(fd);
+            close(sent);
+            if (result == CLIPBOARD_OK && revision) *revision = m.generation * 2 + 2;
+        }
+    }
+    free(data);
+    return result;
+}
+
+int clipboard_set_files(const char *const *paths, size_t count, int cut)
+{
+    return clipboard_set_files_tracked(paths, count, cut, NULL);
+}
+
+int clipboard_get_files_tracked(char ***paths, size_t *count, int *cut, uint64_t *revision)
+{
+    if (revision) *revision = 0;
+    *paths = NULL;
+    *count = 0;
+    *cut = 0;
+    int status, fd = -1, gnome;
+    size_t size = 0;
+    if (wayland_selection()) {
+        gnome = 1;
+        status = wl_data_clipboard_get(0, CLIPBOARD_MIME_GNOME, &fd, &size);
+        if (status == CLIPBOARD_NO_TEXT) {
+            gnome = 0;
+            status = wl_data_clipboard_get(0, CLIPBOARD_MIME_URI, &fd, &size);
+        }
+        if (revision && wl_data_clipboard_revision) *revision = wl_data_clipboard_revision() * 2 + 1;
+    } else {
+        struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_GET_FILES };
+        status = clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS);
+        if (status != CLIPBOARD_FAILED && revision) *revision = m.generation * 2 + 2;
+        if (m.length <= CLIPBOARD_DEFAULT_LIMIT) size = (size_t)m.length;
+        gnome = m.selection == CLIPBOARD_FILE_GNOME;
+    }
+    if (status == CLIPBOARD_OK) {
+        const char *data = base_memfd_map_sealed(fd, size, F_SEAL_WRITE, 0);
+        if (!data || file_list_walk(data, size, gnome, cut, paths, count, NULL) < 0) {
+            for (size_t i = 0; i < *count; i++) free((*paths)[i]);
+            free(*paths);
+            *paths = NULL;
+            *count = 0;
+            *cut = 0;
+            status = CLIPBOARD_FAILED;
+        }
+        if (data) munmap((void *)data, size);
+    }
+    if (fd >= 0) close(fd);
+    return status;
+}
+
+int clipboard_get_files(char ***paths, size_t *count, int *cut)
+{
+    return clipboard_get_files_tracked(paths, count, cut, NULL);
+}
+
+uint64_t clipboard_files_revision(void)
+{
+    if (wayland_selection()) return wl_data_clipboard_revision ? wl_data_clipboard_revision() * 2 + 1 : 0;
+    struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_HAS_FILES };
+    int status = clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
+    return status == CLIPBOARD_OK || status == CLIPBOARD_EMPTY || status == CLIPBOARD_NO_TEXT ||
+           status == CLIPBOARD_BUSY ? m.generation * 2 + 2 : 0;
+}
+
+int clipboard_has_files(void)
+{
+    if (wayland_selection()) return wl_data_clipboard_has_files && wl_data_clipboard_has_files();
+    struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_HAS_FILES };
+    return clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS) == CLIPBOARD_OK;
+}
+
 int clipboard_clear(int primary)
 {
     if (wayland_selection()) return wl_data_clipboard_clear(primary);
@@ -158,6 +359,18 @@ int clipboard_sync(uint64_t *generation)
     int result = clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
     *generation = m.generation;
     return result;
+}
+
+int clipboard_published_wayland(void)
+{
+    uint64_t generation;
+    int status = clipboard_sync(&generation);
+    if (status != CLIPBOARD_OK) return status;
+    struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_STATUS };
+    status = clipboard_request(&m, NULL, CLIPBOARD_TIMEOUT_MS);
+    if (status != CLIPBOARD_OK) return status;
+    if (m.length != 1) return CLIPBOARD_FAILED;
+    return m.generation == generation ? CLIPBOARD_OK : CLIPBOARD_BUSY;
 }
 
 int clipboard_check(uint64_t generation)

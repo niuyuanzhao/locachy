@@ -12,6 +12,16 @@
 #include "base.h"
 #include "textsel.h"
 #include "ui-form.h"
+#include "wayland-backend.h"
+
+/* The modal owns text focus for its whole loop, not just while processing a
+ * key. Save and restore its caller's mode so nested prompts share one OSK. */
+static int modal_text_input(int mode)
+{
+    int previous = wl_backend_text_input_mode ? wl_backend_text_input_mode() : 0;
+    if (wl_backend_text_input) wl_backend_text_input(mode != 0, mode == 2);
+    return previous;
+}
 
 #define HIT_BACK (-100)
 #define HIT_COPY (-101)
@@ -91,6 +101,7 @@ static int prompt_edit(const struct ui_prompt *p, char *buf, size_t size, void *
     struct ui_edit edit;
     ui_edit_init(&edit, &spec, work, cap, edit_arg);
     if (p->select_all) edit.anchor = 0;
+    int previous_mode = modal_text_input(1 + !!(spec.flags & UI_EDIT_PASSWORD));
     int result = 0;
     screen_cursor(CURSOR_TEXT);
 
@@ -145,6 +156,7 @@ static int prompt_edit(const struct ui_prompt *p, char *buf, size_t size, void *
             break;
         }
     }
+    modal_text_input(previous_mode);
     if (spec.flags & UI_EDIT_PASSWORD) ui_edit_wipe(&edit);
     if (work != stack) free(work);
     if (result == UI_FORM_QUIT && p->quit_flag) *p->quit_flag = 1;
@@ -479,6 +491,8 @@ static int pick_run(const struct ui_pick *p, const char *const *strings, int *ch
 {
     if (!p || (!p->count_fn && p->count < 0)) return 0;
     struct ui_pick_state s = { .pick = p, .strings = strings };
+    int previous_mode = modal_text_input(p->query || p->filterable ? 1 + !!(p->query && p->query->spec &&
+        (p->query->spec->flags & UI_EDIT_PASSWORD)) : 0);
     int result = 0;
     screen_cursor(CURSOR_ARROW);
     for (;;) {
@@ -494,6 +508,7 @@ static int pick_run(const struct ui_pick *p, const char *const *strings, int *ch
             if (p->after_step(item, p->arg)) break;
         }
     }
+    modal_text_input(previous_mode);
     free(s.items);
     return result;
 }
@@ -650,6 +665,9 @@ int ui_form_run(const struct ui_form *f)
     struct ui_field dyn[UI_FORM_MAX_FIELDS];
     int sel = f->initial_sel > 0 ? f->initial_sel : 0, top = 0, focused = 0;
     int lw = f->label_width > 0 ? f->label_width : 22;
+    /* Selecting a row does not edit it. Activating a writable field
+     * enters prompt_edit(), which owns text focus until it returns. */
+    int previous_mode = modal_text_input(0), result = 0;
     screen_cursor(CURSOR_ARROW);
 
     for (;;) {
@@ -696,12 +714,13 @@ int ui_form_run(const struct ui_form *f)
         int idle = 0;
         struct ui_input in = modal_input(&f->modal, f->arg, 1, f->on_help, &idle);
         int key = in.key, mods = in.mods;
-        if (in.action == ACT_QUIT) return UI_FORM_QUIT;
+        if (in.action == ACT_QUIT) { result = UI_FORM_QUIT; break; }
         if (idle) continue;
         if (in.action == ACT_CANCEL) {
             int r = ui_field_step(n > 0 ? &fields[sel] : NULL, UI_FIELD_CANCEL, &in, NULL);
             if (r == 1) continue;
-            return r == UI_FORM_QUIT ? r : 0;
+            result = r == UI_FORM_QUIT ? r : 0;
+            break;
         }
         int activate = key == '\n' || key == ' ', dir = (key == K_RIGHT) - (key == K_LEFT);
         struct ui_list list = { .area = { 0, list_y, cols, height }, .count = n, .selected = sel, .top = top };
@@ -710,7 +729,7 @@ int ui_form_run(const struct ui_form *f)
         int moved = ui_list_step(&list, &nav);
         if (key == K_POINTER) {
             if (f->show_back && in.pointer.hit == HIT_BACK &&
-                (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) return 0;
+                (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) break;
             /* One click selects; only a double click transfers control to the field. */
             activate = moved && in.pointer_kind == UI_POINTER_DOUBLE;
             moved = !activate;
@@ -724,8 +743,8 @@ int ui_form_run(const struct ui_form *f)
         int r = f->on_action ? f->on_action(focused, key, mods, dir, f->arg) : 0;
         if (!r && (activate || dir) && fld && fld->on_act) r = fld->on_act(sel, activate ? '\n' : key, dir, f->arg);
         if (!r && !activate && !dir && f->on_key) r = f->on_key(key, mods, sel, f->arg);
-        if (r < 0) return r == UI_FORM_QUIT ? r : 0;
-        if (r == 2 && (!f->validate || f->validate(f->arg))) return 1;
+        if (r < 0) { result = r == UI_FORM_QUIT ? r : 0; break; }
+        if (r == 2 && (!f->validate || f->validate(f->arg))) { result = 1; break; }
         if (r || !fld) continue;
         enum ui_field_event event;
         if (activate) event = fld->kind == UI_FIELD_SUBMIT ? UI_FIELD_SAVE : UI_FIELD_ENTER;
@@ -737,9 +756,14 @@ int ui_form_run(const struct ui_form *f)
         struct ui_prompt pr = { .bar_title = f->bar_title, .on_help = f->on_help,
                                 .arg = f->arg, .modal = f->modal };
         r = ui_field_step(fld, event, &in, &pr);
-        if (r < 0) return r == UI_FORM_QUIT ? r : 0;
-        if (r == 2 && (!f->validate || f->validate(f->arg)) && (!f->on_submit || f->on_submit(f->arg))) return 1;
+        if (r < 0) { result = r == UI_FORM_QUIT ? r : 0; break; }
+        if (r == 2 && (!f->validate || f->validate(f->arg)) && (!f->on_submit || f->on_submit(f->arg))) {
+            result = 1;
+            break;
+        }
     }
+    modal_text_input(previous_mode);
+    return result;
 }
 
 /* --- Scrollable, copyable text viewer --- */

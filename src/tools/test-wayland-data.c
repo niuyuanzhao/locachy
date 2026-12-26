@@ -284,6 +284,10 @@ static int command(char *line)
     char *arg = strchr(line, ' ');
     if (arg) *arg++ = '\0';
     int primary = arg && !strncmp(arg, "primary", 7), png = arg && !strncmp(arg, "png", 3);
+    int files = arg && (!strcmp(arg, "files") || !strncmp(arg, "files ", 6));
+    int uri = arg && !strcmp(arg, "uri");
+    const char *mime = files ? CLIPBOARD_MIME_GNOME : uri ? CLIPBOARD_MIME_URI :
+                       png ? "image/png" : "text/plain;charset=utf-8";
     if (!strcmp(line, "quit")) return 0;
     if (!strcmp(line, "key")) {
         int before = keys_seen;
@@ -292,11 +296,10 @@ static int command(char *line)
         int ok = wait_until(&keys_seen, before + 2, 2000);
         printf("key ok=%d focused=%d serial=%u\n", ok, focused, key_serial);
     } else if (!strcmp(line, "set") || !strcmp(line, "set-get")) {
-        const char *text = arg ? arg + (primary ? 8 : png ? 4 : 0) : "";
-        const char *mime = png ? "image/png" : "text/plain;charset=utf-8";
+        const char *text = arg ? arg + (primary ? 8 : png ? 4 : files ? 5 + (arg[5] == ' ') : 0) : "";
         char bytes[256];
         size_t len = strlen(text);
-        if (png) {
+        if (png || files) {
             len = unhex(bytes, sizeof bytes, text);
             text = bytes;
         }
@@ -312,7 +315,7 @@ static int command(char *line)
     } else if (!strcmp(line, "clear")) {
         printf("clear status=%d\n", wl_data_clipboard_clear(primary));
     } else if (!strcmp(line, "get")) {
-        print_get(primary, png ? "image/png" : "text/plain;charset=utf-8");
+        print_get(primary, mime);
     } else if (!strcmp(line, "input") && arg) {
         if (!strcmp(arg, "normal")) input_mode = INPUT_NORMAL;
         else if (!strcmp(arg, "no-focus")) input_mode = INPUT_NO_FOCUS;
@@ -492,6 +495,35 @@ static void unit(void)
     own->source = NULL; /* offered_clear must not destroy the stand-in */
     offered_clear(own);
     puts("PASS our text source answers every text name, case-insensitively, and nothing else");
+
+    static const char gnome[] = "cut\nfile:///tmp/a%20b%C3%A9\n";
+    static const char clipboard_uris[] = "file:///tmp/a%20b%C3%A9\r\n";
+    offer_type(&t, CLIPBOARD_MIME_URI);
+    offer_type(&t, CLIPBOARD_MIME_GNOME);
+    assert((t.kinds & (M_URI | M_GNOME)) == (M_URI | M_GNOME));
+    assert(selection_payload(own, M_GNOME, gnome, sizeof gnome - 1) == 0 && own->kind == (M_URI | M_GNOME));
+    own->source = stand_in;
+    ds.own[CLIPBOARD_REGULAR] = own;
+    assert(wl_data_clipboard_has_files());
+    const char *selection_mimes[] = { CLIPBOARD_MIME_URI, CLIPBOARD_MIME_GNOME, "text/plain" };
+    const char *selection_bytes[] = { clipboard_uris, gnome, "" };
+    for (int i = 0; i < 3; i++) {
+        assert(pipe2(p, O_CLOEXEC) == 0);
+        source_send(own, stand_in, selection_mimes[i], p[1]);
+        n = wl_data_poll(f, WRITES_MAX);
+        if (n) {
+            assert(n == 1 && poll(f, (nfds_t)n, 1000) == 1);
+            wl_data_dispatch(f, (size_t)n);
+        }
+        char bytes[128];
+        size_t len = strlen(selection_bytes[i]);
+        assert(read(p[0], bytes, sizeof bytes) == (ssize_t)len && !memcmp(bytes, selection_bytes[i], len));
+        close(p[0]);
+    }
+    own->source = NULL;
+    offered_clear(own);
+    assert(!wl_data_clipboard_has_files());
+    puts("PASS regular file clipboard advertises both MIME kinds and sends each payload exactly");
 
     /* A drag with a document-portal key (no compositor: the source is a
      * stand-in that is never touched): each type gets its own bytes, and

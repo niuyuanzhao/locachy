@@ -348,28 +348,6 @@ static const char *drawn_row(int r, int c)
     return line;
 }
 
-int clipboard_set(int primary, const void *text, size_t size)
-{
-    (void)primary;
-    size_t n = size < sizeof clip_paste - 1 ? size : sizeof clip_paste - 1;
-    memcpy(clip_paste, text, n);
-    clip_paste[n] = '\0';
-    return CLIPBOARD_OK;
-}
-
-int clipboard_get(int primary, int *fd, size_t *size)
-{
-    (void)primary;
-    int p[2];
-    if (!clip_paste[0] || pipe2(p, O_CLOEXEC) < 0) return CLIPBOARD_EMPTY;
-    *size = strlen(clip_paste);
-    assert(write(p[1], clip_paste, *size) == (ssize_t)*size);
-    close(p[1]);
-    *fd = p[0];
-    return CLIPBOARD_OK;
-}
-
-const char *clipboard_error(int status) { (void)status; return "unavailable"; }
 int key_get(void) { return key_poll_timeout(-1, -1); }
 
 /* While a copy runs: how often it looked at the keys, whether its hidden
@@ -523,27 +501,83 @@ int base_call(char *const argv[])
 /* "editor" is a host program: it sees the whole home. */
 int open_host(const char *name) { return strcmp(name, "editor") == 0; }
 
-int open_shared(const char *path, char *why, size_t size)
+int open_shared_resolve(const char *path, char *real, char *why, size_t size)
 {
     char docs[300], downs[300];
     snprintf(docs, sizeof docs, "%s/Documents", scratch);
     snprintf(downs, sizeof downs, "%s/Downloads", scratch);
-    if (base_path_has_prefix(path, docs) || base_path_has_prefix(path, downs)) {
-        return 1;
-    }
-    snprintf(why, size, "%.400s: not in a shared folder", path);
+    if (!realpath(path, real)) real[0] = '\0';
+    if (base_path_has_prefix(real, docs) || base_path_has_prefix(real, downs)) return 1;
+    if (why && size) snprintf(why, size, "%.400s: not in a shared folder", path);
     return 0;
+}
+
+int open_shared(const char *path, char *why, size_t size)
+{
+    char real[PATH_MAX];
+    return open_shared_resolve(path, real, why, size);
 }
 
 /* The Wayland window's data device (wayland-data.c): off unless a scenario
  * turns it on; a drag records its text/uri-list and press serial, one with
  * a document-portal key also the key and how it is told its end. */
 static int wl_on, wl_starts, wl_key_starts;
-static char wl_uris[8192], wl_key[8192];
+static char wl_uris[8192], wl_key[8192], wl_clip_gnome[8192], wl_clip_uris[8192];
+static uint64_t wl_clip_revision;
+
+int wl_data_clipboard_set(int primary, const char *mime, const void *data, size_t size)
+{
+    if (primary) return CLIPBOARD_FAILED;
+    if (clipboard_text_mime_rank(mime) >= 0) {
+        size_t n = size < sizeof clip_paste - 1 ? size : sizeof clip_paste - 1;
+        memcpy(clip_paste, data, n);
+        clip_paste[n] = '\0';
+        wl_clip_gnome[0] = wl_clip_uris[0] = '\0';
+        wl_clip_revision++;
+        return CLIPBOARD_OK;
+    }
+    if (strcmp(mime, CLIPBOARD_MIME_GNOME)) return CLIPBOARD_FAILED;
+    size_t uris_size;
+    char *uris = clipboard_gnome_to_uris(data, size, &uris_size);
+    assert(uris && size < sizeof wl_clip_gnome && uris_size < sizeof wl_clip_uris);
+    memcpy(wl_clip_gnome, data, size);
+    wl_clip_gnome[size] = '\0';
+    strcpy(wl_clip_uris, uris);
+    free(uris);
+    clip_paste[0] = '\0';
+    wl_clip_revision++;
+    return CLIPBOARD_OK;
+}
+
+int wl_data_clipboard_get(int primary, const char *mime, int *fd, size_t *size)
+{
+    *fd = -1;
+    *size = 0;
+    if (primary || (!wl_clip_uris[0] && !wl_clip_gnome[0] && !clip_paste[0])) return CLIPBOARD_EMPTY;
+    const char *data = !strcmp(mime, CLIPBOARD_MIME_GNOME) ? wl_clip_gnome :
+                       !strcmp(mime, CLIPBOARD_MIME_URI) ? wl_clip_uris :
+                       clipboard_text_mime_rank(mime) >= 0 ? clip_paste : "";
+    if (!*data) return CLIPBOARD_NO_TEXT;
+    *size = strlen(data);
+    *fd = base_memfd_sealed("files-test-clipboard", *size, data);
+    return *fd < 0 ? CLIPBOARD_FAILED : CLIPBOARD_OK;
+}
+
+int wl_data_clipboard_clear(int primary)
+{
+    if (primary) return CLIPBOARD_FAILED;
+    clip_paste[0] = wl_clip_gnome[0] = wl_clip_uris[0] = '\0';
+    wl_clip_revision++;
+    return CLIPBOARD_OK;
+}
+
+int wl_data_clipboard_has_files(void) { return wl_clip_gnome[0] || wl_clip_uris[0]; }
+uint64_t wl_data_clipboard_revision(void) { return wl_clip_revision; }
 static uint32_t wl_serial;
 static void (*wl_ended)(int finished, void *data);
 static void *wl_ended_data;
-int wl_data_active(void) { return wl_on; }
+int wl_data_active(void) { return 1; } /* Clipboard device present; DnD separately gated. */
+int wl_data_drag_active(void) { return !wl_on; }
 uint32_t wl_data_press_serial(void) { return 4242; }
 int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t serial,
                        void (*ended)(int finished, void *data), void *data)
@@ -1098,7 +1132,7 @@ int main(int argc, char **argv)
     assert(strcmp(chosen, at_home("Documents/new")) == 0 && exists("Documents/new") && exists("Documents/c.md"));
 
     /* The pointer. Documents: new/ c.md; home: Documents/ Downloads/ notes.txt. */
-    nclip = 0;
+    while (nclip > 0) free(clip[--nclip]);
     struct click tour[] = {
         { .id = HIT_PLACE + 0, .button = BTN_LEFT, .clicks = 1 },
         { .id = HIT_FILE + 0, .button = BTN_LEFT, .clicks = 2 },
@@ -1600,7 +1634,7 @@ int main(int argc, char **argv)
 #define ARK_ITEM K_UP, K_UP, K_UP, K_UP, K_UP
     put("Documents/a.zip", 0);
     go(at_home("Documents"), "a.zip");
-    nclip = 0;
+    while (nclip > 0) free(clip[--nclip]);
     while (nundo) undo_free(&undos[--nundo]);
     P->view = VIEW_DETAILS;
     struct click ark[] = { { .id = HIT_FILE + index_of("a.zip"), .button = BTN_RIGHT, .clicks = 1 } };
@@ -2394,6 +2428,46 @@ int main(int argc, char **argv)
     assert(marks_text && strstr(marks_text, "/race/a\n") && strstr(marks_text, "/race/b\n") &&
            strstr(marks_text, "/race/c\n"));
     puts("PASS bookmarks: two toggles wait for the writer holding the lock; no line of the three is lost");
+
+    /* The real clipboard API talks to the fake Wayland device above. The
+     * file manager still resolves actual paths and runs its real transfers. */
+    puts("== file clipboard across windows and the private local fallback");
+    assert(clipboard_clear(0) == CLIPBOARD_OK);
+    mk("Documents/clip-src"); mk("Downloads/clip-dst"); mk("clip-private");
+    put("Documents/clip-src/a b 中.txt", 0);
+    put("clip-private/private.txt", 0);
+    assert(symlink("../../clip-private/private.txt", at_home("Documents/clip-src/private-link")) == 0);
+    go(at_home("Documents/clip-src"), "a b 中.txt");
+    ui_command_invoke(&files_commands, CMD_COPY);
+    assert(nclip == 1 && clip_published && clipboard_has_files());
+    assert(strstr(wl_clip_uris, "/Documents/clip-src/a%20b%20%E4%B8%AD.txt\r\n") && !strncmp(wl_clip_gnome, "copy\n", 5));
+    uint64_t prev_rev = wl_clip_revision;
+    ui_command_invoke(&files_commands, CMD_SELECT_ALL);
+    ui_command_invoke(&files_commands, CMD_COPY);
+    assert(nclip == 2 && !clip_published && wl_clip_revision == prev_rev && !strstr(wl_clip_uris, "private"));
+    go(at_home("clip-private"), "private.txt");
+    ui_command_invoke(&files_commands, CMD_CUT);
+    assert(nclip == 1 && clip_cut && !clip_published && wl_clip_revision == prev_rev);
+    wl_clip_revision++; /* The manager re-offers the older bytes unchanged. */
+    go(at_home("Downloads/clip-dst"), NULL);
+    ui_command_invoke(&files_commands, CMD_PASTE);
+    assert(!nclip && !exists("clip-private/private.txt") && exists("Downloads/clip-dst/private.txt") &&
+           !exists("Downloads/clip-dst/a b 中.txt"));
+    puts("PASS only shared files reach the system clipboard; mixed stays local and a newer private cut supersedes stale files");
+
+    /* A new external cut is copy-only; a cut initiated here still moves. */
+    const char *external[] = { at_home("Documents/clip-src/a b 中.txt") };
+    assert(clipboard_set_files(external, 1, 1) == CLIPBOARD_OK);
+    ui_command_invoke(&files_commands, CMD_PASTE);
+    assert(exists("Documents/clip-src/a b 中.txt") && exists("Downloads/clip-dst/a b 中.txt"));
+    go(at_home("Documents/clip-src"), "a b 中.txt");
+    ui_command_invoke(&files_commands, CMD_CUT);
+    assert(nclip == 1 && clip_cut && clip_published && !strncmp(wl_clip_gnome, "cut\n", 4));
+    go(at_home("Downloads/clip-dst"), NULL);
+    ui_command_invoke(&files_commands, CMD_PASTE);
+    assert(!nclip && !exists("Documents/clip-src/a b 中.txt") && exists("Downloads/clip-dst/a b 中 (2).txt"));
+    assert(clipboard_clear(0) == CLIPBOARD_OK);
+    puts("PASS a foreign cut preserves the source; a local shared cut moves it once");
 
     puts("ALL PASSED");
     return 0;

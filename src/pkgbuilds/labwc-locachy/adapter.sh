@@ -39,6 +39,7 @@ prepare() {
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/inner-edge-hold.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/corner-edge-hold.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/drop-gate.patch" || return
+    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/touch-interactive.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/keyboard-locks.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/floating-usable-area.patch" || return
     patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/backend-lifetime.patch" || return

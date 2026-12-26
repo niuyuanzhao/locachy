@@ -1,0 +1,1160 @@
+--- a/include/input/cursor.h
++++ b/include/input/cursor.h
+@@ -63,6 +63,7 @@
+  * If no node is found at cursor, ctx.type is set to ROOT.
+  */
+ struct cursor_context get_cursor_context(void);
++struct cursor_context get_cursor_context_at(double lx, double ly);
+ 
+ /**
+  * cursor_set - set cursor icon
+@@ -158,6 +159,8 @@
+ void cursor_emulate_move_absolute(struct seat *seat,
+ 		struct wlr_input_device *device,
+ 		double x, double y, uint32_t time_msec);
++void cursor_cancel_emulated_button(struct seat *seat, uint32_t button,
++	uint32_t time_msec);
+ void cursor_emulate_button(struct seat *seat,
+ 		uint32_t button, enum wl_pointer_button_state state, uint32_t time_msec);
+ void cursor_emulate_axis(struct seat *seat,
+--- a/include/input/touch.h
++++ b/include/input/touch.h
+@@ -2,7 +2,15 @@
+ #ifndef LABWC_TOUCH_H
+ #define LABWC_TOUCH_H
+ 
++#include "common/edge.h"
++
+ struct seat;
++struct view;
++struct wlr_touch_point;
++enum input_mode;
++
++void touch_begin_interactive(struct seat *seat, struct view *view,
++	struct wlr_touch_point *point, enum input_mode mode, enum lab_edge edges);
+ 
+ void touch_init(struct seat *seat);
+ void touch_finish(struct seat *seat);
+--- a/include/labwc.h
++++ b/include/labwc.h
+@@ -13,6 +13,7 @@
+ #define XCURSOR_SIZE 24
+ 
+ struct wlr_xdg_popup;
++struct touch_point;
+ 
+ enum input_mode {
+ 	LAB_INPUT_STATE_PASSTHROUGH = 0,
+@@ -27,6 +28,8 @@
+ 	struct wlr_keyboard_group *keyboard_group;
+ 
+ 	struct wl_list touch_points; /* struct touch_point.link */
++	struct touch_point *touch_interactive;
++	struct touch_point *emulated_touch;
+ 
+ 	/*
+ 	 * Enum of most recent server-side cursor image.  Set by
+@@ -142,6 +145,7 @@
+ 	struct wl_listener touch_down;
+ 	struct wl_listener touch_up;
+ 	struct wl_listener touch_motion;
++	struct wl_listener touch_cancel;
+ 	struct wl_listener touch_frame;
+ 
+ 	struct wl_listener tablet_tool_proximity;
+--- a/include/resize-outlines.h
++++ b/include/resize-outlines.h
+@@ -8,6 +8,7 @@
+ 
+ void resize_outlines_update(struct view *view, struct wlr_box new_geo);
+ void resize_outlines_finish(struct view *view);
++void resize_outlines_cancel(struct view *view);
+ bool resize_outlines_enabled(struct view *view);
+ 
+ #endif /* LABWC_RESIZE_OUTLINES_H */
+--- a/include/ssd.h
++++ b/include/ssd.h
+@@ -11,8 +11,6 @@
+ };
+ 
+ #define FOR_EACH_ACTIVE_STATE(active) for (active = SSD_INACTIVE; active <= SSD_ACTIVE; active++)
+-
+-struct wlr_cursor;
+ 
+ /*
+  * Shadows should start at a point inset from the actual window border, see
+@@ -62,7 +60,9 @@
+  * "TRCorner" when the cursor is on the window border or resizing handle.
+  */
+ enum lab_node_type ssd_get_resizing_type(const struct ssd *ssd,
+-	struct wlr_cursor *cursor);
++	double lx, double ly);
++enum lab_node_type ssd_get_touch_resizing_type(struct view *view,
++	double lx, double ly);
+ enum lab_ssd_mode ssd_mode_parse(const char *mode);
+ 
+ /* TODO: clean up / update */
+--- a/include/view.h
++++ b/include/view.h
+@@ -357,6 +357,7 @@
+  * otherwise.
+  */
+ bool view_matches_query(struct view *view, struct view_query *query);
++bool view_contains_window_type(struct view *view, enum lab_window_type type);
+ 
+ /**
+  * for_each_view() - iterate over all views which match criteria (front to back)
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -322,10 +322,9 @@
+ 
+ /* TODO: make this less big and scary */
+ struct cursor_context
+-get_cursor_context(void)
++get_cursor_context_at(double lx, double ly)
+ {
+ 	struct cursor_context ret = {.type = LAB_NODE_NONE};
+-	struct wlr_cursor *cursor = server.seat.cursor;
+ 
+ 	/* Prevent drag icons to be on top of the hitbox detection */
+ 	if (server.seat.drag.active) {
+@@ -334,7 +333,7 @@
+ 
+ 	struct wlr_scene_node *node =
+ 		wlr_scene_node_at(&server.scene->tree.node,
+-			cursor->x, cursor->y, &ret.sx, &ret.sy);
++			lx, ly, &ret.sx, &ret.sy);
+ 
+ 	if (server.seat.drag.active) {
+ 		dnd_icons_show(&server.seat, true);
+@@ -415,7 +414,7 @@
+ 				 * types, which are mapped to mouse contexts
+ 				 * like Left and TLCorner.
+ 				 */
+-				ret.type = ssd_get_resizing_type(ret.view->ssd, cursor);
++				ret.type = ssd_get_resizing_type(ret.view->ssd, lx, ly);
+ 				if (ret.type == LAB_NODE_NONE) {
+ 					/*
+ 					 * If cursor is not on border/extents,
+@@ -445,3 +444,9 @@
+ 	return ret;
+ }
+ 
++struct cursor_context
++get_cursor_context(void)
++{
++	return get_cursor_context_at(server.seat.cursor->x, server.seat.cursor->y);
++}
++
+--- a/src/dnd.c
++++ b/src/dnd.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "dnd.h"
+ #include <assert.h>
++#include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_data_device.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/util/log.h>
+@@ -16,11 +17,19 @@
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, drag.events.request);
+ 	struct wlr_seat_request_start_drag_event *event = data;
++	struct wlr_touch_point *point;
+ 
+ 	if (wlr_seat_validate_pointer_grab_serial(
+ 			seat->wlr_seat, event->origin, event->serial)) {
+ 		wlr_seat_start_pointer_drag(seat->wlr_seat, event->drag,
+ 			event->serial);
++	} else if (event->drag->source && wlr_seat_validate_touch_grab_serial(
++			seat->wlr_seat, event->origin, event->serial, &point)
++			&& point->touch_id == (int32_t)seat->wlr_seat->touch_state.grab_id
++			&& point->client == event->drag->seat_client) {
++		/* wlroots 0.20.3's touch grab requires a source on touch-up. */
++		wlr_seat_start_touch_drag(seat->wlr_seat, event->drag,
++			event->serial, point);
+ 	} else {
+ 		wlr_data_source_destroy(event->drag->source);
+ 		wlr_log(WLR_ERROR, "wrong source for drag request");
+@@ -37,6 +46,9 @@
+ 	seat->drag.active = true;
+ 	cursor_context_save(&seat->pressed, NULL);
+ 	if (drag->icon) {
++		if (drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH) {
++			dnd_icons_move(seat, seat->cursor->x, seat->cursor->y);
++		}
+ 		/* Cleans up automatically on drag->icon->events.destroy */
+ 		wlr_scene_drag_icon_create(seat->drag.icons, drag->icon);
+ 		wlr_scene_node_raise_to_top(&seat->drag.icons->node);
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -330,7 +330,7 @@
+ 	static struct view *last_resize_view = NULL;
+
+ 	assert(server.grabbed_view);
+-	if (server.grabbed_view == last_resize_view) {
++	if (server.grabbed_view == last_resize_view && !server.seat.touch_interactive) {
+ 		int32_t refresh = 0;
+ 		if (output_is_usable(last_resize_view->output)) {
+ 			refresh = last_resize_view->output->wlr_output->refresh;
+@@ -1168,6 +1168,9 @@
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion);
+ 	struct wlr_pointer_motion_event *event = data;
+ 	idle_manager_notify_activity(seat->wlr_seat);
++	if (seat->touch_interactive || seat->emulated_touch) {
++		return;
++	}
+ 	cursor_set_visible(seat, /* visible */ true);
+
+ 	if (seat->cursor_scroll_wheel_emulation) {
+@@ -1222,6 +1225,9 @@
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion_absolute);
+ 	struct wlr_pointer_motion_absolute_event *event = data;
+ 	idle_manager_notify_activity(seat->wlr_seat);
++	if (seat->touch_interactive || seat->emulated_touch) {
++		return;
++	}
+ 	cursor_set_visible(seat, /* visible */ true);
+
+ 	double lx, ly;
+@@ -1316,6 +1322,20 @@
+ 	bool double_click = is_double_click(rc.doubleclick_time, button, ctx);
+ 	bool consumed_by_frame_context = false;
+ 	uint32_t modifiers = keyboard_get_all_modifiers(&server.seat);
++
++	/* Without a matching double-click action, a border press must still
++	 * arm its drag binding (including a quick retry after a resize). */
++	if (double_click && node_type_contains(LAB_NODE_BORDER, ctx->type)) {
++		double_click = false;
++		wl_list_for_each(mousebind, &rc.mousebinds, link) {
++			if (mousebind->mouse_event == MOUSE_ACTION_DOUBLECLICK
++					&& node_type_contains(mousebind->context, ctx->type)
++					&& mousebind->button == button && mousebind->modifiers == modifiers) {
++				double_click = true;
++				break;
++			}
++		}
++	}
+
+ 	wl_list_for_each(mousebind, &rc.mousebinds, link) {
+ 		if (ctx->type == LAB_NODE_CLIENT
+@@ -1500,8 +1520,8 @@
+ 	return notify;
+ }
+
+-bool
+-cursor_finish_button_release(struct seat *seat, uint32_t button)
++static void
++clear_button_bindings(struct seat *seat, uint32_t button)
+ {
+ 	/* Clear "pressed" status for all bindings of this mouse button */
+ 	struct mousebind *mousebind;
+@@ -1512,12 +1532,18 @@
+ 	}
+
+ 	lab_set_remove(&seat->bound_buttons, button);
++}
++
++bool
++cursor_finish_button_release(struct seat *seat, uint32_t button)
++{
++	if (seat->touch_interactive) {
++		return false;
++	}
++	clear_button_bindings(seat, button);
+
+ 	if (server.input_mode == LAB_INPUT_STATE_MOVE
+ 			|| server.input_mode == LAB_INPUT_STATE_RESIZE) {
+-		if (resize_outlines_enabled(server.grabbed_view)) {
+-			resize_outlines_finish(server.grabbed_view);
+-		}
+ 		/* Exit interactive move/resize mode */
+ 		interactive_finish(server.grabbed_view);
+ 		return true;
+@@ -1539,6 +1565,9 @@
+ 	struct seat *seat = wl_container_of(listener, seat, on_cursor.button);
+ 	struct wlr_pointer_button_event *event = data;
+ 	idle_manager_notify_activity(seat->wlr_seat);
++	if (seat->touch_interactive || seat->emulated_touch) {
++		return;
++	}
+ 	cursor_set_visible(seat, /* visible */ true);
+
+ 	bool notify;
+@@ -1783,6 +1812,30 @@
+ 	double dy = ly - seat->cursor->y;
+
+ 	cursor_emulate_move(seat, device, dx, dy, time_msec);
++}
++
++void
++cursor_cancel_emulated_button(struct seat *seat, uint32_t button, uint32_t time_msec)
++{
++	bool notify = !lab_set_contains(&seat->bound_buttons, button);
++	cursor_context_save(&seat->pressed, NULL);
++	clear_button_bindings(seat, button);
++	if (server.grabbed_view) {
++		interactive_cancel(server.grabbed_view);
++	}
++	if (notify) {
++		struct wlr_drag *drag = seat->wlr_seat->drag;
++		if (drag && drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_POINTER) {
++			if (drag->source) {
++				wlr_data_source_destroy(drag->source);
++			} else {
++				wlr_seat_pointer_end_grab(seat->wlr_seat);
++			}
++		}
++		locachy_drop_pointer_button(seat->wlr_seat, time_msec, button,
++			WL_POINTER_BUTTON_STATE_RELEASED);
++		wlr_seat_pointer_notify_frame(seat->wlr_seat);
++	}
+ }
+
+ void
+--- a/src/input/touch.c
++++ b/src/input/touch.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "input/touch.h"
+ #include <wayland-util.h>
++#include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_data_device.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/types/wlr_seat.h>
+ #include <wlr/types/wlr_touch.h>
+@@ -9,73 +11,144 @@
+ #include "action.h"
+ #include "common/macros.h"
+ #include "common/mem.h"
+-#include "common/scene-helpers.h"
+ #include "config/mousebind.h"
+ #include "config/rcxml.h"
+ #include "config/touch.h"
++#include "dnd.h"
+ #include "idle.h"
+ #include "labwc.h"
+ #include "locachy-drop.h"
++#include "node.h"
++#include "session-lock.h"
+ #include "ssd.h"
+ #include "view.h"
+
+-/* Holds layout -> surface offsets to report motion events in relative coords */
+ struct touch_point {
+ 	int32_t touch_id;
+-	double x_offset;
+-	double y_offset;
+-	struct wlr_surface *surface;
++	double lx, ly;
++	/* Layout-to-surface offset for normal client motion. wlroots owns
++	 * the surface and client references and clears them on destruction. */
++	double x_offset, y_offset;
+ 	struct wl_list link; /* seat.touch_points */
+ };
+
++static struct touch_point *
++find_touch_point(struct seat *seat, int32_t id)
++{
++	struct touch_point *point;
++	wl_list_for_each(point, &seat->touch_points, link) {
++		if (point->touch_id == id) {
++			return point;
++		}
++	}
++	return NULL;
++}
++
+ static struct wlr_surface *
+-touch_get_coords(struct seat *seat, struct wlr_touch *touch, double x, double y,
+-		double *x_offset, double *y_offset)
+-{
+-	/*
+-	 * Do not return a surface when mouse emulation is enforced. Not
+-	 * having a surface will trigger the fallback to cursor move/button
+-	 * emulation in the touch signal handlers.
+-	 */
+-	struct touch_config_entry *config_entry =
+-		touch_find_config_for_device(touch->base.name);
+-	if (config_entry && config_entry->force_mouse_emulation) {
++touch_get_coords(struct touch_point *point, struct wlr_touch *touch,
++		struct cursor_context *ctx, enum lab_node_type *resize_type)
++{
++	struct touch_config_entry *config = touch_find_config_for_device(touch->base.name);
++	if ((config && config->force_mouse_emulation)
++			|| server.input_mode == LAB_INPUT_STATE_MENU) {
++		/* Use normal pointer emulation, including closing open labwc menus. */
+ 		return NULL;
+ 	}
+
+-	/*
+-	 * Do not return a surface when a labwc menu is still open.
+-	 * The idea is: when a client supports touch, but a labwc root or
+-	 * client menu is open, use mouse emulation for the first touch
+-	 * interaction. Mouse emulation for this first touch then runs through
+-	 * the normal cursor logic which closes the menu. All touch interaction
+-	 * after that do use the touch protocol because the menu is now closed.
+-	 * This matches normal pointer/mouse behavior where the first click on
+-	 * a surface closes a root/client menu.
+-	 */
+-	if (server.input_mode == LAB_INPUT_STATE_MENU) {
+-		return NULL;
+-	}
+-
+-	/* Convert coordinates: first [0, 1] => layout, then layout => surface */
+-	double lx, ly;
+-	wlr_cursor_absolute_to_layout_coords(seat->cursor, &touch->base,
+-		x, y, &lx, &ly);
+-
+-	double sx, sy;
+-	struct wlr_scene_node *node =
+-		wlr_scene_node_at(&server.scene->tree.node, lx, ly, &sx, &sy);
+-
+-	*x_offset = lx - sx;
+-	*y_offset = ly - sy;
+-
+-	/* Find the surface and return it if it accepts touch events */
+-	struct wlr_surface *surface = lab_wlr_surface_from_node(node);
+-
+-	if (surface && !wlr_surface_accepts_touch(surface, seat->wlr_seat)) {
+-		surface = NULL;
+-	}
+-	return surface;
++	*ctx = get_cursor_context_at(point->lx, point->ly);
++	if (server.input_mode == LAB_INPUT_STATE_PASSTHROUGH
++			&& !server.session_lock_manager->locked) {
++		struct view *view = ctx->view;
++		/* Scenes already give layer surfaces, popups, subsurfaces and
++		 * titlebar buttons precedence. Extend only a toplevel or its SSD. */
++		if (view && (ctx->surface == view->surface
++				|| node_type_contains(LAB_NODE_BORDER, ctx->type)
++				|| ctx->type == LAB_NODE_TITLE || ctx->type == LAB_NODE_TITLEBAR)
++				&& (!ctx->node || !ctx->node->data
++					|| !node_try_ssd_button_from_node(ctx->node))) {
++			enum lab_node_type type = ssd_get_touch_resizing_type(view, point->lx, point->ly);
++			if (type != LAB_NODE_NONE) {
++				*resize_type = type;
++				return NULL;
++			}
++		} else if (ctx->type == LAB_NODE_ROOT) {
++			/* Beyond mouse extents there is no scene node to identify the view.
++			 * Consider visible windows, front to back, only on an empty hit. */
++			struct view *candidate = NULL;
++			for_each_view(view, &server.views, LAB_VIEW_CRITERIA_CURRENT_WORKSPACE) {
++				if (view->minimized || (candidate && (view->layer == candidate->layer
++						|| view->layer == VIEW_LAYER_ALWAYS_ON_BOTTOM))) {
++					continue;
++				}
++				enum lab_node_type type = ssd_get_touch_resizing_type(view, point->lx, point->ly);
++				if (type != LAB_NODE_NONE) {
++					candidate = view;
++					*resize_type = type;
++					if (view->layer == VIEW_LAYER_ALWAYS_ON_TOP) {
++						break;
++					}
++				}
++			}
++			if (candidate) {
++				ctx->view = candidate;
++				return NULL;
++			}
++		}
++	}
++
++	point->x_offset = point->lx - ctx->sx;
++	point->y_offset = point->ly - ctx->sy;
++	return ctx->surface;
++}
++
++static void
++touch_drag_motion(struct seat *seat, struct touch_point *point, uint32_t time_msec)
++{
++	struct wlr_seat *wlr_seat = seat->wlr_seat;
++	struct cursor_context ctx = get_cursor_context_at(point->lx, point->ly);
++	dnd_icons_move(seat, point->lx, point->ly);
++	if (ctx.surface && wlr_surface_accepts_touch(ctx.surface, wlr_seat)) {
++		wlr_seat_touch_point_focus(wlr_seat, ctx.surface, time_msec,
++			point->touch_id, ctx.sx, ctx.sy);
++		wlr_seat_touch_notify_motion(wlr_seat, time_msec, point->touch_id,
++			ctx.sx, ctx.sy);
++	} else {
++		/* The drag grab clears the offer, not the point's saved focus. Both
++		 * must be cleared so returning to the same surface sends enter. */
++		wlr_seat_touch_point_clear_focus(wlr_seat, time_msec, point->touch_id);
++		wlr_seat_touch_notify_clear_focus(wlr_seat, time_msec, point->touch_id);
++	}
++}
++
++void
++touch_begin_interactive(struct seat *seat, struct view *view,
++		struct wlr_touch_point *wlr_point, enum input_mode mode, enum lab_edge edges)
++{
++	if (server.input_mode != LAB_INPUT_STATE_PASSTHROUGH
++			|| seat->touch_interactive || seat->emulated_touch || seat->drag.active
++			|| server.session_lock_manager->locked
++			|| wlr_point->touch_id != (int32_t)seat->wlr_seat->touch_state.grab_id
++			|| !wlr_point->surface
++			|| wlr_surface_get_root_surface(wlr_point->surface) != view->surface) {
++		return;
++	}
++	struct touch_point *point = find_touch_point(seat, wlr_point->touch_id);
++	if (!point) {
++		return;
++	}
++	struct wlr_seat_client *client = wlr_point->client;
++	wlr_cursor_warp_closest(seat->cursor, NULL, point->lx, point->ly);
++	const struct cursor_context ctx = { .view = view, .surface = wlr_point->surface };
++	interactive_set_grab_context(&ctx);
++	interactive_begin(view, mode, edges);
++	if (server.input_mode != mode) {
++		interactive_cancel(view);
++		return;
++	}
++	seat->touch_interactive = point;
++	/* wl_touch.cancel is client-wide, and wlroots removes its points. The
++	 * local contact stays until up/cancel, without emulating any button. */
++	wlr_seat_touch_notify_cancel(seat->wlr_seat, client);
+ }
+ 
+ static void
+@@ -83,39 +156,48 @@
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, touch_motion);
+ 	struct wlr_touch_motion_event *event = data;
+-
+ 	idle_manager_notify_activity(seat->wlr_seat);
+ 
+-	int touch_point_count = wl_list_length(&seat->touch_points);
+-
+-	/* Find existing touch point to determine initial offsets to subtract */
+-	struct touch_point *touch_point;
+-	wl_list_for_each(touch_point, &seat->touch_points, link) {
+-		if (touch_point->touch_id == event->touch_id) {
+-			if (touch_point->surface) {
+-				/* Convert coordinates: first [0, 1] => layout */
+-				double lx, ly;
+-				wlr_cursor_absolute_to_layout_coords(seat->cursor,
+-					&event->touch->base, event->x, event->y, &lx, &ly);
+-
+-				/* Apply offsets to get surface coords before reporting event */
+-				double sx = lx - touch_point->x_offset;
+-				double sy = ly - touch_point->y_offset;
+-
+-				if (touch_point_count == 1) {
+-					wlr_cursor_warp_absolute(seat->cursor, &event->touch->base,
+-						event->x, event->y);
+-				}
+-				wlr_seat_touch_notify_motion(seat->wlr_seat, event->time_msec,
+-					event->touch_id, sx, sy);
+-			} else {
+-				if (touch_point_count == 1) {
+-					cursor_emulate_move_absolute(seat, &event->touch->base,
+-						event->x, event->y, event->time_msec);
+-				}
+-			}
++	struct touch_point *point = find_touch_point(seat, event->touch_id);
++	if (!point) {
++		return;
++	}
++	struct wlr_input_device *device = &event->touch->base;
++	double lx = point->lx, ly = point->ly;
++	wlr_cursor_absolute_to_layout_coords(seat->cursor, device, event->x, event->y,
++		&point->lx, &point->ly);
++
++	if (seat->touch_interactive) {
++		if (seat->touch_interactive != point || (lx == point->lx && ly == point->ly)) {
+ 			return;
+ 		}
++		if (server.input_mode == LAB_INPUT_STATE_PASSTHROUGH) {
++			/* A touched SSD border is armed on down; resize on the first motion. */
++			interactive_begin(server.grabbed_view, LAB_INPUT_STATE_RESIZE, LAB_EDGE_NONE);
++			if (server.input_mode != LAB_INPUT_STATE_RESIZE) {
++				interactive_cancel(server.grabbed_view);
++				return;
++			}
++		}
++		wlr_cursor_warp_closest(seat->cursor, device, point->lx, point->ly);
++		double sx, sy;
++		cursor_process_motion(event->time_msec, &sx, &sy);
++	} else if (seat->emulated_touch == point) {
++		cursor_emulate_move_absolute(seat, device, event->x, event->y,
++			event->time_msec);
++	} else if (wlr_seat_touch_get_point(seat->wlr_seat, point->touch_id)) {
++		struct wlr_drag *drag = seat->wlr_seat->drag;
++		if ((drag && drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH)
++				|| (!seat->emulated_touch && wl_list_length(&seat->touch_points) == 1)) {
++			wlr_cursor_warp_closest(seat->cursor, device, point->lx, point->ly);
++		}
++		if (drag && drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH
++				&& drag->grab_touch_id == point->touch_id) {
++			touch_drag_motion(seat, point, event->time_msec);
++		} else {
++			wlr_seat_touch_notify_motion(seat->wlr_seat, event->time_msec,
++				point->touch_id, point->lx - point->x_offset, point->ly - point->y_offset);
++		}
+ 	}
+ }
+ 
+@@ -123,7 +205,6 @@
+ handle_touch_frame(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, touch_frame);
+-
+ 	wlr_seat_touch_notify_frame(seat->wlr_seat);
+ }
+ 
+@@ -132,39 +213,41 @@
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, touch_down);
+ 	struct wlr_touch_down_event *event = data;
+-
+ 	idle_manager_notify_activity(seat->wlr_seat);
+ 
+-	/* Compute layout => surface offset and save for this touch point */
+-	struct touch_point *touch_point = znew(*touch_point);
+-	double x_offset = 0.0, y_offset = 0.0;
+-	touch_point->surface = touch_get_coords(seat, event->touch,
+-			event->x, event->y, &x_offset, &y_offset);
+-	touch_point->touch_id = event->touch_id;
+-	touch_point->x_offset = x_offset;
+-	touch_point->y_offset = y_offset;
+-
+-	wl_list_insert(&seat->touch_points, &touch_point->link);
+-	int touch_point_count = wl_list_length(&seat->touch_points);
+-
+-	/* hide the cursor when starting touch input */
++	if (seat->touch_interactive || seat->emulated_touch || seat->drag.active
++			|| server.input_mode == LAB_INPUT_STATE_MOVE
++			|| server.input_mode == LAB_INPUT_STATE_RESIZE
++			|| find_touch_point(seat, event->touch_id)
++			|| wlr_seat_touch_get_point(seat->wlr_seat, event->touch_id)) {
++		return;
++	}
++
++	struct touch_point *point = znew(*point);
++	point->touch_id = event->touch_id;
++	struct wlr_input_device *device = &event->touch->base;
++	wlr_cursor_absolute_to_layout_coords(seat->cursor, device, event->x, event->y,
++		&point->lx, &point->ly);
++	struct cursor_context ctx = {0};
++	enum lab_node_type resize_type = LAB_NODE_NONE;
++	struct wlr_surface *surface = touch_get_coords(point, event->touch, &ctx, &resize_type);
++	bool first = wl_list_empty(&seat->touch_points);
++	bool client_touch = surface && wlr_surface_accepts_touch(surface, seat->wlr_seat);
++	if (!first && !client_touch) {
++		/* An extra contact must not emulate a click or grab a border. */
++		zfree(point);
++		return;
++	}
++	wl_list_insert(&seat->touch_points, &point->link);
+ 	cursor_set_visible(seat, /* visible */ false);
+ 
+-	if (touch_point->surface) {
+-		seat_pointer_end_grab(seat, touch_point->surface);
+-		/* Clear focus to not interfere with touch input */
++	if (client_touch) {
++		seat_pointer_end_grab(seat, surface);
+ 		wlr_seat_pointer_notify_clear_focus(seat->wlr_seat);
+-
+-		/* Convert coordinates: first [0, 1] => layout */
+-		double lx, ly;
+-		wlr_cursor_absolute_to_layout_coords(seat->cursor,
+-			&event->touch->base, event->x, event->y, &lx, &ly);
+-
+-		/* Apply offsets to get surface coords before reporting event */
+-		double sx = lx - x_offset;
+-		double sy = ly - y_offset;
+-
+-		struct view *view = view_from_wlr_surface(touch_point->surface);
++		if (first) {
++			wlr_cursor_warp_closest(seat->cursor, device, point->lx, point->ly);
++		}
++		struct view *view = view_from_wlr_surface(surface);
+ 		struct mousebind *mousebind;
+ 		wl_list_for_each(mousebind, &rc.mousebinds, link) {
+ 			if (mousebind->mouse_event == MOUSE_ACTION_PRESS
+@@ -173,48 +256,87 @@
+ 				actions_run(view, &mousebind->actions, NULL);
+ 			}
+ 		}
+-
+-		if (touch_point_count == 1) {
+-			wlr_cursor_warp_absolute(seat->cursor, &event->touch->base,
+-				event->x, event->y);
+-		}
+-		wlr_seat_touch_notify_down(seat->wlr_seat, touch_point->surface,
+-			event->time_msec, event->touch_id, sx, sy);
++		if (!wlr_seat_touch_notify_down(seat->wlr_seat, surface, event->time_msec,
++				point->touch_id, ctx.sx, ctx.sy)) {
++			wl_list_remove(&point->link);
++			zfree(point);
++		}
++	} else if (resize_type != LAB_NODE_NONE) {
++		ctx.type = resize_type;
++		wlr_cursor_warp_closest(seat->cursor, device, point->lx, point->ly);
++		desktop_focus_view(ctx.view, /* raise */ true);
++		interactive_set_grab_context(&ctx);
++		seat->touch_interactive = point;
+ 	} else {
+-		if (touch_point_count == 1) {
+-			cursor_emulate_move_absolute(seat, &event->touch->base,
+-				event->x, event->y, event->time_msec);
+-		}
++		seat->emulated_touch = point;
++		cursor_emulate_move_absolute(seat, device, event->x, event->y, event->time_msec);
+ 		cursor_emulate_button(seat, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED,
+ 			event->time_msec);
+ 	}
+ }
+ 
+ static void
++end_touch(struct seat *seat, int32_t id, uint32_t time_msec, bool cancelled)
++{
++	struct touch_point *point = find_touch_point(seat, id);
++	if (!point) {
++		return;
++	}
++	wl_list_remove(&point->link);
++	if (seat->touch_interactive == point) {
++		seat->touch_interactive = NULL;
++		if (server.grabbed_view) {
++			if (!cancelled && (server.input_mode == LAB_INPUT_STATE_MOVE
++					|| server.input_mode == LAB_INPUT_STATE_RESIZE)) {
++				interactive_finish(server.grabbed_view);
++			} else {
++				interactive_cancel(server.grabbed_view);
++			}
++		}
++	} else if (seat->emulated_touch == point) {
++		seat->emulated_touch = NULL;
++		if (cancelled) {
++			cursor_cancel_emulated_button(seat, BTN_LEFT, time_msec);
++		} else {
++			cursor_emulate_button(seat, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED,
++				time_msec);
++		}
++		ssd_update_hovered_button(NULL);
++	} else {
++		struct wlr_seat *wlr_seat = seat->wlr_seat;
++		struct wlr_touch_point *wlr_point = wlr_seat_touch_get_point(wlr_seat, id);
++		if (wlr_point && cancelled) {
++			struct wlr_seat_client *client = wlr_point->client;
++			struct wlr_drag *drag = wlr_seat->drag;
++			if (drag && drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH
++					&& drag->grab_touch_id == id) {
++				/* The wlroots drag grab has no wl_cancel handler. */
++				wlr_data_source_destroy(drag->source);
++			}
++			wlr_seat_touch_notify_cancel(wlr_seat, client);
++		} else if (wlr_point) {
++			locachy_drop_touch_up(wlr_seat, time_msec, id);
++		}
++	}
++	zfree(point);
++}
++
++static void
+ handle_touch_up(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, touch_up);
+ 	struct wlr_touch_up_event *event = data;
+-
+ 	idle_manager_notify_activity(seat->wlr_seat);
+-
+-	/* Remove the touch point from the seat */
+-	struct touch_point *touch_point, *tmp;
+-	wl_list_for_each_safe(touch_point, tmp, &seat->touch_points, link) {
+-		if (touch_point->touch_id == event->touch_id) {
+-			if (touch_point->surface) {
+-				locachy_drop_touch_up(seat->wlr_seat, event->time_msec,
+-					event->touch_id);
+-			} else {
+-				cursor_emulate_button(seat, BTN_LEFT,
+-					WL_POINTER_BUTTON_STATE_RELEASED, event->time_msec);
+-				ssd_update_hovered_button(NULL);
+-			}
+-			wl_list_remove(&touch_point->link);
+-			zfree(touch_point);
+-			break;
+-		}
+-	}
++	end_touch(seat, event->touch_id, event->time_msec, /* cancelled */ false);
++}
++
++static void
++handle_touch_cancel(struct wl_listener *listener, void *data)
++{
++	struct seat *seat = wl_container_of(listener, seat, touch_cancel);
++	struct wlr_touch_cancel_event *event = data;
++	idle_manager_notify_activity(seat->wlr_seat);
++	end_touch(seat, event->touch_id, event->time_msec, /* cancelled */ true);
+ }
+ 
+ void
+@@ -223,6 +345,7 @@
+ 	CONNECT_SIGNAL(seat->cursor, seat, touch_down);
+ 	CONNECT_SIGNAL(seat->cursor, seat, touch_up);
+ 	CONNECT_SIGNAL(seat->cursor, seat, touch_motion);
++	CONNECT_SIGNAL(seat->cursor, seat, touch_cancel);
+ 	CONNECT_SIGNAL(seat->cursor, seat, touch_frame);
+ }
+ 
+@@ -232,5 +355,14 @@
+ 	wl_list_remove(&seat->touch_down.link);
+ 	wl_list_remove(&seat->touch_up.link);
+ 	wl_list_remove(&seat->touch_motion.link);
++	wl_list_remove(&seat->touch_cancel.link);
+ 	wl_list_remove(&seat->touch_frame.link);
+-}
++
++	seat->touch_interactive = NULL;
++	seat->emulated_touch = NULL;
++	struct touch_point *point, *tmp;
++	wl_list_for_each_safe(point, tmp, &seat->touch_points, link) {
++		wl_list_remove(&point->link);
++		zfree(point);
++	}
++}
+--- a/src/interactive.c
++++ b/src/interactive.c
+@@ -8,6 +8,7 @@
+ #include "output.h"
+ #include "regions.h"
+ #include "resize-indicator.h"
++#include "resize-outlines.h"
+ #include "view.h"
+ #include "window-rules.h"
+ 
+@@ -331,6 +332,9 @@
+ 		}
+ 	}
+ 
++	if (resize_outlines_enabled(view)) {
++		resize_outlines_finish(view);
++	}
+ 	interactive_cancel(view);
+ }
+ 
+@@ -349,6 +353,7 @@
+ 	}
+ 
+ 	server.grabbed_view = NULL;
++	server.seat.touch_interactive = NULL;
+ 	server.seat.inner_edge_hold.active = false;
+ 
+ 	/*
+@@ -362,6 +367,9 @@
+ 
+ 	overlay_finish(&server.seat);
+ 
++	if (resize_outlines_enabled(view)) {
++		resize_outlines_cancel(view);
++	}
+ 	resize_indicator_hide(view);
+ 
+ 	/* Restore keyboard/pointer focus */
+--- a/src/resize-outlines.c
++++ b/src/resize-outlines.c
+@@ -57,6 +57,12 @@
+ resize_outlines_finish(struct view *view)
+ {
+ 	view_move_resize(view, view->resize_outlines.view_geo);
++	resize_outlines_cancel(view);
++}
++
++void
++resize_outlines_cancel(struct view *view)
++{
+ 	wlr_scene_node_set_enabled(
+ 		&view->resize_outlines.rect->tree->node, false);
+ }
+--- a/src/ssd/ssd.c
++++ b/src/ssd/ssd.c
+@@ -9,16 +9,18 @@
+ #include "ssd.h"
+ #include <assert.h>
+ #include <strings.h>
+-#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+ #include "common/mem.h"
+ #include "common/scene-helpers.h"
+ #include "config/rcxml.h"
+ #include "labwc.h"
+ #include "node.h"
++#include "output.h"
+ #include "ssd-internal.h"
+ #include "theme.h"
+ #include "view.h"
++#include "window-rules.h"
+ 
+ struct border
+ ssd_thickness(struct view *view)
+@@ -79,45 +81,9 @@
+ 	};
+ }
+ 
+-/*
+- * Resizing and mouse contexts like 'Left', 'TLCorner', etc. in the vicinity of
+- * SSD borders, titlebars and extents can have effective "corner regions" that
+- * behave differently from single-edge contexts.
+- *
+- * Corner regions are active whenever the cursor is within a prescribed size
+- * (generally rc.resize_corner_range, but clipped to view size) of the view
+- * bounds, so check the cursor against the view here.
+- */
+-enum lab_node_type
+-ssd_get_resizing_type(const struct ssd *ssd, struct wlr_cursor *cursor)
+-{
+-	struct view *view = ssd ? ssd->view : NULL;
+-	if (!view || !cursor || !view->ssd_mode || view->fullscreen) {
+-		return LAB_NODE_NONE;
+-	}
+-
+-	struct wlr_box view_box = view->current;
+-	view_box.height = view_effective_height(view, /* use_pending */ false);
+-
+-	if (view_titlebar_visible(view)) {
+-		/* If the titlebar is visible, consider it part of the view */
+-		int titlebar_height = rc.theme->titlebar_height;
+-		view_box.y -= titlebar_height;
+-		view_box.height += titlebar_height;
+-	}
+-
+-	if (wlr_box_contains_point(&view_box, cursor->x, cursor->y)) {
+-		/* A cursor in bounds of the view is never in an SSD context */
+-		return LAB_NODE_NONE;
+-	}
+-
+-	int corner_height = MAX(0, MIN(rc.resize_corner_range, view_box.height / 2));
+-	int corner_width = MAX(0, MIN(rc.resize_corner_range, view_box.width / 2));
+-	bool left = cursor->x < view_box.x + corner_width;
+-	bool right = cursor->x > view_box.x + view_box.width - corner_width;
+-	bool top = cursor->y < view_box.y + corner_height;
+-	bool bottom = cursor->y > view_box.y + view_box.height - corner_height;
+-
++static enum lab_node_type
++resizing_type(bool top, bool right, bool bottom, bool left)
++{
+ 	if (top && left) {
+ 		return LAB_NODE_CORNER_TOP_LEFT;
+ 	} else if (top && right) {
+@@ -139,6 +105,115 @@
+ 	return LAB_NODE_NONE;
+ }
+ 
++/*
++ * Resizing and mouse contexts like 'Left', 'TLCorner', etc. in the vicinity of
++ * SSD borders, titlebars and extents can have effective "corner regions" that
++ * behave differently from single-edge contexts.
++ *
++ * Corner regions are active whenever the cursor is within a prescribed size
++ * (generally rc.resize_corner_range, but clipped to view size) of the view
++ * bounds, so check the cursor against the view here.
++ */
++enum lab_node_type
++ssd_get_resizing_type(const struct ssd *ssd, double lx, double ly)
++{
++	struct view *view = ssd ? ssd->view : NULL;
++	if (!view || !view->ssd_mode || view->fullscreen) {
++		return LAB_NODE_NONE;
++	}
++
++	struct wlr_box view_box = view->current;
++	view_box.height = view_effective_height(view, /* use_pending */ false);
++
++	if (view_titlebar_visible(view)) {
++		/* If the titlebar is visible, consider it part of the view */
++		int titlebar_height = rc.theme->titlebar_height;
++		view_box.y -= titlebar_height;
++		view_box.height += titlebar_height;
++	}
++
++	if (wlr_box_contains_point(&view_box, lx, ly)) {
++		/* A cursor in bounds of the view is never in an SSD context */
++		return LAB_NODE_NONE;
++	}
++
++	int corner_height = MAX(0, MIN(rc.resize_corner_range, view_box.height / 2));
++	int corner_width = MAX(0, MIN(rc.resize_corner_range, view_box.width / 2));
++	bool left = lx < view_box.x + corner_width;
++	bool right = lx > view_box.x + view_box.width - corner_width;
++	bool top = ly < view_box.y + corner_height;
++	bool bottom = ly > view_box.y + view_box.height - corner_height;
++
++	return resizing_type(top, right, bottom, left);
++}
++
++#define TOUCH_RESIZE_MARGIN 24 /* logical pixels */
++#define TOUCH_RESIZE_INSET 16
++#define TOUCH_TITLEBAR_RESIZE_INSET 6
++
++/* An inward fallback is only needed where the exterior band is clipped. */
++static bool
++touch_resize_side(double distance, int available)
++{
++	return available < TOUCH_RESIZE_MARGIN && distance <= TOUCH_RESIZE_INSET;
++}
++
++enum lab_node_type
++ssd_get_touch_resizing_type(struct view *view, double lx, double ly)
++{
++	if (!view->ssd || view->ssd_mode == LAB_SSD_MODE_NONE
++			|| view->fullscreen || view->shaded
++			|| view->maximized == VIEW_AXIS_BOTH
++			|| !view_contains_window_type(view, LAB_WINDOW_TYPE_NORMAL)
++			|| window_rules_get_property(view, "fixedPosition") == LAB_PROP_TRUE
++			|| view_has_strut_partial(view)) {
++		return LAB_NODE_NONE;
++	}
++
++	struct wlr_output *wlr_output = wlr_output_layout_output_at(
++		server.output_layout, lx, ly);
++	struct output *output = wlr_output ? output_from_wlr_output(wlr_output) : NULL;
++	if (!output_is_usable(output)) {
++		return LAB_NODE_NONE;
++	}
++	struct wlr_box usable = output_usable_area_in_layout_coords(output);
++	if (!wlr_box_contains_point(&usable, lx, ly)) {
++		return LAB_NODE_NONE;
++	}
++
++	struct wlr_box box = ssd_max_extents(view);
++	double left = lx - box.x, right = box.x + box.width - lx;
++	double top = ly - box.y, bottom = box.y + box.height - ly;
++	if (left < -TOUCH_RESIZE_MARGIN || right < -TOUCH_RESIZE_MARGIN
++			|| top < -TOUCH_RESIZE_MARGIN || bottom < -TOUCH_RESIZE_MARGIN) {
++		return LAB_NODE_NONE;
++	}
++
++	/* Prefer real exterior handles to the clipped-edge fallback. */
++	bool l = left <= 0, r = right <= 0, t = top <= 0, b = bottom <= 0;
++	if (!l && !r && !t && !b) {
++		l = touch_resize_side(left, box.x - usable.x);
++		r = touch_resize_side(right, usable.x + usable.width - box.x - box.width);
++		/* Keep the titlebar's move area usable even against a panel. */
++		t = touch_resize_side(top, box.y - usable.y)
++			&& (!view_titlebar_visible(view) || top <= TOUCH_TITLEBAR_RESIZE_INSET);
++		b = touch_resize_side(bottom, usable.y + usable.height - box.y - box.height);
++	}
++	/* Extend corners along an edge without making the rest of the view a handle. */
++	if (l || r) {
++		int corner = MIN(TOUCH_RESIZE_MARGIN, box.height / 2);
++		t |= top < corner;
++		b |= bottom < corner;
++	}
++	if (t || b) {
++		int corner = MIN(TOUCH_RESIZE_MARGIN, box.width / 2);
++		l |= left < corner;
++		r |= right < corner;
++	}
++	return resizing_type(t && (!b || top <= bottom), r && (!l || right < left),
++		b && (!t || bottom < top), l && (!r || left <= right));
++}
++
+ struct ssd *
+ ssd_create(struct view *view, bool active)
+ {
+--- a/src/view.c
++++ b/src/view.c
+@@ -123,7 +123,7 @@
+ 	return value && match_glob(condition, value);
+ }
+ 
+-static bool
++bool
+ view_contains_window_type(struct view *view, enum lab_window_type window_type)
+ {
+ 	assert(view);
+--- a/src/xdg.c
++++ b/src/xdg.c
+@@ -17,6 +17,7 @@
+ #include "config/rcxml.h"
+ #include "decorations.h"
+ #include "foreign-toplevel/foreign.h"
++#include "input/touch.h"
+ #include "labwc.h"
+ #include "menu/menu.h"
+ #include "node.h"
+@@ -477,38 +478,57 @@
+ }
+ 
+ static void
++begin_requested_interactive(struct view *view, struct wlr_seat_client *client,
++		uint32_t serial, enum input_mode mode, enum lab_edge edges)
++{
++	struct seat *seat = &server.seat;
++	if (!client || client->seat != seat->wlr_seat || !view->mapped) {
++		return;
++	}
++
++	if (wlr_seat_validate_pointer_grab_serial(seat->wlr_seat,
++			view->surface, serial)) {
++		if (server.grabbed_view != view) {
++			const struct cursor_context ctx = { .view = view };
++			interactive_set_grab_context(&ctx);
++		}
++		interactive_begin(view, mode, edges);
++		return;
++	}
++
++	/* wlroots compares the origin by identity. Verify the root in touch.c
++	 * instead, since client-side decorations can be on a subsurface. */
++	struct wlr_touch_point *point;
++	if (wlr_seat_validate_touch_grab_serial(seat->wlr_seat, NULL, serial,
++			&point)) {
++		if (point->client == client) {
++			touch_begin_interactive(seat, view, point, mode, edges);
++		}
++		return;
++	}
++
++	/* Preserve requests made during labwc's saved pointer press context. */
++	if (seat->pressed.ctx.view == view) {
++		interactive_begin(view, mode, edges);
++	}
++}
++
++static void
+ handle_request_move(struct wl_listener *listener, void *data)
+ {
+-	/*
+-	 * This event is raised when a client would like to begin an interactive
+-	 * move, typically because the user clicked on their client-side
+-	 * decorations. Note that a more sophisticated compositor should check
+-	 * the provided serial against a list of button press serials sent to
+-	 * this client, to prevent the client from requesting this whenever they
+-	 * want.
+-	 *
+-	 * Note: interactive_begin() checks that view == server.grabbed_view.
+-	 */
+ 	struct view *view = wl_container_of(listener, view, request_move);
+-	interactive_begin(view, LAB_INPUT_STATE_MOVE, LAB_EDGE_NONE);
++	struct wlr_xdg_toplevel_move_event *event = data;
++	begin_requested_interactive(view, event->seat, event->serial,
++		LAB_INPUT_STATE_MOVE, LAB_EDGE_NONE);
+ }
+ 
+ static void
+ handle_request_resize(struct wl_listener *listener, void *data)
+ {
+-	/*
+-	 * This event is raised when a client would like to begin an interactive
+-	 * resize, typically because the user clicked on their client-side
+-	 * decorations. Note that a more sophisticated compositor should check
+-	 * the provided serial against a list of button press serials sent to
+-	 * this client, to prevent the client from requesting this whenever they
+-	 * want.
+-	 *
+-	 * Note: interactive_begin() checks that view == server.grabbed_view.
+-	 */
++	struct view *view = wl_container_of(listener, view, request_resize);
+ 	struct wlr_xdg_toplevel_resize_event *event = data;
+-	struct view *view = wl_container_of(listener, view, request_resize);
+-	interactive_begin(view, LAB_INPUT_STATE_RESIZE, event->edges);
++	begin_requested_interactive(view, event->seat, event->serial,
++		LAB_INPUT_STATE_RESIZE, event->edges);
+ }
+ 
+ static void

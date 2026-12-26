@@ -252,6 +252,7 @@ static char places[MAX_PLACES][PATH_MAX];
 static int nplaces;
 static char *clip[MAX_CLIP];
 static int nclip, clip_cut;
+static uint64_t clip_published, clip_stale_revision, clip_stale_uri;
 static const char *pick_type; /* files_pick: the type a file must have to be chosen */
 /* Quitting was asked for (the window's close, Ctrl+Q, Alt+F4: ACT_QUIT):
  * files leaves, once nothing unfinished (a copy) holds it; files_close_asked
@@ -1327,6 +1328,15 @@ static struct undo *undo_push(struct undo *u, int kind, const char *from, const 
     item->info = memcpy(item->paths + a + b, paths[2], c);
     u->items[u->n++] = item;
     return u;
+}
+
+/* Compare a local-only clipboard with the files that were already public.
+ * A Wayland clipboard manager may re-offer the same bytes under a new offer. */
+static uint64_t file_clip_hash(char *const *paths, size_t count, int cut)
+{
+    uint64_t hash = base_fnv1a(UINT64_C(14695981039346656037), &cut, sizeof cut);
+    for (size_t i = 0; i < count; i++) hash = base_fnv1a(hash, paths[i], strlen(paths[i]) + 1);
+    return hash ? hash : 1;
 }
 
 /* paths copied (or moved: cut) into dir, each under a free name; recorded
@@ -2737,7 +2747,7 @@ static int file_menu(int col, int row, int on_file)
     int mode = pick_type ? (on_file ? PICK_ITEM : 0) : trash ? (on_file ? TRASH_ITEM : TRASH_BG) :
                on_file ? ITEM : search ? 0 : FOLDER;
     int dir = on_file && P->list[P->sel].dir;
-    int facts = (nclip ? CLIP : 0) | (!search ? LOCAL : 0) | (P->nlist ? HAS_ITEMS : 0) |
+    int facts = (nclip || clipboard_has_files() ? CLIP : 0) | (!search ? LOCAL : 0) | (P->nlist ? HAS_ITEMS : 0) |
                 (!pick_type && nundo ? UNDO : 0) | (!on_file && !trash && !search ? REFRESH : 0) |
                 (P->view == VIEW_DETAILS ? DETAILS : 0);
     if (mode == ITEM) {
@@ -2999,11 +3009,11 @@ static int pointer_command(void)
                     char **doc = n > 0 ? calloc((size_t)n, sizeof *doc) : NULL;
                     int nprivate = 0, refused = !real || !private || !doc || is_trash(fp) || !home_dir[0];
                     for (int i = 0; i < n && !refused; i++) {
-                        char path[PATH_MAX], swhy[512];
+                        char path[PATH_MAX];
                         base_fsuid(1, USER, USER);
-                        int ok = item_path(fp, idx[i], path, sizeof path) == 0 && realpath(path, real[i]) != NULL;
+                        int ok = item_path(fp, idx[i], path, sizeof path) == 0 && open_shared_resolve(path, real[i], NULL, 0);
                         base_fsuid(0, USER, USER);
-                        if (ok && !open_shared(real[i], swhy, sizeof swhy)) {
+                        if (!ok && real[i][0]) {
                             ok = private[i] = base_path_has_prefix(real[i], home_dir) && strcmp(real[i], home_dir) != 0;
                             nprivate += private[i];
                         }
@@ -3077,19 +3087,17 @@ static int pointer_command(void)
                             }
                         }
                     }
-                    size_t size = (size_t)n * (3 * PATH_MAX + 16) + 1, len = 0, joined = 0;
-                    char *uris = refused ? NULL : malloc(size), *paths = refused ? NULL : malloc((size_t)n * PATH_MAX + 1);
-                    for (int i = 0; i < n && uris && paths; i++) {
-                        const char *p = private[i] ? doc[i] : real[i];
-                        char esc[PATH_MAX * 3 + 4];
-                        int nn = base_percent_path_encode(p, esc, sizeof esc) == 0 ? snprintf(uris + len, size - len, "file://%s\r\n", esc) : -1;
-                        if (nn < 0 || (size_t)nn >= size - len) { free(uris); uris = NULL; break; }
-                        len += (size_t)nn;
-                        size_t plen = strlen(p);
-                        memcpy(paths + joined, p, plen + 1);
-                        joined += plen + 1;
+                    const char *share[MAX_CLIP];
+                    size_t len = 0, joined = 0;
+                    for (int i = 0; !refused && i < n; i++) share[i] = private[i] ? doc[i] : real[i];
+                    char *uris = refused ? NULL : clipboard_uri_list(share, (size_t)n, &len);
+                    char *paths = !uris || !nprivate ? NULL : malloc((size_t)n * PATH_MAX + 1);
+                    for (int i = 0; paths && i < n; i++) {
+                        size_t plen = strlen(share[i]) + 1;
+                        memcpy(paths + joined, share[i], plen);
+                        joined += plen;
                     }
-                    if (!refused && (!uris || !paths)) { base_copy_z(why, sizeof why, _("The drag to other programs could not start.")); refused = 1; }
+                    if (!refused && (!uris || (nprivate && !paths))) { base_copy_z(why, sizeof why, _("The drag to other programs could not start.")); refused = 1; }
                     if (!refused && nprivate > 0) {
                         size_t ksize = joined / 3 * 4 + sizeof DOCS_KEY_PREFIX + 8;
                         char *key = malloc(ksize);
@@ -3589,6 +3597,8 @@ static int run_cmd(int cmd, void *arg)
     case CMD_COPY: case CMD_CUT: {
         int cut = cmd == CMD_CUT, idx[MAX_CLIP];
         while (nclip > 0) free(clip[--nclip]);
+        clip_cut = 0;
+        clip_published = clip_stale_revision = clip_stale_uri = 0;
         /* TRANSLATORS: r is the key; keep it. */
         if (is_trash(P)) { report(1, _("Items in the Trash are restored (r), not copied.")); break; }
         int n = targets(P, idx, -1);
@@ -3596,22 +3606,96 @@ static int run_cmd(int cmd, void *arg)
             char path[PATH_MAX];
             if (item_path(P, idx[i], path, sizeof path) == 0 && (clip[nclip] = strdup(path)) != NULL) nclip++;
         }
+        if (!nclip) break;
         clip_cut = cut;
+        char (*real)[PATH_MAX] = calloc((size_t)nclip, sizeof *real);
+        const char *shared[MAX_CLIP];
+        int all = real && nclip == n;
+        base_fsuid(1, USER, USER);
+        for (int i = 0; all && i < nclip; i++) {
+            all = open_shared_resolve(clip[i], real[i], NULL, 0);
+            shared[i] = real[i];
+        }
+        base_fsuid(0, USER, USER);
+        int status = all ? clipboard_set_files_tracked(shared, (size_t)nclip, cut, &clip_published) : CLIPBOARD_FAILED;
+        free(real);
+        if (status != CLIPBOARD_OK) {
+            clip_stale_revision = clipboard_files_revision();
+            if ((clip_stale_revision & 1) && clipboard_has_files()) {
+                char **older;
+                size_t count;
+                int old_cut;
+                if (clipboard_get_files_tracked(&older, &count, &old_cut, &clip_stale_revision) == CLIPBOARD_OK) {
+                    clip_stale_uri = file_clip_hash(older, count, old_cut);
+                    for (size_t i = 0; i < count; i++) free(older[i]);
+                    free(older);
+                }
+            }
+        }
         /* TRANSLATORS: Ctrl+V is the key; keep it. */
-        report(0, cut ? P_("Cut %d item; Ctrl+V puts it in the folder shown.",
-                           "Cut %d items; Ctrl+V puts them in the folder shown.", nclip)
-                      : P_("Copied %d item; Ctrl+V puts it in the folder shown.",
-                           "Copied %d items; Ctrl+V puts them in the folder shown.", nclip), nclip);
+        if (!all) report(0, "%s", _("Available only in this window: not all selected items are in shared folders. Press Ctrl+V to paste."));
+        else if (status != CLIPBOARD_OK) report(1, _("Available only in this window: %s"), _(clipboard_error(status)));
+        else report(0, cut ? P_("Cut %d item; Ctrl+V puts it in the folder shown.",
+                                "Cut %d items; Ctrl+V puts them in the folder shown.", nclip)
+                           : P_("Copied %d item; Ctrl+V puts it in the folder shown.",
+                                "Copied %d items; Ctrl+V puts them in the folder shown.", nclip), nclip);
         break;
     }
-    case CMD_PASTE:
-        if (!nclip) break;
+    case CMD_PASTE: {
         /* TRANSLATORS: Delete is the key; keep it. */
         if (is_trash(P)) { report(1, _("Nothing is pasted into the Trash: Delete moves items there.")); break; }
-        transfer(clip, nclip, P->cwd, clip_cut);
-        if (clip_cut) while (nclip > 0) free(clip[--nclip]);
-        reload_all();
+        char **external;
+        size_t count;
+        int ext_cut;
+        uint64_t revision;
+        int status = clipboard_get_files_tracked(&external, &count, &ext_cut, &revision);
+        int stale = nclip && revision && (revision == clip_stale_revision ||
+                    (status == CLIPBOARD_OK && (revision & 1) && clip_stale_uri &&
+                     file_clip_hash(external, count, ext_cut) == clip_stale_uri));
+        if (status == CLIPBOARD_OK && !stale) {
+            int valid = count <= MAX_CLIP;
+            int own_cut = nclip && clip_cut && ext_cut && count == (size_t)nclip && clip_published &&
+                          (revision == clip_published || (revision & clip_published & 1));
+            base_fsuid(1, USER, USER);
+            for (size_t i = 0; valid && i < count; i++) {
+                char path[PATH_MAX], local[PATH_MAX];
+                valid = realpath(external[i], path) != NULL;
+                if (!valid) break;
+                if (own_cut && (!realpath(clip[i], local) || strcmp(local, path))) own_cut = 0;
+                /* Use the path the user can resolve, not a symlink outside it. */
+                if (strcmp(path, external[i])) {
+                    char *resolved = strdup(path);
+                    if (!resolved) { valid = 0; break; }
+                    free(external[i]);
+                    external[i] = resolved;
+                }
+            }
+            base_fsuid(0, USER, USER);
+            clip_cut = 0; /* A new offer or a spent cut cannot authorize a later move. */
+            if (!valid) report(1, "%s", _("The clipboard file list is too large or contains an inaccessible path."));
+            else if (own_cut) {
+                transfer(clip, nclip, P->cwd, 1);
+                while (nclip > 0) free(clip[--nclip]);
+                reload_all();
+            } else {
+                transfer(external, (int)count, P->cwd, 0);
+                reload_all();
+            }
+        } else if (nclip && (stale || status == CLIPBOARD_EMPTY || status == CLIPBOARD_NO_TEXT || !revision)) {
+            if (clip_published && revision != clip_published) clip_cut = 0;
+            transfer(clip, nclip, P->cwd, clip_cut);
+            if (clip_cut) while (nclip > 0) free(clip[--nclip]);
+            clip_cut = 0;
+            reload_all();
+        } else if (status != CLIPBOARD_EMPTY && status != CLIPBOARD_NO_TEXT &&
+                   (revision || status != CLIPBOARD_FAILED)) {
+            clip_cut = 0;
+            report(1, "%s", _(clipboard_error(status)));
+        }
+        for (size_t i = 0; i < count; i++) free(external[i]);
+        free(external);
         break;
+    }
     case CMD_UNDO: {
         static const char *const what[] = {
             N_("moved back from the Trash"), N_("renamed back"), N_("removed the new folder"),

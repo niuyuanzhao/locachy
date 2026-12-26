@@ -1051,6 +1051,8 @@ enum { OPEN_NO_RULE, OPEN_RULE_CONTAINER, OPEN_RULE_ASK };
 int open_normalize(const char *target, char *out, size_t size); /* file:// URL -> path */
 int open_type(const char *target, char *type, size_t size);     /* 0, or -1: cannot tell */
 int open_shared(const char *path, char *why, size_t size);      /* 1: in a shared folder */
+/* Also returns the canonical path in a PATH_MAX buffer (empty on resolution failure). */
+int open_shared_resolve(const char *path, char *real, char *why, size_t size);
 int open_host(const char *name);                                 /* 1: a host program (host="1") */
 int open_vm(const char *name);                                   /* 1: a managed VM app (vm="1") */
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize);

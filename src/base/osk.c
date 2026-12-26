@@ -257,6 +257,27 @@ static const struct panel_font *osk_pick_font(int row_h, int pct, int bold)
     return panel_font(fh < 12 ? 12 : fh, bold);
 }
 
+static enum panel_icon osk_key_icon(const struct osk *osk, const struct osk_key *k, int region)
+{
+    if (k->type == K_MOD && k->arg == OSK_MOD_SHIFT && region == OSK_REG_MAIN) {
+        int st = osk->mod_state[OSK_MOD_SHIFT];
+        if (st == OSK_MOD_LOCKED) return PANEL_ICON_SHIFT_LOCK;
+        if (st == OSK_MOD_ARMED || osk->mod_held[OSK_MOD_SHIFT] > 0) return PANEL_ICON_SHIFT_FILL;
+        return PANEL_ICON_SHIFT;
+    }
+    if (k->type != K_SPEC) return PANEL_ICON_NONE;
+    switch (k->code) {
+    case KEY_LEFT:      return PANEL_ICON_LEFT;
+    case KEY_RIGHT:     return PANEL_ICON_RIGHT;
+    case KEY_UP:        return PANEL_ICON_UP;
+    case KEY_DOWN:      return PANEL_ICON_DOWN;
+    case KEY_ENTER:     return PANEL_ICON_RETURN;
+    case KEY_BACKSPACE: return PANEL_ICON_BACKSPACE;
+    case KEY_TAB:       return PANEL_ICON_TAB;
+    default:            return PANEL_ICON_NONE;
+    }
+}
+
 static const char *osk_key_label(const struct osk *osk, const struct osk_key *k, char tmp[4])
 {
     if (k->type == K_IME) return osk->ime_label[0] ? osk->ime_label : "RAW";
@@ -350,13 +371,8 @@ static void osk_layout_update(struct osk *osk)
     int scw = sfw > 0 ? sfw : base_clamp(osk->row_h / 4, 6, 16);
     int pad_x = px_scale(14, osk->scale120);
 
-    const char *pin_lab[2] = { osk->vis == OSK_FULL ? "v" : _("Kbd"), "X" };
     int pin_min = px_scale(OSK_PIN_BTN_LOGICAL_PX, osk->scale120);
-    int pw[2];
-    for (int i = 0; i < 2; i++) {
-        int tw = osk_measure_text(pin_lab[i], sf, scw) + pad_x;
-        pw[i] = tw > pin_min ? tw : pin_min;
-    }
+    int pw[2] = { pin_min, pin_min };
     osk->pinned_w = pw[0] + pw[1] + 3 * gap + pad;
     if (osk->pinned_w > osk->width) {
         osk->pinned_w = osk->width;
@@ -371,11 +387,14 @@ static void osk_layout_update(struct osk *osk)
 
     int cx = 0;
     for (int i = 0; i < STRIP_COUNT && i < OSK_STRIP_MAX; i++) {
-        char tmp[4];
-        const char *lab = osk_key_label(osk, &strip_keys[i], tmp);
         int min_w = px_scale(strip_keys[i].weight, osk->scale120);
-        int tw = osk_measure_text(lab, sf, scw) + pad_x;
-        int bw = tw > min_w ? tw : min_w;
+        int bw = min_w;
+        if (osk_key_icon(osk, &strip_keys[i], OSK_REG_STRIP) == PANEL_ICON_NONE) {
+            char tmp[4];
+            const char *lab = osk_key_label(osk, &strip_keys[i], tmp);
+            int tw = osk_measure_text(lab, sf, scw) + pad_x;
+            if (tw > bw) bw = tw;
+        }
         osk->strip_x0[i] = cx;
         osk->strip_x1[i] = cx + bw;
         cx += bw + gap;
@@ -1018,7 +1037,7 @@ struct osk_palette {
 };
 
 static void draw_keycap(uint32_t *px, int w, int h, int stride,
-                        int x0, int y0, int bw, int bh, const char *label,
+                        int x0, int y0, int bw, int bh, const char *label, enum panel_icon icon,
                         uint32_t bg, uint32_t fg, uint32_t border, int border_px,
                         int locked, uint32_t lock_frame, const struct panel_font *f)
 {
@@ -1039,7 +1058,9 @@ static void draw_keycap(uint32_t *px, int w, int h, int stride,
         panel_outline(px, w, h, stride, fx, fy, fbw, fbh, t, frames[i].col);
     }
     if (nf == 2) panel_fill(px, w, h, stride, x0 + 4, y0 + bh - 5, bw - 8, 3, lock_frame);
-    if (f && label && label[0]) {
+    if (icon != PANEL_ICON_NONE) {
+        panel_icon(px, w, h, stride, x0, y0, bw, bh, icon, fg);
+    } else if (f && label && label[0]) {
         int fh;
         panel_font_size(f, &(int){0}, &fh);
         char fitted[64]; /* a candidate (struct ime_menu) and the ellipsis */
@@ -1056,6 +1077,7 @@ static void draw_osk_key(const struct osk *osk, uint32_t *dst, int clip_w, int d
 {
     char tmp[4];
     const char *lab = osk_key_label(osk, k, tmp);
+    enum panel_icon icon = osk_key_icon(osk, k, region);
 
     int pressed = slot_pressing(osk, region, key_idx);
     int locked = 0;
@@ -1068,6 +1090,7 @@ static void draw_osk_key(const struct osk *osk, uint32_t *dst, int clip_w, int d
             locked = (st == OSK_MOD_LOCKED);
         } else if (pressed || osk->mod_held[k->arg] > 0) {
             kbg = pal->sel;
+            if (icon == PANEL_ICON_SHIFT) icon = PANEL_ICON_SHIFT_FILL;
         } else {
             kbg = pal->key;
         }
@@ -1079,7 +1102,7 @@ static void draw_osk_key(const struct osk *osk, uint32_t *dst, int clip_w, int d
     int focused = osk->nav_active && osk->vis == OSK_FULL && region == OSK_REG_MAIN &&
                   key_idx == ((osk->nav_row << 4) | osk->nav_col);
     if (focused && kbg != pal->accent) kbg = pal->sel;
-    draw_keycap(dst, clip_w, draw_h, stride, x0, y0, bw, bh, lab, kbg, kfg,
+    draw_keycap(dst, clip_w, draw_h, stride, x0, y0, bw, bh, lab, icon, kbg, kfg,
                 focused ? pal->accent : pal->border, focused ? 2 : 1, locked, pal->fg, f);
 }
 
@@ -1126,7 +1149,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
 
     /* 1. Top row: Rime candidate bar (while composing) or scrollable accessory strip */
     int strip_y0 = pad;
-    static const char *const nav_lab[] = { "<", ">" };
+    static const enum panel_icon nav_icon[2] = { PANEL_ICON_CHEVRON_LEFT, PANEL_ICON_CHEVRON_RIGHT };
     int strip_end = draw_w - osk->pinned_w;
     if (strip_end < 0) strip_end = 0;
 
@@ -1148,7 +1171,8 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
             if (osk->cand_x1[i] <= osk->cand_x0[i]) continue;
             int nav = i >= OSK_CANDS_MAX, pr = slot_pressing(osk, OSK_REG_CAND, i);
             draw_keycap(dst, strip_end, draw_h, stride, osk->cand_x0[i], strip_y0,
-                        osk->cand_x1[i] - osk->cand_x0[i], osk->cand_h, nav ? nav_lab[i - OSK_CANDS_MAX] : osk->menu.cand[i],
+                        osk->cand_x1[i] - osk->cand_x0[i], osk->cand_h,
+                        nav ? NULL : osk->menu.cand[i], nav ? nav_icon[i - OSK_CANDS_MAX] : PANEL_ICON_NONE,
                         pr || i == osk->menu.highlighted ? pal.sel : nav ? pal.key_alt : pal.key, pal.fg,
                         pal.border, 1, 0, 0, cf);
         }
@@ -1176,7 +1200,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
                 osk_rect(osk, OSK_REG_STRIP_NAV, i, &nx0, NULL, &nx1, NULL);
                 int pr = slot_pressing(osk, OSK_REG_STRIP_NAV, i);
                 draw_keycap(dst, draw_w, draw_h, stride, nx0, strip_y0, nx1 - nx0, key_h,
-                            nav_lab[i], pr ? pal.sel : pal.key_alt, nav_on[i] ? pal.fg : pal.dim,
+                            NULL, nav_icon[i], pr ? pal.sel : pal.key_alt, nav_on[i] ? pal.fg : pal.dim,
                             pal.border, 1, 0, 0, sfont_b ? sfont_b : sfont);
             }
         }
@@ -1197,13 +1221,16 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
     panel_fill(dst, draw_w, draw_h, stride, strip_end, strip_y0, draw_w - strip_end, osk->row_h, pal.bg);
     if (strip_end > 0 && strip_end < draw_w)
         panel_fill(dst, draw_w, draw_h, stride, strip_end, strip_y0 + 2, 1, osk->row_h - 4, pal.border);
-    const char *pin_labels[2] = { osk->vis == OSK_FULL ? "v" : _("Kbd"), "X" };
+    const enum panel_icon pin_icons[2] = {
+        osk->vis == OSK_FULL ? PANEL_ICON_CHEVRON_DOWN : PANEL_ICON_KEYBOARD,
+        PANEL_ICON_CLOSE,
+    };
     for (int i = 0; i < 2; i++) {
         int bx0, bx1;
         osk_rect(osk, OSK_REG_PINNED, i, &bx0, NULL, &bx1, NULL);
         int pr = slot_pressing(osk, OSK_REG_PINNED, i);
         draw_keycap(dst, draw_w, draw_h, stride, bx0, strip_y0, bx1 - bx0, osk->row_h,
-                    pin_labels[i], pr ? pal.sel : pal.key_alt, pal.fg, pal.border, 1, 0, 0,
+                    NULL, pin_icons[i], pr ? pal.sel : pal.key_alt, pal.fg, pal.border, 1, 0, 0,
                     sfont_b ? sfont_b : sfont);
     }
 

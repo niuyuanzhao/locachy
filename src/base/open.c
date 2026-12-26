@@ -47,35 +47,68 @@
 #define OPEN_CONTAINERS "/var/lib/locachy/containers" /* their state: locachy-app's CONT_BASE */
 #endif
 
+/* The same plain, blank-separated top-level names that locachy-app mounts.
+ * Validate the entire setting before using any part of it. */
+static int shared_names(char *list)
+{
+    if (strstr(list, "..") || list[strspn(list, " \t")] == '\0') return 0;
+    const char *initial = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+    int first = 1;
+    for (char *p = list; *p; p++) {
+        if (*p == ' ' || *p == '\t') { *p = ' '; first = 1; }
+        else if (strchr(initial, *p) || (!first && strchr(".-", *p))) first = 0;
+        else return 0;
+    }
+    return 1;
+}
+
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
 {
     struct base_user u;
-    char list[256] = "Documents Downloads Music Pictures Videos";
+    char list[CONF_LINE_MAX] = "";
     struct conf_field f = { "user_dirs", list, sizeof list, 0 };
-    base_copy_z(home, hsize, base_user(1000, &u) == 0 ? u.home : "");
+    base_copy_z(home, hsize, base_user(1000, &u) == 0 && strlen(u.home) < hsize ? u.home : "");
     rc_read_fields(&f, 1);
-    snprintf(dirs, dsize, "%s Drives", list); /* USB drives (drives.c), shared too */
+    snprintf(dirs, dsize, "%s Drives", shared_names(list) ? list : "Documents Downloads Music Pictures Videos");
+}
+
+int open_shared_resolve(const char *path, char *real, char *why, size_t size)
+{
+    char home[PATH_MAX], dirs[CONF_LINE_MAX + sizeof " Drives"], root[PATH_MAX];
+    open_user_dirs(home, sizeof home, dirs, sizeof dirs);
+    if (path[0] != '/' || !realpath(path, real)) {
+        real[0] = '\0';
+        if (why && size) snprintf(why, size, "%s does not exist or is not accessible", path);
+        return 0;
+    }
+    /* Do not publish a different pathname from the one bound in the guest.
+     * A symlinked shared root resolves outside its lexical path and is not
+     * matched. Per-app directories never participate in this list. */
+    if (home[0] && strcmp(home, "/") && base_path_has_prefix(real, home)) {
+        struct stat h, d;
+        if (base_path_join(root, sizeof root, home, "Drives") == 0 && base_path_has_prefix(real, root) &&
+            stat(home, &h) == 0 && lstat(root, &d) == 0 && S_ISDIR(d.st_mode) && d.st_dev != h.st_dev) return 1;
+        const char *rest = real + strlen(home);
+        if (*rest == '/') {
+            size_t n = strcspn(rest + 1, "/");
+            if (n != sizeof "Drives" - 1 || strncmp(rest + 1, "Drives", n)) {
+                for (const char *p = dirs + strspn(dirs, " "); *p;) {
+                    size_t len = strcspn(p, " ");
+                    if (n == len && !strncmp(p, rest + 1, len)) return 1;
+                    p += len;
+                    p += strspn(p, " ");
+                }
+            }
+        }
+    }
+    if (why && size) snprintf(why, size, "%s is not in a shared folder of %s (%s)", path, home[0] ? home : "the user", dirs);
+    return 0;
 }
 
 int open_shared(const char *path, char *why, size_t size)
 {
-    char home[256], dirs[256], list[256], real[4096];
-    open_user_dirs(home, sizeof home, dirs, sizeof dirs);
-    snprintf(list, sizeof list, "%s", dirs);
-    if (!home[0] || !realpath(path, real)) {
-        snprintf(why, size, "%s does not exist", path);
-        return 0;
-    }
-    size_t hlen = strlen(home);
-    if (base_path_has_prefix(real, home) && real[hlen] == '/') {
-        const char *rest = real + hlen + 1;
-        char *save;
-        for (char *d = strtok_r(dirs, " ", &save); d; d = strtok_r(NULL, " ", &save))
-            if (base_path_has_prefix(rest, d)) return 1;
-    }
-    snprintf(why, size, "%s is not in a shared folder of %s (%s)", path,
-             home[0] ? home : "the user", list);
-    return 0;
+    char real[PATH_MAX];
+    return open_shared_resolve(path, real, why, size);
 }
 
 int open_normalize(const char *target, char *out, size_t size)

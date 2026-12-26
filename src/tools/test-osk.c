@@ -12,6 +12,7 @@
 
 #include "base.h"
 #include "osk.h"
+#include "panel.h"
 
 #define MAX_EVENTS 64
 
@@ -656,6 +657,40 @@ static void test_draw_bounds_and_scales(void)
     puts("PASS osk draw renders visible keycaps on portrait/landscape at 1.0x and 1.5x with zero OOB");
 }
 
+static void test_panel_icons(void)
+{
+    const int w = 64, h = 48, pad = 4, stride = w + 2 * pad, total = (h + 2 * pad) * stride;
+    const uint32_t bg = 0xFF203040u, fg = 0xFFFFFFFFu, canary = 0xDEADBEEFu;
+    uint32_t buf[total];
+    int center_lit[PANEL_ICON_KEYBOARD + 1] = {0};
+
+    for (int ic = PANEL_ICON_LEFT; ic <= PANEL_ICON_KEYBOARD; ic++) {
+        for (int i = 0; i < total; i++) buf[i] = canary;
+        uint32_t *dst = buf + pad * stride + pad;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) dst[y * stride + x] = bg;
+        panel_icon(dst, w, h, stride, 4, 4, w - 8, h - 8, (enum panel_icon)ic, fg);
+        int lit = 0, full = 0;
+        for (int y = 0; y < h + 2 * pad; y++) {
+            for (int x = 0; x < stride; x++) {
+                uint32_t p = buf[y * stride + x];
+                if (y < pad || y >= pad + h || x < pad || x >= pad + w) {
+                    assert(p == canary);
+                } else if (p != bg) {
+                    assert((p & 0xFF000000u) == 0xFF000000u);
+                    lit++;
+                    if (p == fg) full++;
+                }
+            }
+        }
+        assert(lit >= 20 && full >= 8);
+        center_lit[ic] = dst[(h / 2) * stride + (w / 2)] == fg;
+    }
+    assert(!center_lit[PANEL_ICON_SHIFT]);
+    assert(center_lit[PANEL_ICON_SHIFT_FILL] && center_lit[PANEL_ICON_SHIFT_LOCK]);
+    puts("PASS panel_icon renders anti-aliased vector icons for all OSK/panel glyphs with zero OOB");
+}
+
 int main(void)
 {
     test_policy_parse();
@@ -666,6 +701,7 @@ int main(void)
     test_layers();
     test_rime_candidates();
     test_draw_bounds_and_scales();
+    test_panel_icons();
     puts("PASS osk engine");
     return 0;
 }

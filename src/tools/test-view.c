@@ -119,6 +119,8 @@ static int on_screen(const char *s)
 
 /* The doubles of the clipboard, home and the file chooser. */
 static char clip[2][4096], opened_target[1024], pick_out[PATH_MAX];
+static unsigned char *clip_png;
+static size_t clip_png_size;
 static int pick_ok, picks;
 
 int clipboard_set(int primary, const void *text, size_t size)
@@ -126,6 +128,19 @@ int clipboard_set(int primary, const void *text, size_t size)
     assert(size < sizeof clip[0]);
     memcpy(clip[primary != 0], text, size);
     clip[primary != 0][size] = '\0';
+    return CLIPBOARD_OK;
+}
+
+int clipboard_set_png(const void *png, size_t size)
+{
+    free(clip_png);
+    clip_png = NULL;
+    clip_png_size = 0;
+    if (!png || !size) return CLIPBOARD_FAILED;
+    clip_png = malloc(size);
+    assert(clip_png);
+    memcpy(clip_png, png, size);
+    clip_png_size = size;
     return CLIPBOARD_OK;
 }
 
@@ -1976,8 +1991,20 @@ static void area_searched(void)
 
 static void area_image_refused(void)
 {
-    assert(ui.toast_error && strstr(ui.toast, "The clipboard takes text only"));
-    printf("PASS Area Selection: Copy to Clipboard of the image: refused and shown (the clipboard carries text only)\n");
+    assert(!ui.toast_error && strstr(ui.toast, "Image copied to the clipboard."));
+    assert(clip_png && clip_png_size > 8);
+    png_image png = { .version = PNG_IMAGE_VERSION };
+    assert(png_image_begin_read_from_memory(&png, clip_png, clip_png_size));
+    assert(png.width > 50 && png.height > 50);
+    int w = (int)png.width, h = (int)png.height;
+    png.format = PNG_FORMAT_RGB;
+    unsigned char *pix = malloc(PNG_IMAGE_SIZE(png));
+    assert(pix && png_image_finish_read(&png, NULL, pix, 0, NULL));
+    const unsigned char *mid = pix + 3 * ((size_t)(h / 2) * (size_t)w + (size_t)(w / 2));
+    assert(mid[0] > 0xC0 && mid[1] < 0x50 && mid[2] < 0x50 && pix[0] == 0xFF && pix[1] == 0xFF);
+    png_image_free(&png);
+    free(pix);
+    printf("PASS Area Selection: Copy to Clipboard of the image: %dx%d PNG in clipboard, the square red in it\n", w, h);
 }
 
 /* Decode the saved PNG independently of the writer's filtering and compression. */

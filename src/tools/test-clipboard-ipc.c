@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "clipboard.h"
+#include "file-io.h"
 
 static void text_is(const char *text, size_t size, int primary)
 {
@@ -116,6 +117,59 @@ static void terminal(const char *socket_path)
     tty_on = 0;
 }
 
+static void file_io(void)
+{
+    const char *paths[] = { "/tmp/a b 中.txt", "/tmp/line\nwith%#?" };
+    const char uris[] = "file:///tmp/a%20b%20%E4%B8%AD.txt\r\nfile:///tmp/line%0Awith%25%23%3F\r\n";
+    size_t size;
+    char *encoded = clipboard_uri_list(paths, 2, &size);
+    assert(encoded && size == sizeof uris - 1 && !memcmp(encoded, uris, size));
+    free(encoded);
+    for (int cut = 0; cut <= 1; cut++) {
+        uint64_t revision = 0;
+        assert(clipboard_set_files_tracked(paths, 2, cut, &revision) == CLIPBOARD_OK && revision);
+        assert(clipboard_has_files() && clipboard_files_revision() == revision);
+        struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_GET_FILES };
+        int fd = -1;
+        assert(clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS) == CLIPBOARD_OK && fd >= 0 &&
+               m.selection == CLIPBOARD_FILE_GNOME);
+        char gnome[256];
+        assert(m.length < sizeof gnome && pread(fd, gnome, m.length, 0) == (ssize_t)m.length);
+        assert((fcntl(fd, F_GET_SEALS) & F_SEAL_WRITE) && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+        close(fd);
+        gnome[m.length] = '\0';
+        assert(!strcmp(gnome, cut ? "cut\nfile:///tmp/a%20b%20%E4%B8%AD.txt\nfile:///tmp/line%0Awith%25%23%3F\n" :
+                                  "copy\nfile:///tmp/a%20b%20%E4%B8%AD.txt\nfile:///tmp/line%0Awith%25%23%3F\n"));
+        encoded = clipboard_gnome_to_uris(gnome, (size_t)m.length, &size);
+        assert(encoded && size == sizeof uris - 1 && !memcmp(encoded, uris, size));
+        free(encoded);
+        char **got;
+        size_t count;
+        int got_cut;
+        assert(clipboard_get_files(&got, &count, &got_cut) == CLIPBOARD_OK && count == 2 && got_cut == cut);
+        for (size_t i = 0; i < count; i++) { assert(!strcmp(got[i], paths[i])); free(got[i]); }
+        free(got);
+    }
+    uint64_t revision = clipboard_files_revision();
+    assert(clipboard_set(1, "primary", 7) == CLIPBOARD_OK && clipboard_files_revision() == revision);
+    const char *malformed[] = { "copy\nfile://remote/tmp/x\n", "cut\nfile:///tmp/%00x\n",
+                                "copy\nfile:///tmp/%Q0\n", "remove\nfile:///tmp/x\n" };
+    for (size_t i = 0; i < sizeof malformed / sizeof *malformed; i++) {
+        struct clipboard_message m = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_SET_FILES,
+                                       .length = strlen(malformed[i]) };
+        int data = base_memfd_sealed("malformed-files", m.length, malformed[i]);
+        assert(data >= 0);
+        int fd = data;
+        assert(clipboard_request(&m, &fd, CLIPBOARD_TIMEOUT_MS) == CLIPBOARD_FAILED && fd == -1);
+        close(data);
+        assert(clipboard_files_revision() == revision && clipboard_has_files());
+    }
+    assert(clipboard_published_wayland() != CLIPBOARD_OK);
+    int fd;
+    assert(clipboard_get(0, &fd, &size) == CLIPBOARD_NO_TEXT && fd == -1);
+    puts("PASS sealed file IPC stores exact URI and GNOME copy/cut formats, rejects malformed lists and never confirms offline publication");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
@@ -174,6 +228,7 @@ int main(int argc, char **argv)
     assert(clipboard_set(0, "recovered", 9) == CLIPBOARD_OK);
     text_is("recovered", 9, 0);
     puts("PASS oversized input is rejected without poisoning the local service");
+    file_io();
     terminal(socket_path);
 
     /* Create the absolute Wayland endpoint after the service has gone offline. */

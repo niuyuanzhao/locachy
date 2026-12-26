@@ -4073,20 +4073,33 @@ invoke:
             find_bar(1);
             ui_edit_reset(&find.in.edit, words.text);
             find_go(1);
-        } else if (a == A_AREA_IMAGE_COPY) {
-            /* LOCachy's clipboard (base/clipboard.c) carries text only. */
-            /* TRANSLATORS: the two %d values are the image width and height in pixels. */
-            toast(1, _("The clipboard takes text only: the image [%d x %d] was not copied."), words.x1 - words.x0, words.y1 - words.y0);
-        } else if (a == A_AREA_IMAGE_SAVE) {
+        } else {
+#ifndef CONFIG_PNG
+            if (a == A_AREA_IMAGE_COPY) {
+                toast(1, "%s", _("Image copying is unavailable: PNG support is not built in."));
+                break;
+            }
+#endif
             int X0 = ax - v.sx + words.x0, Y0 = ay - v.sy + words.y0, X1 = ax - v.sx + words.x1, Y1 = ay - v.sy + words.y1;
             if (!clip_area(&X0, &Y0, &X1, &Y1)) return;
             free(capture.px);
-            capture.px = malloc(sizeof *capture.px * (size_t)(X1 - X0) * (size_t)(Y1 - Y0));
-            if (!capture.px) return;
-            capture.x0 = X0; capture.y0 = Y0; capture.w = X1 - X0; capture.h = Y1 - Y0;
+            capture.w = X1 - X0; capture.h = Y1 - Y0;
+            capture.px = reallocarray(NULL, (size_t)capture.w, (size_t)capture.h * sizeof *capture.px);
+            if (!capture.px) { toast(1, _("Could not capture the image: %s"), strerror(errno)); break; }
+            capture.x0 = X0; capture.y0 = Y0;
             /* Export padding outside pages is independent of the desktop color. */
             for (size_t k = 0; k < (size_t)capture.w * (size_t)capture.h; k++) capture.px[k] = 0x2E3238;
             capture.on = 1; draw(); capture.on = 0;
+#ifdef CONFIG_PNG
+            if (a == A_AREA_IMAGE_COPY) {
+                if (base_screenshot_copy_rgb(capture.px, capture.w, capture.w, capture.h) == 0)
+                    toast(0, "%s", _("Image copied to the clipboard."));
+                else toast(1, _("Image not copied: %s"), strerror(errno));
+                free(capture.px);
+                capture.px = NULL;
+                break;
+            }
+#endif
             /* TRANSLATORS: o is the key in the file manager; keep it. */
             if (!save_named(P_IMAGE, _("Choose the folder to save the image into (o on it)."),
                             _("Save the image as:"), "selection.png")) toast(1, "%s", _("File not saved."));

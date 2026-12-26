@@ -707,13 +707,14 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
 {
     struct search_state *st = arg;
     (void)app;
-    if (cols < 16 || rows < 10) return;
+    if (cols < 16 || rows < 4) return;
 
     int wayland = wl_backend_requested() > 0, ime_rows = 0;
     char ime_r1[512] = "", ime_r2[512] = "";
-    if (!wayland && ime_get_overlay(ime_r1, ime_r2, sizeof ime_r1)) ime_rows = ime_r2[0] ? 2 : 1;
+    if (!wayland && ime_get_overlay(ime_r1, ime_r2, sizeof ime_r1))
+        ime_rows = base_clamp(ime_r2[0] ? 2 : 1, 0, rows - 4);
 
-    int avail_h = (rows - ime_rows < 7 ? rows : rows - ime_rows) - 1;
+    int avail_h = rows - ime_rows - 1;
     int cx = 0, cy = 1, cw = cols, ch = avail_h;
     if (!wayland && cols >= 56 && avail_h >= 14) {
         cw = cols - 6 < 86 ? cols - 6 : 86;
@@ -733,21 +734,24 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     ui_hits_clear();
     screen_bar(_("search"), ime_mode() != IME_MODE_RAW ? ime_mode_label() : NULL);
 
-    int box_row = cy + framed, sep_row = box_row + 2;
-    int list_top = sep_row + 1, footer_top = cy + ch - (framed ? 3 : 2);
-    if (footer_top < list_top + 1) footer_top = list_top + 1;
+    int box_row = cy + framed, tab_row = box_row + 1;
+    /* On short cards the filter row also separates the query from results. */
+    int sep_row = ch >= 6 ? tab_row + 1 : tab_row;
+    int list_top = sep_row + 1, bottom = cy + ch - framed;
+    int footer_rows = base_clamp(bottom - list_top - 1, 0, 2), footer_top = bottom - footer_rows;
 
     /* Paint the border once, including the separator and the two surface rows. */
     screen_fill(cx, cy, cw, ch, BG);
     for (int row = cy; (framed || !st->daemon_down) && row < cy + ch; row++) {
-        int top = row == cy, bottom = row == cy + ch - 1, divider = row == sep_row && !st->daemon_down;
+        int top = row == cy, last = row == cy + ch - 1;
+        int divider = row == sep_row && sep_row != tab_row && !st->daemon_down;
         if (!framed && !divider) continue;
         uint32_t bg = framed && (top || row == box_row || row == footer_top) ? SURFACE : BG;
         if (framed) {
-            screen_text(cx, row, top ? "┌" : bottom ? "└" : divider ? "├" : "│", BORDER, bg);
-            screen_text(cx + cw - 1, row, top ? "┐" : bottom ? "┘" : divider ? "┤" : "│", BORDER, bg);
+            screen_text(cx, row, top ? "┌" : last ? "└" : divider ? "├" : "│", BORDER, bg);
+            screen_text(cx + cw - 1, row, top ? "┐" : last ? "┘" : divider ? "┤" : "│", BORDER, bg);
         }
-        if ((framed && (top || bottom)) || divider)
+        if ((framed && (top || last)) || divider)
             for (int c = 1; c < cw - 1; c++) screen_text(cx + c, row, "─", BORDER, bg);
     }
     if (framed && ui_cells(_(" Search ")) + 4 < cw) screen_text(cx + 2, cy, _(" Search "), ACCENT_TEXT, SURFACE);
@@ -756,10 +760,10 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     screen_fill(ix, box_row, iw, 1, SURFACE);
     const char *prompt = _("Search: "), *clear_lbl = _("[x]");
     int pcols = ui_cells(prompt), clear_w = st->q.text[0] ? ui_cells(clear_lbl) + 1 : 0;
-    screen_text(ix + 1, box_row, prompt, ACCENT_TEXT, SURFACE);
+    if (pcols + clear_w + 6 > iw - 2) pcols = 0;
+    if (clear_w + 6 > iw - 2) clear_w = 0;
+    if (pcols) screen_text(ix + 1, box_row, prompt, ACCENT_TEXT, SURFACE);
     int input_col = ix + 1 + pcols, input_w = iw - 2 - pcols - clear_w;
-    if (input_w < 6) input_w = 6;
-    if (input_col + input_w > ix + iw - 1) input_w = ix + iw - 1 - input_col;
     int active_caret = st->cursor_on || st->q.anchor != st->q.caret;
     ui_edit_draw(&st->q, (struct ui_rect){ input_col, box_row, input_w, 1 },
                  FG, CONTROL, active_caret ? ON_ACCENT : FG, active_caret ? ACCENT : CONTROL);
@@ -767,14 +771,15 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     if (!st->q.text[0])
         ui_draw_fit(input_col + !!st->cursor_on, box_row,
                     _("Type to search apps, files, and documents..."), input_w - 2, 0, DIM, CONTROL);
-    else {
+    else if (clear_w) {
         screen_text(ix + iw - clear_w, box_row, clear_lbl, DIM, SURFACE);
         ui_hit(ix + iw - clear_w, box_row, ui_cells(clear_lbl), 1, HIT_CLEAR);
     }
 
     /* Category filter pills + result counter right below the search bar. */
-    int tab_row = box_row + 1, tc = ix + 1;
-    screen_fill(ix, tab_row, iw, 1, BG);
+    int tc = ix + 1;
+    uint32_t tab_bg = sep_row == tab_row ? SURFACE : BG;
+    screen_fill(ix, tab_row, iw, 1, tab_bg);
     for (int t = 0; t < TAB_COUNT; t++) {
         char btn[48];
         snprintf(btn, sizeof btn, "[%s]", _(search_tabs[t].label));
@@ -790,17 +795,16 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
                  st->request == REQUEST_QUERY ? P_("%zu result (searching...)", "%zu results (searching...)", st->list.count)
                                               : P_("%zu result", "%zu results", st->list.count), (size_t)st->list.count);
         int col = ix + iw - ui_cells(count_lbl) - 1;
-        if (count_lbl[0] && col > tc + 1) screen_text(col, tab_row, count_lbl, DIM, BG);
+        if (count_lbl[0] && col > tc + 1) screen_text(col, tab_row, count_lbl, DIM, tab_bg);
     }
-    if (st->daemon_down)
+    if (st->daemon_down && sep_row != tab_row)
         ui_draw_fit(ix + 1, sep_row, _("Search index unavailable — showing programs only"), iw - 2, 0, ERROR, BG);
 
     /* Results list inside the floating card. */
     st->list.area = (struct ui_rect){ ix, list_top, iw, footer_top - list_top };
-    st->list.page_rows = rows > 8 ? rows - 6 : 5;
     ui_list_draw(&st->list);
     if (!st->list.count)
-        ui_draw_fit(ix + 2, list_top + 1,
+        ui_draw_fit(ix + 2, list_top + (st->list.area.rows > 1),
                     st->request == REQUEST_QUERY ? _("Searching...") :
                     st->q.text[0] ? _("No matching apps, files, or documents.") :
                                     _("Start typing to search apps, files, and document contents."),
@@ -813,6 +817,9 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     if (st->msg[0]) {
         status = st->msg;
         status_fg = st->msg_error ? ERROR : ACCENT_TEXT;
+    } else if (st->daemon_down && sep_row == tab_row) {
+        status = _("Search index unavailable — showing programs only");
+        status_fg = ERROR;
     } else if (st->stats.known) {
         const struct daemon_stats *stats = &st->stats;
         char nums[2][32];
@@ -844,7 +851,7 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     }
     /* TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them. */
     const char *hints = _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close");
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < footer_rows; i++) {
         uint32_t bg = i ? BG : SURFACE;
         screen_fill(ix, footer_top + i, iw, 1, bg);
         ui_draw_fit(ix + 1, footer_top + i, i ? hints : status, iw - 2, 0, i ? DIM : status_fg, bg);
@@ -1093,6 +1100,7 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
     if (!screen_open(BASE_FONT)) return 1;
+    if (wl_backend_text_input) wl_backend_text_input(1, 0);
     keys_open();
     ime_init(NULL, NULL);
     ime_set_focus(1);

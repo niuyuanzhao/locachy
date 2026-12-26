@@ -118,7 +118,7 @@ static int rotation(int *on, int toggle)
 /* Every output lays out the same authentication state in its own cells. */
 static void draw_output(int output, int is_input, void *arg)
 {
-    (void)output; (void)arg;
+    (void)arg;
     char line[512], when[64];
     int rows = screen_rows(), width, height, devices = 0;
     screen_pixels(&width, &height);
@@ -126,7 +126,8 @@ static void draw_output(int output, int is_input, void *arg)
     screen_fill_px(0, 0, width, height, BG);
     screen_bar(_("locked"), NULL);
     int osk_h = is_input && height > 0 ? screen_osk_height() : 0;
-    if (osk_h > 0 && rows > 2) {
+    struct screen_output canvas;
+    if (osk_h > 0 && rows > 2 && (screen_output_get(output, &canvas) < 0 || height == canvas.pixel_height)) {
         int cw = 0, ch = 0, top = 0;
         screen_cells(&cw, &ch, &top);
         int avail = height - osk_h - top;
@@ -245,7 +246,6 @@ int main(void)
     int ctl = control_fd();
     if (ctl >= 0) control_send(ctl, "locked", 6, NULL, 0); /* process 1 may let the machine sleep */
     int last_minute = (int)(time(NULL) / 60);
-    int last_osk_h = screen_osk_height();
     for (;;) {
         struct pollfd extra[NWAYS + 1];
         int wait = 1000;
@@ -271,11 +271,11 @@ int main(void)
             do {
                 const struct pointer_event *e = pointer_last();
                 if (!e || !e->pressed || e->button != BTN_LEFT || e->cancelled) continue;
-                int prev = screen_output_current(), out = prev;
+                int prev = screen_output_current(), out = prev, osk_open = screen_osk_height() > 0;
                 if (screen_is_extended() && e->output >= 0 && screen_output_select(e->output) >= 0) out = e->output;
                 int hit = ui_hit_at(e->col, e->row);
                 if (hit == HIT_OSK) {
-                    if (out != prev && screen_osk_height() > 0) screen_osk_set(OSK_FULL);
+                    if (out != prev && osk_open) screen_osk_set(OSK_FULL);
                     else screen_osk_toggle();
                     dirty = 1;
                 } else if (out != prev) {
@@ -364,10 +364,8 @@ int main(void)
             }
         }
         int now_minute = (int)(time(NULL) / 60);
-        int cur_osk_h = screen_osk_height();
-        if (now_minute != last_minute || cur_osk_h != last_osk_h) {
+        if (now_minute != last_minute) {
             last_minute = now_minute;
-            last_osk_h = cur_osk_h;
             dirty = 1;
         }
         if (dirty) screen_draw_outputs(screen_output_current(), draw_output, NULL);

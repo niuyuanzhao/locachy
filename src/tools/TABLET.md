@@ -115,7 +115,7 @@ screen).
 
 | Setting | `rc.conf` | Behaviour |
 | --- | --- | --- |
-| Dock (resize windows) (default) | `1` | Reserves a bottom `exclusive_zone` so tiled, maximized and floating windows stay above the keyboard. `labwc-locachy` lifts and clamps floating windows into the remaining usable area without overwriting their saved placement, restoring them to their original position and size once the keyboard hides. |
+| Dock (resize windows) (default) | `1` | Reserves a bottom `exclusive_zone` so tiled, maximized and floating windows stay above the keyboard. `labwc-locachy` lifts and clamps floating windows into the remaining usable area without overwriting their saved placement, restoring them to their original position and size once the keyboard hides. In direct KMS framebuffer programs, Dock mode likewise shrinks the usable screen height above the keyboard and notifies the program to reflow, restoring full height once the keyboard hides. |
 | Float over windows | `0` | Places the keyboard over windows with no `exclusive_zone` and without resizing them. |
 
 **Settings → Input & Output → Tablet Mode → On-screen keyboard height** sets
@@ -179,13 +179,30 @@ capped at 65% of the screen height (25% for the collapsed single-row bar).
   same toggle of `auto_rotate` as Control Center's, so the screen can be
   turned, or held as it is, before anyone has logged in.
 
-## Selecting and copying text by touch
+## Selecting, copying, and resizing by touch
 
-In native programs, hold your finger on the text for 400 ms and then drag, or
-double-tap and drag without lifting on the second tap, to select individual
-characters. Double-tap to select a word or triple-tap to select a line. Hold for
-400 ms and lift without dragging to open a menu with **Cut**, **Copy**, **Paste**
-and **Select**.
+- **Text selection and menus:** in native programs, hold your finger on text
+  for 400 ms and then drag, or double-tap and drag without lifting on the
+  second tap, to select individual characters. Double-tap to select a word or
+  triple-tap to select a line. Hold for 400 ms and lift without dragging to
+  open a menu with **Cut**, **Copy**, **Paste** and **Select**.
+- **File and image clipboard:** copying or cutting files in `files` whose
+  canonical paths live inside the shared folders (`user_dirs` and mounted
+  `Drives`) publishes them to the system clipboard as `text/uri-list` and
+  `x-special/gnome-copied-files`, so browsers and other programs can paste
+  screenshots and files directly while private host files outside shared
+  folders stay local to that `files` window. Pasting in `files` accepts file
+  lists from other programs (always copying external cuts so another app
+  cannot move host files). `view` copies rendered area selections as
+  `image/png` to the clipboard.
+- **Window resizing and moving by touch:** `labwc-locachy` handles touch-initiated
+  move and resize requests for client-side decorated windows (such as browsers)
+  and widens server-side window border hit zones for touch input (24 logical px
+  outside, with an inward fallback on edges pressed against screen edges, the
+  top bar or a docked keyboard) without changing mouse border geometry. Native
+  Wayland windows also participate in `text-input-v3` so text prompts, forms,
+  search, terminal and editor open the on-screen keyboard automatically when
+  `osk` is `"tablet"` or `"on"`.
 
 ## Tablet-mode and narrow-screen navigation (two-row top bar, Home, Close and Overview)
 

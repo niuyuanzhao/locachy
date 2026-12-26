@@ -53,6 +53,7 @@
 #include <glib.h>
 
 #include "base.h"
+#include "wayland-backend.h"
 #include "clipboard.h"
 #include "config.h"
 #include "ime.h"
@@ -3648,6 +3649,7 @@ static void key_event(int key)
     int text_focus = t && (editor_focus == FOCUS_VIEW || (editor_focus == FOCUS_BAR &&
                            (bar.item == ITEM_FIND || bar.item == ITEM_REPLACE)));
     ime_set_focus(text_focus);
+    if (wl_backend_text_input) wl_backend_text_input(text_focus, 0);
     if (text_focus) {
         int taken = ime_process_key(key);
         const char *commit = ime_get_commit();
@@ -3799,6 +3801,7 @@ int main(int argc, char **argv)
 {
     setlocale(LC_CTYPE, "C.UTF-8");
     screen_open(BASE_FONT);
+    if (wl_backend_text_input) wl_backend_text_input(1, 0);
     keys_open();
     if (screen_cols() <= 0 || screen_rows() <= 3) { say("edit: no screen"); return 1; }
     ime_init(NULL, NULL);

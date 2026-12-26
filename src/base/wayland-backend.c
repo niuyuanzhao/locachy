@@ -47,6 +47,7 @@
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 
 #define MAX_SIDE 16384        /* pixels of a buffer's side, as a bound on its memory */
 #define DEFAULT_W 1100        /* the window's first logical size, when the compositor leaves it to us */
@@ -81,6 +82,10 @@ static struct backend_state {
     struct wp_viewporter *viewporter;
     struct zxdg_decoration_manager_v1 *decorations;
     struct wl_seat *seat;
+    struct zwp_text_input_manager_v3 *text_input_manager;
+    struct zwp_text_input_v3 *text_input;
+    uint32_t seat_name, text_input_manager_name;
+    int want_text_input, text_input_entered;
 
     struct wl_layer_output content;  /* shared surface, scale and frame ownership */
     struct wl_overlay_globals layer_globals;
@@ -99,6 +104,8 @@ static struct backend_state {
     int mods, use_key_mods, keyboard_focused, repeat_fd, repeat_rate, repeat_delay;
     unsigned keyboard_focus_generation;
     uint32_t repeat_code, keyboard_serial, button_serial, press_serial, enter_serial;
+    int32_t touch_press_id;
+    int touch_press_active;
     int theme_fd, theme_dirty;  /* rc.conf replaced or edited; request a new picture */
 
     struct wl_cursor_state cursor;
@@ -111,6 +118,8 @@ static struct backend_state {
     int close_state;          /* CLOSE_*: the close requests' K_CLOSE */
     double close_read_at;     /* when the program read the last K_CLOSE */
     int pending_w, pending_h, bounds_w, bounds_h, logical_w, logical_h, pixel_w, pixel_h;
+    int layer_h, layer_px_h, card_y; /* the padded layer's height and the card's pixel offset */
+    unsigned clear_padding;   /* which SHM slots still have the previous card placement */
     int integer_scale, buffer_scale_set;
     double scale;
     unsigned events;          /* what a caller would see changed: keys, pointer, size, close */
@@ -342,7 +351,11 @@ static int picture_coord(wl_fixed_t v, int logical, int pixel)
 }
 
 static int picture_x(wl_fixed_t x) { return picture_coord(x, w.logical_w, w.pixel_w); }
-static int picture_y(wl_fixed_t y) { return picture_coord(y, w.logical_h, w.pixel_h); }
+static int picture_y(wl_fixed_t y)
+{
+    if (!w.content.layer) return picture_coord(y, w.logical_h, w.pixel_h);
+    return picture_coord(y, w.layer_h, w.layer_px_h) - w.card_y;
+}
 
 /* The cursor the base asked for, at the window's scale (in whole pixels:
  * cursor themes come in integer sizes). */
@@ -376,7 +389,7 @@ static void button_changed(uint32_t serial, uint32_t button, int pressed)
 {
     w.button_serial = serial;
     if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) return;
-    if (pressed) {
+    if (pressed && !w.touch_press_active) {
         w.press_serial = serial;
         wl_data_pointer_pressed();
     }
@@ -450,7 +463,14 @@ static int pointer_wire_event(const void *impl, void *target, uint32_t opcode, c
     return 0;
 }
 
-static void touch_unfocus(void) { pointer_window_touch(POINTER_TOUCH_CANCEL, 0, 0, 0); w.events++; }
+static void touch_unfocus(void)
+{
+    if (w.touch_press_active) w.press_serial = 0;
+    w.touch_press_active = 0;
+    w.touch_press_id = 0;
+    pointer_window_touch(POINTER_TOUCH_CANCEL, 0, 0, 0);
+    w.events++;
+}
 
 /* wl_touch events in wayland.xml. */
 static int touch_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
@@ -461,11 +481,22 @@ static int touch_event(const void *impl, void *target, uint32_t opcode, const st
     case 0: /* down */
         if ((struct wl_surface *)a[2].o != w.content.surf) break;
         w.button_serial = a[0].u;
+        if (!w.touch_press_active) {
+            w.touch_press_active = 1;
+            w.touch_press_id = a[3].i;
+            w.press_serial = a[0].u;
+            wl_data_pointer_pressed();
+        }
         pointer_window_touch(POINTER_TOUCH_DOWN, a[3].i, picture_x(a[4].f), picture_y(a[5].f));
         w.events++;
         break;
     case 1: /* up */
         w.button_serial = a[0].u;
+        if (w.touch_press_active && w.touch_press_id == a[2].i) {
+            w.touch_press_active = 0;
+            w.touch_press_id = 0;
+            w.press_serial = 0;
+        }
         pointer_window_touch(POINTER_TOUCH_UP, a[2].i, 0, 0);
         w.events++;
         break;
@@ -476,6 +507,64 @@ static int touch_event(const void *impl, void *target, uint32_t opcode, const st
     case 4: touch_unfocus(); break; /* cancel */
     }
     return 0;
+}
+
+/* ---- compositor text focus, without forwarding any text ---- */
+
+static void text_input_commit(void)
+{
+    struct zwp_text_input_v3 *ti = w.text_input;
+    if (!ti || !w.text_input_entered) return;
+    if (w.want_text_input) {
+        zwp_text_input_v3_enable(ti);
+        zwp_text_input_v3_set_content_type(ti, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, w.want_text_input == 2 ?
+            ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD : ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+    } else zwp_text_input_v3_disable(ti);
+    zwp_text_input_v3_commit(ti);
+    wl_display_flush(w.display);
+}
+
+int wl_backend_text_input_mode(void) { return w.want_text_input; }
+
+void wl_backend_text_input(int active, int password)
+{
+    int mode = active ? 1 + !!password : 0;
+    if (!w.display || w.want_text_input == mode) return;
+    w.want_text_input = mode;
+    text_input_commit();
+}
+
+/* Bind v1: enter/leave are opcodes 0/1. Ignore the edit events because
+ * the on-screen keyboard delivers its text and chords via wl_keyboard. */
+static int text_input_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                            union wl_argument *a)
+{
+    (void)impl; (void)target; (void)msg;
+    if (opcode == 0) {
+        w.text_input_entered = w.content.surf && (struct wl_surface *)a[0].o == w.content.surf;
+        if (w.want_text_input) text_input_commit();
+    } else if (opcode == 1 && (struct wl_surface *)a[0].o == w.content.surf) {
+        w.text_input_entered = 0;
+    }
+    return 0;
+}
+
+static void text_input_close(void)
+{
+    if (w.text_input) zwp_text_input_v3_destroy(w.text_input);
+    w.text_input = NULL;
+    w.text_input_entered = 0;
+}
+
+static void text_input_open(void)
+{
+    if (!w.seat || !w.text_input_manager || w.text_input) return;
+    w.text_input = zwp_text_input_manager_v3_get_text_input(w.text_input_manager, w.seat);
+    static const int events;
+    if (w.text_input && wl_proxy_add_dispatcher((struct wl_proxy *)w.text_input, text_input_event, &events, NULL) >= 0)
+        return;
+    say("window: cannot watch text-input events; automatic on-screen keyboard unavailable");
+    text_input_close();
 }
 
 /* ---- the window and its size ---- */
@@ -490,18 +579,29 @@ static void apply_size(void)
     int lh = w.pending_h > 0 ? w.pending_h : w.logical_h;
     if (lw <= 0) lw = base_clamp(w.bounds_w > 0 ? w.bounds_w : DEFAULT_W, 1, w.floating ? FLOAT_W : DEFAULT_W);
     if (lh <= 0) lh = base_clamp(w.bounds_h > 0 ? w.bounds_h : DEFAULT_H, 1, w.floating ? FLOAT_H : DEFAULT_H);
+    int layer_h = w.content.layer && w.pending_h > 0 ? w.pending_h : lh;
+    if (w.content.layer) lh = base_clamp(layer_h, 1, FLOAT_H);
     uint32_t scale120 = w.content.viewport && w.content.scale120 ? w.content.scale120 : (uint32_t)w.integer_scale * 120;
     if (scale120 < 60 || scale120 > 960) scale120 = 120;
     double s = scale120 / 120.0;
     int pw = base_clamp(wl_scale_pixels(lw, scale120), 1, MAX_SIDE);
     int ph = base_clamp(wl_scale_pixels(lh, scale120), 1, MAX_SIDE);
-    if (pw == w.pixel_w && ph == w.pixel_h && s == w.scale && lw == w.logical_w && lh == w.logical_h) return;
+    if (pw == w.pixel_w && ph == w.pixel_h && s == w.scale && lw == w.logical_w && lh == w.logical_h &&
+        layer_h == w.layer_h) return;
     if (w.resize && w.resize(pw, ph, s) < 0) {
         say("window: no picture of %dx%d pixels; the window keeps its size", pw, ph);
         return;
     }
     w.logical_w = lw; w.logical_h = lh;
     w.pixel_w = pw; w.pixel_h = ph;
+    w.layer_h = layer_h;
+    if (w.content.layer) {
+        w.layer_px_h = w.content.viewport ? base_clamp(wl_scale_pixels(layer_h, scale120), 1, MAX_SIDE) :
+            base_clamp(layer_h, 1, MAX_SIDE / w.integer_scale) * w.integer_scale;
+        int top = (int)((int64_t)((layer_h - lh) / 2) * w.layer_px_h / layer_h);
+        w.card_y = base_clamp(top, 0, w.layer_px_h - ph);
+        w.clear_padding = 3;
+    }
     if (w.scale != s) { w.scale = s; show_cursor(); }
     w.events++;
 }
@@ -585,7 +685,24 @@ static int registry_event(const void *impl, void *target, uint32_t opcode, const
                           union wl_argument *a)
 {
     (void)impl; (void)msg;
-    if (opcode != 0) return 0; /* wl_registry.global */
+    if (opcode == 1) { /* wl_registry.global_remove */
+        if (w.seat && a[0].u == w.seat_name) {
+            text_input_close();
+            wl_seat_devices_clear(&w.devices);
+            wl_data_init(w.display, NULL, w.content.surf);
+            if (wl_seat_get_version(w.seat) >= WL_SEAT_RELEASE_SINCE_VERSION) wl_seat_release(w.seat);
+            else wl_seat_destroy(w.seat);
+            w.seat = NULL;
+            w.keyboard_serial = w.button_serial = w.press_serial = 0;
+        } else if (w.text_input_manager && a[0].u == w.text_input_manager_name) {
+            text_input_close();
+            zwp_text_input_manager_v3_destroy(w.text_input_manager);
+            w.text_input_manager = NULL;
+            w.text_input_manager_name = 0;
+        }
+        return 0;
+    }
+    if (opcode != 0) return 0;
     struct wl_registry *registry = target;
     uint32_t name = a[0].u, version = a[2].u;
     const char *interface = a[1].s;
@@ -598,6 +715,7 @@ static int registry_event(const void *impl, void *target, uint32_t opcode, const
         { &zxdg_decoration_manager_v1_interface, 1, &w.decorations, NULL },
         { &wp_viewporter_interface, 1, &w.viewporter, NULL },
         { &wl_seat_interface, 8, &w.seat, NULL },
+        { &zwp_text_input_manager_v3_interface, 1, &w.text_input_manager, NULL },
     };
     for (size_t i = 0; i < sizeof globals / sizeof *globals; i++) {
         const struct wl_interface *type = globals[i].type;
@@ -606,8 +724,15 @@ static int registry_event(const void *impl, void *target, uint32_t opcode, const
         if (!wl_bind_once(registry, name, interface, version, type, globals[i].max,
                           globals[i].slot, globals[i].listener, NULL)) continue;
         if (type == &wl_compositor_interface) w.cursor.compositor = w.compositor;
-        else if (type == &wl_seat_interface) wl_seat_devices_attach(&w.devices, w.seat);
-        else if (type == &wp_viewporter_interface) w.cursor.viewporter = w.viewporter;
+        else if (type == &wl_seat_interface && w.seat) {
+            w.seat_name = name;
+            wl_seat_devices_attach(&w.devices, w.seat);
+            if (w.content.surf) wl_data_init(w.display, w.seat, w.content.surf);
+            text_input_open();
+        } else if (type == &zwp_text_input_manager_v3_interface && w.text_input_manager) {
+            if (!w.text_input_manager_name) w.text_input_manager_name = name;
+            text_input_open();
+        } else if (type == &wp_viewporter_interface) w.cursor.viewporter = w.viewporter;
         break;
     }
     wl_data_global(registry, name, interface, version);
@@ -637,11 +762,16 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
 {
     if (!w.display || !w.content.surf || w.closed || !pixels || pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE)
         return -1;
+    int layer = w.content.layer != NULL;
+    if (layer && (pw != w.pixel_w || ph != w.pixel_h)) return 1; /* wait for the resized canvas */
+    int bh = layer ? w.layer_px_h : ph;
+    int pad = layer ? w.card_y : 0;
     static struct wl_shm_frame_pace pace = { .pending = &w.content.frame_cb, .ready = buffer_available };
     const struct wl_shm_frame_spec spec = {
         .shm = w.shm, .surface = w.content.surf, .viewport = w.content.viewport, .pool = w.buffers, .pool_count = 2,
-        .logical_w = w.logical_w, .logical_h = w.logical_h, .w = pw, .h = ph,
-        .format = WL_SHM_FORMAT_XRGB8888, .flags = WL_SHM_FRAME_THROTTLE, .label = "locachy-window",
+        .logical_w = w.logical_w, .logical_h = layer ? w.layer_h : w.logical_h, .w = pw, .h = bh,
+        .format = layer ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888,
+        .flags = WL_SHM_FRAME_THROTTLE, .label = "locachy-window",
     };
     struct wl_shm_frame frame;
     int acquired = wl_shm_frame_begin(&frame, &spec, &pace);
@@ -653,8 +783,25 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     struct wl_shm_buf *b = frame.slot;
     int i = (int)(b - w.buffers);
     struct buffer_damage *dirty = &w.damage[i], *other_dirty = &w.damage[1 - i];
-    /* A newly allocated slot has no hook yet and needs the whole picture. */
-    if (!b->on_release) *dirty = (struct buffer_damage){ 0, 0, pw, ph };
+    /* A newly allocated slot needs the whole picture; so does a moved card.
+     * Clip input to the actual card, not the padded layer's full size. */
+    int fresh = !b->on_release;
+    int clear = layer && (fresh || (w.clear_padding & (1u << i)));
+    if (clear) {
+        int top = (w.layer_h - w.logical_h) / 2;
+        struct wl_region *region = wl_compositor_create_region(w.compositor);
+        if (!region) {
+            wl_shm_frame_abort(&frame);
+            say("window: cannot set the floating card input region: %s", strerror(errno));
+            return -1;
+        }
+        wl_region_add(region, 0, top, w.logical_w, w.logical_h);
+        wl_surface_set_input_region(w.content.surf, region);
+        wl_region_destroy(region);
+        memset(b->px, 0, (size_t)pw * bh * sizeof *pixels);
+        w.clear_padding &= ~(1u << i);
+    }
+    if (fresh || clear) *dirty = (struct buffer_damage){ 0, 0, pw, ph };
     b->on_release = buffer_available;
     x0 = base_clamp(x0, 0, pw); y0 = base_clamp(y0, 0, ph);
     x1 = base_clamp(x1, 0, pw); y1 = base_clamp(y1, 0, ph);
@@ -672,15 +819,18 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     size_t row_bytes = (size_t)(copy.x1 - copy.x0) * 4;
     int step = copy.x0 == 0 && copy.x1 == pw ? copy.y1 - copy.y0 : 1;
     for (int y = copy.y0; y < copy.y1; y += step) {
-        size_t off = (size_t)y * (size_t)pw + (size_t)copy.x0;
-        memcpy(b->px + off, pixels + off, row_bytes * (size_t)step);
+        size_t off = (size_t)y * pw + (size_t)copy.x0;
+        uint32_t *dst = b->px + (size_t)pad * pw + off;
+        if (layer) {
+            for (size_t j = 0; j < (size_t)(copy.x1 - copy.x0) * step; j++) dst[j] = pixels[off + j] | 0xff000000u;
+        } else memcpy(dst, pixels + off, row_bytes * (size_t)step);
     }
     *dirty = (struct buffer_damage){0};
     if (!w.content.viewport && w.buffer_scale_set != w.integer_scale) {
         wl_surface_set_buffer_scale(w.content.surf, w.integer_scale);
         w.buffer_scale_set = w.integer_scale;
     }
-    wl_shm_frame_end(&frame, (int[]){ x0, y0, x1 - x0, y1 - y0 });
+    wl_shm_frame_end(&frame, clear ? NULL : (int[]){ x0, pad + y0, x1 - x0, y1 - y0 });
     w.held = 0;
     wl_display_flush(w.display);
     if (w.ready_fd) { /* the window shows its first picture */
@@ -737,12 +887,15 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
     }
     const char *title = getenv("LOCACHY_WINDOW_TITLE"), *app_id = getenv("LOCACHY_WINDOW_APP_ID");
     if (w.floating && w.layer_shell) {
-        /* Centered on the focused output, with immediate keyboard focus. */
+        /* labwc/wlroots center a fixed-height layer but configure that height
+         * even if panels leave less room. Ask for the usable height, then
+         * center our card within it; transparent padding takes no input. */
         static const struct wl_layer_ops ops = { .configured = layer_configured, .scaled = layer_scaled, .closed = layer_closed };
         w.layer_globals = (struct wl_overlay_globals){ .compositor = w.compositor, .layer_shell = w.layer_shell,
             .scale_mgr = w.fractional, .viewporter = w.viewporter };
         const struct wl_layer_spec spec = { .ns = app_id && *app_id ? app_id : "locachy",
-            .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, .width = FLOAT_W, .height = FLOAT_H,
+            .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, .width = FLOAT_W,
+            .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
             .keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE,
             .flags = WL_LAYER_FRACTIONAL | WL_LAYER_VIEWPORT | WL_LAYER_CLIENT_SIZE | WL_LAYER_DEFER_COMMIT,
             .ops = &ops };
@@ -862,6 +1015,8 @@ void wl_backend_close(void)
     wl_shm_buf_free_pair(w.buffers);
     wl_cursor_close(&w.cursor);
     wl_seat_devices_clear(&w.devices);
+    text_input_close();
+    if (w.text_input_manager) zwp_text_input_manager_v3_destroy(w.text_input_manager);
     if (w.decoration) zxdg_toplevel_decoration_v1_destroy(w.decoration); /* before its toplevel */
     if (w.toplevel) xdg_toplevel_destroy(w.toplevel);
     if (w.xdg_surface) xdg_surface_destroy(w.xdg_surface);

@@ -30,7 +30,7 @@ int control_send_fields(int sock, const char *const *fields)
     snprintf(sent[nsent++], sizeof sent[0], "%s%s%s", fields[0], fields[1] ? " " : "", fields[1] ? fields[1] : "");
     return 0;
 }
-static int extended_fixture, selected_fixture;
+static int extended_fixture, selected_fixture, dock_y, osk_downs, osk_ups;
 /* Two outputs side by side, as screen.c lays them out: desktop rectangles,
  * native pixels. At first the second has twice the pixels. */
 static struct screen_output outs[2] = {
@@ -70,7 +70,16 @@ void screen_output_project(int *x, int *y)
 void screen_pixels(int *w, int *h)
 {
     if (extended_fixture) { *w = outs[selected_fixture].pixel_width; *h = outs[selected_fixture].pixel_height; }
-    else { *w = 1000; *h = 800; }
+    else { *w = 1000; *h = dock_y ? dock_y : 800; }
+}
+int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
+{
+    (void)slot; (void)x;
+    if (!dock_y) return 0;
+    if (ev == SCREEN_OSK_UP) { osk_ups++; return 1; }
+    if (y < dock_y || y >= outs[0].pixel_height) return 0;
+    osk_downs += ev == SCREEN_OSK_DOWN;
+    return 1;
 }
 void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y / 20 - 1; }
 int screen_output_cell_at(int output, int lx, int ly, int *col, int *row) {
@@ -588,6 +597,35 @@ int main(void)
     while (pointer_next()) {}
     extended_fixture = 0;
     puts("PASS rotated absolute touch, pen, mouse and raw coordinates match monitor_transform_point for 0..3");
+
+    outs[0] = (struct screen_output){ .width = 1000, .height = 800, .pixel_width = 1000, .pixel_height = 800,
+                                      .scale = 1, .transform = 3 };
+    dock_y = 500;
+    int tr;
+    absolute_area(&ax, &ay, &aw, &ah, &tr);
+    assert(aw == 1000 && ah == 800 && tr == 3);
+    absolute_map_norm(0.125, 0.5, ax, ay, aw, ah, tr, &rpx, &rpy);
+    assert(rpx == 500 && rpy == 700);
+    touch_down(0, rpx, rpy, 50, 70);
+    touch_up(0);
+    assert(osk_downs == 1 && osk_ups == 1 && !pointer_next());
+    px = 500; py = 1000; moved_delta(0, 0);
+    assert(cursor_x == 500 && cursor_y == 799 && !pointer_next());
+    pointer_window_button(BTN_LEFT, 1);
+    pointer_window_button(BTN_MIDDLE, 1);
+    pointer_window_button(BTN_LEFT, 0);
+    pointer_window_button(BTN_MIDDLE, 0);
+    assert(osk_downs == 2 && osk_ups == 2 && !pointer_next());
+    pointer_window_button(BTN_RIGHT, 1);
+    pointer_window_button(BTN_RIGHT, 0);
+    assert(!pointer_next());
+    py = dock_y - 1; moved_delta(0, 0);
+    e = next();
+    assert(e.x == 500 && e.y == 499 && e.row == 23);
+    dock_y = 0;
+    outs[0] = (struct screen_output){ .x = 0, .width = 1000, .height = 800,
+                                      .pixel_width = 1000, .pixel_height = 800, .scale = 1 };
+    puts("PASS docked OSK receives full-canvas rotated touch and mouse input without changing app coordinates");
 
     desk_fixture = 2;
     nmice = 1;

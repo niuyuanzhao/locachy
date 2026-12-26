@@ -21861,6 +21861,30 @@ msgstr "截图"
 msgid "Capture a screenshot."
 msgstr "截取屏幕画面。"
 
+msgid "Available only in this window: not all selected items are in shared folders. Press Ctrl+V to paste."
+msgstr "仅在当前窗口内有效：所选项目并非全部位于共享目录中。按 Ctrl+V 粘贴。"
+
+#, c-format
+msgid "Available only in this window: %s"
+msgstr "仅在当前窗口内有效：%s"
+
+msgid "The clipboard file list is too large or contains an inaccessible path."
+msgstr "剪贴板文件列表过大或包含无法访问的路径。"
+
+msgid "Image copying is unavailable: PNG support is not built in."
+msgstr "无法复制图片：未编入 PNG 支持。"
+
+#, c-format
+msgid "Could not capture the image: %s"
+msgstr "无法截取图片：%s"
+
+msgid "Image copied to the clipboard."
+msgstr "已将图片复制到剪贴板。"
+
+#, c-format
+msgid "Image not copied: %s"
+msgstr "未复制图片：%s"
+
 #: base/textsel.c
 msgid "Clear selection"
 msgstr "取消选中"

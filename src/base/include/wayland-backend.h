@@ -24,10 +24,6 @@ static inline int wl_backend_requested(void)
 #define WL_EXIT_CONFIG 78      /* an unknown backend, or not built in */
 #define WL_EXIT_UNAVAILABLE 69 /* no compositor, or no window from it */
 
-#ifdef CONFIG_WAYLAND
-struct wl_display;
-struct wl_seat;
-struct wl_surface;
 /* Only a program that links the backend (make.sh's HOOK_WIN anchors it) has
  * these: callers outside wayland-backend.c see weak declarations, NULL in a
  * direct-only program (home, lock), which then refuses a window request.
@@ -37,6 +33,15 @@ struct wl_surface;
 #else
 #define WL_BACKEND_WEAK __attribute__((weak))
 #endif
+/* Request OSK focus, never sending text. The mode (0 off, 1 text, 2 password)
+ * lets a temporary UI restore the field that had focus before it. */
+WL_BACKEND_WEAK void wl_backend_text_input(int active, int password);
+WL_BACKEND_WEAK int wl_backend_text_input_mode(void);
+
+#ifdef CONFIG_WAYLAND
+struct wl_display;
+struct wl_seat;
+struct wl_surface;
 /* Connect and wait for the window's first configure. resize(w, h, scale)
  * gets the buffer size in pixels and the preferred scale, for each change;
  * frame() is called when a picture held back by an unfinished frame can be

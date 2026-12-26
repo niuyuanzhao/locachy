@@ -42,6 +42,7 @@
 #include "viewporter-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 #include "base.h"
 #include "file-io.h"
 #include "internal.h"
@@ -814,15 +815,14 @@ static void draw_windows(struct bar *b, const struct taskbar_frame *list, uint32
         x += width;
     }
     if (scroll) {
-        int ay = y_off + (bh - ch) / 2;
-        const struct { int x, step, on; const char *sym; } ar[2] = {
-            { x0 + cw, -1, b->first > 0, "<" },
-            { left + avail + pad, 1, b->first + shown < n, ">" },
+        const struct { int x, step, on; enum panel_icon icon; } ar[2] = {
+            { x0 + cw, -1, b->first > 0, PANEL_ICON_CHEVRON_LEFT },
+            { left + avail + pad, 1, b->first + shown < n, PANEL_ICON_CHEVRON_RIGHT },
         };
         for (int k = 0; k < 2; k++) {
             panel_fill(px, bw_px, total_h, bw_px, ar[k].x, y_off + pad / 2, arrow - pad, bh - pad, WIN_BG);
-            panel_text(px, bw_px, total_h, bw_px, ar[k].x + (arrow - pad - cw) / 2, ay, ar[k].sym,
-                       ar[k].on ? WIN_FG : WIN_DIM, WIN_BG, f);
+            panel_icon(px, bw_px, total_h, bw_px, ar[k].x, y_off + pad / 2, arrow - pad, bh - pad,
+                       ar[k].icon, ar[k].on ? WIN_FG : WIN_DIM);
             if (b->nbuttons < MAX_BUTTONS)
                 b->buttons[b->nbuttons++] = (struct bar_button){
                     .kind = BUTTON_SCROLL, .step = ar[k].step, .x0 = ar[k].x, .x1 = ar[k].x + arrow - pad,
@@ -1606,7 +1606,16 @@ static void overlay_surface_coords(const struct overlay *o, double lx, double ly
 static struct wl_output *overlay_screen(const struct overlay *o)
 {
     const struct bar *view = active ? NULL : view_bar();
-    return view ? view->output : o->pin ? o->pin : focused_output();
+    if (view || o->pin) return view ? view->output : o->pin;
+    struct wl_output *out = focused_output();
+    if (o == &osk_ovl && !out) {
+        const struct overlay *hover = overlay_by_surface(pointer_surface);
+        if (pointer_bar) return pointer_bar->output;
+        if (hover && hover->output) return hover->output;
+        /* No toplevel focus: a layer can still have the keys. With no
+         * pointer focus of our own, let the compositor pick the output. */
+    }
+    return out;
 }
 
 /* Prepare overlay o on its target screen and return its effective scale120.
@@ -1614,7 +1623,7 @@ static struct wl_output *overlay_screen(const struct overlay *o)
 static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
 {
     struct wl_output *out = overlay_screen(o);
-    if (!out && bars) out = bars->output;
+    if (!out) out = o == &osk_ovl ? o->output : bars ? bars->output : NULL;
     if (o->l.surf && out && out != o->output) overlay_destroy(o);
     if (!o->l.surf) { const struct bar *b = *bar_for_output(out, NULL); o->scale120 = b && b->l.viewport ? b->l.scale120 : 120; }
     int scaled = o->l.surf ? o->l.viewport != NULL : layer_globals.scale_mgr && layer_globals.viewporter;
@@ -1623,6 +1632,20 @@ static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
 }
 
 static void view_keyboard(struct overlay *o);
+
+static int osk_surface_event(const void *impl, void *target, uint32_t opcode,
+                             const struct wl_message *msg, union wl_argument *a)
+{
+    (void)impl; (void)opcode;
+    struct overlay *o = wl_proxy_get_user_data(target);
+    if (!o->output && !strcmp(msg->name, "enter") && a[0].o) {
+        o->output = (struct wl_output *)a[0].o;
+        const struct bar *b = *bar_for_output(o->output, NULL);
+        if (b && b->l.viewport && !o->l.fscale) o->scale120 = b->l.scale120;
+        osk.dirty = 1; /* recalculate using the chosen output's dimensions */
+    }
+    return 0;
+}
 
 /* Open/resize overlay o to logical (want_w, want_h) with exclusive zone excl,
  * and acquire its SHM frame when configured. */
@@ -1641,6 +1664,8 @@ static int overlay_begin_px(struct overlay *o, struct wl_output *out, uint32_t s
             .flags = WL_LAYER_FRACTIONAL | (o->passive ? WL_LAYER_NO_INPUT : 0),
             .ops = o == &desktop_wait ? &wait_ops : &ops, .arg = o };
         if (wl_layer_surface_open(&o->l, &layer_globals, &spec) < 0) return 0;
+        if (o == &osk_ovl && !out && wl_proxy_add_dispatcher((struct wl_proxy *)o->l.surf, osk_surface_event, &ops, o) < 0)
+            say("locachy-bar: cannot watch the on-screen keyboard's output");
         o->output = out;
         o->mapped = 0;
     } else {
@@ -2078,7 +2103,11 @@ static void vkbd_key(struct zwp_virtual_keyboard_v1 *k, uint32_t time, uint32_t 
 
 static void vkbd_type_utf8(const char *s)
 {
-    if (!text_vkbd || !s || !s[0]) return;
+    if (!s || !s[0]) return;
+    if (!text_vkbd) {
+        say("locachy-bar: cannot type text: the text virtual keyboard is unavailable");
+        return;
+    }
     int epoch = input_epoch, ncps = 0;
     uint32_t cps[128];
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
@@ -2108,7 +2137,10 @@ static void vkbd_type_utf8(const char *s)
             len += (size_t)snprintf(map + len, sizeof map - len, "    key <K%d> { [ U%04X ] };\n", i, cps[base + i]);
         len += (size_t)snprintf(map + len, sizeof map - len, "  };\n};\n");
         int fd = base_memfd_sealed("locachy-xkb-utf8", len + 1, map);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            say("locachy-bar: cannot prepare a virtual keyboard text keymap: %s", strerror(errno));
+            break;
+        }
         zwp_virtual_keyboard_v1_keymap(text_vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)(len + 1));
         zwp_virtual_keyboard_v1_modifiers(text_vkbd, 0, 0, 0, 0);
         uint32_t t = (uint32_t)base_monotonic_ms();
@@ -3429,21 +3461,24 @@ static void render_notes(struct overlay *o)
         panel_fill(px, o->bw, o->bh, o->bw, 0, 0, o->bw, o->bh, bg);
         wl_draw_round_rect(px, o->bw, o->bh, 0, 0, o->bw, o->bh, 0, 1, border);
         int btn_h = hdr_h - 4, rx = o->bw - pad;
-        struct { const char *lbl; enum note_hit_kind kind; int show, active; } hbtns[] = {
-            { "X", NOTE_HIT_CENTER_CLOSE, 1, 0 },
+        struct { const char *lbl; enum panel_icon icon; enum note_hit_kind kind; int show, active; } hbtns[] = {
+            { NULL, PANEL_ICON_CLOSE, NOTE_HIT_CENTER_CLOSE, 1, 0 },
             /* TRANSLATORS: Notification Center header button; keep short. */
-            { _("Clear"), NOTE_HIT_CLEAR, nnotes > 0, 0 },
+            { _("Clear"), PANEL_ICON_NONE, NOTE_HIT_CLEAR, nnotes > 0, 0 },
             /* TRANSLATORS: Notification Center Do Not Disturb toggle; keep short. */
-            { C_("panel", "DND"), NOTE_HIT_DND, 1, notes_dnd },
+            { C_("panel", "DND"), PANEL_ICON_NONE, NOTE_HIT_DND, 1, notes_dnd },
         };
         for (size_t i = 0; i < sizeof hbtns / sizeof *hbtns; i++) {
             if (!hbtns[i].show) continue;
-            int bw_i = panel_text_width(hbtns[i].lbl, freg) + 2 * cw, bx = rx - bw_i;
+            int bw_i = hbtns[i].icon != PANEL_ICON_NONE ? btn_h : panel_text_width(hbtns[i].lbl, freg) + 2 * cw;
+            int bx = rx - bw_i;
             int hi = hbtns[i].active || (have_hover && hovered.kind == hbtns[i].kind);
             uint32_t bbg = hi ? WIN_ON : WIN_BG, bfg = hi ? WIN_ON_FG : OVL_FG1;
             panel_fill(px, o->bw, o->bh, o->bw, bx, pad, bw_i, btn_h, bbg);
             wl_draw_round_rect(px, o->bw, o->bh, bx, pad, bw_i, btn_h, 0, 1, border);
-            panel_text(px, o->bw, o->bh, o->bw, bx + cw, pad + (btn_h - ch) / 2, hbtns[i].lbl, bfg, bbg, freg);
+            if (hbtns[i].icon != PANEL_ICON_NONE)
+                panel_icon(px, o->bw, o->bh, o->bw, bx, pad, bw_i, btn_h, hbtns[i].icon, bfg);
+            else panel_text(px, o->bw, o->bh, o->bw, bx + cw, pad + (btn_h - ch) / 2, hbtns[i].lbl, bfg, bbg, freg);
             note_hit_add(hits, bx, pad, bx + bw_i, pad + btn_h, hbtns[i].kind, -1, 0);
             rx = bx - gap;
         }
@@ -3989,10 +4024,6 @@ static double osk_hide_due = -1;
 #define OSK_HIDE_DEBOUNCE_MS 200
 #define OSK_POINTER_SLOT (-100)
 
-/* Text-input-v3 content_purpose values for password/PIN fields. */
-#define BAR_TEXT_PURPOSE_PASSWORD 7u
-#define BAR_TEXT_PURPOSE_PIN      8u
-
 static struct overlay osk_ovl = {
     .ns = "locachy-osk", .render = render_osk,
     .anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
@@ -4120,9 +4151,17 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
                        k == K_LEFT || k == K_RIGHT || k == K_UP || k == K_DOWN || k == K_PGUP || k == K_PGDN;
             if (((k >= 0x20 && k < 0x7F) || (edit && ime_get_menu(&(struct ime_menu){ 0 }))) && ime_dispatch(k, 0, 0, 1)) return;
         }
-        struct layout *y = ev->code && nlayouts ? &layouts[active_layout] : NULL;
-        struct zwp_virtual_keyboard_v1 *k = y && y->st ? layout_vkbd(y) : NULL;
-        if (!k) return;
+        if (!ev->code) return;
+        if (!nlayouts) {
+            say("locachy-bar: cannot send an on-screen key: no keyboard layout is loaded");
+            return;
+        }
+        struct layout *y = &layouts[active_layout];
+        struct zwp_virtual_keyboard_v1 *k = y->st ? layout_vkbd(y) : NULL;
+        if (!k || !y->keymap_sent) {
+            say("locachy-bar: cannot send an on-screen key: the layout virtual keyboard or its keymap is unavailable");
+            return;
+        }
         static const struct { unsigned bit; const char *name; } mtab[] = {
             { KEYS_SHIFT, XKB_MOD_NAME_SHIFT }, { KEYS_CTRL, XKB_MOD_NAME_CTRL },
             { KEYS_ALT, XKB_MOD_NAME_ALT }, { KEYS_META, XKB_MOD_NAME_LOGO },
@@ -4244,8 +4283,8 @@ static void im_step(const char *name, uint32_t purpose)
     } else if (!strcmp(name, "content_type")) {
         im_pending_purpose = purpose;
     } else if (!strcmp(name, "done")) {
-        im_password = im_pending_active &&
-                      (im_pending_purpose == BAR_TEXT_PURPOSE_PASSWORD || im_pending_purpose == BAR_TEXT_PURPOSE_PIN);
+        im_password = im_pending_active && (im_pending_purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD ||
+                                              im_pending_purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN);
         if (!im_pending_active && osk.opened_by_auto && osk.vis != OSK_HIDDEN) {
             osk_hide_due = (double)base_monotonic_ms() + OSK_HIDE_DEBOUNCE_MS;
             return;

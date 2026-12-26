@@ -13,6 +13,8 @@
 /* The most bytes one selection holds, in the host service (its --limit
  * default) and in a window's own data device alike. */
 #define CLIPBOARD_DEFAULT_LIMIT ((size_t)64 * 1024 * 1024)
+#define CLIPBOARD_MIME_URI "text/uri-list"
+#define CLIPBOARD_MIME_GNOME "x-special/gnome-copied-files"
 
 /* The MIME types (and X11 targets, as Xwayland names them) that carry text,
  * best first, NULL-terminated: offered in this order, read by this order. */
@@ -29,7 +31,11 @@ enum { CLIPBOARD_REGULAR, CLIPBOARD_PRIMARY, CLIPBOARD_SELECTIONS };
  * GENERATION (or whose transfer is pending or failed) gets the copy the
  * service kept at that sync back, offered again as its own. */
 enum { CLIPBOARD_GET, CLIPBOARD_SET, CLIPBOARD_CLEAR, CLIPBOARD_SYNC, CLIPBOARD_CHECK, CLIPBOARD_STATUS,
-       CLIPBOARD_GET_PNG, CLIPBOARD_SET_PNG, CLIPBOARD_RESTORE };
+       CLIPBOARD_GET_PNG, CLIPBOARD_SET_PNG, CLIPBOARD_RESTORE,
+       CLIPBOARD_SET_FILES, CLIPBOARD_GET_FILES, CLIPBOARD_HAS_FILES };
+/* GET_FILES status OK carries a sealed fd and length; generation is the
+ * regular selection revision. The reply selection field is this format. */
+enum { CLIPBOARD_FILE_URIS, CLIPBOARD_FILE_GNOME };
 /* TRUNCATED and TERMINAL_ONLY come only from clipboard_set over a terminal
  * (tty backend), never from the service: clipboard_request rejects a reply
  * above FAILED. Both are partial copies, not failures (clipboard_error). */
@@ -58,6 +64,24 @@ int clipboard_set(int primary, const void *text, size_t size);
  * to paste. get: status NO_TEXT when the selection has no image/png. */
 int clipboard_get_png(int *fd, size_t *size);
 int clipboard_set_png(const void *png, size_t size);
+/* Paths returned by GET_FILES are absolute local file URIs decoded to owned
+ * strings in an owned array. They have not been checked against the file
+ * system. The advertised cut bit is not authority to move them. */
+int clipboard_set_files(const char *const *paths, size_t count, int cut);
+int clipboard_set_files_tracked(const char *const *paths, size_t count, int cut, uint64_t *revision);
+int clipboard_get_files(char ***paths, size_t *count, int *cut);
+int clipboard_get_files_tracked(char ***paths, size_t *count, int *cut, uint64_t *revision);
+int clipboard_has_files(void);
+/* Regular-selection revision: zero when unavailable; odd for native Wayland,
+ * even for the host service. Independent of primary changes. */
+uint64_t clipboard_files_revision(void);
+/* Shared encoders for drag, IPC and the Wayland data device. Returned bytes
+ * are owned; size excludes their terminating NUL. */
+char *clipboard_uri_list(const char *const *paths, size_t count, size_t *size);
+char *clipboard_gnome_to_uris(const char *data, size_t size, size_t *out_size);
+/* Confirm the host manager is connected and has synced its current selection
+ * to Wayland. Ordinary native Wayland sets confirm on their own connection. */
+int clipboard_published_wayland(void);
 int clipboard_clear(int primary);
 /* Wait for offers observed by the manager. This is not a global ordering
  * barrier for requests queued on other Wayland client connections. */

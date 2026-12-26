@@ -17,7 +17,8 @@
 #   4c. A drag that ends inside the toolbar still follows the pointer: the
 #      toolbar is hidden while the drag lasts, as in Spectacle
 #   4d. Moving a captured window keeps its pixels; resizing exports a screen crop
-#   4e. Touch-only selection, SE resize, HUD Copy (exact pixels) and HUD Cancel
+#   4e. Touch-only selection, SE resize with jitter filtering, HUD Copy (exact
+#       pixels), and HUD Cancel with slide-off rejection
 #   5. Escape clears the tool, then selection, then cancels without writing a
 #      file
 # Tested with both pixman and gles2 (XBGR8888) renderers.
@@ -382,9 +383,8 @@ run_suite() {
     inside2=$(python3 -I $out/hud-inside.py $out/hud-$SHOT_RENDERER-HEADLESS-2.ppm 2>/dev/null || echo "0 -1")
     check "toolbar buttons inside the panel (rows, outside: $inside1 at 1, $inside2 at 1.5)" \
         "[ \"${inside1%% *}\" -gt 0 ] && [ \"${inside1##* }\" = 0 ] && [ \"${inside2##* }\" = 0 ]"
-    # Click the top border of the HUD, where there is no button. The same
-    # 300x200 selection below must still be exported.
-    read -r hud_x hud_y region_x region_y <<<"$(python3 - "$out/hud-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
+    # Find the Region button on the HUD below the selection.
+    read -r region_x region_y <<<"$(python3 - "$out/hud-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
 import sys
 p = open(sys.argv[1], "rb").read().split(b"\n", 3)
 w, h = map(int, p[1].split())
@@ -393,7 +393,6 @@ for y in range(304, h):  # below the selection frame (rows 299-302)
     row = p[3][y * w * 3:(y + 1) * w * 3]
     x = row.find(accent)
     if x >= 0 and x % 3 == 0:
-        print(x // 3 + 25, y + 2, end=" ")
         # The active Region button is the first wide accent fill inside the HUD.
         for by in range(y + 6, min(y + 80, h)):
             bx = p[3][by * w * 3:(by + 1) * w * 3].find(accent)
@@ -403,9 +402,7 @@ for y in range(304, h):  # below the selection frame (rows 299-302)
         break
 EOF
 )"
-    check "HUD padding and Region button have test points" \
-        "[ -n \"$hud_x\" ] && [ -n \"$hud_y\" ] && [ -n \"$region_x\" ] && [ -n \"$region_y\" ]"
-    if [ -n "$hud_x" ] && [ -n "$hud_y" ]; then click "$hud_x" "$hud_y" $L; fi
+    check "HUD Region button has a test point" "[ -n \"$region_x\" ] && [ -n \"$region_y\" ]"
     # Clicking Region clears the tool, but pressing R after re-enabling it does not.
     keys 1
     if [ -n "$region_x" ] && [ -n "$region_y" ]; then click "$region_x" "$region_y" $L; fi
@@ -604,6 +601,8 @@ EOF
     # Start inside the touch radius, but outside the mouse radius, at SE.
     printf "%s\n" "down 1280x720 585 288" "motion 635 328" up >&7
     check "touch drag on the SE handle draws a 350x240 selection after a cancelled touch" "touch_frame 350x240"
+    printf "%s\n" "down 1280x720 650 340" "motion 652 340" up >&7
+    check "2-pixel touch jitter on the SE handle leaves the selection at 350x240" "touch_frame 350x240"
     printf "%s\n" "down 1280x720 $copy_x $copy_y" up >&7
     # A successful HUD action closes the overlay (and its stdout).
     touch_exit
@@ -617,9 +616,14 @@ EOF
 
     touch_start cancel || exit 1
     check "a fresh HUD offers Cancel" "touch_frame 0x0"
-    printf "%s\n" "down 1280x720 100 100" "motion 400 300" up >&7
-    check "a selection is drawn before tapping Cancel" "touch_frame 300x200"
-    printf "%s\n" "down 1280x720 $cancel_x $cancel_y" up >&7
+    # Slide off Cancel before releasing, then draw a selection. A distinct
+    # frame size proves the overlay survived instead of matching a queued frame.
+    printf "%s\n" "down 1280x720 $cancel_x $cancel_y" "motion 100 100" up \
+        "down 1280x720 100 100" "motion 400 300" up >&7
+    selection_drawn=0
+    if touch_frame 300x200; then selection_drawn=1; fi
+    check "sliding off HUD Cancel lets the overlay keep accepting touch input" "[ $selection_drawn = 1 ]"
+    if [ "$selection_drawn" = 1 ]; then printf "%s\n" "down 1280x720 $cancel_x $cancel_y" up >&7; fi
     touch_exit
     touch_status=$?
     exec 7>&- 8<&-
