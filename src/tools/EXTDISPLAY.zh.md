@@ -253,7 +253,7 @@ TLS、封包格式、`frameAck` 与 `frameShown` 以及 `ping`/`pong` 都与扩�
 任意一台运行桌面会话的 LOCachy 主机也可以作为**发送端**，把一块虚拟副屏送到另一台 LOCachy 接收端（例如掌机或副屏笔记本），仍使用上述 TLS v2 规则。Linux 命令需要明确指定接收端地址。等候期间会显示接收端的状态；加 `--request` 可要求切换到本机画面。接收端切换到另一台主机时，发送端会说明切换结果并正常退出。按 `Ctrl+C`（或发送 `SIGTERM`）会先停止共享，再退出。
 
 - **虚拟副屏生命周期**：`labwc-locachy`（`locachy-vout`）提供仅限 root 访问的 `$XDG_RUNTIME_DIR/locachy-vout.sock`，经 `labwc-control`（`virtual-add EXTD-...` / `virtual-remove EXTD-...`）按会话创建和销毁临时虚拟输出，并在重排物理显示器时保留该输出、绝不覆盖已保存的物理屏配置；也可通过 `--output NAME` 指定既有输出。
-- **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，合成器支持时画面直接留在 GPU 内存（dma-buf）里；再由 `progs/extdisplay-encode.c` 在画面所在的 GPU 上用 VA-API 或 NVENC 编码，驱动允许时全程不经过 CPU，否则改用另一块 GPU 或软件 `libx264`/`libx265`（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。
+- **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，合成器支持时画面直接留在 GPU 内存（dma-buf）里；再由 `progs/extdisplay-encode.c` 在画面所在的 GPU 上用 VA-API 或 NVENC 编码，驱动允许时全程不经过 CPU，否则改用另一块 GPU 或软件 `libx264`/`libx265`（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。画面缓冲区的排列方式（DRM format modifier）从合成器提供的里面挑，要 VA-API 驱动也能读：有些 GPU 绘制时用的压缩排列，它自己的编码器读不了。VA-API 使用驱动最快的一档。
 - **锁定在虚拟屏内的远端输入**：`zwlr_virtual_pointer_manager_v1`（由 `labwc-locachy` 的 `virtual-output-ipc.patch` 持久记录目标输出名，重排不漂移）接收指针、滚轮与单指触控，坐标严格钳制在虚拟副屏内；`zwp_virtual_keyboard_manager_v1` 跟踪已按下的键，在收到 `cancel` 或断连时释放全部按键。
 - **副屏 + 原生手柄联动模式**：配合 `--peer <peer_id>` 传入 `--gamepad <hid-id>` 时，会话启动自动调用 `locachy-periph`（见 `tools/PERIPHERALS.zh.md`）挂载对端手柄，退出自动卸载，使已配对掌机同时充当主机的触控副屏与手柄（按键、摇杆、体感和震动由掌机自己的驱动提供；触控板不共享）。
 

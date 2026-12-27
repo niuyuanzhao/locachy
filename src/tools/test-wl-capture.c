@@ -184,7 +184,7 @@ static void ready(struct wl_capture *c, int resized)
     (void)c; (void)resized;
     app.pictures++;
 }
-static const struct wl_capture_ops ops = { .tag = "test-wl-capture", .ready = ready };
+static const struct wl_capture_ops ops = { .tag = "test-wl-capture", .ready = ready, .takes = extdisplay_encode_takes };
 
 static void start(struct wl_image *into)
 {

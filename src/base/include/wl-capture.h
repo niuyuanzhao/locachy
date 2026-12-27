@@ -96,6 +96,9 @@ struct wl_capture_ops {
     void (*ready)(struct wl_capture *c, int resized);
     /* No frame will come (the session or a frame failed); may be NULL. */
     void (*failed)(struct wl_capture *c);
+    /* Whether what reads the pictures can do so in picture's arrangement (its
+     * modifier) on device: one that it takes is preferred. NULL: any is as good. */
+    int (*takes)(dev_t device, const struct wl_dmabuf *picture);
 };
 
 struct wl_capture {

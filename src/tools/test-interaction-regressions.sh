@@ -637,9 +637,9 @@ check extdisplay-input sh "$src/tools/test-extdisplay-input.sh"
 # The sound of a view: its messages; and, on a PipeWire and WirePlumber of its own, both ways and after kill -9.
 build extdisplay-audio "${base_cflags[@]}" "$src/tools/test-extdisplay-audio.c"
 run extdisplay-audio timeout 180 "$out/extdisplay-audio"
-if pkg-config --exists libavcodec libavfilter libavutil libswscale egl glesv2 json-c; then
-    mapfile -t enc_cflags < <(pkg --cflags libavcodec libavfilter libavutil libswscale egl glesv2)
-    mapfile -t enc_libs < <(pkg --libs libavcodec libavfilter libavutil libswscale egl glesv2)
+if pkg-config --exists libavcodec libavfilter libavutil libswscale libva egl glesv2 json-c; then
+    mapfile -t enc_cflags < <(pkg --cflags libavcodec libavfilter libavutil libswscale libva egl glesv2)
+    mapfile -t enc_libs < <(pkg --libs libavcodec libavfilter libavutil libswscale libva egl glesv2)
     build extdisplay-encode -I"$src/progs" -I"$src/tools" "${base_cflags[@]}" "${enc_cflags[@]}" "${json_cflags[@]}" \
         "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
         "${enc_libs[@]}" "${json_libs[@]}"
@@ -665,8 +665,8 @@ if pkg-config --exists libavcodec libavfilter libavutil libswscale egl glesv2 js
         skip extdisplay-sender 'openssl, botan-3, avahi-core, xkbcommon and wayland-client are not all installed'
     fi
 else
-    skip extdisplay-encode 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libglvnd and json-c are not all installed'
-    skip extdisplay-sender 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libglvnd and json-c are not all installed'
+    skip extdisplay-encode 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libva, libglvnd and json-c are not all installed'
+    skip extdisplay-sender 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libva, libglvnd and json-c are not all installed'
 fi
 # The compositor's pictures as the overlays and the sender take them: from memory and from the GPU (labwc, headless).
 check wl-capture bash "$src/tools/test-wl-capture.sh" "$out/wl-capture"

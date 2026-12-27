@@ -10,7 +10,7 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-wl-capture.sh NEW_ABSOLUTE_OUTPUT_DIRECTORY}
 [[ $out = /* && ! -e $out ]] || exit 2
-packages="libavcodec libavfilter libavutil libswscale egl glesv2 json-c wayland-client"
+packages="libavcodec libavfilter libavutil libswscale libva egl glesv2 json-c wayland-client"
 for need in labwc wayland-scanner; do
     command -v "$need" >/dev/null || { echo "SKIP wl-capture: $need is not installed"; exit 77; }
 done

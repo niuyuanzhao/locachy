@@ -172,7 +172,9 @@ static void capture_ready(struct wl_capture *c, int resized)
 
 static void capture_failed(struct wl_capture *c) { capture_ready(c, -1); }
 
-static const struct wl_capture_ops capture_ops = { "locachy-overview", capture_ready, capture_failed };
+static const struct wl_capture_ops capture_ops = {
+    .tag = "locachy-overview", .ready = capture_ready, .failed = capture_failed,
+};
 
 static void win_new(struct wl_toplevel *t)
 {

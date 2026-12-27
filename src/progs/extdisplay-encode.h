@@ -63,6 +63,11 @@ struct extdisplay_packet {
     int64_t encode_us;
 };
 
+/* Whether device's encoder reads a dma-buf of it in this arrangement (d->modifier),
+ * as wl_capture_ops.takes asks: not, when VA-API's driver refuses it, which it does
+ * with some of the compressed ones that the same GPU draws in. */
+int extdisplay_encode_takes(dev_t device, const struct wl_dmabuf *d);
+
 /* Create an encoder matching cfg, which must already fit (extdisplay_encode_fit).
  * Returns the chosen backend, or -1 with reason in err. */
 int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg,

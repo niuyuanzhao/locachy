@@ -32,6 +32,8 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <drm/drm_fourcc.h>
+#include <va/va.h>
+#include <va/va_drmcommon.h>
 #ifndef EGL_NO_X11
 #define EGL_NO_X11 /* libglvnd's name for it, and Khronos' */
 #endif
@@ -49,6 +51,7 @@
 #include <libavutil/common.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
+#include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
@@ -94,7 +97,7 @@ struct extdisplay_encoder {
     SwsContext *scale;
     AVFilterGraph *graph; /* VA-API: from dma-bufs like graph_from to NV12 of the stream's size */
     AVFilterContext *graph_in, *graph_out;
-    struct { int w, h; uint32_t format; } graph_from;
+    struct { int w, h; uint32_t format; uint64_t modifier; } graph_from;
     struct gl gl;
     uint8_t *read; /* a dma-buf's pixels, read_size bytes */
     size_t read_size;
@@ -385,14 +388,66 @@ static int frames_new(AVBufferRef *device, enum AVPixelFormat format, enum AVPix
     return r;
 }
 
+/* Whether VA-API's driver makes a surface of the dma-buf in the arrangement it has.
+ * FFmpeg asks the same, but after a refusal it imports the buffer the old way, which
+ * names none: a compressed picture then comes out black, and nothing says so. */
+static int va_takes(const AVBufferRef *device, const struct wl_dmabuf *d)
+{
+    if (d->modifier == DRM_FORMAT_MOD_INVALID) return 1;
+    const VADisplay va = ((AVVAAPIDeviceContext *)((AVHWDeviceContext *)device->data)->hwctx)->display;
+    const off_t size = lseek(d->fd[0], 0, SEEK_END);
+    VADRMPRIMESurfaceDescriptor desc = {
+        .fourcc = d->format == DRM_FORMAT_XRGB8888 ? VA_FOURCC_BGRX : d->format == DRM_FORMAT_ARGB8888 ? VA_FOURCC_BGRA :
+                  d->format == DRM_FORMAT_XBGR8888 ? VA_FOURCC_RGBX : VA_FOURCC_RGBA,
+        .width = (uint32_t)d->w, .height = (uint32_t)d->h, .num_objects = 1,
+        .objects = { { .fd = d->fd[0], .size = size > 0 ? (uint32_t)size : 0, .drm_format_modifier = d->modifier } },
+        .num_layers = 1, .layers = { { .drm_format = d->format, .num_planes = (uint32_t)d->planes } },
+    };
+    for (int i = 0; i < d->planes; i++) {
+        desc.layers[0].offset[i] = d->offset[i];
+        desc.layers[0].pitch[i] = d->pitch[i];
+    }
+    VASurfaceAttrib how[] = {
+        { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
+        { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
+    };
+    for (int plain = 0; plain < 2; plain++) {
+        VASurfaceID made;
+        if (vaCreateSurfaces(va, VA_RT_FORMAT_RGB32, desc.width, desc.height, &made, 1, how, 2) == VA_STATUS_SUCCESS) {
+            vaDestroySurfaces(va, &made, 1);
+            return !plain;
+        }
+        /* Was it this arrangement, or does the driver know none by name? */
+        desc.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+        desc.layers[0].num_planes = 1;
+    }
+    return d->planes == 1; /* the old way is its only one, and enough for a buffer without compression data */
+}
+
+int extdisplay_encode_takes(dev_t device, const struct wl_dmabuf *d)
+{
+    static AVBufferRef *va;
+    static dev_t of;
+    if (device != of) {
+        char name[PATH_MAX];
+        av_buffer_unref(&va);
+        if (wl_dmabuf_node(device, name, sizeof name) == 0) (void)av_hwdevice_ctx_create(&va, AV_HWDEVICE_TYPE_VAAPI, name, NULL, 0);
+        of = device;
+    }
+    return !va || va_takes(va, d); /* without VA-API EGL reads it, as it was drawn */
+}
+
 /* VA-API's way for dma-bufs of this size and format: mapped, and by the video
- * processor scaled and converted. The colours as the CPU converts them: only the
- * matrix and the range are named, so that no driver maps gamut or gamma too. */
+ * processor scaled and converted. The colours as the CPU converts them: with the
+ * primaries unnamed Intel's driver takes BT.601's matrix whatever is asked, and
+ * the transfer stays unnamed, so that no driver maps gamma too. */
 static int graph_open(struct extdisplay_encoder *enc, int w, int h, uint32_t format)
 {
     char scaling[160];
     const int same = w == enc->ctx->width && h == enc->ctx->height;
-    snprintf(scaling, sizeof scaling, "w=%d:h=%d:format=nv12:mode=%s:out_color_matrix=bt709:out_range=limited",
+    snprintf(scaling, sizeof scaling, "w=%d:h=%d:format=nv12:mode=%s:out_color_matrix=bt709:out_color_primaries=bt709:out_range=limited",
              enc->ctx->width, enc->ctx->height, same ? "fast" : "hq");
     avfilter_graph_free(&enc->graph);
     av_buffer_unref(&enc->drm_frames);
@@ -433,9 +488,12 @@ done:
 static int vaapi_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
 {
     int r = 0;
-    if (d->w != enc->graph_from.w || d->h != enc->graph_from.h || d->format != enc->graph_from.format)
-        r = graph_open(enc, d->w, d->h, d->format);
-    if (r < 0) return r;
+    if (d->w != enc->graph_from.w || d->h != enc->graph_from.h || d->format != enc->graph_from.format ||
+        d->modifier != enc->graph_from.modifier) {
+        r = va_takes(enc->device, d) ? graph_open(enc, d->w, d->h, d->format) : AVERROR(EINVAL);
+        if (r < 0) return r;
+        enc->graph_from.modifier = d->modifier;
+    }
     AVFrame *f = enc->source;
     AVDRMFrameDescriptor *desc = av_mallocz(sizeof *desc);
     av_frame_unref(f);
@@ -676,7 +734,13 @@ static int codec_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backen
     ctx->rc_buffer_size = (int)FFMIN(ctx->bit_rate * 5 / cfg->fps, (int64_t)(EXTDISPLAY_WIRE_MAX / 2 * 8));
 
     const char *opts;
-    if (backend == EXTDISPLAY_ENC_VAAPI) opts = "async_depth=1";
+    if (backend == EXTDISPLAY_ENC_VAAPI) {
+        opts = "async_depth=1";
+        /* The driver's highest level is its fastest (va.h); FFmpeg brings this
+         * down to it, with a warning, which is why warnings wait for the opening's end. */
+        ctx->compression_level = INT_MAX;
+        ctx->log_level_offset = AV_LOG_VERBOSE - AV_LOG_WARNING;
+    }
     /* NVENC repeats parameter sets on IDR when global headers are off. The first
      * pass, over a quarter of the pixels, is what keeps a changed picture in its share. */
     else if (backend == EXTDISPLAY_ENC_NVENC)
@@ -689,6 +753,7 @@ static int codec_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backen
     int r;
     if ((r = av_opt_set_from_string(ctx->priv_data, opts, NULL, "=", ",")) < 0 ||
         (r = avcodec_open2(ctx, codec, NULL)) < 0) return r;
+    ctx->log_level_offset = 0;
 
     enc->packet = av_packet_alloc();
     enc->source = av_frame_alloc();

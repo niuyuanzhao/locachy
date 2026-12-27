@@ -81,7 +81,7 @@ LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdis
 gcc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 # The real Linux sender (as make.sh builds it, software video only) pairs by
 # code in the lan group.
-sender_pkgs="libavcodec libavutil libswscale libavfilter egl glesv2 json-c openssl botan-3 avahi-core xkbcommon wayland-client"
+sender_pkgs="libavcodec libavutil libswscale libavfilter libva egl glesv2 json-c openssl botan-3 avahi-core xkbcommon wayland-client"
 if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $sender_pkgs; then
     if gcc $cflags $(pkg-config --cflags $sender_pkgs) -o "$out/locachy-extdisplay-send" \
         "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-audio.c" "$src/progs/extdisplay-broker-tls.c" \

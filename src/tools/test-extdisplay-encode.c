@@ -352,31 +352,38 @@ static int memory_formats(void)
     return failed;
 }
 
-/* A GPU of this machine, and dma-bufs on it that this program draws, with one of
- * the modifiers that its EGL draws in, as a compositor's session offers them. */
+/* A GPU of this machine, and dma-bufs on it that this program draws, in one of the
+ * arrangements that its EGL draws in, as a compositor's session offers them. */
 enum { DMA_BUFFERS = 2 };
 struct gpu {
     char node[32];
     dev_t device;
     struct gl gl;
+    uint64_t modifiers[128];
+    int nmodifiers;
     struct wl_dmabuf buffers[DMA_BUFFERS];
+    int taken; /* its encoder says that it reads them */
 };
 
-static const char *gpu_buffer(struct gpu *gpu, int fd, int w, int h, struct wl_dmabuf *d)
+static const char *gpu_arrangements(struct gpu *gpu)
 {
-#ifdef CONFIG_GBM
-    static uint32_t serial;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
     EGLuint64KHR modifiers[128];
     EGLBoolean external[128];
-    EGLint n = 0, drawable = 0;
+    EGLint n = 0;
     if (!query || !query(gpu->gl.display, DRM_FORMAT_XRGB8888, 128, modifiers, external, &n)) return "EGL names no modifiers";
-    uint64_t offered[128];
-    for (EGLint i = 0; i < n; i++) if (!external[i]) offered[drawable++] = modifiers[i];
+    for (EGLint i = 0; i < n; i++) if (!external[i]) gpu->modifiers[gpu->nmodifiers++] = modifiers[i];
+    return gpu->nmodifiers ? NULL : "its EGL draws in no arrangement";
+}
+
+static const char *gpu_buffer(struct gpu *gpu, int fd, int w, int h, uint64_t modifier, struct wl_dmabuf *d)
+{
+#ifdef CONFIG_GBM
+    static uint32_t serial;
     struct gbm_device *gbm = gbm_create_device(fd);
     if (!gbm) return "it has no GBM";
-    struct gbm_bo *bo = drawable ? gbm_bo_create_with_modifiers2(gbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_XRGB8888, offered,
-                                                                 (unsigned)drawable, GBM_BO_USE_RENDERING) : NULL;
+    struct gbm_bo *bo = gbm_bo_create_with_modifiers2(gbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_XRGB8888, &modifier, 1,
+                                                      GBM_BO_USE_RENDERING);
     if (bo) {
         *d = (struct wl_dmabuf){ .w = w, .h = h, .format = DRM_FORMAT_XRGB8888, .planes = gbm_bo_get_plane_count(bo),
                                  .modifier = gbm_bo_get_modifier(bo), .serial = ++serial };
@@ -391,7 +398,7 @@ static const char *gpu_buffer(struct gpu *gpu, int fd, int w, int h, struct wl_d
     if (!bo) return "its GBM makes no buffer";
     return gl_import(&gpu->gl, d) ? NULL : "its EGL does not draw into its buffers";
 #else
-    (void)gpu; (void)fd; (void)w; (void)h; (void)d;
+    (void)gpu; (void)fd; (void)w; (void)h; (void)modifier; (void)d;
     return "this is a build without libgbm";
 #endif
 }
@@ -404,13 +411,14 @@ static void gpu_buffers_close(struct gpu *gpu)
     }
 }
 
-static const char *gpu_buffers(struct gpu *gpu, int w, int h)
+static const char *gpu_buffers(struct gpu *gpu, int w, int h, uint64_t modifier)
 {
     const char *why = NULL;
     int fd = open(gpu->node, O_RDWR | O_CLOEXEC);
     if (fd < 0) return "it cannot be opened";
-    for (int i = 0; i < DMA_BUFFERS && !why; i++) why = gpu_buffer(gpu, fd, w, h, &gpu->buffers[i]);
+    for (int i = 0; i < DMA_BUFFERS && !why; i++) why = gpu_buffer(gpu, fd, w, h, modifier, &gpu->buffers[i]);
     base_close(fd);
+    gpu->taken = !why && extdisplay_encode_takes(gpu->device, &gpu->buffers[0]);
     return why;
 }
 
@@ -438,8 +446,9 @@ static int gpu_case(struct gpu *gpu, enum extdisplay_codec codec, int software, 
     cfg.device = gpu->device;
     cfg.software_only = software;
     struct run run;
-    char err[256], what[96];
-    snprintf(what, sizeof what, "%s, %s of a %dx%d dma-buf", gpu->node, codec_names[codec], w, h);
+    char err[256], what[128];
+    snprintf(what, sizeof what, "%s, %s of a %dx%d dma-buf arranged as 0x%llx", gpu->node, codec_names[codec], w, h,
+             (unsigned long long)gpu->buffers[0].modifier);
     const char *why = NULL;
     int backend = run_open(&run, &cfg, 1, err, sizeof err), direct = 0;
     if (backend < 0) why = err;
@@ -452,7 +461,8 @@ static int gpu_case(struct gpu *gpu, enum extdisplay_codec codec, int software, 
     }
     run_close(&run);
     const char *must = getenv("EXTDISPLAY_ZERO_COPY");
-    if (!why && !software && must && *must == '1' && direct != 6) why = "the CPU touched pictures";
+    if (!why && !software && must && *must == '1' && gpu->taken && direct != 6) why = "the CPU touched pictures";
+    if (!why && !gpu->taken && direct) why = "its encoder read what it says it does not take";
     if (why) fprintf(stderr, "FAIL %s: %s\n", what, why);
     else printf("PASS %s by %s: every patch has its colour; %s\n", what, extdisplay_enc_names[backend],
                 direct == 6 ? "the CPU touched no picture" : "the CPU read the pictures back");
@@ -519,18 +529,23 @@ static int gpus(const struct extdisplay_encode_cfg *timed)
             failed = 1;
         }
         const char *why = gl_open(&gpu.gl, gpu.device);
-        for (int large = 0; large < 2 && !why && !(timed && large); large++) {
+        if (!why) why = gpu_arrangements(&gpu);
+        int made = 0;
+        for (int at = 0; at < gpu.nmodifiers * 2 && !(timed && made); at++) {
+            const int large = at & 1;
             const int w = timed ? (int)timed->width : WIDTH << large, h = timed ? (int)timed->height : HEIGHT << large;
-            why = gpu_buffers(&gpu, w, h);
-            if (!why && timed) failed |= gpu_time(&gpu, timed);
-            else if (!why) {
+            const char *none = gpu_buffers(&gpu, w, h, gpu.modifiers[at / 2]);
+            if (none) why = none;
+            else if (timed && gpu.taken) failed |= gpu_time(&gpu, timed);
+            else if (!timed) {
                 failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_H264, 0, w, h);
                 failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_HEVC, 0, w, h);
                 failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_H264, 1, w, h);
             }
+            made += !none && (!timed || gpu.taken);
             gpu_buffers_close(&gpu);
         }
-        if (why) printf("SKIP %s: no dma-buf to encode: %s\n", gpu.node, why);
+        if (!made) printf("SKIP %s: no dma-buf to encode: %s\n", gpu.node, why ? why : "its encoder takes none");
         if (gpu.gl.context) {
             eglMakeCurrent(gpu.gl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             eglDestroyContext(gpu.gl.display, gpu.gl.context);

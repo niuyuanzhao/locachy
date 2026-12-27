@@ -46,6 +46,8 @@ void extdisplay_encode_fit(struct extdisplay_encode_cfg *cfg)
     if (cfg->fps > EXTDISPLAY_FPS_MAX) cfg->fps = EXTDISPLAY_FPS_MAX;
 }
 
+int extdisplay_encode_takes(dev_t device, const struct wl_dmabuf *d) { (void)device; (void)d; return 1; }
+
 int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg, struct extdisplay_encoder **out, char *err, size_t err_size)
 {
     struct extdisplay_encoder *e = calloc(1, sizeof *e);

@@ -699,7 +699,7 @@ static void capture_ready(struct wl_capture *c, int resized)
 
 static void start_capture(struct sender *s)
 {
-    static const struct wl_capture_ops ops = { .tag = TAG, .ready = capture_ready };
+    static const struct wl_capture_ops ops = { .tag = TAG, .ready = capture_ready, .takes = extdisplay_encode_takes };
     struct desktop *w = &s->wl;
     wl_capture_start(&w->capture, w->copier, w->shm, ext_output_image_capture_source_manager_v1_create_source(
         w->sources, w->target->watch.snapshot.output), NULL, WL_CAPTURE_LIVE | WL_CAPTURE_CURSOR, s, &ops);

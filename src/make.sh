@@ -342,13 +342,13 @@ if pkg-config --exists $EXTDISPLAY_PKGS openssl botan-3; then
         "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-protocol.c" $LIB $(pkg-config --libs openssl botan-3)
     # Its encoder: VA-API's pictures go through FFmpeg's filters, NVENC's through
     # EGL and OpenGL ES (libglvnd, which FFmpeg and Mesa need) and libcuda, loaded where it is.
-    SEND_PKGS="$EXTDISPLAY_PKGS libavfilter egl glesv2 openssl botan-3 xkbcommon wayland-client"
+    SEND_PKGS="$EXTDISPLAY_PKGS libavfilter libva egl glesv2 openssl botan-3 xkbcommon wayland-client"
     if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $SEND_PKGS; then
         build $CC $(pkg-config --cflags $SEND_PKGS) \
             -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-audio.c" \
             "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" $LIB $(pkg-config --libs $SEND_PKGS)
     else
-        opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: the desktop module, FFmpeg's libavfilter and libglvnd are not all installed"
+        opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: the desktop module, FFmpeg's libavfilter, libva and libglvnd are not all installed"
     fi
 else
     opt_drop "$lib/extdisplay-broker $lib/extdisplay-advertise $bin/locachy-extdisplay-send" \

@@ -579,25 +579,15 @@ static struct gbm_device *gpu_open(dev_t device)
     return gbm;
 }
 
-/* As wlroots makes its own buffers (render/allocator/gbm.c): with one of the
- * modifiers offered, else, where the compositor takes that, as the driver likes. */
-static const char *dma_make(struct wl_capture *c, struct wl_capture_buffer *b)
+/* As wlroots makes its own buffers (render/allocator/gbm.c): with the best of the
+ * session's first n modifiers, else, if implied, as the driver likes. NULL, or why not. */
+static const char *dma_alloc(struct wl_capture *c, struct gbm_device *gbm, struct wl_dmabuf *p, int n, int implied)
 {
-    struct wl_dmabuf *p = &b->picture;
-    struct gbm_device *gbm = gpu_open(c->device);
-    if (!gbm) return "its GPU cannot be opened";
-    int n = 0, implied = 0;
-    for (int i = 0; i < c->nmodifiers; i++) {
-        if (c->modifiers[i] == DRM_FORMAT_MOD_INVALID) implied = 1;
-        else c->modifiers[n++] = c->modifiers[i];
-    }
     const uint32_t w = (uint32_t)c->w, h = (uint32_t)c->h;
     struct gbm_bo *bo = n ? gbm_bo_create_with_modifiers2(gbm, w, h, c->drm_format, c->modifiers, (unsigned)n,
                                                           GBM_BO_USE_RENDERING) : NULL;
     p->modifier = bo ? gbm_bo_get_modifier(bo) : DRM_FORMAT_MOD_INVALID;
     if (!bo && implied) bo = gbm_bo_create(gbm, w, h, c->drm_format, GBM_BO_USE_RENDERING);
-    if (implied) c->modifiers[n++] = DRM_FORMAT_MOD_INVALID; /* for the next buffer */
-    c->nmodifiers = n;
     if (!bo) return "its GPU's driver makes no buffer in a format the compositor takes";
     const char *why = NULL;
     p->format = c->drm_format;
@@ -612,7 +602,32 @@ static const char *dma_make(struct wl_capture *c, struct wl_capture_buffer *b)
         p->pitch[i] = gbm_bo_get_stride_for_plane(bo, i);
     }
     gbm_bo_destroy(bo); /* the descriptors keep it */
-    if (!why && !p->planes) why = "its GPU's driver makes no buffer";
+    return why || p->planes ? why : "its GPU's driver makes no buffer";
+}
+
+static const char *dma_make(struct wl_capture *c, struct wl_capture_buffer *b)
+{
+    struct wl_dmabuf *p = &b->picture;
+    struct gbm_device *gbm = gpu_open(c->device);
+    if (!gbm) return "its GPU cannot be opened";
+    int n = 0, implied = 0;
+    for (int i = 0; i < c->nmodifiers; i++) {
+        if (c->modifiers[i] == DRM_FORMAT_MOD_INVALID) implied = 1;
+        else c->modifiers[n++] = c->modifiers[i];
+    }
+    /* The best that ops->takes takes; those it does not go to the end. */
+    int taken = c->ops->takes ? n : 0;
+    while (taken && (dma_alloc(c, gbm, p, taken, 0) || !c->ops->takes(c->device, p))) {
+        while (p->planes) base_close(p->fd[--p->planes]);
+        int i = 0;
+        while (i < taken - 1 && c->modifiers[i] != p->modifier) i++;
+        c->modifiers[i] = c->modifiers[--taken];
+        c->modifiers[taken] = p->modifier;
+    }
+    const char *why = taken ? NULL : dma_alloc(c, gbm, p, n, implied);
+    if (taken) n = taken; /* the next buffer's, too */
+    if (implied) c->modifiers[n++] = DRM_FORMAT_MOD_INVALID;
+    c->nmodifiers = n;
     if (!why && !(c->params = zwp_linux_dmabuf_v1_create_params(c->dmabuf))) why = "no memory";
     if (why) return why;
     wl_proxy_add_dispatcher((struct wl_proxy *)c->params, params_event, NULL, c);
