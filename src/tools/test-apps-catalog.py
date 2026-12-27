@@ -288,10 +288,14 @@ class Catalog(Base):
         self.assertEqual(sorted(apps.read_catalog(str(self.catalog()))), ["edge", "gimp"])
         self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], c2)
         self.assertIn('camera="0"', (self.catalog() / "edge.conf").read_text())
-        # What was left aside is removed by the next switch.
-        self.assertTrue((self.apps_dir / "catalog.new").exists())
+        # Interrupted switch cleans up its staging dir on exception, and a leftover
+        # directory from an earlier hard kill (SIGKILL) is removed by the next switch.
+        self.assertFalse(list(self.apps_dir.glob(".apps-*")))
+        stale = self.apps_dir / ".apps-interrupted"
+        stale.mkdir()
+        (stale / "edge.conf").write_text("stale\n")
         apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
-        self.assertFalse((self.apps_dir / "catalog.new").exists())
+        self.assertFalse(list(self.apps_dir.glob(".apps-*")))
         self.assertEqual(sorted(p.name for p in self.apps_dir.iterdir()), ["baseline", "catalog", "repo.git"])
 
     def test_remote_advancing_after_check_still_applies_the_checked_commit(self):
@@ -345,16 +349,18 @@ class Catalog(Base):
                           "apps/foot.conf": 'package="foot"\ncommand="/usr/bin/foot"\nnetwork="0"\n'},
                          "Edge on X11, GIMP's help, no mpv")
         found = apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
-        self.assertEqual(found["merges"], [("edge", ["directories", "x11"], "microsoft-edge-stable-bin",
+        # x11="1" is a privilege escalation (absent -> "1") and is not auto-merged;
+        # dropping directories="" is not an escalation and merges normally.
+        self.assertEqual(found["merges"], [("edge", ["directories"], "microsoft-edge-stable-bin",
                                             "microsoft-edge-stable-bin"),
                                            ("gimp", ["extras"], "gimp", "gimp gimp-help-en")])
         self.assertEqual(apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main"),
-                         [("edge", ["directories", "x11"]), ("gimp", ["extras"])])
+                         [("edge", ["directories"]), ("gimp", ["extras"])])
         edge_now = (self.conf / "edge.conf").read_text()
         self.assertIn("# mine\n", edge_now)  # comments stay
         self.assertIn('arguments="--ozone-platform=wayland --incognito"', edge_now)  # changed: kept
         self.assertNotIn("directories=", edge_now)  # untouched and gone from the preset: removed
-        self.assertTrue(edge_now.endswith('x11="1"\n'))  # new in the preset: added
+        self.assertNotIn('x11="1"', edge_now)  # silent escalation blocked
         self.assertEqual(apps.cfg.parse_conf_text(edge_now)["camera"], "1")
         self.assertEqual((self.conf / "gimp.conf").read_text(), GIMP.replace('extras=""', 'extras="gimp-help-en"'))
         for name in ("mpv.conf", "mine.conf", "firefox.conf", "foot.conf"):  # left as they are
@@ -362,14 +368,21 @@ class Catalog(Base):
         self.assertEqual((self.apps_dir / "baseline/edge.conf").read_text(), new_edge)
         self.assertFalse((self.apps_dir / "baseline/firefox.conf").exists())
         # The baseline is the base from now on: a key the user changed since
-        # stays theirs, the preset's other changes follow.
-        (self.conf / "edge.conf").write_text(edge_now.replace('x11="1"', 'x11="0"'))
+        # stays theirs, the preset's other non-escalating changes follow.
+        (self.conf / "edge.conf").write_text(edge_now + 'x11="0"\n')
         c3 = self.commit({"apps/edge.conf": new_edge.replace('camera="1"', 'camera="0"')}, "Edge without cameras")
         self.assertEqual(apps.apply(str(self.apps_dir), apps.fetch(str(self.apps_dir), self.url, "main"),
                                     str(self.conf), str(self.signers), self.url, "main"), [("edge", ["camera"])])
         self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], c3)
         values = apps.cfg.parse_conf_text((self.conf / "edge.conf").read_text())
         self.assertEqual((values["camera"], values["x11"]), ("0", "0"))
+        # Adding new directories or flipping bool privilege keys 0 -> 1 never auto-merges.
+        for key in ("network", "x11", "camera", "screencast", "gamepad"):
+            self.assertEqual(apps.merge_changes({key: "0"}, {key: "0"}, {key: "1"}), {})
+            self.assertEqual(apps.merge_changes({key: "1"}, {key: "1"}, {key: "0"}), {key: "0"})
+        self.assertEqual(apps.merge_changes({"directories": "/a"}, {"directories": "/a"}, {"directories": "/a:/b"}), {})
+        self.assertEqual(apps.merge_changes({"directories": "/a:/b"}, {"directories": "/a:/b"}, {"directories": "/a"}),
+                         {"directories": "/a"})
 
     def test_apply_only_canonicalizes_edited_lines(self):
         self.install()
@@ -684,10 +697,10 @@ class Updater(Base):
         self.assertEqual(built, [["/usr/local/bin/locachy-app", "build", "gimp"]])
         # A merge that keeps the packages rebuilds nothing.
         self.commit({"apps/gimp.conf": GIMP.replace('extras=""', 'extras="gimp-help-en"').replace(
-            'network="0"', 'network="1"')}, "GIMP on the network")
+            'arguments=""', 'arguments="--no-splash"')}, "GIMP without splash")
         with self.quiet()[0]:
             rows = pkg.apps_rows()
-        self.assertIn(("apps", "merge", "gimp", "network", ""), rows)
+        self.assertIn(("apps", "merge", "gimp", "arguments", ""), rows)
         self.assertFalse(any(r[1:3] == ("rebuild", pkg.PRESET_REBUILD) for r in rows))
 
     def test_authorized_host_recipe_packages_rebuild_through_apply(self):

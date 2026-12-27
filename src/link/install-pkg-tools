@@ -7,9 +7,11 @@ src=${1:?usage: install-pkg-tools SOURCE}
 . "$src/tools/base-library.sh"
 lib=/usr/local/lib/locachy
 install -d /etc/locachy
-# The modules before the tools that import them: cut short here, the old tools
-# still start, and Apply tries again.
-for module in "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
+# The modules before the tools that import them, and those that other modules
+# need first: cut short anywhere, what is there works together, and Apply
+# tries again. (The loop finds the first three unchanged again.)
+for module in "$src"/link/locachy_sys.py "$src"/link/locachy_config.py "$src"/link/locachy_stack.py \
+    "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
     install_file 644 "$module" "$lib/${module##*/}"
 done
 # The key locachy_board.py offers a person, beside it; one that is offered no more goes.

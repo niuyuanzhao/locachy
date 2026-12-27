@@ -167,9 +167,14 @@ def route_application(kind, args):
 
 
 def boot_route(args):
-    if args not in ([], ["--luks"], ["--register-only"], ["--winmaint-shrink"]):
+    security_update = args == ["--no-prev"]
+    if not security_update and args not in ([], ["--luks"], ["--register-only"], ["--winmaint-shrink"]):
         raise RuntimeError("boot accepts only --luks, --register-only or --winmaint-shrink")
     mode = execution_mode()
+    # The queued security-policy job runs --no-prev itself: never a plain boot job in its place,
+    # nor inline on an environment flag's word.
+    if security_update and mode not in ("job", "offline"):
+        raise RuntimeError("--no-prev belongs to the security-policy job")
     if mode != "queue":
         if mode == "offline":
             print("locachy-boot: offline root; building inline", file=sys.stderr)

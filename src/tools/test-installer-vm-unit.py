@@ -129,7 +129,8 @@ options  archisobasedir=arch archisosearchuuid=2026-10-23-00-00-00-00
             pid = proc / "123"
             pid.mkdir(parents=True)
             source = slots / "bundled-source.fixture"
-            tracked = ("locachy-install", "locachy_install_state.py", "locachy_apps.py", "modules.json")
+            tracked = ("locachy-install", "locachy_install_state.py", "locachy_apps.py", "modules.json",
+                       "locachy_config.py", "locachy_sys.py", "locachy_upstream.py")
             (source / "link").mkdir(parents=True)
             for name in tracked:
                 shutil.copyfile(vm.SOURCE.parent / "link" / name, source / "link" / name)

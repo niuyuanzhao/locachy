@@ -2,13 +2,17 @@
  * human-readable sizes and TSV splitting. */
 #include <ctype.h>
 #include <errno.h>
+#include <iconv.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
+#include "file-io.h"
 #include "internal.h"
+#include "panel.h"
 
 uint32_t base_utf8_next(const unsigned char **p, const unsigned char *end, enum base_utf8_policy policy)
 {
@@ -231,6 +235,20 @@ uint32_t theme_mix(uint32_t a, uint32_t b, int amount255)
     return rgb;
 }
 
+uint32_t base_argb_over(uint32_t dst, uint32_t src)
+{
+    unsigned a = src >> 24;
+    if (!a) return dst;
+    if (a == 255) return src;
+    uint32_t out = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        unsigned d = ((dst >> shift) & 255) * (255 - a);
+        unsigned c = ((src >> shift) & 255) + (d + 127) / 255;
+        out |= (c > 255 ? 255 : c) << shift;
+    }
+    return out;
+}
+
 int base_hex_nibble(unsigned char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -319,4 +337,80 @@ int base_hex_decode(const char *hex, uint8_t *out, size_t len)
         out[i] = (uint8_t)(hi * 16 + lo);
     }
     return 0;
+}
+
+int base_hex_decode_lower(const char *hex, uint8_t *out, size_t len)
+{
+    if (!hex || len > SIZE_MAX / 2 || strspn(hex, "0123456789abcdef") != 2 * len) return -1;
+    return base_hex_decode(hex, out, len);
+}
+
+int base_decode_text(const uint8_t *raw, size_t len, char **out, size_t *out_len,
+                     int *encoding_out, int *had_bom_out)
+{
+    enum base_text_encoding enc = BASE_TEXT_UTF8;
+    size_t skip = 0;
+    if ((!raw && len) || !out || !out_len) { errno = EINVAL; return -1; }
+    if (len == SIZE_MAX) { errno = EFBIG; return -1; }
+    if (len >= 3 && !memcmp(raw, "\xef\xbb\xbf", 3)) skip = 3;
+    else if (len >= 2 && !memcmp(raw, "\xff\xfe", 2)) { enc = BASE_TEXT_UTF16LE; skip = 2; }
+    else if (len >= 2 && !memcmp(raw, "\xfe\xff", 2)) { enc = BASE_TEXT_UTF16BE; skip = 2; }
+    const char *src = raw ? (const char *)raw + skip : "";
+    len -= skip;
+    if (enc == BASE_TEXT_UTF8 && !base_utf8_valid(src, len)) {
+        if (skip) { errno = EILSEQ; return -1; }
+        enc = BASE_TEXT_GB18030;
+    }
+    size_t size = len;
+    if (enc != BASE_TEXT_UTF8) {
+        if (len > (SIZE_MAX - 1) / 2) { errno = EFBIG; return -1; }
+        size = len * 2; /* UTF-16 and GB18030 require at most two output bytes per input byte. */
+    }
+    char *text = malloc(size + 1);
+    if (!text) return -1;
+    if (enc == BASE_TEXT_UTF8) memcpy(text, src, len);
+    else {
+        static const char *const names[] = { [BASE_TEXT_UTF16LE] = "UTF-16LE",
+            [BASE_TEXT_UTF16BE] = "UTF-16BE", [BASE_TEXT_GB18030] = "GB18030" };
+        iconv_t cd = iconv_open("UTF-8", names[enc]);
+        if (cd == (iconv_t)-1) { free(text); return -1; }
+        char *in = (char *)src, *dest = text;
+        size_t left = len, room = size;
+        size_t rc = iconv(cd, &in, &left, &dest, &room);
+        int error = errno;
+        iconv_close(cd);
+        if (rc != 0 || left) {
+            free(text);
+            errno = rc == (size_t)-1 && error != EINVAL ? error : EILSEQ; /* EINVAL: it ends within a character */
+            return -1;
+        }
+        len = size - room;
+    }
+    text[len] = '\0';
+    *out = text;
+    *out_len = len;
+    if (encoding_out) *encoding_out = enc;
+    if (had_bom_out) *had_bom_out = skip != 0;
+    return 0;
+}
+
+int base_scale120(int logical, uint32_t s120)
+{
+    if (logical <= 0) return 0;
+    uint64_t pixels = ((uint64_t)logical * s120 + 60) / 120;
+    return pixels > INT_MAX ? INT_MAX : (int)pixels;
+}
+
+/* [A-Za-z0-9._-], 1..63 bytes, an ASCII letter or digit first (never a leading
+ * '.' or '-'), no "..": a file name inside one directory, never a path. */
+int base_valid_app_name(const char *name, int allow_window_prefix)
+{
+    size_t len = name ? strlen(name) : 0;
+    if (!len || len > 63 || strstr(name, "..")) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (!alnum && (i == 0 || (c != '.' && c != '_' && c != '-'))) return 0;
+    }
+    return allow_window_prefix || strncmp(name, "window-", 7) != 0;
 }

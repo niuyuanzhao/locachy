@@ -7,9 +7,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <time.h>
-#ifdef __linux__
 #include <signal.h>
-#endif
 
 int64_t base_monotonic_ms(void);
 double base_monotonic(void);
@@ -44,7 +42,6 @@ int base_inotify_open(const struct base_watch_spec *spec, size_t n, int *wds);
 struct base_user { uid_t uid; gid_t gid; char name[256], home[4096]; };
 /* Look up a fresh passwd entry and copy its identity. Returns 0 or -1. */
 int base_user(uid_t uid, struct base_user *out);
-#ifdef __linux__
 #if defined(_GNU_SOURCE) || defined(_POSIX_C_SOURCE)
 /* Block the given signals and open a CLOEXEC signalfd. Restore the mask on
  * failure; on success, optionally return the old mask to the caller. */
@@ -53,12 +50,20 @@ int base_signalfd_open(const int *sigs, size_t n, int nonblock, sigset_t *oldmas
  * cb may be NULL to count without dispatching. */
 int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg);
 #endif
-/* Set numeric filesystem IDs (or zero when off); no verification or saved scope. */
-void base_fsuid(int on, uid_t uid, gid_t gid);
 /* Enter (on) the primary user's filesystem credentials or restore them (!on).
  * This scope is thread-local and not nestable. Returns 0 or -1. */
 int base_as_user(int on);
-#endif
+/* Enter the primary user's filesystem credentials: 1 switched, 0 already
+ * unprivileged, -1 on error. Call leave only after a successful enter. */
+int base_user_enter(void);
+/* Restore credentials (exit if this fails), preserving errno and result. */
+int base_user_leave(int entered, int result);
+struct stat;
+/* Run the operation with the primary user's filesystem credentials when root.
+ * Do not invoke from within base_as_user; exit if restoration fails. */
+int base_user_open(const char *path, int flags, mode_t mode);
+int base_user_stat(const char *path, struct stat *st, int nofollow);
+int base_user_unlink(const char *path);
 
 /* Nonempty SMBIOS value that is not a common firmware placeholder. */
 int base_dmi_meaningful(const char *s);
@@ -93,6 +98,19 @@ ssize_t base_read_bytes_fd(int fd, void *buf, size_t max);
 /* Read a complete regular file at fd's current offset, with a spare NUL byte.
  * Caller keeps fd. Reject oversized files (EFBIG), even if they grow while read. */
 ssize_t base_read_regular_fd(int fd, char *out, size_t size);
+/* The same into a malloc-owned, NUL-terminated buffer: st is fd's, max bytes
+ * at most. NULL with errno. */
+char *base_read_regular_alloc(int fd, const struct stat *st, size_t max, size_t *length);
+
+/* Whether both are the same file (device and inode) with these fields equal. */
+enum base_stat_field {
+    BASE_STAT_SIZE = 1, BASE_STAT_MTIME = 2, BASE_STAT_CTIME = 4, BASE_STAT_MODE_OWNER = 8,
+    BASE_STAT_CONTENT = BASE_STAT_SIZE | BASE_STAT_MTIME | BASE_STAT_CTIME
+};
+int base_stat_matches(const struct stat *a, const struct stat *b, unsigned fields);
+/* A new file of a name no one has, prefix and 16 hexadecimal digits, in name
+ * ("" on failure); flags is its access mode. The descriptor, or -1. */
+int base_temp_open(int dirfd, const char *prefix, char *name, size_t size, int flags, mode_t mode);
 
 /* Read up to max raw bytes from path into buf. Returns bytes read (>= 0) or -1. */
 ssize_t base_read_bytes(const char *path, void *buf, size_t max);
@@ -105,6 +123,11 @@ ssize_t base_read_text(const char *path, char *out, size_t size);
  * size bytes from data and seals F_SEAL_WRITE too; otherwise ftruncates to size
  * and seals shrink/grow/seal. Returns fd (>= 0) or -1 with errno. */
 int base_memfd_sealed(const char *name, size_t size, const void *data);
+/* Create a sealable fd and a shared writable mapping, for a nonzero size. */
+int base_memfd_create_mapped(const char *name, size_t size, void **map_out);
+/* Unmap and seal a completely initialized fd. The caller retains fd even on
+ * error and must not publish it unless this returns 0. */
+int base_memfd_finish_sealed(int fd, void *map, size_t size);
 /* Reopen at offset zero, read-only and close-on-exec. Caller retains fd.
  * Require exact size when nonzero. This does not check seals. */
 int base_memfd_open_ro(int fd, size_t size);
@@ -127,6 +150,11 @@ int base_path_has_prefix(const char *path, const char *prefix);
 int base_mkdir_p(const char *path, mode_t mode);
 /* Ensure path is a non-symlink directory with 01777 mode (and root:root if root). */
 int base_sticky_dir(const char *path);
+/* openat2(2) with O_CLOEXEC and resolve (RESOLVE_*), again when a rename raced it. */
+int base_openat2(int dirfd, const char *path, int flags, unsigned long long resolve);
+/* Open path read-only without following any intermediate or leaf symlink,
+ * rejecting "." and ".." components. Returns an O_CLOEXEC|O_NONBLOCK fd or -1. */
+int base_open_regular_nofollow(const char *path);
 /* Postorder removal without following symlinks below the supplied path. */
 int base_remove_tree(const char *path);
 
@@ -162,5 +190,7 @@ void base_mount_free(struct base_mounts *m);
 void base_close(int fd);
 /* Write every byte, retrying EINTR and short writes; is_socket uses MSG_NOSIGNAL. */
 int base_write_all(int fd, const void *data, size_t n, int is_socket);
+/* As above; stop before the next write (including after EINTR) with ECANCELED. */
+int base_write_all_cancel(int fd, const void *data, size_t n, int is_socket, const volatile sig_atomic_t *stop);
 
 #endif

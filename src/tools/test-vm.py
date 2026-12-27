@@ -36,6 +36,7 @@ OWN = {
         seed=",if=none,id=ci0 -device scsi-cd,drive=ci0,bus=scsi0.0",
         gpu="virtio-gpu-pci", gl="virtio-gpu-gl-pci", keyboard="-device usb-kbd,bus=xhci.0", tpm="tpm-tis-device"),
 }
+SANDBOX = "-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny "
 FLASH = ("-drive if=pflash,format=raw,unit=0,readonly=on,file=/code.fd "
          "-drive if=pflash,format=raw,unit=1,file=/vars.fd ")
 
@@ -63,11 +64,11 @@ class CommandLines(unittest.TestCase):
                                         ovmf_code="/code.fd", ovmf_vars="/vars.fd", iso="/i.iso", cloud_init="/c.img",
                                         display="gtk", net="user", tpm_sock="/r/tpm", qmp_sock="/r/qmp", enable_kvm=False)
                 self.assertEqual(argv, (
-                    "{qemu} -name locachy-vm[guest] -machine {machine},accel=tcg -cpu {tcg} -smp 2 -m 2048 " + FLASH +
+                    "{qemu} -name locachy-vm[guest] -machine {machine},accel=tcg -cpu {tcg} -smp 2 -m 2048 " + FLASH + SANDBOX +
                     "-object iothread,id=io0 {scsi} "
                     "-drive file=/d.qcow2,format=qcow2,if=none,id=hd0,cache=none,aio=io_uring,discard=unmap "
                     "-device virtio-blk-pci,drive=hd0,iothread=io0 "
-                    "-drive file=/i.iso,media=cdrom,readonly=on,if=none,id=cd0 -device {cd0},bootindex=1 "
+                    "-drive file=/i.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd0 -device {cd0},bootindex=1 "
                     "-drive file=/c.img,format=raw,media=cdrom,readonly=on{seed} "
                     "-device {gpu} -device qemu-xhci,id=xhci {keyboard} -device usb-tablet,bus=xhci.0 "
                     "-display gtk,gl=off,window-close=off -qmp unix:/r/qmp,server=on,wait=off -nic user,model=virtio-net-pci "
@@ -84,10 +85,10 @@ class CommandLines(unittest.TestCase):
                                         share_sockets=[("home", "/r/vfs")], enable_kvm=True)
                 self.assertEqual(argv, (
                     "{qemu} -name locachy-vm[guest] -enable-kvm -machine {machine}{smm},memory-backend=mem -cpu {windows} "
-                    "-smp 2 -m 2048 -object memory-backend-memfd,id=mem,size=2048M,share=on " + FLASH + "{scsi} "
+                    "-smp 2 -m 2048 -object memory-backend-memfd,id=mem,size=2048M,share=on " + FLASH + SANDBOX + "{scsi} "
                     "-drive file=/d.raw,format=raw,if=none,id=hd0,cache=none,aio=io_uring,discard=unmap -device {disk} "
                     "-object rng-builtin,id=rng0 -device virtio-rng-pci,rng=rng0 "
-                    "-drive file=/v.iso,media=cdrom,readonly=on,if=none,id=cd1 -device {cd1} "
+                    "-drive file=/v.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd1 -device {cd1} "
                     "-device qemu-xhci,id=xhci {keyboard} -device usb-tablet,bus=xhci.0 "
                     "-display none -vnc 127.0.0.1:1 -nic none "
                     "-chardev socket,id=vfs0,path=/r/vfs -device vhost-user-fs-pci,queue-size=1024,chardev=vfs0,tag=home"
@@ -119,6 +120,30 @@ class CommandLines(unittest.TestCase):
                 for other in OWN:
                     os.environ["LOCACHY_QEMU_BIN"] = f"/opt/qemu-system-{other}"
                     self.assertEqual(vm.guest_arch(vm.qemu_command())["arch"], other)
+
+    def test_cdrom_format_raw_and_comma_control_char_rejection(self):
+        argv = vm.build_vm_argv("guest", qemu="qemu-system-x86_64", disk_path="/d.raw",
+                                ovmf_code="/code.fd", ovmf_vars="/vars.fd", iso="/a.iso",
+                                virtio_iso="/b.iso", enable_kvm=False)
+        self.assertIn("file=/a.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd0", argv)
+        self.assertIn("file=/b.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd1", argv)
+        self.assertIn("-sandbox", argv)
+        for kwargs in (
+            dict(disk_path="/tmp/bad,disk.raw"),
+            dict(disk_path="/d.raw", iso="/tmp/bad,cd.iso"),
+            dict(disk_path="/d.raw", virtio_iso="/tmp/bad\n.iso"),
+            dict(disk_path="/d.raw", ovmf_code="/tmp/a,b.fd", ovmf_vars="/vars.fd"),
+            dict(disk_path="/d.raw", tpm_sock="/tmp/a,b.sock"),
+            dict(disk_path="/d.raw", share_sockets=[("home", "/tmp/a,b.sock")]),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                vm.build_vm_argv("guest", qemu="qemu-system-x86_64", enable_kvm=False, **kwargs)
+        with self.assertRaises(ValueError):
+            vm.swtpm_argv("/tmp/bad,dir", "/tmp/tpm.sock", binary="swtpm")
+        with self.assertRaises(ValueError):
+            vm.swtpm_argv("/tmp/dir", "/tmp/bad,tpm.sock", binary="swtpm")
+        with self.assertRaises(ValueError):
+            vm.virtiofsd_argv("/tmp/bad,dir", "/tmp/vfs.sock", binary="/usr/lib/virtiofsd")
 
 
 class Firmware(unittest.TestCase):
@@ -180,13 +205,7 @@ class Firmware(unittest.TestCase):
         self.double("qemu-img", 'echo \'{"format": "raw"}\'')
         disk = self.root / "disk.raw"
         disk.write_bytes(b"\0" * 512)
-        real, asked = vm.locachy_sys.capture_command, []
-
-        def capture(command, **options):
-            if "custom-argv" not in command:
-                return real(command, **options)
-            asked.append(json.loads(command[command.index("custom-argv") + 2]))
-            return subprocess.CompletedProcess(command, 0, b"qemu\0", b"")
+        asked = mock.Mock(return_value=["qemu"])
 
         for number, (arch, choice, uefi) in enumerate((("x86_64", None, False), ("x86_64", "1", True),
                                                        ("aarch64", None, True), ("aarch64", "0", False))):
@@ -200,11 +219,124 @@ class Firmware(unittest.TestCase):
                     mock.patch.dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                                     LOCACHY_QEMU_BIN=self.qemu[arch]), \
                     mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(snapshot))), \
-                    mock.patch.object(vm.locachy_sys, "capture_command", capture):
+                    mock.patch.object(vm, "build_vm_argv", asked):
                 self.assertEqual(vm._prepare_vm(args), ["0", "0", "", "qemu"])
-                given = asked[-1]
+                given = asked.call_args.kwargs
                 self.assertEqual(given["qemu"], self.qemu[arch])
                 self.assertEqual((given["uefi"], given["state_dir"]), (uefi, str(state) if uefi else None), given)
+
+
+class Boundaries(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="vm-boundary-", dir=SCRATCH)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+
+    def test_qmp_rejects_an_oversized_message(self):
+        client = mock.MagicMock()
+        client.__enter__.return_value = client
+        client.recv.side_effect = lambda n: b" " * n
+        with mock.patch.object(vm.locachy_sys, "connect_unix_socket", return_value=client), \
+                self.assertRaisesRegex(RuntimeError, "64 KiB"):
+            vm.qmp_command(self.root / "qmp.sock", "stop")
+
+    def test_qmp_checks_one_deadline_even_while_data_keeps_arriving(self):
+        client = mock.MagicMock()
+        client.__enter__.return_value = client
+        client.recv.return_value = b" "
+        with mock.patch.object(vm.locachy_sys, "connect_unix_socket", return_value=client), \
+                mock.patch.object(vm.time, "monotonic", side_effect=(0, 0, 0, 1, 2)), \
+                self.assertRaisesRegex(TimeoutError, "exchange timed out"):
+            vm.qmp_command(self.root / "qmp.sock", "stop", timeout=2)
+
+    def test_virtiofs_plain_file_is_not_ready(self):
+        sock = self.root / "vfs.sock"
+        sock.write_text("not a socket")
+        with self.assertRaisesRegex(RuntimeError, "did not bind a socket"):
+            vm.wait_socket(sock, require_socket_mode=True)
+
+    def test_wait_socket_wakes_on_late_bind_or_helper_exit(self):
+        sock = self.root / "late.sock"
+        wait_code = ("import sys; sys.path.insert(0, sys.argv[1]); import locachy_vm as vm; "
+                     "vm.wait_socket(sys.argv[2], pid=int(sys.argv[3]), timeout=None, require_socket_mode=True)")
+        for code, expected in (("import socket,time,sys; time.sleep(0.3); "
+                                "s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(5)", ""),
+                               ("import time; time.sleep(0.3)", "ended before it made")):
+            with self.subTest(expected=expected), subprocess.Popen([sys.executable, "-c", code, str(sock)]) as helper:
+                try:
+                    result = subprocess.run([sys.executable, "-IBc", wait_code, str(SOURCE / "link"),
+                                             str(sock), str(helper.pid)], capture_output=True, text=True, timeout=3)
+                    if expected:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(expected, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                finally:
+                    if helper.poll() is None:
+                        helper.terminate()
+                    sock.unlink(missing_ok=True)
+
+    def test_wait_socket_polls_high_descriptors(self):
+        import fcntl
+        import resource
+        import socket
+
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limits[1] != resource.RLIM_INFINITY and limits[1] <= 1024:
+            self.skipTest(f"RLIMIT_NOFILE hard limit {limits[1]} cannot allocate fd 1024")
+        if limits[0] != resource.RLIM_INFINITY and limits[0] <= 1024:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limits[1], limits[1]))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+
+        sock = self.root / "late.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            raw = vm.locachy_sys.inotify_open([self.root], 0x180)
+            with vm.locachy_sys.owned_fd(raw):
+                high = fcntl.fcntl(raw, fcntl.F_DUPFD_CLOEXEC, 1024)
+                def late_bind():
+                    listener.bind(os.fspath(sock))
+                original = vm.select.poll
+                class BindOnPoll:
+                    def __init__(self):
+                        self.poller = original()
+                    def register(self, *a):
+                        self.poller.register(*a)
+                    def poll(self, timeout):
+                        late_bind()
+                        return self.poller.poll(timeout)
+                with mock.patch.object(vm.locachy_sys, "inotify_open", return_value=high), \
+                        mock.patch.object(vm.select, "poll", BindOnPoll):
+                    vm.wait_socket(sock, require_socket_mode=True)
+
+    def test_managed_state_refuses_a_symlink(self):
+        parent = self.root / "vms"
+        parent.mkdir()
+        target = self.root / "outside"
+        target.mkdir()
+        (parent / "guest").symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            vm._vm_state_dir(parent / "guest", os.geteuid())
+
+    def test_disk_dependencies_are_not_admitted(self):
+        path = self.root / "disk.qcow2"
+        for metadata, reason in (({"backing-filename": "/backing"}, "backing file"),
+                                 ({"format-specific": {"data": {"data-file": "/data"}}}, "external data file")):
+            result = subprocess.CompletedProcess([], 0, json.dumps({"format": "qcow2", **metadata}), "")
+            with self.subTest(metadata=metadata), mock.patch.object(vm.shutil, "which", return_value="qemu-img"), \
+                    mock.patch.object(vm.locachy_sys, "capture_command", return_value=result), \
+                    self.assertRaisesRegex(RuntimeError, reason):
+                vm.detect_disk_format(path, backing=None)
+
+    def test_managed_overlay_accepts_the_same_backing_under_another_name(self):
+        base = self.root / "base.qcow2"
+        base.touch()
+        alias = self.root / "alias.qcow2"
+        alias.symlink_to(base)
+        result = subprocess.CompletedProcess([], 0, json.dumps({"format": "qcow2", "backing-filename": str(base)}), "")
+        with mock.patch.object(vm.shutil, "which", return_value="qemu-img"), \
+                mock.patch.object(vm.locachy_sys, "capture_command", return_value=result):
+            self.assertEqual(vm.detect_disk_format(base), "qcow2")
+            self.assertEqual(vm.detect_disk_format(base, backing=alias), "qcow2")
 
 
 class Session(unittest.TestCase):

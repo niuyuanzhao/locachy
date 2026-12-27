@@ -58,8 +58,17 @@ class Install(unittest.TestCase):
         self.mounts = [self.running, self.root_fs, self.esp_fs]
         self.label = "locachy-root"
         self.fat = "FAT32"
+        boot_dir = self.root.parent / "archiso"
+        # A describe/check fixture must not consult the build node's real boot disk or device holders.
+        for key, value in (("MEDIUM_DISK", boot_dir / "medium-disk"), ("SYS_DEV_BLOCK", self.root.parent / "sys-block")):
+            patch = mock.patch.object(i.storage(), key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.uuids = {self.root_fs["source"]: "root-uuid", self.esp_fs["source"]: "esp-uuid"}
         patch = mock.patch.object(i, "output", self.output)
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch.object(i.storage(), "device_identity", side_effect=lambda path: [1, "", ""])
         patch.start()
         self.addCleanup(patch.stop)
         real_stat = i.os.stat
@@ -592,7 +601,7 @@ with backend.installation_lock(private=True) as inherited:
 
         # 1. Internal panel on generic machine -> boot_cmdline panel_orientation, no monitor-profiles.conf.
         t1 = make_target("rot-generic")
-        i.apply_customizations(type("A", (), dict(base, screen_rotation="DSI-1=270"))(), t1)
+        i.apply_customizations(self.options(**base, screen_rotation="DSI-1=270"), t1)
         rc1 = i.config_helper().read_conf_file(t1 / "etc/locachy/rc.conf")
         self.assertEqual(rc1.get("boot_cmdline"), "video=DSI-1:panel_orientation=right_side_up")
         self.assertFalse((t1 / "etc/locachy/monitor-profiles.conf").exists())
@@ -600,27 +609,27 @@ with backend.installation_lock(private=True) as inherited:
 
         # 2. Internal panel matching machine profile's boot_cmdline -> no redundant rc.conf override.
         t2 = make_target("rot-gpd-match")
-        i.apply_customizations(type("A", (), dict(base, machine="gpd-pocket-3", screen_rotation="DSI-1=270"))(), t2)
+        i.apply_customizations(self.options(**base, machine="gpd-pocket-3", screen_rotation="DSI-1=270"), t2)
         rc2 = i.config_helper().read_conf_file(t2 / "etc/locachy/rc.conf")
         self.assertNotIn("boot_cmdline", rc2)
 
         # 3. Internal panel overriding machine profile -> replaces panel_orientation while keeping other flags.
         t3 = make_target("rot-gpd-override")
-        i.apply_customizations(type("A", (), dict(base, machine="gpd-pocket-3", screen_rotation="DSI-1=180"))(), t3)
+        i.apply_customizations(self.options(**base, machine="gpd-pocket-3", screen_rotation="DSI-1=180"), t3)
         rc3 = i.config_helper().read_conf_file(t3 / "etc/locachy/rc.conf")
         self.assertEqual(rc3.get("boot_cmdline"),
                          "video=DSI-1:panel_orientation=upside_down i915.force_probe=!9a49 xe.force_probe=9a49")
 
         # 4. Machine profile with unrelated boot_cmdline options -> preserves them and appends panel_orientation.
         t4 = make_target("rot-omen-merge")
-        i.apply_customizations(type("A", (), dict(base, machine="hp-omen-17-ck1", screen_rotation="eDP-1=90"))(), t4)
+        i.apply_customizations(self.options(**base, machine="hp-omen-17-ck1", screen_rotation="eDP-1=90"), t4)
         rc4 = i.config_helper().read_conf_file(t4 / "etc/locachy/rc.conf")
         self.assertEqual(rc4.get("boot_cmdline"),
                          "i915.force_probe=!4688 xe.force_probe=4688 video=eDP-1:panel_orientation=left_side_up")
 
         # 5. Machine profile with custom internal_screen="DP-3" -> treated as internal panel.
         t5 = make_target("rot-x230-internal")
-        i.apply_customizations(type("A", (), dict(base, machine="x230-agan", screen_rotation="DP-3=180"))(), t5)
+        i.apply_customizations(self.options(**base, machine="x230-agan", screen_rotation="DP-3=180"), t5)
         rc5 = i.config_helper().read_conf_file(t5 / "etc/locachy/rc.conf")
         self.assertEqual(rc5.get("boot_cmdline"), "video=LVDS-1:d video=DP-3:panel_orientation=upside_down")
         self.assertFalse((t5 / "etc/locachy/monitor-profiles.conf").exists())
@@ -631,14 +640,14 @@ with backend.installation_lock(private=True) as inherited:
         prof_text = "profile=0123456789abcdef0123456789abcdef\nedid-aaa\tHDMI-A-1\torigin,preferred,1,transform=90\nend\n"
         live_prof.write_text(prof_text, encoding="utf-8")
         with mock.patch.object(i, "LIVE_MONITOR_PROFILES", live_prof):
-            i.apply_customizations(type("A", (), dict(base, screen_rotation="HDMI-A-1=90"))(), t6)
+            i.apply_customizations(self.options(**base, screen_rotation="HDMI-A-1=90"), t6)
         self.assertEqual((t6 / "etc/locachy/monitor-profiles.conf").read_text(encoding="utf-8"), prof_text)
         self.assertNotIn("boot_cmdline", i.config_helper().read_conf_file(t6 / "etc/locachy/rc.conf"))
 
         # 7. External display without live profile -> writes monitors.conf fallback.
         t7 = make_target("rot-ext-fallback")
         with mock.patch.object(i, "LIVE_MONITOR_PROFILES", Path(self.tmp.name) / "no-live-profile"):
-            i.apply_customizations(type("A", (), dict(base, screen_rotation="HDMI-A-1=270"))(), t7)
+            i.apply_customizations(self.options(**base, screen_rotation="HDMI-A-1=270"), t7)
         self.assertEqual(i.config_helper().read_kv_file(t7 / "etc/locachy/monitors.conf"),
                          {"HDMI-A-1": "origin,preferred,1,transform=270"})
         self.assertFalse((t7 / "etc/locachy/monitor-profiles.conf").exists())
@@ -708,6 +717,8 @@ with backend.installation_lock(private=True) as inherited:
                 return self.uuids[command[-1]]
             return self.label if "LABEL" in command else self.fat
         if command[0] == "lsblk":
+            if "MAJ:MIN,TYPE" in command and command[-1] == "/dev/vdb3":
+                return "252:19 part\n252:16 disk"
             return "252:16\n252:18" if command[-1].startswith("/dev/vdb") else "8:0\n8:1"
         if command[0].endswith("ld-linux-x86-64.so.2"):
             return "  x86-64-v4\n  x86-64-v3 (supported, searched)\n  x86-64-v2 (supported, searched)"
@@ -956,6 +967,8 @@ with backend.installation_lock(private=True) as inherited:
             return json.dumps({"filesystems": [{"target": "/", "source": "airootfs"},
                                                {"target": "/run/archiso/bootmnt", "source": "/dev/sdb1"}]})
         if command[:2] == ["lsblk", "--inverse"]:
+            if "MAJ:MIN,TYPE" in command:
+                return self.tree_output(self.BLOCK, command)
             return {"/dev/sdb1": "8:17\n8:16", "/dev/sdb": "8:16", "/dev/sda": "8:0", "/dev/sdc": "8:32"}.get(
                 command[-1], command[-1].replace("/dev/sda", "8:") + "\n8:0")
         if command[:2] == ["lsblk", "--json"]:
@@ -990,28 +1003,39 @@ with backend.installation_lock(private=True) as inherited:
     def args(self, *argv):
         return i.make_parser().parse_args(list(argv))
 
+    def options(self, **chosen):
+        """The options of a run that chose these; every other one as the parser has it."""
+        args = self.args()
+        vars(args).update(chosen)
+        return args
+
     def test_the_mediums_disk_is_no_target_after_the_system_was_copied_to_memory(self):
         """Nothing of the stick is mounted then, and it may have come back under another name: its IDs tell."""
-        used = i.live_disks
         block = json.loads(json.dumps(self.BLOCK))
         block["blockdevices"][1].update({"ptuuid": "0c0ffee0-1111", "uuid": None})
         block["blockdevices"][1]["children"][0]["mountpoints"] = [None]
         block["blockdevices"][2].update({"ptuuid": None, "uuid": "ABCD-1234"})
         no_mounts = {"filesystems": [{"target": "/", "source": "airootfs"}]}
-        for ids, wanted in ((None, set()), ("", set()), ("0c0ffee0-1111\n", {"8:16"}), ("ABCD-1234\n", {"8:32"}),
+        def output(command):
+            return json.dumps(no_mounts) if command[0] == "findmnt" else self.tree_output(block, command)
+
+        record = i.storage().MEDIUM_DISK
+        record.parent.mkdir()
+        for ids, wanted in ((None, set()), ("", None), ("0c0ffee0-1111\n", {"8:16"}), ("abcd-1234\n", {"8:32"}),
                             ("0c0ffee0-1111\n2026-12-24-07-00-00-00\n", {"8:16"}), ("gone\n", set())):
-            record = self.root / "medium-disk"
             record.unlink(missing_ok=True)
             if ids is not None:
                 record.write_text(ids)
-            with self.subTest(ids=ids), mock.patch.object(i, "MEDIUM_DISK", str(record)), \
-                 mock.patch.object(self, "BLOCK", block), mock.patch.object(i, "output", self.block_output):
-                self.assertEqual(used(no_mounts), wanted)
-                with mock.patch.object(i, "live_disks", lambda mounts=None: used(no_mounts)):
-                    self.assertEqual("8:16" not in wanted, "/dev/sdb" in [disk["path"] for disk in i.disks()])
-                    if "8:16" in wanted:
-                        with self.assertRaisesRegex(ValueError, "live medium's disk"):
-                            self.check_targets(self.args("--disk", "/dev/sdb"))
+            with self.subTest(ids=ids), mock.patch.object(i, "output", output):
+                if wanted is None:
+                    with self.assertRaisesRegex(ValueError, "live medium record.*is empty"):
+                        self.check_targets(self.args("--disk", "/dev/sda"))
+                    continue
+                self.assertEqual(i.storage().live_medium_disks(no_mounts, include_running=True, columns="MAJ:MIN", output=output), wanted)
+                self.assertEqual("8:16" not in wanted, "/dev/sdb" in [disk["path"] for disk in i.disks()])
+                if "8:16" in wanted:
+                    with self.assertRaisesRegex(ValueError, "live medium's disk"):
+                        self.check_targets(self.args("--disk", "/dev/sdb"))
 
     def test_describe_lists_choices_defaults_and_disks_but_not_the_live_medium(self):
         self.make_catalog({"chatgpt": 'host="1"\npackage="chatgpt-desktop"\ncommand="/usr/bin/chatgpt"\n',
@@ -1064,7 +1088,7 @@ with backend.installation_lock(private=True) as inherited:
         # live catalog whose package or access mode may have changed.
         pinned = self.make_catalog({"chatgpt": chatgpt.replace("chatgpt-desktop", "chatgpt-pinned")},
                                    dest=root / i.APPS_CATALOG, fmt="2")
-        args = type("Args", (), {"containers": "chatgpt", "features": ""})()
+        args = self.options(containers="chatgpt", features="")
         self.assertTrue(i.apply_customizations(args, root))
         manifest = (root / "etc/locachy/packages").read_text().splitlines()
         self.assertTrue({"chatgpt-pinned", "git", "ripgrep"} <= set(manifest))
@@ -1092,6 +1116,39 @@ with backend.installation_lock(private=True) as inherited:
                     self.check_targets(self.args("--disk", "/dev/sda"))
             finally:
                 self.BLOCK["blockdevices"][0]["children"][2]["mountpoints"] = [None]
+
+    def test_first_target_check_pins_every_device_until_its_first_write(self):
+        st = i.storage()
+        args = self.args("--disk", "/dev/nvme0n1", "--extra-volume", "name=new,mode=format,dev=/dev/nvme2n1",
+                         "--winmaint-disk", "/dev/nvme3n1")
+        changed = {}
+        with mock.patch.object(i, "output", self.multi_block_output), \
+             mock.patch.object(st, "device_identity", side_effect=lambda path: changed.get(path, [3, "", ""])), \
+             mock.patch.object(i, "run") as write:
+            self.check_targets(args)
+            for path in (args.disk, "/dev/nvme2n1", args.winmaint_disk):
+                changed[path] = [4, "", ""]
+                with self.assertRaisesRegex(ValueError, "changed since it was checked"):
+                    self.check_targets(args)
+                del changed[path]
+            changed[args.disk] = [4, "", ""]
+            with self.assertRaisesRegex(st.StorageError, "changed since it was checked"):
+                i.prepare_partitions(args)
+            write.assert_not_called()
+        args = self.args("--format-esp", "/dev/sda1", "--format-root", "/dev/sda3")
+        with mock.patch.object(i, "output", self.block_output), \
+             mock.patch.object(st, "device_identity", side_effect=lambda path: changed.get(path, [3, "1", "aaaa"])):
+            self.check_targets(args)
+            for replacement in ([3, "2", "aaaa"], [3, "1", "bbbb"]):
+                changed[args.format_esp] = replacement
+                with self.assertRaisesRegex(ValueError, "changed since it was checked"):
+                    self.check_targets(args)
+
+    def test_relative_root_is_accepted_for_mounts_and_for_a_new_target(self):
+        rel = os.path.relpath(self.root)
+        self.check_targets(self.args("--root", rel, "--esp", rel + "/efi"))
+        with mock.patch.object(i, "output", self.multi_block_output):
+            self.check_targets(self.args("--disk", "/dev/nvme0n1", "--root", rel + "-not-yet-created"))
 
     def test_choices_checked_before_the_build(self):
         keymaps = Path(self.tmp.name) / "keymaps/i386/qwerty"
@@ -1176,7 +1233,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual([p for p in i.MODULES["howdy"]["packages"] if p != "python-dlib"], face)
         settings = (SOURCE / "progs/settings.c").read_text(encoding="utf-8")
         self.assertIn('#define MODULES_JSON_PATH "/usr/local/share/locachy/modules.json"', settings)
-        self.assertIn('module_complete(module_find("howdy"))', settings)
+        self.assertIn('module_package_state(module_find("howdy"), 1)', settings)
         for package in face:
             self.assertNotIn(f'"{package}', settings)
         pam = (SOURCE / "link/pam.d/locachy-lock-face").read_text(encoding="utf-8")
@@ -1238,8 +1295,11 @@ with backend.installation_lock(private=True) as inherited:
         self.mounts.pop()
         self.mounts.append({"target": "/run/archiso/bootmnt", "source": "/dev/vdb3",
                             "fstype": "iso9660", "maj:min": "252:19"})
-        with self.assertRaisesRegex(ValueError, "live medium"):
+        with self.assertRaisesRegex(ValueError, "target disk is used by the running system or live medium"):
             self.validate()
+        with mock.patch.object(i, "output", lambda command: "252:19" if "MAJ:MIN,TYPE" in command else self.output(command)):
+            with self.assertRaisesRegex(i.storage().StorageError, "lsblk did not report both device identity and type"):
+                self.validate()
 
     def test_nested_mounts_and_same_root_esp_device_are_rejected(self):
         self.mounts.append({"target": str(self.root / "home"), "source": "/dev/vdc1",
@@ -1258,24 +1318,24 @@ with backend.installation_lock(private=True) as inherited:
                          ("https://example.org/fork/locachy.git", "next", "a" * 40))
         origin.write_text('{"repo": "file:///x", "branch": "--upload-pack=x"}\n')
         self.assertEqual(i.detect_source_git(self.root.parent, origin)[:2], (i.DEFAULT_UPDATE_REPO, "main"))
-        args = type("A", (), {"update_repo": "git@example.org:me/locachy.git", "update_branch": "release/1"})()
+        args = self.options(update_repo="git@example.org:me/locachy.git", update_branch="release/1")
         self.assertEqual(i.update_source(args)[:2], ("git@example.org:me/locachy.git", "release/1"))
         for repo, branch in (("ftp://x", ""), ("https://x y", ""), ("", "a..b"), ("", "-x"), ("", "x.lock")):
             with self.assertRaises(ValueError):
-                i.update_source(type("A", (), {"update_repo": repo, "update_branch": branch})())
+                i.update_source(self.options(update_repo=repo, update_branch=branch))
         rc = self.root / "etc/locachy/rc.conf"
         rc.parent.mkdir(parents=True)
         rc.write_text('update_repo="https://github.com/niuyuanzhao/locachy.git"\nupdate_branch="old"\n')
         base = {"encrypt": False, "language": "en_US.UTF-8", "features": "", "containers": ""}
-        i.apply_customizations(type("A", (), dict(base, update_repo="off", update_branch="dev", apps_repo="off",
-                                                  apps_branch="dev"))(), self.root)
+        i.apply_customizations(self.options(**base, update_repo="off", update_branch="dev", apps_repo="off",
+                                             apps_branch="dev"), self.root)
         text = rc.read_text()
         self.assertIn('update_repo="off"', text)
         self.assertIn('update_branch="dev"', text)
         self.assertEqual(text.count("update_branch="), 1)
         self.assertIn('apps_repo="off"\napps_branch="dev"\n', text)
         with mock.patch.object(i, "detect_source_git", return_value=(i.DEFAULT_UPDATE_REPO, "main", "")):
-            i.apply_customizations(type("A", (), base)(), self.root)
+            i.apply_customizations(self.options(**base), self.root)
         text = rc.read_text()
         self.assertNotIn("update_branch=", text)
         self.assertNotIn("apps_branch=", text)  # main: not written
@@ -1283,7 +1343,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertIn(f'apps_repo="{i.DEFAULT_APPS_REPO}"', text)  # no catalog, no recorded origin
         self.assertNotIn('ime_english="1"', text)
         with mock.patch.object(i, "detect_source_git", return_value=(i.DEFAULT_UPDATE_REPO, "main", "")):
-            i.apply_customizations(type("A", (), dict(base, ime="en"))(), self.root)
+            i.apply_customizations(self.options(**base, ime="en"), self.root)
         self.assertIn('ime_english="1"', rc.read_text())
 
     def test_source_line_says_which_source_and_why(self):
@@ -1554,8 +1614,8 @@ with backend.installation_lock(private=True) as inherited:
         self.assertNotIn('run(["reboot', script)
         self.assertIn('"--target-root"', script)
         self.assertIn('"passwd", args.user', script)
-        self.assertLess(script.index('"passwd", args.user'), script.index('destination.mkdir'))
-        self.assertLess(script.index('if any(saved.iterdir())'), script.index('destination.mkdir'))
+        self.assertLess(script.index('"passwd", args.user'), script.index('shutil.copyfile(image, '))
+        self.assertLess(script.index('if any(saved.iterdir())'), script.index('shutil.copyfile(image, '))
 
     def test_customization_recognizes_multiple_manifest_names_without_duplicates(self):
         conf = self.root / "etc/locachy"
@@ -1564,7 +1624,7 @@ with backend.installation_lock(private=True) as inherited:
         original = f"base cryptsetup\n{first} {second}\t{third} # audio\n{' '.join(rest)}\n"
         (conf / "packages").write_text(original)
         (conf / "rc.conf").write_text('hibernate_after="30"\n')
-        args = type("Args", (), {"encrypt": True, "features": "audio", "containers": ""})()
+        args = self.options(encrypt=True, features="audio", containers="")
         with mock.patch.object(i, "update_source", return_value=("off", "main", "")):
             self.assertFalse(i.apply_customizations(args, self.root))
             self.assertFalse(i.apply_customizations(args, self.root))
@@ -1618,17 +1678,15 @@ with backend.installation_lock(private=True) as inherited:
             i.copy_network_profiles(self.root)
         self.assertEqual(oct((target / "Home.nmconnection").stat().st_mode & 0o777), "0o600")
         script = (SOURCE / "link/locachy-install").read_text()
-        self.assertIn('if getattr(args, "copy_network", False):\n        copy_network_profiles(root)', script)
+        self.assertIn('if args.copy_network:\n        copy_network_profiles(root)', script)
 
     def test_partitioning_luks2_and_customizations(self):
         calls = []
         part_target = self.root.parent / "part-target"
         with mock.patch.object(i, "run", lambda cmd, **kw: calls.append((cmd, kw))), \
              mock.patch.object(i, "block_devices", return_value=[{"size": 64 << 30}]):
-            args = type("Args", (), {
-                "disk": "/dev/nvme0n1", "swap_gib": 16, "encrypt": True,
-                "root": str(part_target), "esp": str(part_target / "efi"),
-            })()
+            args = self.options(disk="/dev/nvme0n1", swap_gib=16, encrypt=True,
+                                root=str(part_target), esp=str(part_target / "efi"))
             rdev, edev, sdev = i.prepare_partitions(args, "SecretPass123")
         self.assertEqual((rdev, edev, sdev), ("/dev/mapper/locachy-crypt", "/dev/nvme0n1p1", "/dev/mapper/locachy-swap-crypt"))
         cmds = [c[0] for c in calls]
@@ -1660,16 +1718,14 @@ with backend.installation_lock(private=True) as inherited:
         # An app the catalog does not have stops it before anything is written.
         rc_before = (self.root / "etc/locachy/rc.conf").read_text()
         with self.assertRaisesRegex(ValueError, "^Unknown app: firefox$"):
-            i.apply_customizations(type("Args", (), {"containers": "foot,firefox"})(), self.root)
+            i.apply_customizations(self.options(containers="foot,firefox"), self.root)
         self.assertFalse((self.root / "etc/hostname").exists())
         self.assertEqual((self.root / "etc/locachy/rc.conf").read_text(), rc_before)
         self.make_catalog({"firefox": firefox, "qq": 'package="linuxqq"\ncommand="/usr/bin/linuxqq"\n'})
-        cargs = type("Args", (), {
-            "encrypt": True, "language": "zh_CN.UTF-8", "login_skip": True,
-            "hostname": "x230-box", "keymap": "dvorak", "timezone": "Asia/Shanghai", "no_ntp": True,
-            "hibernate_after": 60, "features": "audio,bluetooth,fwupd,flashrom,tailscale,rclone",
-            "containers": "firefox,foot,qq",
-        })()
+        cargs = self.options(encrypt=True, language="zh_CN.UTF-8", login_skip=True,
+                             hostname="x230-box", keymap="dvorak", timezone="Asia/Shanghai", no_ntp=True,
+                             hibernate_after=60, features="audio,bluetooth,fwupd,flashrom,tailscale,rclone",
+                             containers="firefox,foot,qq")
         changed = i.apply_customizations(cargs, self.root)
         self.assertTrue(changed)
         self.assertEqual((self.root / "etc/hostname").read_text(), "x230-box\n")
@@ -1678,7 +1734,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual((self.root / "etc/vconsole.conf").read_text(), "KEYMAP=dvorak\n")
         self.assertEqual(i.os.readlink(self.root / "etc/localtime"), "/usr/share/zoneinfo/Asia/Shanghai")
         with self.assertRaisesRegex(ValueError, "Invalid hostname"):
-            i.apply_customizations(type("Args", (), {"hostname": "-bad host-"})(), self.root)
+            i.apply_customizations(self.options(hostname="-bad host-"), self.root)
         pkgs = (self.root / "etc/locachy/packages").read_text().splitlines()
         self.assertTrue({"cryptsetup", "pipewire", "wireplumber", "sof-firmware", "bluez", "bluetui",
                          "fwupd", "flashrom", "tailscale", "rclone", "fuse3", "foot"} <= set(pkgs))
@@ -1720,16 +1776,16 @@ with backend.installation_lock(private=True) as inherited:
             self.assertNotIn(unwanted, core_pkgs)
         (min_root / "etc/locachy/packages").write_text("\n".join(core_pkgs) + "\n")
         (min_root / "etc/locachy/rc.conf").write_text((SOURCE / "rc.conf").read_text())
-        margs = type("Args", (), {"encrypt": False, "language": "en_US.UTF-8", "features": "", "containers": ""})()
+        margs = self.options(encrypt=False, language="en_US.UTF-8", features="", containers="")
         self.assertFalse(i.apply_customizations(margs, min_root))
         min_rc = (min_root / "etc/locachy/rc.conf").read_text()
         self.assertNotIn("service_audio=", min_rc)
         self.assertNotIn("service_bluetooth=", min_rc)
         self.assertIn('program_firmware="/usr/local/bin/firmware"', min_rc)
-        self.assertEqual(i.effective_ime(type("A", (), {"ime": "auto", "language": "en_US.UTF-8"})()), "off")
-        self.assertEqual(i.effective_ime(type("A", (), {"ime": "auto", "language": "zh_CN.UTF-8"})()), "zh")
-        self.assertEqual(i.effective_ime(type("A", (), {"ime": "en", "language": "en_US.UTF-8"})()), "en")
-        self.assertEqual(i.effective_ime(type("A", (), {"ime": "zh", "no_ime": True, "language": "zh_CN.UTF-8"})()), "off")
+        self.assertEqual(i.effective_ime(self.options(ime="auto", language="en_US.UTF-8")), "off")
+        self.assertEqual(i.effective_ime(self.options(ime="auto", language="zh_CN.UTF-8")), "zh")
+        self.assertEqual(i.effective_ime(self.options(ime="en", language="en_US.UTF-8")), "en")
+        self.assertEqual(i.effective_ime(self.options(ime="zh", no_ime=True, language="zh_CN.UTF-8")), "off")
 
     MULTI_BLOCK = {"blockdevices": [
         {"path": "/dev/nvme0n1", "maj:min": "259:0", "type": "disk", "size": 512 << 30, "model": "Primary NVMe",
@@ -1757,6 +1813,8 @@ with backend.installation_lock(private=True) as inherited:
          "serial": "SER-3", "tran": "nvme", "rm": False, "ro": False, "mountpoints": [None]},
         {"path": "/dev/nvme4n1", "maj:min": "259:40", "type": "disk", "size": 1000 << 30, "model": "Data NVMe 4",
          "serial": "SER-4", "tran": "nvme", "rm": False, "ro": False, "mountpoints": [None]},
+        {"path": "/dev/nvme5n1", "maj:min": "259:50", "type": "disk", "size": 1000 << 30, "model": "Data NVMe 5",
+         "serial": "SER-5", "tran": "nvme", "rm": False, "ro": False, "mountpoints": [None]},
         {"path": "/dev/sdb", "maj:min": "8:16", "type": "disk", "size": 16 << 30, "model": "Live USB",
          "tran": "usb", "rm": True, "ro": False, "mountpoints": [None], "children": [
              {"path": "/dev/sdb1", "maj:min": "8:17", "type": "part", "size": 1 << 30, "fstype": "iso9660",
@@ -1768,14 +1826,7 @@ with backend.installation_lock(private=True) as inherited:
             return json.dumps({"filesystems": [{"target": "/", "source": "airootfs"},
                                                {"target": "/run/archiso/bootmnt", "source": "/dev/sdb1"}]})
         if command[:2] == ["lsblk", "--inverse"]:
-            anc = {}
-            for d in self.MULTI_BLOCK["blockdevices"]:
-                anc[d["path"]] = d["maj:min"]
-                for c in d.get("children") or []:
-                    anc[c["path"]] = f"{c['maj:min']}\n{d['maj:min']}"
-            if command[-1] not in anc:
-                raise subprocess.CalledProcessError(32, command)
-            return anc[command[-1]]
+            return self.tree_output(self.MULTI_BLOCK, command)
         if command[:2] == ["lsblk", "--json"]:
             def find(nodes, path):
                 for n in nodes:
@@ -1825,8 +1876,8 @@ with backend.installation_lock(private=True) as inherited:
             # A running root whose disk has no name: no disk is offered, none is taken.
             for source in ("/dev/root", "/dev/gone[/arm/root]", "/dev/nvme0n1p2[/arm/root"):
                 with self.subTest(source=source):
-                    self.assertRaises(subprocess.CalledProcessError, i.disks)
-                    with self.assertRaises(subprocess.CalledProcessError):
+                    self.assertRaises(i.storage().StorageError, i.disks)
+                    with self.assertRaisesRegex(ValueError, "cannot identify the live medium"):
                         self.check_targets(self.args("--disk", "/dev/nvme2n1"))
 
     def test_extra_volumes_parse_and_target_validation(self):
@@ -1859,8 +1910,12 @@ with backend.installation_lock(private=True) as inherited:
             # Valid raid10 with 4 distinct whole disks.
             self.check_targets(self.args(
                 "--disk", "/dev/nvme0n1",
-                "--extra-volume", "name=pool10,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1+/dev/nvme3n1+/dev/nvme4n1,raid=raid10,role=compute",
+                "--extra-volume", "name=pool10,mode=array,devs=/dev/nvme2n1+/dev/nvme3n1+/dev/nvme4n1+/dev/nvme5n1,raid=raid10,role=compute",
             ))
+
+            # A disk of another system's: the summary lists what is erased, and the person confirms it.
+            with self.assertRaisesRegex(ValueError, "EFI System Partition"):
+                self.check_targets(self.args("--disk", "/dev/nvme0n1", "--extra-volume", "name=old,mode=format,dev=/dev/nvme1n1"))
 
             # Reject invalid specs and conflicting targets.
             bad_cases = (
@@ -1973,7 +2028,10 @@ with backend.installation_lock(private=True) as inherited:
             storage_calls.append(kwargs)
             self.assertEqual(kwargs["root"], self.root)
             if kwargs["mode"] != "attach":
-                self.assertTrue(i.extra_volume_pending(self.root, kwargs["name"]).is_file())
+                pending = i.extra_volume_pending(self.root, kwargs["name"])
+                self.assertFalse(pending.is_file())
+                kwargs["before_format"]()
+                self.assertTrue(pending.is_file())
                 key = Path(kwargs["passphrase_file"])
                 self.assertEqual(key.read_bytes(), b"DiskPass123")
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)
@@ -2071,7 +2129,9 @@ with backend.installation_lock(private=True) as inherited:
         self.assertIn("mtools", roots)
         self.assertNotIn("qemu-desktop", roots)
 
-        with mock.patch.object(i, "output", self.multi_block_output):
+        tree = json.loads(json.dumps(self.MULTI_BLOCK))
+        tree["blockdevices"][1]["children"][1].update(fstype="ext4", label="projects2", parttypename="Linux filesystem")
+        with mock.patch.object(i, "output", lambda cmd: self.tree_output(tree, cmd)):
             self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme0n1", "--winmaint-gib", "64"))
             self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "128"))
             self.check_targets(self.args("--disk", "/dev/nvme0n1", "--winmaint-disk", "/dev/nvme1n1", "--winmaint-gib", "64"))
@@ -2339,10 +2399,11 @@ with backend.installation_lock(private=True) as inherited:
                                                {"target": "/run/archiso/bootmnt", "source": "/dev/sdb1"}]})
         if command[:2] == ["lsblk", "--inverse"]:
             anc = {}
+            row = lambda d: d["maj:min"] + (" " + d["type"] if "MAJ:MIN,TYPE" in command else "")
             for d in tree["blockdevices"]:
-                anc[d["path"]] = d["maj:min"]
+                anc[d["path"]] = row(d)
                 for c in d.get("children") or []:
-                    anc[c["path"]] = f"{c['maj:min']}\n{d['maj:min']}"
+                    anc[c["path"]] = f"{row(c)}\n{row(d)}"
             if command[-1] not in anc:
                 raise subprocess.CalledProcessError(32, command)
             return anc[command[-1]]
@@ -2429,6 +2490,17 @@ with backend.installation_lock(private=True) as inherited:
             with self.assertRaisesRegex(ValueError, "unallocated at the end of the disk"):
                 self.check_targets(self.args("--root", str(self.root), "--esp", str(self.esp), "--resume",
                                           "--winmaint-disk", "/dev/nvme2n1", "--winmaint-gib", "49"))
+
+    def test_recorded_maintenance_windows_partition_is_flagged_without_its_label(self):
+        tree = json.loads(json.dumps(self.BLOCK))
+        tree["blockdevices"][0]["children"][2]["partuuid"] = "abcd-1234"
+        with mock.patch.object(i, "output", lambda cmd: self.tree_output(tree, cmd)), \
+             mock.patch.object(i.storage(), "winmaint_part_uuids", return_value={"abcd-1234"}):
+            disk = next(d for d in i.disks() if d["path"] == "/dev/sda")
+            self.assertTrue(disk["maintenance_windows"])
+            self.assertTrue(disk["children"][2]["maintenance_windows"])
+            with self.assertRaisesRegex(ValueError, "holds Maintenance Windows partitions"):
+                self.check_targets(self.args("--disk", "/dev/sda"))
 
     def test_installing_over_maintenance_windows_is_refused_before_any_write(self):
         with mock.patch.object(i, "output", self.gap_output):
@@ -2557,13 +2629,22 @@ with backend.installation_lock(private=True) as inherited:
     def test_unrecorded_extra_volume_failure_is_not_reformatted_on_resume(self):
         args = self.args("--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1")
         volumes = i.parse_extra_volumes(args)
-        with mock.patch.object(i.storage(), "create_volume", side_effect=i.storage().StorageError("formatting failed")) as create, \
+        def create_volume(**kwargs):
+            kwargs["before_format"]()
+            raise i.storage().StorageError("formatting failed")
+
+        with mock.patch.object(i.storage(), "create_volume", side_effect=create_volume) as create, \
              contextlib.redirect_stdout(io.StringIO()):
+            create.side_effect = i.storage().StorageError("read-only checks failed")
+            with self.assertRaisesRegex(i.storage().StorageError, "read-only checks failed"):
+                i.apply_extra_volumes(args, self.root, volumes)
+            self.assertFalse(i.extra_volume_pending(self.root, "data").exists())
+            create.side_effect = create_volume
             with self.assertRaisesRegex(i.storage().StorageError, "formatting failed"):
                 i.apply_extra_volumes(args, self.root, volumes)
             with self.assertRaisesRegex(ValueError, "will not format them again"):
                 i.apply_extra_volumes(args, self.root, volumes)
-        create.assert_called_once()
+        self.assertEqual(create.call_count, 2)
         self.assertTrue(i.extra_volume_pending(self.root, "data").is_file())
 
     def test_completed_extra_volume_without_a_valid_record_is_not_reformatted(self):
@@ -2654,6 +2735,19 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual(rc, 0)
         self.assertEqual(parts, [])
         self.assertNotIn("partitioning", phases)
+
+    def test_staged_mirrors_keep_only_the_exact_ranking_header_and_servers(self):
+        keys = i.install_keys()
+        repos = mock.Mock()
+        repos.stack.return_value = [("core", "mirrorlist")]
+        local = self.root / "live-mirrors"
+        local.mkdir()
+        header = "# Arch, ranked by locachy-repos 2026-12-27 12:34"
+        mirror = "Server = https://example.org/$repo/os/$arch"
+        for line, kept in ((header, header + "\n"), (header + " extra", "")):
+            (local / "mirrorlist").write_text(f"{line}\nInclude = /tmp/extra\n{mirror}\n")
+            keys.stage_mirrors(repos, self.root / "staged-mirrors", "x86-64", "x86-64", local=local)
+            self.assertEqual((self.root / "staged-mirrors/mirrorlist").read_text(), kept + mirror + "\n")
 
     def test_install_keys_cachyos_mirror_bases(self):
         spec = importlib.util.spec_from_file_location("locachy_install_keys_test", SOURCE / "link/locachy_install_keys.py")

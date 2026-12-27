@@ -1028,6 +1028,13 @@ class LocalPackages(unittest.TestCase):
         self.patch("repo_updates", lambda: ([], {"base": "1", "tool": theirs}))
         self.assertEqual(pkg.plan(), [])
 
+    def test_local_ownership_does_not_resolve_effective_build_recipes(self):
+        bundle = self.src / "pkgbuilds" / "bundle"
+        bundle.mkdir()
+        (bundle / "upstream.json").write_text(json.dumps({"schema": 1, "provider": "git", "packages": ["bundle", "split-out"]}))
+        self.patch("local_recipes", lambda **how: self.fail("ownership only needs the baseline declarations"))
+        self.assertEqual(pkg.local_names(), {"labwc-locachy", "bundle", "split-out"})
+
     def test_fingerprint_is_the_recipes_and_excludes_local_outputs(self):
         self.patch("build_host_hash", LocalPackages.original_build_hash)
         seen = []

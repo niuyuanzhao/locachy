@@ -23,6 +23,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -468,18 +469,46 @@ int main(int argc, char **argv)
     }
 
     const char *path = argv[1];
-    struct stat before = { 0 };
-    struct base_child_sandbox sandbox = { .flags = BASE_SANDBOX_NNP };
+    /* searchd can pass a metadata-only probe on stdin. Standalone scans
+     * resolve their own probe, refusing symlinks in every path component. */
+    int flags = fcntl(STDIN_FILENO, F_GETFL);
+    int probe = flags >= 0 && (flags & O_PATH) ? STDIN_FILENO : base_openat2(AT_FDCWD, path, O_PATH, RESOLVE_NO_SYMLINKS);
+    /* Close inherited fds before doing any parsing, but pin the checked inode
+     * across the privilege drop and the second path lookup. */
+    struct base_fd_map keep_probe = { .src = probe, .dst = probe };
+    if (probe >= 0 && base_child_prepare_fds(&keep_probe, 1, 3) < 0)
+        die(EXIT_SANDBOX, "close inherited file descriptors: %s", strerror(errno));
+    if (probe < 0) {
+        if (errno == ELOOP || errno == ENOTDIR || errno == EISDIR)
+            die(EXIT_NOT_REGULAR, "refusing to follow symlink or non-regular path");
+        die(EXIT_ERR, "open: %s", strerror(errno));
+    }
+    struct stat before;
+    if (fstat(probe, &before) < 0) die(EXIT_ERR, "fstat: %s", strerror(errno));
+    if (!S_ISREG(before.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
+    if (before.st_size < 0 || (uint64_t)before.st_size > MAX_INPUT_BYTES)
+        die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
+
     int dropped = getuid() == 0 || geteuid() == 0;
-    /* Never read document bytes as root, including root-owned documents. */
+    struct base_child_sandbox sandbox = { .flags = BASE_SANDBOX_NNP | BASE_SANDBOX_NONDUMPABLE };
+    /* The O_PATH probe above already verifies type and size. Only the
+     * primary user or nobody may open a root-probed document for reading. */
     if (dropped) {
-        if (lstat(path, &before) != 0) die(EXIT_ERR, "lstat: %s", strerror(errno));
-        if (!S_ISREG(before.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
-        if (before.st_size < 0 || (uint64_t)before.st_size > MAX_INPUT_BYTES)
-            die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-        sandbox.uid = before.st_uid ? before.st_uid : (uid_t)65534;
-        sandbox.gid = before.st_gid ? before.st_gid : (gid_t)65534;
-        sandbox.flags |= BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS;
+        struct base_user primary;
+        int have_primary = base_user(1000, &primary) == 0;
+        uid_t puid = have_primary ? primary.uid : (uid_t)1000;
+        gid_t pgid = have_primary ? primary.gid : (gid_t)1000;
+        if (before.st_uid == puid) {
+            sandbox.uid = puid;
+            sandbox.gid = pgid;
+        } else if (before.st_uid == 0 || (before.st_mode & S_IROTH)) {
+            sandbox.uid = (uid_t)65534;
+            sandbox.gid = (gid_t)65534;
+        } else {
+            die(EXIT_SANDBOX, "refusing file owned by system uid %u", (unsigned)before.st_uid);
+        }
+        sandbox.flags |= BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS |
+                         BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_NEWNET;
     }
     if (base_child_apply_sandbox(&sandbox, 0) < 0)
         die(EXIT_SANDBOX, "drop privileges (%u:%u): %s", (unsigned)sandbox.uid, (unsigned)sandbox.gid, strerror(errno));
@@ -497,20 +526,22 @@ int main(int argc, char **argv)
         if (setrlimit(rlimits[i].res, &rl) != 0)
             die(EXIT_SANDBOX, "setrlimit(%s): %s", rlimits[i].name, strerror(errno));
     }
-    if (base_child_prepare_fds(NULL, 0, 3) < 0)
-        die(EXIT_SANDBOX, "close inherited file descriptors: %s", strerror(errno));
-
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    /* Inherited descriptor closure above leaves only the metadata probe. Use
+     * the caller's path and current credentials for the data open. */
+    int fd = base_open_regular_nofollow(path);
     if (fd < 0) {
-        if (errno == ELOOP) die(EXIT_NOT_REGULAR, "refusing to follow symlink");
+        if (errno == ELOOP || errno == ENOTDIR || errno == EISDIR)
+            die(EXIT_NOT_REGULAR, "refusing to follow symlink");
         die(EXIT_ERR, "open: %s", strerror(errno));
     }
 
     struct stat st;
     if (fstat(fd, &st) != 0) die(EXIT_ERR, "fstat: %s", strerror(errno));
     if (!S_ISREG(st.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
-    if (dropped && (st.st_uid != before.st_uid || st.st_gid != before.st_gid))
-        die(EXIT_SANDBOX, "file owner changed after privilege drop");
+    if (st.st_dev != before.st_dev || st.st_ino != before.st_ino ||
+        (dropped && (st.st_uid != before.st_uid || st.st_gid != before.st_gid)))
+        die(EXIT_SANDBOX, "file changed after privilege drop");
+    base_close(probe);
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_INPUT_BYTES)
         die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
 

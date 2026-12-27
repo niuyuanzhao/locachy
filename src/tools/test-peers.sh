@@ -91,6 +91,47 @@ else
     note FAIL "peers: default export-client location or modes wrong: $saved $(ls -ld "$peers_dir" "$peers_dir/client" "$default_dir" 2>&1)"
 fi
 
+# Without --force, re-running export-client into an existing directory must fail.
+if python3 "$src/link/locachy-pair" export-client --token "$token" --out-dir "$client_dir" >/dev/null 2>"$out/overwrite.err"; then
+    note FAIL "peers: export-client silently overwrote existing client credentials"
+elif grep -q 'already exist' "$out/overwrite.err"; then
+    note PASS "peers: export-client refuses silent overwrite without --force"
+else
+    note FAIL "peers: export-client overwrite error unclear: $(cat "$out/overwrite.err")"
+fi
+if python3 "$src/link/locachy-pair" export-client --token "$token" --out-dir "$client_dir" --force >/dev/null 2>&1; then
+    note PASS "peers: export-client --force permits explicit overwrite"
+else
+    note FAIL "peers: export-client --force failed"
+fi
+
+# Trailing newline in peer_id must be rejected (fullmatch, not match).
+if python3 -B - "$src" <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "link"))
+import locachy_peers as peers
+
+for bad_id in ("0123456789abcdef\n", "0123456789abcdef\r"):
+    try:
+        peers.add_peer("Newline Test", ("extdisplay",), peer_id=bad_id, generate_client_cert=False)
+    except peers.PeerStoreError:
+        pass
+    else:
+        raise AssertionError(f"peer_id with newline was accepted: {bad_id!r}")
+try:
+    peers.add_peer("Bad\nName", ("extdisplay",), generate_client_cert=False)
+except peers.PeerStoreError:
+    pass
+else:
+    raise AssertionError("name with newline was accepted")
+PYEOF
+then
+    note PASS "peers: trailing newline in peer_id and name rejected"
+else
+    note FAIL "peers: trailing newline validation failed"
+fi
+
 # List must not print secrets.
 psk_hex=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["extdisplay_psk_hex"])' "$client_dir/peer.json")
 list_out=$(python3 "$src/link/locachy-pair" list --json)
@@ -564,6 +605,54 @@ try:
     b2.expect("< ended ")
     b2.expect("exit ")
     b2.p.stdin.close()
+
+    # Revoking a peer mid-session MUST immediately drop its active display slot and block re-auth.
+    b3 = Broker()
+    addr3, port3 = b3.pair()
+    conn3 = tls_connect(addr3, "extdisplaypeer", port3, meta["extdisplay_psk_hex"])
+    slot3 = b3.choose(meta)
+    check("revoke: paired peer active before revocation", 0 <= slot3 < 8)
+    r_rev = subprocess.run(["python3", PAIR, "--dir", PEERS_DIR, "revoke", meta["peer_id"]],
+                           capture_output=True, text=True, timeout=15)
+    check("revoke: locachy-pair revoke succeeds", r_rev.returncode == 0, r_rev.stderr)
+    ended_line = b3.expect("< session-ended ")
+    check("revoke: active display session is terminated immediately on revocation",
+          ended_line == f"< session-ended {slot3} released", ended_line)
+    conn3.close()
+    reauth_closed = False
+    try:
+        c_re = tls_connect(addr3, "extdisplaypeer", port3, meta["extdisplay_psk_hex"])
+        c_re.settimeout(3)
+        data = c_re.recv(16)
+        reauth_closed = (data == b"")
+        c_re.close()
+    except (ssl.SSLError, OSError):
+        reauth_closed = True
+    check("revoke: revoked peer cannot re-authenticate for display", reauth_closed)
+    b3.send("release")
+    b3.expect("< ended ")
+    b3.expect("exit ")
+    b3.p.stdin.close()
+
+    # Paired-only mode with ZERO peers MUST still fail closed (no code offered or accepted).
+    b4 = Broker()
+    addr4, port4 = b4.pair()
+    rc4, reply4 = sh(W + "/discovery-peer", "lookup", "extdisplaypeer", "5")
+    fields4 = next((x.split() for x in reply4.splitlines() if x.startswith("FOUND ")), [])
+    check("paired-only-zero-peers: DNS-SD omits code even with 0 peers",
+          rc4 == 0 and len(fields4) >= 4 and fields4[3] == "-", repr(fields4))
+    check("paired-only-zero-peers: frontend is not told host code", "code" not in b4.hosts, str(b4.hosts))
+    refused0 = False
+    try:
+        bad0 = tls_connect(addr4, "extdisplaypeer", port4, "00" * 16, "locachy-session")
+        bad0.close()
+    except (ssl.SSLError, OSError):
+        refused0 = True
+    check("paired-only-zero-peers: ephemeral session identity refused with 0 peers", refused0)
+    b4.send("release")
+    b4.expect("< ended ")
+    b4.expect("exit ")
+    b4.p.stdin.close()
 finally:
     comp_proc.terminate()
     try:

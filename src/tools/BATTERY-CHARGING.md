@@ -81,52 +81,54 @@ states are:
 - `model-invalid`: a model file or the model directory is a symbolic link, is not
   a regular file, has the wrong size, fails SHA-512, or does not parse. When one
   file is missing and the other is invalid, the state is `model-invalid`.
-- `unsupported`: the machine does not have exactly one inserted system battery
-  with a usable serial number (not empty, `0`, or `unknown`), or lacks both the
-  standard Linux `charge_control_end_threshold` (and, when a start threshold
-  exists, `charge_control_start_threshold`) and a controllable
-  `charge_behaviour` attribute (offering both `auto` and `inhibit-charge`).
-  Multiple packs are not assumed to have independent controllers.
-- `error`: reading or writing the saved baseline, sysfs readback, the pack
-  identity check, or a threshold or `charge_behaviour` write failed. If
-  `charge_control_end_threshold` exists on sysfs but is unreadable or
-  malformed, the state is `error` and the service does not fall back to
-  `charge_behaviour`.
+- `unsupported`: no usable control, the current limit did not stop charging,
+  or adaptive charging needs exactly one inserted system pack with a usable
+  serial number (not empty, `0`, or `unknown`). Manual controls do not require
+  a serial number and apply to each pack that has its own control.
+- `error`: the saved settings, pack identity or hardware write/readback could
+  not be checked. A present but unreadable or malformed threshold file blocks
+  fallback to another interface. A reported stop threshold of zero is not used
+  as a charge target.
 
-## Hardware Thresholds vs. Software `charge_behaviour`
+## How the Service Controls Charging
 
-`battery-history` and Settings read only the standard Linux power_supply
-attribute names (`charge_control_start_threshold`,
-`charge_control_end_threshold`, `charge_behaviour`); older driver-specific
-alias names are not probed. Both use the same support check, so Settings
-offers Adaptive Charging and Charge to Full Now exactly when the service can
-apply them. `battery-history` checks hardware thresholds first:
+Settings and the service select the same Linux interfaces, in this order:
 
-1. **Hardware thresholds (`charge_control_end_threshold`).** Always preferred
-   when present, even if the kernel also exposes `charge_behaviour`. The EC
-   enforces the written thresholds itself, including during sleep and power off.
-2. **Software `charge_behaviour` (`auto` / `inhibit-charge`).** Used only when
-   `charge_control_end_threshold` is absent and `charge_behaviour` exposes both
-   `auto` and `inhibit-charge` with a single active `[token]`. Both adaptive
-   charging and manual start/stop limits work through software hysteresis on AC:
-   - At or above the stop limit (`end`, 20–99%): writes `inhibit-charge` (after
-     saving a `-1 -1 <saved_behaviour> charge_behaviour` baseline marker).
-   - At or below the start limit (`start`, default `end - 5`): writes `auto`
-     and removes the baseline marker.
-   - Between `start` and `end`: keeps the current state so charging does not
-     chatter.
-   - **Fail-safe release.** Software limits apply only while `battery-history`
-     is running on AC. The service immediately releases `inhibit-charge` back
-     to `auto` when AC goes offline, first thing on pre-suspend (`SIGUSR1`), on
-     service shutdown (`SIGTERM`/`SIGINT`, for both adaptive and manual modes),
-     on **Charge to Full Now**, on adaptive `top-up` or fallback, and on
-     startup if an orphaned `inhibit-charge` is found when unmanaged or below
-     the start limit. `battery-history --once` never latches `inhibit-charge`.
-     Charging resumes normally while sleeping or powered off.
-   - **Low-wakeup polling.** While a software-capped pack is actively charging
-     on AC within 3% of its stop limit, the service polls every 15 seconds to
-     avoid overshooting; once inhibited (`Not charging`), polling returns to
-     every 5 minutes.
+1. **Kernel charge thresholds:** `charge_control_end_threshold`, with the
+   start threshold where available. Hardware enforces them without the daemon.
+2. **Embedded controller sustainer:** charge-control command version 3 or 2
+   through `/dev/cros_ec`. The service reads back the percentage pair; full
+   charge disables the sustainer. It does not bypass kernel threshold controls
+   or use the raw controller when a conflicting charge-limit command is present.
+3. **Kernel charging switch:** `charge_behaviour` with `auto` and
+   `inhibit-charge` and exactly one bracketed active mode.
+4. **Write-only embedded controller:** version 1 requests normal or idle mode.
+   A successful command is not a readback. The service reports an observed
+   hold only when battery status and current indicate charging has stopped.
+5. **Charge current limit:** the service saves the configured current, writes
+   zero, and checks both readback and the battery. If zero is rejected or fails
+   to stop charging, it restores the previous current and reports unsupported.
+6. **Charging profile:** `charge_types` with `Standard` and `Long_Life`. A
+   manual cap below 100% or an adaptive hold selects the longevity profile;
+   100% or the top-up phase requests Standard. The device sets the profile's
+   charge rate and any ceiling; Settings does not report a numeric cap.
+
+The character-device and shared-charger controls are used only with one system
+pack. Their release records belong to the controller, not to a battery; the
+service retries release on topology changes and after a restart. Pack-local
+settings are restored only for the matching battery; when a different pack is
+inserted the service releases the hold without applying another pack's settings.
+A start-only threshold is available manually, but cannot implement adaptive
+charging or a full-charge override. Drivers may round thresholds; the Settings
+page shows the effective stop threshold alongside the request when they differ.
+
+Software limits pause charging at the stop threshold and release it at the start
+threshold (five points lower by default). The service restores the saved current
+on release, capped at a new maximum when the maximum dropped; it does not alter
+an unowned zero. Restoring current allows charging but does not establish a 100%
+limit or that the battery has begun charging. Software holds are released on AC
+loss, before sleep, and on exit; `--once` does not engage them. Polling is faster
+only near a software cap or while checking a newly applied hold.
 
 ## Pre-Sleep Acknowledgement
 
@@ -139,9 +141,13 @@ removed when it stops), removes `suspend-ack`, sends `SIGUSR1`, and waits up
 to 8 seconds (process 1 allows 10) for the answer. It exits 0 on `ok` or when
 the service is not running, and 1 on `error`, when the service cannot be
 signalled, or when no answer comes in time; process 1 logs a failed hook.
-`post` has nothing to do: the service notices the wake on its own.
+`post` sends `SIGUSR2` to end the pause, even if entering sleep failed. The
+service does not engage a new hold between the two hooks. It can also detect a
+resume using the boot clock if the post signal is lost. A release failure is
+reported but does not prevent sleep; an unconfirmed release on service exit
+produces a nonzero exit status.
 
-On `SIGUSR1` the service releases any software `inhibit-charge`, runs the
+On `SIGUSR1` the service releases software charging controls, runs the
 suspend step of the adaptive controller, flushes buffered samples and
 history, and then replaces `/var/lib/locachy/battery/suspend-ack` atomically
 with one line:
@@ -152,15 +158,15 @@ with one line:
 ```
 
 `pid` is the service's process id and `seq` counts the `SIGUSR1` requests it
-has completed. `ok` means every software limit was released. `error` means at
-least one release could not be confirmed by readback: the reason and the slot
-are logged, and that slot's state in `charge-status` becomes `error`.
+has completed. `ok` means releases were accepted, with readback where the
+interface provides it. `error` means a release could not be completed: the
+reason and slot are logged and that slot's state becomes `error`.
 
 ## Controller Criteria
 
 The controller is a port of ChromiumOS `powerd`'s `ChargeHistory` and
-`AdaptiveChargingController`. Slow charging and the Charge Limit feature are omitted,
-because LOCachy's sysfs path has no EC current-limit or force-discharge control.
+`AdaptiveChargingController`. LOCachy does not request force-discharge or
+independently select a slow-charge rate.
 
 - **Hold level:** `max(80%, current percent)`. When a start threshold exists, it
   is the end threshold minus 5. A battery that is full, or at 96% or above, does
@@ -176,13 +182,14 @@ because LOCachy's sysfs path has no EC current-limit or force-discharge control.
 - **Delay cap:** measured from the start of holding, the predicted time until
   unplug is capped at the **30th percentile** of completed AC session durations.
 - **Finish:** **2 hours** before the predicted (or capped) unplug time, charging
-  resumes to 100% (start 99%, end 100%). The state is `top-up`.
+  resumes toward full. The state is `top-up`.
 - **Retention:** up to **30 days** of daily summaries and **50** completed AC
   sessions per pack, saved to `/var/lib/locachy/battery/charge-history-<pack_id>.bin`
   only while adaptive charging is enabled.
 
-While Charge to Full Now is active on AC, the thresholds are written as start 99%
-and end 100%.
+For top-up and Charge to Full Now, kernel threshold controls receive 99% start
+and 100% stop where available; other interfaces remove the hold or request the
+standard profile.
 
 ## Charge States
 
@@ -229,8 +236,7 @@ existing manual controls remain available where supported.
 
 Software tests cover the pure-C inference engine (`test-battery-tflite.c`), the
 controller state machine (`test-battery-controller.c`), the manifest and
-downloader checks (`test-battery-model.py`), and the threshold and
-`charge_behaviour` writes, readbacks, hysteresis and fail-safe release paths,
-using simulated power-supply devices. They do not establish that a specific
-laptop's firmware EC stops or resumes charging at the written threshold or
-`charge_behaviour` state.
+downloader checks (`test-battery-model.py`), and charging control through
+simulated power-supply files and an in-process ioctl fixture
+(`test-battery-adaptive.c`). These tests do not establish how any particular
+machine responds to a charging command.

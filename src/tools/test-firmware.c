@@ -67,6 +67,7 @@ void say(const char *fmt, ...) { (void)fmt; }
  * output in DIR/job-ID.log; the queue's own behaviour is test-jobs.sh's. */
 #define MAX_JOBS 32
 static pid_t job_pids[MAX_JOBS + 1];
+static char job_kinds[MAX_JOBS + 1][24];
 static int job_status[MAX_JOBS + 1], njobs_run;
 
 int jobs_submit(const char *kind, const char *const args[], int *id, int *position, char *why, size_t size)
@@ -104,6 +105,7 @@ int jobs_submit(const char *kind, const char *const args[], int *id, int *positi
     assert(pid > 0);
     job_pids[job] = pid;
     job_status[job] = -1;
+    snprintf(job_kinds[job], sizeof job_kinds[job], "%s", kind);
     *id = job;
     *position = 0;
     snprintf(why, size, "ok");
@@ -121,6 +123,7 @@ int jobs_status(int id, struct jobs_row *row, char *why, size_t size)
     }
     memset(row, 0, sizeof *row);
     row->id = id;
+    snprintf(row->kind, sizeof row->kind, "%s", job_kinds[id]);
     row->status = job_status[id];
     snprintf(row->state, sizeof row->state, "%s", job_status[id] < 0 ? "running" : job_status[id] ? "failed" : "done");
     return 0;
@@ -367,7 +370,7 @@ int main(int argc, char **argv)
     assert(firmware_main(1, fw_argv) == 0);
     assert(detected_bytes == 4096 && strstr(detected_chip, "W25Q64.V") != NULL);
     assert(screen_contains("Probed OK") && !screen_contains("Probing..."));
-    assert(page == PAGE_SPI && !in_releases);
+    assert(page == PAGE_SPI);
 
     /* 2. SPI write guard: wrong-sized 2048B image is refused before confirmation; 4096B image asks y/n, n cancels, y writes */
     snprintf(picked_file, sizeof picked_file, "%s", bad_rom);

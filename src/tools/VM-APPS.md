@@ -94,7 +94,7 @@ Helper daemons (`swtpm` and `virtiofsd`) are spawned **after** the launcher ente
 - **Resume**: cancels any memory reclaim, thaws `cgroup.freeze=0` and waits for `frozen 0`, then sends QMP `{"execute":"cont"}` if `vm-paused` was set.
 - **Stop**: thaws the cgroup, sends QMP `cont` if paused so the guest can handle ACPI, sends QMP `{"execute":"system_powerdown"}` and waits up to 45 seconds, then sends `SIGTERM` to the PID-1 reaper and waits up to 15 seconds (letting QEMU and helper daemons exit cleanly and `vm_detach` unmap the disk), and falls back to `cgroup.kill` (followed by `vm_detach`) only if processes still remain.
 - **Single-instance semantics**: `start`, `open`, `again`, and `new` on an already-running VM never launch a second QEMU process on the same disk; if frozen, they resume it.
-- **Helper failure**: the EXIT handler is installed before the first helper starts. If a helper fails to start or times out, the helpers already started are stopped, the VM does not start, and no ready marker is made, so Home never shows a window for it.
+- **Startup and cancellation**: `swtpm` and `virtiofsd` receive listening sockets. A declarative custom VM is ready after QEMU answers over QMP. If a child exits during startup its error is reported and the other children are stopped; no ready marker is made. `stop` can also cancel a VM waiting for readiness.
 
 ## Sharing the home directory (`vm_share_home="1"`)
 

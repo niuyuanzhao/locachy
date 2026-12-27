@@ -35,7 +35,7 @@
 #define textsel_put_fit test_textsel_put_fit
 #define textsel_draw test_textsel_draw
 #define base_session_hold test_session_hold
-#define base_session_held test_session_held
+#define keys_fds test_keys_fds
 #include "../progs/extdisplay-setup.c"
 #define main extdisplay_main
 #include "../progs/extdisplay.c"
@@ -80,7 +80,8 @@ void test_textsel_frame(void) {}
 void test_textsel_draw(uint32_t fg, uint32_t bg) { (void)fg; (void)bg; }
 static int held = -1;
 int test_session_hold(enum base_hold hold) { held = (int)hold; return 0; }
-enum base_hold test_session_held(void) { return held > 0 ? (enum base_hold)held : BASE_HOLD_NONE; }
+static int keyboards = 1; /* 0: they are in the view */
+int test_keys_fds(int *fds, int max) { (void)fds; return keyboards < max ? keyboards : max; }
 
 static int also(const char *text) { return strstr(shown, text) != NULL; } /* in the last picture */
 static int drawn(const char *text)
@@ -125,7 +126,7 @@ static int engine(char **argv)
     if (!strcmp(argv[4], "Brief")) return base_packet_send(4, "state stopped", 13, NULL, 0, 0) < 0 ? 4 : 3;
     if (!strcmp(argv[4], "Broken")) return 1;
     if (quiet) close(4);
-    static const char *const first[] = { "stats 2560 1440 2000 60 hevc VA-API 0 0 -1", "state shown" };
+    static const char *const first[] = { "stats 2560 1440 2000 60 hevc VA-API 0 0 -1 0", "state shown" };
     for (int i = 0; i < 2 && !strcmp(argv[4], "Office"); i++)
         if (base_packet_send(4, first[i], strlen(first[i]), NULL, 0, 0) < 0) return 4;
     struct pollfd p[] = { { 3, POLLIN, 0 }, { quiet ? -1 : 4, POLLIN, 0 } };
@@ -134,7 +135,7 @@ static int engine(char **argv)
         if (!p[1].revents) continue;
         if (recv(4, line, sizeof line, 0) != 5 || memcmp(line, "stats", 5)) return 5;
         if (asked < 2) asked++;
-        n = snprintf(line, sizeof line, "stats 2560 1440 2000 60 hevc VA-API %d %d 23", 60 * asked, 2500 * asked);
+        n = snprintf(line, sizeof line, "stats 2560 1440 2000 60 hevc VA-API %d %d 23 1", 60 * asked, 2500 * asked);
         if (base_packet_send(4, line, (size_t)n, NULL, 0, 0) < 0) return 6;
     }
     return 7;
@@ -305,8 +306,7 @@ static void frontend(void)
     CHECK(quit_action(ACT_NONE, 0, 1) == ACT_QUIT && !quit_viewer);
     close(host);
     CHECK(readable(sending.views.fd, 10000));
-    struct pollfd p[SEND_FDS];
-    send_pollfds(p);
+    struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 } };
     CHECK(poll(p, SEND_FDS, 0) == 1 && p[SEND_ENGINES].revents && send_events(p) == 1);
     link_hold(0);
     CHECK(held == BASE_HOLD_BACKGROUND);
@@ -393,20 +393,17 @@ static void panel(void)
           !strcmp(request(sv[1]), "choose 1"));
     int host = viewer_line(sv[1], 1, "Office");
     CHECK(host >= 0 && broker_says(sv[1], NULL) == BROKER_REDRAW);
-    CHECK(says(host, "ok Office") && viewing() && sending.desktop && setup.stream == -1 && selected_host == 1);
+    CHECK(says(host, "ok Office") && viewing() && setup.stream == -1 && selected_host == 1);
     CHECK(drawn("Office shows this computer's screen.") && also("wired network") && also("not known yet") &&
           !also("a second") && !also("Mb/s") && !also("%"));
 
     /* What the engine tells: at once what was agreed, rates from the second answer on. */
     struct extdisplay_engine *e = extdisplay_views_current(&sending.views);
     sending.ask_at = 1e9; /* this test asks for itself */
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND && sending.desktop); /* the engine may not hold the display yet */
+    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND);
     while (e && !e->stats.known && readable(sending.views.fd, 10000)) extdisplay_views_service(&sending.views, 100);
-    setup.trust = (struct extdisplay_trust){ .kind = TRUST_CODE, .state = TRUST_CONFIRM, .slot = -1, .name = "Lab" };
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND && sending.desktop); /* a question here comes first */
-    setup.trust = (struct extdisplay_trust){ .slot = -1 };
     CHECK(quit_action(ACT_QUIT, 'q' & 31, 0) == ACT_NONE && quit_viewer);
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND && sending.desktop);
+    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND);
     /* A physical Q release has no translated key but wakes the question's main loop. */
     base_raw_enable(BASE_RAW_SHARED);
     base_raw_emit(1, KEY_Q, 'q', KEYS_CTRL, 0, 1, 1);
@@ -439,8 +436,6 @@ static void panel(void)
     screen_height = 40;
     screen_width = 120;
     CHECK(quit_action(ACT_NONE, 'Y', 1) == ACT_QUIT && !quit_viewer);
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_DESKTOP && !sending.desktop);
-    held = BASE_HOLD_BACKGROUND;
     CHECK(drawn("2560 x 1440 at 200%") && also("HEVC, VA-API") && also("not known yet (at most 60 a second)") &&
           !also("Mb/s") && !also(" ms"));
     CHECK(answered(101) && drawn("not known yet (at most 60 a second)") && !also("Mb/s") && !also(" ms"));
@@ -456,10 +451,10 @@ static void panel(void)
         CHECK(drawn("> Office  network · shows this screen") && also("  Quiet  network") && also("Old  not connected") &&
               also("Delay") && also("Also listening on the local network.") && also("Ctrl+Q quit") && !outside);
     }
-    CHECK(also("The keyboard and mouse work here.") && also("Enter to the desktop"));
-    held = BASE_HOLD_DESKTOP;
-    CHECK(drawn("The keyboard and mouse work on the desktop.") && also("Super+Esc back to this panel") && !also("Enter to"));
-    held = BASE_HOLD_BACKGROUND;
+    CHECK(also("The keyboard and mouse work here.") && also("Enter to that screen"));
+    keyboards = 0;
+    CHECK(drawn("The keyboard and mouse work there.") && also("Super+Esc at home there: back to this panel") && !also("Enter to"));
+    keyboards = 1;
     if (e) e->locked = 1;
     CHECK(drawn("Office waits for this screen: this computer is locked."));
     setup.trust = (struct extdisplay_trust){ .kind = TRUST_CODE, .state = TRUST_CONFIRM, .slot = -1, .name = "Lab" };
@@ -470,19 +465,16 @@ static void panel(void)
     selected_host = 2;
     CHECK(drawn("> Quiet  network") && also("Enter show it there"));
     CHECK(extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CHOOSE, 2) == 0 && !strcmp(request(sv[1]), "choose 2"));
-    held = BASE_HOLD_DESKTOP;
-    CHECK(broker_says(sv[1], "viewer-ended 1 replaced") == BROKER_REDRAW && !viewing() && !sending.desktop &&
-          held == BASE_HOLD_BACKGROUND);
+    CHECK(broker_says(sv[1], "viewer-ended 1 replaced") == BROKER_REDRAW && !viewing() && held == BASE_HOLD_BACKGROUND);
     CHECK(drawn("Disconnected: The picture went to another computer."));
     int other = viewer_line(sv[1], 2, "Quiet");
     CHECK(other >= 0 && broker_says(sv[1], NULL) == BROKER_REDRAW && says(other, "ok Quiet"));
     sending.ask_at = 1e9;
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND && sending.desktop); /* the last engine's hold may still end */
+    CHECK(!turn_end(uptime()) && held == BASE_HOLD_BACKGROUND);
     close(host);
-    CHECK(left(&sending.views, 1) && seen_by(&sending.views, "Quiet") && sending.desktop);
+    CHECK(left(&sending.views, 1) && seen_by(&sending.views, "Quiet"));
     e = extdisplay_views_current(&sending.views);
     while (e && e->control >= 0 && readable(sending.views.fd, 10000)) extdisplay_views_service(&sending.views, 300);
-    CHECK(!turn_end(uptime()) && held == BASE_HOLD_DESKTOP && !sending.desktop);
     CHECK(!readable(sending.views.fd, 0) && drawn("Quiet shows this computer's screen.") && also("not known yet") &&
           !also("Disconnected"));
 
@@ -502,8 +494,7 @@ static void panel(void)
     CHECK(broken_view >= 0 && broker_says(sv[1], NULL) == BROKER_REDRAW && says(broken_view, "ok Broken"));
     CHECK(broker_says(sv[1], "viewer-ended 4 peer-closed") == BROKER_REDRAW && drawn("The other computer closed the window"));
     while (sending.views.engines[0].pid > 0) {
-        struct pollfd p[SEND_FDS];
-        send_pollfds(p);
+        struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 } };
         if (poll(p, SEND_FDS, 10000) != 1 || !send_events(p)) break;
     }
     CHECK(!sending.views.engines[0].pid && drawn("The connection ended, or the program that sends the picture stopped."));

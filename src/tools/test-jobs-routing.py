@@ -142,6 +142,18 @@ assert load_helper(name, extra_dirs=(second,)) is new
             submit.assert_called_once_with("boot", ["--winmaint-shrink"], startup_wait=10)
         self.assertRaises(RuntimeError, jobs.boot_route, ["--unknown"])
 
+    def test_boot_without_the_previous_image_is_only_the_security_job_s(self):
+        for mode, allowed in (("job", True), ("offline", True), ("queue", False)):
+            with mock.patch.object(jobs, "execution_mode", return_value=mode), mock.patch.object(jobs, "ask") as ask, \
+                 mock.patch.object(jobs, "submit") as submit:
+                if allowed:
+                    self.assertEqual(jobs.boot_route(["--no-prev"]), 100)
+                else:
+                    self.assertRaisesRegex(RuntimeError, "security-policy", jobs.boot_route, ["--no-prev"])
+                self.assertRaises(RuntimeError, jobs.boot_route, ["--luks", "--no-prev"])
+                ask.assert_not_called()
+                submit.assert_not_called()
+
     def test_missing_service_does_not_build_inline(self):
         with mock.patch.object(jobs, "execution_mode", return_value="queue"), \
              mock.patch.object(jobs, "pacman_ancestor", return_value=False), \

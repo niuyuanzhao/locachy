@@ -23,21 +23,22 @@ static int monitor_conf_parse(const char *value, struct monitor_conf *out)
     memset(out, 0, sizeof *out);
     snprintf(out->place, sizeof out->place, "right");
     out->transform = -1;
-    char text[192], *save = NULL;
+    char text[192], *cur = text;
     snprintf(text, sizeof text, "%s", value);
     text[strcspn(text, "\r\n")] = '\0';
-    char *place = strtok_r(text, ",", &save), *mode = strtok_r(NULL, ",", &save);
-    char *scale = strtok_r(NULL, ",", &save), *x = NULL, *y = NULL;
-    for (char *field; (field = strtok_r(NULL, ",", &save));) {
+    /* strsep, not strtok_r: an empty field (the preferred mode) keeps its place. */
+    char *place = strsep(&cur, ","), *mode = strsep(&cur, ",");
+    char *scale = strsep(&cur, ","), *x = NULL, *y = NULL;
+    if (!*place) return 0;
+    for (char *field; (field = strsep(&cur, ","));) {
         if (!strncmp(field, "transform=", 10)) {
             int t = monitor_transform_from_name(field + 10);
             if (t >= 0) out->transform = t;
         } else if (!x) x = field;
         else if (!y) y = field;
     }
-    if (!place) return 0;
     if (monitor_place_from_name(place) >= 0) snprintf(out->place, sizeof out->place, "%s", place);
-    if (mode) {
+    if (mode && *mode) {
         int end = 0;
         if (sscanf(mode, "%dx%d%n", &out->width, &out->height, &end) == 2 && out->width > 0 && out->height > 0) {
             if (mode[end] == '@') {

@@ -16,7 +16,7 @@
 #      leaves it, Enter starts its program again
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
-out=/var/tmp/locachy-tray-test # not /tmp: a container has a /tmp of its own
+out=/var/cache/locachy-tray-test # not /tmp or /var/tmp: a container has its own
 rm -rf "$out"
 mkdir -p "$out"
 IFS=: read -r user _ uid gid _ uhome _ <<<"$(getent passwd 1000)"
@@ -117,7 +117,7 @@ check "its item registered with it" "grep -qx registered $f.tray"
 echo "== 2. in the window list, marked"
 sleep 1
 shot
-b=$(count b0702a 18)
+b=$(count b0702a 2) # above the text of the first row: the whole button
 check "the window list has it, marked for attention ($b)" "[ ${b%% *} -gt 100 ]"
 x=${b##* }
 

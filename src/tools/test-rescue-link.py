@@ -74,6 +74,31 @@ class LinkTests(unittest.TestCase):
             with self.assertRaises(link.LinkError):
                 link.start("eno1", b"short")
 
+    def test_start_captures_networkmanager_state_once_before_detaching(self):
+        uuid = "01234567-0123-4567-89ab-0123456789ab"
+        nic = {"ifindex": 2, "address": "aa:bb:cc:dd:ee:ff", "flags": ["UP"], "addr_info": []}
+        output = (f"GENERAL.AUTOCONNECT:yes\nGENERAL.STATE:100 (connected)\nGENERAL.CON-UUID:{uuid}\n"
+                  "GENERAL.NM-MANAGED:yes")
+        with patch.object(link, "locked", return_value=__import__("contextlib").nullcontext()), \
+                patch.object(link, "load", return_value=None), patch.object(link, "interfaces", return_value=[{"name": "eno1"}]), \
+                patch.object(link, "service_active", side_effect=lambda unit=link.SERVICE: unit == "NetworkManager.service"), \
+                patch.object(link, "ip", return_value=subprocess.CompletedProcess([], 0, json.dumps([nic]).encode())), \
+                patch.object(link, "text", return_value=output) as nmcli, \
+                patch.object(link, "save", side_effect=link.LinkError("stop at rollback record")) as save:
+            with self.assertRaisesRegex(link.LinkError, "stop at rollback record"):
+                link.start("eno1", b"valid-password")
+            nmcli.assert_called_once_with(["nmcli", "--terse", "--mode", "multiline", "--fields",
+                                          "GENERAL.NM-MANAGED,GENERAL.CON-UUID,GENERAL.STATE,GENERAL.AUTOCONNECT",
+                                          "device", "show", "eno1"])
+            state = save.call_args.args[0]
+            self.assertEqual((state["nm_managed"], state["nm_uuid"], state["nm_active"], state["nm_autoconnect"]),
+                             (True, uuid, True, "yes"))
+
+    def test_command_failure_never_echoes_arguments_or_tool_output(self):
+        with patch.object(link.subprocess, "run", return_value=subprocess.CompletedProcess([], 17, b"secret", b"secret")):
+            with self.assertRaisesRegex(link.LinkError, r"^Command failed: openssl \(status 17\)$"):
+                link.command(["openssl", "secret"], data=b"secret")
+
     def test_cleanup_does_not_stop_recursively(self):
         with patch.object(link, "locked", return_value=__import__("contextlib").nullcontext()), \
                 patch.object(link, "load", return_value=None), patch.object(link, "command") as cmd:

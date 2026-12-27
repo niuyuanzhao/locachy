@@ -27,7 +27,8 @@
 # EFI/locachy/locachy-prev.efi is the last image that started: the one replaced
 # is copied there only if this system was started from it. locachy-efi
 # maintains the formal NVRAM entry without changing an existing BootOrder;
-# --register-only repairs just that.
+# --register-only repairs just that. Security policy updates build with
+# --no-prev: publish both new ESP copies before removing the previous image.
 # With the image on the ESP, process 1's boot target file
 # (/var/lib/locachy/boot-target, locachy_rc.sh's locachy_boot_target) names
 # its kernel's release and build, its path and its command line, for the
@@ -61,17 +62,19 @@ helper=/usr/local/lib/locachy/locachy_jobs.py
 route=0
 python3 -I "$helper" boot "$@" || route=$?
 [ "$route" -eq 100 ] || exit "$route"
-
-# Repair only the formal UEFI entry, without rebuilding or changing the image.
-if [ "${1:-}" = --register-only ]; then
-    exec /usr/local/bin/locachy-efi --esp /efi
-fi
+no_prev=0
+[ "${1:-}" != --no-prev ] || no_prev=1
 
 # Every caller shares one transaction, including the root and ESP publication.
 # Keep the lock file: unlinking it would let a later caller lock another inode.
 mkdir -p /run/lock
 exec 9>>/run/lock/locachy-boot.lock
 flock -x 9
+
+# Repair only the formal UEFI entry, without rebuilding or changing the image.
+if [ "${1:-}" = --register-only ]; then
+    exec /usr/local/bin/locachy-efi --esp /efi
+fi
 
 lib=/usr/local/lib/locachy
 boot=$lib/boot
@@ -268,9 +271,103 @@ manifest file /init "$lib/init" 0755
 manifest file /font.psf /usr/local/share/locachy/font.psf
 
 want_luks=0
-if [ -x /usr/bin/cryptsetup ] && { [ "${1:-}" = "--luks" ] || [ -f /etc/locachy/luks ] ||
-   blkid -t LABEL=locachy-crypt >/dev/null 2>&1 || blkid -t LABEL=locachy-swap-crypt >/dev/null 2>&1; }; then
-    want_luks=1
+force_luks=0
+if [ "${1:-}" = --luks ] || [ -f /etc/locachy/luks ]; then force_luks=1; fi
+if [ -x /usr/bin/cryptsetup ]; then
+    live_root=0
+    if on_host_root; then live_root=1; fi
+    python3 -I - "$sys_helper" "$force_luks" "$live_root" >"$work/luks-policy" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import locachy_sys as lsys
+
+live = sys.argv[3] == "1"
+
+
+def luks_backing(sources, label, volume_label=None):
+    """A mounted or active device wins over a label. An identified plain device also answers."""
+    nodes = []
+    for source in set(sources):
+        if source.startswith("/dev/") and os.path.exists(source):
+            try:
+                # The kernel supplies inverse dependencies; blkid reads their metadata without udev.
+                tree = lsys.lsblk_devices("PATH,TYPE,FSTYPE,LABEL,UUID", source,
+                                          options=("--inverse", "--tree", "--paths", "--properties-by", "blkid"))
+            except subprocess.CalledProcessError as exc:
+                if not live and exc.returncode == 32:  # lsblk: none of the specified devices found
+                    tree = None
+                else:
+                    raise RuntimeError(f"lsblk could not name backing devices for {source}: {lsys.command_detail(exc)}") from exc
+            if not tree:
+                if live:
+                    raise RuntimeError(f"lsblk returned no backing devices for {source}")
+                print(f"locachy-boot: no block topology for {source}; checking LABEL={label}", file=sys.stderr)
+                continue
+            if volume_label and not any(node.get("label") == volume_label for node in tree):
+                continue  # Other active swaps are not LOCachy's boot-time resume device.
+            nodes.extend(lsys.flatten_blockdevices(tree))
+    candidates = {node["path"]: node.get("uuid") for node in nodes if node.get("fstype") == "crypto_LUKS"}
+    if not candidates and any(node.get("type") == "crypt" for node in nodes):
+        raise RuntimeError(f"cannot identify the LUKS backing device for {label}")
+    if not candidates and not nodes:
+        result = lsys.capture_tool(["blkid", "-c", "/dev/null", "-t", f"LABEL={label}", "-o", "device"],
+                                   text=True, check=False, timeout=30)
+        if result.returncode not in (0, 2):
+            raise RuntimeError(f"cannot look up {label}: {lsys.command_detail(result)}")
+        paths = sorted(set(result.stdout.splitlines()))
+        if len(paths) > 1:
+            raise RuntimeError(f"multiple devices have LABEL={label}: {', '.join(paths)}")
+        if paths:
+            metadata = lsys.probe_blkid(paths[0])
+            if metadata.get("TYPE") != "crypto_LUKS":
+                raise RuntimeError(f"{paths[0]}: LABEL={label} does not identify a LUKS device")
+            candidates[paths[0]] = metadata.get("UUID")
+    if len(candidates) > 1:
+        raise RuntimeError(f"multiple LUKS backing devices for {label}: {', '.join(sorted(candidates))}")
+    if not candidates:
+        return None if not nodes else ""  # Unresolved vs known plain.
+    path, value = next(iter(candidates.items()))
+    if not value:
+        raise RuntimeError(f"{path}: cannot read LUKS UUID")
+    return str(uuid.UUID(value))
+
+
+try:
+    root = lsys.mountinfo_for("/", exact=True) or {}
+    source = root.get("source", "")
+    # mountinfo's source excludes the subvolume, unlike findmnt's default SOURCE.
+    # Btrfs can have an anonymous mount major/minor; keep the source in that case.
+    if root and os.path.exists(node := "/dev/block/" + root["majmin"]):
+        source = node
+    if live or source.startswith("/dev/"):
+        root_uuid = luks_backing([source], "locachy-crypt")
+        if sys.argv[2] == "1" and root_uuid is None:
+            raise RuntimeError(f"LUKS boot was requested, but the mounted root {source or '/'} has no identifiable LUKS UUID")
+        swap_sources = []
+        if live:  # /proc/swaps is not scoped to a chroot.
+            for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+                path, kind, *_ = line.split()
+                if kind == "partition" and not path.startswith("/dev/zram"):
+                    swap_sources.append(lsys.unescape_mount_path(path))
+        swap_uuid = luks_backing(swap_sources, "locachy-swap-crypt", "locachy-swap")
+        if root_uuid:
+            print(f"require_luks=1\nroot_luks_uuid={root_uuid}")
+        if swap_uuid:
+            print(f"swap_luks_uuid={swap_uuid}")
+except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    sys.exit(f"locachy-boot: cannot determine LUKS boot policy: {exc}")
+PY
+    # An offline image with no target can include the tooling without requiring encrypted root.
+    if [ "$force_luks" = 1 ] || [ -s "$work/luks-policy" ]; then want_luks=1; fi
+elif [ "$force_luks" = 1 ]; then
+    echo "locachy-boot: LUKS boot was requested, but /usr/bin/cryptsetup is not installed" >&2
+    exit 1
 fi
 
 want_winmaint_shrink=0
@@ -540,7 +637,12 @@ policy_duress=0
 if [ "${rc_duress_enabled}" = 1 ] && [ -f /etc/locachy/duress ]; then
     policy_duress=1
 fi
-printf 'lock_mode=%s\nduress=%s\n' "$policy_mode" "$policy_duress" >"$work/boot-policy"
+{
+    printf 'lock_mode=%s\nduress=%s\n' "$policy_mode" "$policy_duress"
+    if [ "$want_luks" = 1 ]; then
+        cat "$work/luks-policy"
+    fi
+} >"$work/boot-policy"
 manifest file /etc/locachy/boot-policy "$work/boot-policy"
 [ "$policy_duress" != 1 ] || manifest file /etc/locachy/duress /etc/locachy/duress 0600
 printf 'NAME="LOCachy initramfs"\n' >"$work/initrd-release"
@@ -602,7 +704,10 @@ if [ "$want_sb_sign" = 1 ]; then
         exit 1
     fi
 fi
-for f in initramfs.img locachy.efi; do mv -f "$work/$f" "$boot/$f"; done
+publish_cache() {
+    for f in initramfs.img locachy.efi; do mv -f "$work/$f" "$boot/$f"; done
+}
+if [ "$no_prev" = 0 ]; then publish_cache; fi
 echo "locachy-boot: kernel $version, microcode:${microcode:- none}$dtb_names, command line: $cmdline"
 signed="unsigned"
 [ "$want_sb_sign" != 1 ] || signed="signed for Secure Boot (verified)"
@@ -611,11 +716,15 @@ echo "locachy-boot: the image is $signed"
 
 # An old directory under /efi is not a mounted ESP. Do not replace files on
 # the root filesystem if the real ESP could not be mounted. On the running
-# system that leaves the new image unused, so it fails; in a chroot (offline
-# builds) it stays a status 0 report, as it always was.
+# system that leaves the new image unused, so it fails. Ordinary offline
+# builds may stop here successfully; a policy update must reach the ESP.
 esp_missing() {
+    if [ "${no_prev:-0}" = 1 ]; then
+        echo "locachy-boot: $1: security boot images were not published; mount the installed ESP at /efi and retry" >&2
+        exit 1
+    fi
     if running_system; then
-        echo "locachy-boot: $1 on the running system: $2" >&2
+        echo "locachy-boot: $1: $2" >&2
         exit 1
     fi
     echo "locachy-boot: $1: $3"
@@ -644,16 +753,34 @@ esp_image_started() {
             LC_ALL=C grep -qsaiE '\\EFI\\(locachy\\locachy|BOOT\\BOOT[A-Z0-9]+)\.EFI$'
     fi
 }
-for to in "$esp/locachy/locachy-prev.efi" "$esp/locachy/locachy.efi" "$esp/BOOT/$efi_fallback"; do
-    set -- "$boot/locachy.efi"
-    if [ "${to##*/}" = locachy-prev.efi ]; then
-        esp_image_started || continue
-        set -- -p "$esp/locachy/locachy.efi"
-    fi
-    cp "$@" "$to.new"
-    mv -f "$to.new" "$to"
-done
-sync
+primary=$esp/locachy/locachy.efi
+fallback=$esp/BOOT/$efi_fallback
+if [ "$no_prev" = 1 ]; then
+    # Never reclaim Previous for space: it may be the only image known to boot.
+    trap 'rm -rf "$work"; rm -f -- "$primary.new" "$fallback.new"' EXIT
+    rm -f -- "$primary.new" "$fallback.new"
+    for to in "$primary" "$fallback"; do
+        cp -- "$work/locachy.efi" "$to.new"
+    done
+    sync -- "$primary.new" "$fallback.new"
+    for to in "$primary" "$fallback"; do
+        mv -fT -- "$to.new" "$to"
+    done
+    sync -- "${primary%/*}" "${fallback%/*}"
+    /usr/local/bin/locachy-efi --esp /efi --drop-prev
+    publish_cache
+else
+    for to in "$esp/locachy/locachy-prev.efi" "$primary" "$fallback"; do
+        set -- "$boot/locachy.efi"
+        if [ "${to##*/}" = locachy-prev.efi ]; then
+            esp_image_started || continue
+            set -- -p "$esp/locachy/locachy.efi"
+        fi
+        cp "$@" "$to.new"
+        mv -f "$to.new" "$to"
+    done
+    sync
+fi
 echo "locachy-boot: $esp: $(cd "$esp" && ls locachy BOOT | tr '\n' ' ')"
 # Process 1's boot target file: the release of the kernel in the image now on
 # the ESP (its modules directory's name: the uname -r it runs with, as

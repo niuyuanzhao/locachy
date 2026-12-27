@@ -1,7 +1,8 @@
 /* Process 1 replacing itself and updates taking effect (init.c update_*,
  * reexec_*): the state record written and read back (frames with their
  * control sockets, lent keyboards and pointers, places, globals), also while
- * the desktop has the input alone and from a release before that, a record of
+ * this computer is shown on another one, whole or not, and from a release
+ * before that, a record of
  * a version this image does not read refused, descriptors made close-on-exec
  * again, a failed execve leaving everything as it was, the state file (read
  * back by the UI's reader), the blockers of both kinds of step from a fake
@@ -138,17 +139,29 @@ static void record_test(void)
     view_active = 2;
     power_listen_fd = -1;
     free(services);
-    services = calloc(1, sizeof *services);
-    nservices = 1;
+    nservices = 65;
+    services = calloc(nservices, sizeof *services);
+    CHECK(services);
+    if (!services) return;
     services[0] = (struct service){ .name = "jobs", .pid = 5151, .tree = 5151, .state = SERVICE_RUNNING, .live = 1 };
+    for (size_t i = 1; i < nservices; i++) {
+        snprintf(services[i].name, sizeof services[i].name, "service-%zu", i);
+        services[i].pid = services[i].tree = (pid_t)(5151 + i);
+        services[i].state = SERVICE_RUNNING;
+    }
 
     char *text = NULL;
     size_t len = 0;
     FILE *out = open_memstream(&text, &len);
     nhanded = 0;
-    fprintf(out, REEXEC_MAGIC " %d\n", REEXEC_VERSION);
+    CHECK(reexec_version() == REEXEC_VERSION_WIDE);
+    services[64].pid = services[64].tree = 0;
+    CHECK(reexec_version() == REEXEC_VERSION);
+    services[64].tree = 5215;
+    CHECK(reexec_version() == REEXEC_VERSION_WIDE); /* a surviving tree still crosses */
+    services[64].pid = 5215;
     reexec_save(out);
-    CHECK(fclose(out) == 0 && text && len > 0);
+    CHECK(fclose(out) == 0 && text && len > 0 && !strncmp(text, REEXEC_MAGIC " 3\n", sizeof REEXEC_MAGIC + 2));
     CHECK(text && strstr(text, "g.blank_tried=1\n") && strstr(text, "g.direct_dark=1\n") &&
           strstr(text, "g.shared_dark=0\n") && strstr(text, "g.lock_in_dark=1\n") &&
           strstr(text, "g.keep_awake=1\n") &&
@@ -164,7 +177,7 @@ static void record_test(void)
     memset(&home, 0, sizeof home);
     memset(tasks, 0, sizeof tasks);
     memset(&rx, 0, sizeof rx);
-    rx.front = rx.search = rx.card = -1;
+    rx.front = rx.search = rx.card = rx.view_task = -1;
     locked = LOCK_UNLOCKED;
     blank_state = BLANK_SHARED; /* all four v1 fields are applied, including zero */
     boot_session_done = next_cgroup = keep_awake = 0;
@@ -173,6 +186,13 @@ static void record_test(void)
     desktop_generation = 0;
     power_fds[0] = -1;
     power_subscribed = display_holds = holds_ready = view_active = 0;
+    int record = base_memfd_sealed("wide-record", len, text);
+    char descriptor[24], why[192];
+    snprintf(descriptor, sizeof descriptor, "%d", record);
+    free(text);
+    text = reexec_open(descriptor, why, sizeof why);
+    CHECK(text != NULL);
+    if (!text) return;
     reexec_apply(text);
     free(text);
 
@@ -198,8 +218,11 @@ static void record_test(void)
     CHECK(!power_subscribed && !display_holds && !holds_ready && view_active == 2);
     power_fds[0] = pw[0];
     view_active = 0;
-    CHECK(rx.nservices == 1 && !strcmp(rx.services[0].name, "jobs") && rx.services[0].pid == 5151 &&
-          rx.services[0].tree == 5151);
+    CHECK(!handed_short && rx.nservices == 65 && !strcmp(rx.services[0].name, "jobs") && rx.services[0].pid == 5151 &&
+          rx.services[0].tree == 5151 && !strcmp(rx.services[64].name, "service-64") && rx.services[64].pid == 5215);
+    free(rx.services);
+    rx.services = NULL;
+    rx.nservices = rx.service_capacity = 0;
     CHECK(locker.pid == 0); /* not running: not in the record */
     free(services);
     services = NULL;
@@ -213,91 +236,117 @@ static void record_test(void)
     keep_awake = 0;
     reexec_apply(old);
     CHECK(keep_awake == 0 && next_cgroup == 11);
-    verdict(before, "record: frames, sockets, lent keyboards and pointers, places and globals (Keep awake among them) read back, close-on-exec again");
+    verdict(before, "record: frames, sockets, lent inputs, places, globals and 65 running services read back; descriptors close-on-exec again");
 }
 
-/* What reexec_restore makes of the record's places, as far as desk needs it. */
+/* What reexec_restore makes of the record's places and frames. */
 static void places_back(char *record)
 {
     memset(tasks, 0, sizeof tasks);
     memset(&home, 0, sizeof home);
     memset(&rx, 0, sizeof rx);
     memset(places, 0, sizeof places);
-    rx.front = rx.search = rx.card = -1;
+    rx.front = rx.search = rx.card = rx.view_task = -1;
+    view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
     display_holds = holds_ready = 0;
     power_fds[0] = -1;
     locked = LOCK_UNLOCKED;
     display_front = NULL;
+    focus_place = hover_place = 0;
     reexec_apply(record);
     nplaces = rx.nplaces;
     for (int i = 0; i < rx.nplaces; i++) {
         memcpy(places[i].name, rx.places[i].name, sizeof places[i].name);
         if (rx.places[i].task >= 0) places[i].task = &tasks[rx.places[i].task];
     }
-    focus_place = place_find(PLACE_NAME, rx.focus);
+    view_restore();
+    int at = place_find(PLACE_NAME, rx.focus);
+    if (at >= 0) focus_place = at;
 }
 
-/* Replaced while the desktop has the keyboard and the mouse and no screen: it
- * has them afterwards, with nothing to hand over. The last release knew neither
- * that hold nor that bit: from its record nothing is lent. */
-static void desktop_input_record_test(void)
+/* Replaced while this computer is shown on another one: a program in the view
+ * keeps its screen there, by the same descriptors, and the sender its
+ * connection. When one of them is lost, the view ends with that connection. */
+static void view_record_test(void)
 {
-    int before = failed;
+    int before = failed, memory[2];
     memset(&home, 0, sizeof home);
     memset(tasks, 0, sizeof tasks);
     memset(places, 0, sizeof places);
-    struct frame *panel = &tasks[2].f[0], *sh = &tasks[3].f[0];
+    CHECK(pipe2(memory, O_CLOEXEC) == 0); /* the two descriptors: which kind they are was checked when they came */
+    struct frame *panel = &tasks[2].f[0], *term = &tasks[3].f[0];
     tasks[2].depth = tasks[3].depth = 1;
+    snprintf(tasks[3].key, sizeof tasks[3].key, "term");
     snprintf(panel->name, sizeof panel->name, "extdisplay --send");
     panel->pid = 4343;
     panel->ctl = sv[0];
     panel->screens = 1;
-    panel->holding = BASE_HOLD_DESKTOP;
-    snprintf(sh->name, sizeof sh->name, "locachy-seat labwc");
-    sh->pid = 4444;
-    sh->ctl = sv[1];
-    sh->seat = sh->shared_display = sh->display_ready = 1;
-    sh->screens = PLACE_INPUT;
-    sh->kbd[0] = kb[0];
-    sh->nkbd = 1;
+    panel->holding = BASE_HOLD_BACKGROUND;
+    snprintf(term->name, sizeof term->name, "term");
+    term->pid = 4444;
+    term->ctl = sv[1];
+    term->screens = VIEW_BIT;
+    term->kbd[0] = kb[0];
+    term->nkbd = 1;
     nplaces = 1;
     snprintf(places[0].name, sizeof places[0].name, "eDP-1");
     places[0].task = &tasks[2];
-    focus_place = hover_place = 0;
+    view = (struct view_screen){ .client = 0, .memfd = memory[0], .event = memory[1], .w = 3024, .h = 1964, .scale = 2000,
+                                 .front = FRONT_HOST };
+    places[VIEW_PLACE] = (struct place){ .name = VIEW_NAME, .task = &tasks[3] };
+    focus_place = VIEW_PLACE;
+    hover_place = 0;
     display_front = NULL;
     search_prev = NULL;
     locked = LOCK_UNLOCKED;
     power_fds[0] = pw[0];
     power_listen_fd = -1;
     display_holds = holds_ready = 1;
-    CHECK(desk() == sh && desk_lent() == sh);
+    arrange_pending = HANDOFF_NONE;
 
-    char *text = NULL;
+    char *text = NULL, *lost = NULL;
     size_t len = 0;
     FILE *out = open_memstream(&text, &len);
     nhanded = 0;
-    fprintf(out, REEXEC_MAGIC " %d\n", REEXEC_VERSION);
     reexec_save(out);
-    CHECK(fclose(out) == 0 && text);
-    CHECK(text && strstr(text, "f.2.0.holding=3\n") && strstr(text, "f.3.0.screens=2147483648\n"));
+    CHECK(fclose(out) == 0 && text && (lost = strdup(text)));
+    int found = 0;
+    for (size_t k = 0; k < nhanded; k++) found += handed[k] == memory[0] || handed[k] == memory[1];
+    CHECK(found == 2 && text && strstr(text, "g.focus=VIEW\n") && strstr(text, "f.3.0.screens=256\n"));
     if (text) places_back(text);
-    free(text);
-    CHECK(tasks[2].f[0].screens == 1 && tasks[3].f[0].screens == PLACE_INPUT && tasks[3].f[0].nkbd == 1);
-    CHECK(desk() == &tasks[3].f[0] && desk_lent() == desk() && typed_to() == desk());
+    CHECK(view.client == 0 && view.memfd == memory[0] && view.event == memory[1] && cloexec(memory[0]) && cloexec(memory[1]));
+    CHECK(view.w == 3024 && view.h == 1964 && view.scale == 2000 && view.front == FRONT_HOST && !view.renewed);
+    CHECK(places[VIEW_PLACE].task == &tasks[3] && places[VIEW_PLACE].w == 1512 && focus_place == VIEW_PLACE);
+    CHECK(focused() == &tasks[3].f[0] && screens_for(focused()) == focused()->screens && focused()->nkbd == 1);
+    CHECK(showing(0) == &tasks[2].f[0] && tasks[2].f[0].screens == 1 && !arrange_pending);
 
+    int kept = fcntl(pw[0], F_DUPFD_CLOEXEC, 0); /* power_drop closes the record's */
+    close(memory[1]);
+    if (lost) places_back(lost);
+    CHECK(view.client < 0 && view.memfd < 0 && power_fds[0] < 0 && !display_holds && arrange_pending && focus_place == 0);
+    CHECK(tasks[3].f[0].screens == VIEW_BIT && screens_for(&tasks[3].f[0]) == 0); /* given back at the next handover */
+    pw[0] = kept;
+    arrange_pending = HANDOFF_NONE;
+
+    /* The last release: the desktop had the input alone, by a bit and a hold of
+     * their own (reexec_restore), and no view's screen. */
     char older[] = REEXEC_MAGIC " 1\ng.focus=eDP-1\ng.display_holds=1\ng.holds_ready=1\npl.0.name=eDP-1\npl.0.task=2\n"
-        "t.2.depth=1\nf.2.0.name=extdisplay\nf.2.0.pid=4343\nf.2.0.holding=2\nf.2.0.screens=1\n"
+        "t.2.depth=1\nf.2.0.name=extdisplay\nf.2.0.pid=4343\nf.2.0.holding=3\nf.2.0.screens=1\n"
         "t.3.depth=1\nf.3.0.name=locachy-seat labwc\nf.3.0.pid=4444\nf.3.0.shared_display=1\nf.3.0.display_ready=1\n"
-        "f.3.0.screens=0\n";
+        "f.3.0.screens=2147483648\n";
     places_back(older);
-    CHECK(tasks[2].f[0].holding == BASE_HOLD_BACKGROUND && tasks[3].f[0].display_ready && holds_ready == 1);
-    CHECK(!desk() && !desk_lent() && typed_to() == &tasks[2].f[0]);
+    CHECK(view.client < 0 && focused() == &tasks[2].f[0] && holds_ready == 1);
+    frame_restore(&tasks[2].f[0]);
+    frame_restore(&tasks[3].f[0]);
+    CHECK(tasks[2].f[0].holding == BASE_HOLD_BACKGROUND && tasks[3].f[0].screens == VIEW_BIT && !screens_for(&tasks[3].f[0]));
 
+    free(text);
+    free(lost);
     memset(tasks, 0, sizeof tasks);
     memset(places, 0, sizeof places);
     display_holds = holds_ready = 0;
     power_fds[0] = pw[0];
-    verdict(before, "record: the desktop's input without screens crosses as it is, and an older record lends none");
+    verdict(before, "record: a view's screen crosses with who is on it; without its descriptors it ends, and an older record has none");
 }
 
 /* A record is read only from a sealed memfd, of a version this image reads;
@@ -368,6 +417,17 @@ static void check_test(void)
     upd.state = UPDATE_WAITING_INIT;
     child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 3 4\n");
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 3 to 4"));
+    CHECK(!nservices && (services = calloc(65, sizeof *services)));
+    if (services) {
+        nservices = 65;
+        for (size_t i = 0; i < nservices; i++) services[i].tree = (pid_t)(100 + i);
+        upd.state = UPDATE_WAITING_INIT;
+        child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 1 2\n");
+        CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 1 to 2, this one writes 3"));
+        free(services);
+        services = NULL;
+        nservices = 0;
+    }
     upd.state = UPDATE_WAITING_INIT;
     child_done(UPDATE_CHILD_CHECK, 0, 0, REEXEC_MAGIC " 1 1\n");
     CHECK(upd.state == UPDATE_FAILED && strstr(upd.error, "reads state records 1 to 1"));
@@ -542,11 +602,12 @@ static void scan_test(void)
              "kernel 0 0 6.1 6.1\ninit 0 0\nstale /svc-net /usr/lib/libssl.so.3\nstale /p1 /usr/bin/term\n"
              "stale /app_firefox /usr/lib/x\nstale " SSH_SESSIONS " /usr/bin/sshd-session\n"
              "stale " COMPUTE_PARENT "/env-a /usr/bin/x\nstale " COMPUTE_PARENT "/podman /usr/bin/catatonit\n"
+             "stale " COMPUTE_PARENT "/service /usr/local/bin/locachy-compute\n"
              "stale /elsewhere /x\nend 7 0\n");
     update_scan_done(1, "status 0", base_monotonic_ms());
     CHECK(upd.state == UPDATE_SERVICES && !strcmp(upd.restarted, "net"));
     CHECK(services[0].state == SERVICE_RETIRING_WANTED && services[0].kill_at > 0);
-    CHECK(upd.nprograms == 4 && !strcmp(upd.programs[0].name, "term") && !strcmp(upd.programs[1].name, "firefox") &&
+    CHECK(upd.nprograms == 5 && !strcmp(upd.programs[4].name, "compute") && !strcmp(upd.programs[0].name, "term") && !strcmp(upd.programs[1].name, "firefox") &&
           !strcmp(upd.programs[2].name, "ssh") && !strcmp(upd.programs[3].name, "env-a"));
     int status = 0;
     CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
@@ -574,7 +635,7 @@ static void scan_test(void)
     CHECK(upd.state == UPDATE_SERVICES && !upd.restarted[0] && services[0].state == SERVICE_RUNNING &&
           upd.nprograms == 1 && !strcmp(upd.programs[0].name, "net"));
     snprintf(update_apply, sizeof update_apply, "all");
-    verdict(before, "scan: services restarted, programs listed (compute infrastructure not), a helper mapped to its service by its parents, kernel and fixed services wait for a restart");
+    verdict(before, "scan: services restarted, programs and the compute service listed (Podman's helpers not), a helper mapped to its service by its parents, kernel and fixed services wait for a restart");
 }
 
 static void method_test(void)
@@ -674,7 +735,7 @@ int main(int argc, char **argv)
     }
     sigemptyset(&handled);
     record_test();
-    desktop_input_record_test();
+    view_record_test();
     refusal_test();
     reaped_output_test();
     check_test();

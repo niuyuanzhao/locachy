@@ -67,9 +67,7 @@ int clipboard_set_png(const void *png, size_t size);
 /* Paths returned by GET_FILES are absolute local file URIs decoded to owned
  * strings in an owned array. They have not been checked against the file
  * system. The advertised cut bit is not authority to move them. */
-int clipboard_set_files(const char *const *paths, size_t count, int cut);
 int clipboard_set_files_tracked(const char *const *paths, size_t count, int cut, uint64_t *revision);
-int clipboard_get_files(char ***paths, size_t *count, int *cut);
 int clipboard_get_files_tracked(char ***paths, size_t *count, int *cut, uint64_t *revision);
 int clipboard_has_files(void);
 /* Regular-selection revision: zero when unavailable; odd for native Wayland,

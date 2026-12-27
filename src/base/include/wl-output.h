@@ -16,23 +16,14 @@ struct wl_output_snapshot {
     int valid;              /* a current mode was reported */
 };
 
-struct wl_output_ops {
-    void (*update)(const struct wl_output_snapshot *snapshot, void *arg);
-    void (*remove)(const struct wl_output_snapshot *snapshot, void *arg);
-};
-
 struct wl_output_watch {
     struct wl_output_snapshot snapshot;
-    const struct wl_output_ops *ops;
-    void *arg;
 };
 
-/* Observe one wl_output global. v2+ publishes at done; v1 publishes as
- * events arrive. Start with a zeroed watch. Call unwatch on registry
- * removal or teardown. Callbacks borrow the snapshot; remove sees valid=0.
- * Keep the watch and ops alive until unwatch. */
-int wl_output_watch(struct wl_output_watch *watch, struct wl_registry *registry, uint32_t global,
-                    uint32_t version, const struct wl_output_ops *ops, void *arg);
+/* Observe one wl_output global: the snapshot follows its events. Start with
+ * a zeroed watch, which stays where it is until unwatch, on registry removal
+ * or teardown. */
+int wl_output_watch(struct wl_output_watch *watch, struct wl_registry *registry, uint32_t global, uint32_t version);
 void wl_output_unwatch(struct wl_output_watch *watch);
 
 /* Positive logical lengths rounded to the nearest pixel (ties up), with

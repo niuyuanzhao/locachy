@@ -87,6 +87,7 @@ static void test_shot_spawn(void);
 #define panel_fonts_reload test_panel_fonts_reload
 #define panel_font_size test_panel_font_size
 #define panel_fill test_panel_fill
+#define panel_button test_panel_button
 #define panel_text test_panel_text
 #define panel_text_width test_panel_text_width
 #define panel_text_cut test_panel_text_cut
@@ -161,10 +162,13 @@ static void test_layer_surface_resize(struct wl_layer_output *o, uint32_t w, uin
 #define zwlr_layer_surface_v1_set_exclusive_zone test_layer_set_excl
 #define wl_surface_commit test_surface_commit
 #define base_monotonic_ms test_monotonic_ms
-static int test_shm_frame_begin(struct wl_shm_frame *, const struct wl_shm_frame_spec *, struct wl_shm_frame_pace *);
-#define wl_shm_frame_begin test_shm_frame_begin
+static int test_layer_frame_begin(struct wl_shm_frame *, struct wl_layer_output *, struct wl_shm_buf *,
+                                  size_t, int, int, uint32_t, unsigned, const char *);
+#define wl_layer_frame_begin test_layer_frame_begin
 
 static const char *const *fixture_rc;
+/* Load the shared configuration reader with the same fixture as the bar. */
+#include "../base/osk.c"
 
 #include "../base/control-center-items.c"
 #include "../base/control-center.c"
@@ -240,13 +244,18 @@ static void test_vkbd_modifiers(struct zwp_virtual_keyboard_v1 *k, uint32_t dep,
     fake_depressed = dep;
 }
 
-#undef wl_shm_frame_begin
+#undef wl_layer_frame_begin
 static int fail_frame, frame_attempts;
-static int test_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spec *spec,
-                                struct wl_shm_frame_pace *pace)
+static uint32_t *capture_frame;
+static int test_layer_frame_begin(struct wl_shm_frame *frame, struct wl_layer_output *layer, struct wl_shm_buf *pool,
+                                  size_t n, int w, int h, uint32_t format, unsigned flags, const char *label)
 {
-    if (!fail_frame) return wl_shm_frame_begin(frame, spec, pace);
-    assert(spec->flags & WL_SHM_FRAME_FALLBACK_ONESHOT);
+    if (capture_frame) {
+        *frame = (struct wl_shm_frame){ .px = capture_frame, .size = (size_t)w * h * sizeof *capture_frame };
+        return 0;
+    }
+    if (!fail_frame) return wl_layer_frame_begin(frame, layer, pool, n, w, h, format, flags, label);
+    assert(flags & WL_SHM_FRAME_FALLBACK_ONESHOT);
     frame_attempts++;
     errno = ENOMEM;
     return -1;
@@ -393,8 +402,22 @@ const struct panel_font *panel_font(int height, int bold)
 }
 int panel_fonts_reload(void) { return 0; }
 void panel_font_size(const struct panel_font *font, int *w, int *h) { (void)font; *w = 9; *h = 18; }
-void panel_fill(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, uint32_t color)
-{ (void)px; (void)w; (void)h; (void)stride; (void)x; (void)y; (void)bw; (void)bh; (void)color; }
+#undef panel_fill
+void test_panel_fill(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, uint32_t color)
+{
+    if (capture_frame) {
+        int x0 = base_clamp(x, 0, w), x1 = base_clamp(x + bw, 0, w);
+        int y0 = base_clamp(y, 0, h), y1 = base_clamp(y + bh, 0, h);
+        for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) px[yy * stride + xx] = color;
+    }
+}
+void panel_button(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh,
+                  const char *text, int inset, const struct panel_font *font,
+                  uint32_t fg, uint32_t bg, uint32_t border)
+{
+    (void)text; (void)inset; (void)font; (void)fg; (void)border;
+    test_panel_fill(px, w, h, stride, x, y, bw, bh, bg);
+}
 void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char *text,
                 uint32_t fg, uint32_t bg, const struct panel_font *font)
 { (void)px; (void)w; (void)h; (void)stride; (void)x; (void)y; (void)text; (void)fg; (void)bg; (void)font; }
@@ -430,9 +453,9 @@ static void test_osk_policy_and_geometry(void)
 {
     /* Default config: tablet policy, dock=1. */
     fixture_rc = NULL;
-    osk_init(&osk, osk_dock_pref);
+    osk_init(&osk, 1);
     osk_config_reload();
-    assert(osk_policy == OSK_POLICY_TABLET && osk_dock_pref == 1 && osk.dock == 1);
+    assert(osk_policy == OSK_POLICY_TABLET && osk.dock == 1);
     assert(osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
 
     int lh = -1, excl = -1;
@@ -454,7 +477,7 @@ static void test_osk_policy_and_geometry(void)
     static const char *const rc_float[] = { "osk", "on", "osk_dock", "0", "osk_height", "64", NULL };
     fixture_rc = rc_float;
     osk_config_reload();
-    assert(osk_policy == OSK_POLICY_ON && osk_dock_pref == 0 && osk.dock == 0 && osk.row_px == 64);
+    assert(osk_policy == OSK_POLICY_ON && osk.dock == 0 && osk.row_px == 64);
     int lh_tall = 0;
     osk_logical_geometry(&osk, 1920, 1080, 120, &lh_tall, &excl);
     assert(lh_tall > lh && excl == 0);
@@ -483,7 +506,7 @@ static void test_input_method_transitions(void)
 {
     static const char *const rc_tablet[] = { "osk", "tablet", "osk_dock", "1", NULL };
     fixture_rc = rc_tablet;
-    osk_init(&osk, osk_dock_pref);
+    osk_init(&osk, 1);
     osk_config_reload();
 
     /* Laptop mode (tablet off): text-input activate does not pop up OSK. */
@@ -850,10 +873,10 @@ static void test_osk_pointer_leave_and_shortcuts(void)
     assert(osk_input_step(OSK_DOWN, 0, 0, shift_x, y));
     assert(osk.mod_held[OSK_MOD_CTRL] == 1 && osk.mod_held[OSK_MOD_SHIFT] == 1);
     pointer_leave(NULL, NULL, 0, osk_ovl.l.surf);
-    assert(!osk_pointer_down && osk_touch_slots[0].used && osk_touch_slots[0].id == 0);
+    assert(!osk_has_slot(&osk, OSK_POINTER_SLOT) && osk_has_slot(&osk, 0));
     assert(osk.mod_held[OSK_MOD_CTRL] == 1 && !osk.mod_held[OSK_MOD_SHIFT]);
     touch_cancel(NULL, NULL);
-    assert(!osk_touch_slots[0].used && !osk.mod_held[OSK_MOD_CTRL]);
+    assert(!osk_has_slot(&osk, 0) && !osk.mod_held[OSK_MOD_CTRL]);
 
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     assert(ctx);
@@ -980,7 +1003,7 @@ static void test_overlay_stability_and_wait(void)
     overlay_prepare(&osk_ovl, &target);
     assert(target == NULL); /* not the arbitrary first output: compositor picks */
     bars = NULL;
-    bars_dirty = launcher_dirty = question_dirty = quick_dirty = 0;
+    bar_draw.dirty = launcher_ovl.dirty = question.dirty = quick_ovl.dirty = 0;
     toast_active = 0;
     active = 0;
     osk.vis = OSK_FULL;
@@ -1195,6 +1218,51 @@ static void test_two_row_tablet_and_narrow_bar(void)
     puts("PASS 2-row tablet/narrow bar height/exclusive zone sync and Row 1 Ctrl vs Row 2 Overview click routing");
 }
 
+static void test_notification_viewport(void)
+{
+    enum { W = NOTE_CENTER_WIDTH_LOGICAL, H = 68, PAD = 10, TOP = 44 };
+    uint32_t pixels[W * H];
+    struct bar b = { .screen_w = 1280, .screen_h = H + (int)bar_height(120) + 12 };
+    const struct overlay saved = notes_center_ovl;
+    bars = &b;
+    active = 1;
+    visible_modal = MODAL_NOTES;
+    layer_globals.compositor = (struct wl_compositor *)&b;
+    layer_globals.layer_shell = (struct zwlr_layer_shell_v1 *)&b;
+    notes_center_ovl.l = (struct wl_layer_output){ .surf = (struct wl_surface *)&b,
+        .w = W, .h = H, .requested_w = W, .requested_h = H, .configured = 1 };
+    nnotes = 1;
+    notes[0] = (struct note){ .summary = "Title", .body = "First\nSecond\nThird\nFourth",
+        .nactions = 1, .actions = { { .label = "Open" } } };
+    capture_frame = pixels;
+    /* The card is taller than the entire viewport. A clipped portion must
+     * draw at both ends, and its interactive pixels stay below the header. */
+    for (int bottom = 0; bottom <= 1; bottom++) {
+        notes_center_scroll = bottom ? INT_MAX : 0;
+        render_notes(&notes_center_ovl);
+        int found = 0;
+        for (int i = 0; i < center_hits.count; i++) {
+            const struct note_hit *hit = &center_hits.items[i];
+            if (hit->note_idx != 0) continue;
+            assert(hit->y0 >= TOP && hit->y1 <= H - PAD);
+            found |= hit->kind == NOTE_HIT_CARD && hit->y0 == TOP && hit->y1 == H - PAD;
+        }
+        assert(found && pixels[(TOP + 2) * W + PAD + 2] != OVL_BG);
+        assert(pixels[(TOP - 2) * W + W - PAD - 2] != WIN_ON);
+        assert(pixels[TOP * W + W - PAD - 2] == WIN_ON);
+        assert(pixels[(H - PAD - 1) * W + W - PAD - 2] == WIN_ON);
+        assert(pixels[(H - PAD) * W + W - PAD - 2] == OVL_BG);
+    }
+    capture_frame = NULL;
+    nnotes = notes_center_scroll = 0;
+    notes_center_ovl = saved;
+    visible_modal = MODAL_NONE;
+    layer_globals.compositor = NULL;
+    layer_globals.layer_shell = NULL;
+    bars = NULL;
+    puts("PASS notification viewport clips tall cards, hit targets and the short-track scrollbar");
+}
+
 int main(void)
 {
     test_osk_policy_and_geometry();
@@ -1204,5 +1272,11 @@ int main(void)
     test_overlay_stability_and_wait();
     test_draw_windows_compact_switcher();
     test_two_row_tablet_and_narrow_bar();
+    test_notification_viewport();
+    int stale_keyboard;
+    layouts[1].vkbd = (struct zwp_virtual_keyboard_v1 *)&stale_keyboard;
+    nlayouts = 2;
+    assert(!layouts[1].st && !forward_key(1, 0, KEY_A, 1) && !layouts[1].down[KEY_A]);
+    puts("PASS a retained virtual keyboard with no XKB state is not forwarded to");
     return 0;
 }

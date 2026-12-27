@@ -13,6 +13,7 @@
 #include <linux/kd.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "daemon-helpers.h"
 #include "internal.h"
 #include "session.h"
 #include "tty-backend.h"
@@ -197,6 +199,26 @@ int base_packet_send(int fd, const void *buf, size_t len, const int *fds, size_t
     if (flags & ~MSG_DONTWAIT) { errno = EINVAL; return -1; }
     const struct base_packet_spec s = { .max_bytes = len, .max_fds = count, .flags = flags ? BP_NONBLOCK : 0 };
     return base_packet_sendv(fd, &iov, 1, fds, count, &s);
+}
+
+int base_packet_printf(int fd, int send_fd, int flags, const char *fmt, ...)
+{
+    char line[513];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    int rc = -1;
+    if (n <= 0 || (size_t)n >= sizeof line) errno = EMSGSIZE;
+    else if (send_fd < 0 && flags == MSG_DONTWAIT) {
+        /* The sandboxed status channel permits send, not sendmsg. */
+        ssize_t wrote;
+        do wrote = send(fd, line, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT); while (wrote < 0 && errno == EINTR);
+        if (wrote == n) rc = 0;
+        else if (wrote >= 0) errno = EIO;
+    } else rc = base_packet_send(fd, line, (size_t)n, &send_fd, send_fd >= 0, flags);
+    explicit_bzero(line, sizeof line);
+    return rc;
 }
 
 ssize_t base_packet_recv(int fd, void *buf, size_t len, int *fds, size_t capacity, size_t *count, int flags)
@@ -429,6 +451,18 @@ fail:
     return -1;
 }
 
+enum base_cgroup_peer_kind base_unix_host_peer(int fd, uid_t uid, const char *proc_root,
+                                               struct base_unix_peer *peer)
+{
+    const struct base_unix_policy policy = { .uids = &uid, .nuids = 1, .proc_root = proc_root,
+                                             .flags = BASE_UNIX_ALLOW_NO_PIDFD };
+    if (base_unix_peer(fd, &policy, peer) < 0) return BASE_PEER_UNKNOWN;
+    enum base_cgroup_peer_kind kind = base_cgroup_peer_kind(peer->cgroup);
+    if (kind == BASE_PEER_HOST || kind == BASE_PEER_WINDOW) return kind;
+    errno = EACCES;
+    return BASE_PEER_UNKNOWN;
+}
+
 void base_unix_peer_close(struct base_unix_peer *p)
 {
     if (!p) return;
@@ -596,7 +630,11 @@ int base_unix_listen(const char *path, int type, mode_t mode)
     unlink(path);
     int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
+    mode_t prev = umask(0177);
     int bound = bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
+    int bind_errno = errno;
+    umask(prev);
+    errno = bind_errno;
     if (bound && chmod(path, mode) == 0 && listen(fd, 16) == 0) return fd;
     int error = errno;
     if (bound) unlink(path);

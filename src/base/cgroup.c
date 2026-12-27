@@ -8,11 +8,13 @@
 #include <poll.h>
 #include <linux/magic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 
 #include "base.h"
+#include "daemon-helpers.h"
 #include "file-io.h"
 #include "internal.h"
 
@@ -75,6 +77,30 @@ int cgroup_frozen(const char *events_path)
 {
     struct cgroup_events s;
     return events_path && cgroup_events_at(AT_FDCWD, events_path, &s) == 0 && s.frozen == 1;
+}
+
+int cgroup_procs_each(int dirfd, const char *path, int (*visit)(pid_t, void *), void *arg)
+{
+    if (!visit) { errno = EINVAL; return -1; }
+    int fd = openat(dirfd, path ? path : "cgroup.procs", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { base_close(fd); return -1; }
+    int result = 0;
+    for (char line[32]; !result && fgets(line, sizeof line, f);) {
+        char *end;
+        errno = 0;
+        long pid = strtol(line, &end, 10);
+        if (errno || pid <= 0 || pid > INT_MAX || (*end != '\n' && (*end || !feof(f)))) {
+            errno = EPROTO;
+            result = -1;
+        } else result = visit((pid_t)pid, arg);
+    }
+    if (!result && ferror(f)) result = -1;
+    int saved = errno;
+    if (fclose(f) < 0 && !result) return -1;
+    errno = saved;
+    return result;
 }
 
 int cgroup_write(int dirfd, const char *path, const char *value)

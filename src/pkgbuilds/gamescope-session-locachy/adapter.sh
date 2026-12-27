@@ -19,6 +19,8 @@
 #   --force-composition-rotation when supported by the installed gamescope so rotated internal panels never fail
 #   atomic scanout on DRM drivers whose planes advertise rotation but reject rotated modifiers (unrotated displays
 #   stay direct scanout).
+# - gamescope-session: take more gamescope options from GAMESCOPE_ARGS, as upstream takes its own from DRM_MODE and the
+#   like (gaming-session --window: the Wayland backend, full screen, the size to start with).
 # - holo-update: drop /etc/handheld-first-boot and systemctl restart; keep exit 7 (nothing to update).
 # - steamos-session-select: drop pkexec/systemctl/qdbus and /dev/input/.hidden; desktop switch args
 #   ('plasma', 'desktop', 'plasma-'*, '') signal $XDG_RUNTIME_DIR/gaming-session.pid with SIGUSR1
@@ -104,13 +106,34 @@ if declare -p optdepends >/dev/null 2>&1; then
 fi
 unset _locachy_drop_depends _locachy_kept_depends _locachy_dropped_count _locachy_kept_optdepends _dep _dep_name _req _found _opt
 
-_locachy_adapt_gamescope_session() {
-    local file="$srcdir/$_locachy_upstream_pkgname/usr/lib/steamos/gamescope-session"
-    [[ -f $file && ! -L $file ]] || {
-        _locachy_recipe_error 'upstream usr/lib/steamos/gamescope-session is missing'
+_locachy_edit_upstream() { # FILE AWK-PROGRAM REJECT-RE [REQUIRED-TEXT...]
+    local rel=$1 program=$2 reject=$3 required
+    local file="$srcdir/$_locachy_upstream_pkgname/$1"
+    shift 3
+    if [[ ! -f $file || -L $file ]]; then
+        _locachy_recipe_error "upstream $rel is missing"
         return 1
-    }
-    awk '
+    fi
+    if ! awk "$program" "$file" >"$file.locachy"; then
+        rm -f -- "$file.locachy"
+        _locachy_recipe_error "upstream ${rel##*/} shape changed; review cuts"
+        return 1
+    fi
+    local missing=
+    for required; do
+        grep -qF -- "$required" "$file.locachy" || missing=1
+    done
+    if [ -n "$missing" ] ||
+       grep -qE "$reject" "$file.locachy" || ! bash -n "$file.locachy"; then
+        rm -f -- "$file.locachy"
+        _locachy_recipe_error "adapted ${rel##*/} failed post-cut verification"
+        return 1
+    fi
+    chmod 0755 -- "$file.locachy" && mv -f -- "$file.locachy" "$file"
+}
+
+_locachy_adapt_gamescope_session() {
+    _locachy_edit_upstream usr/lib/steamos/gamescope-session '
         skip_dmi {
             if ($0 == "export STEAM_UPDATEUI_PNG_BACKGROUND=$ui_background" && prev == "fi") {
                 skip_dmi = 0
@@ -181,7 +204,7 @@ _locachy_adapt_gamescope_session() {
         }
         $0 ~ /^exec gamescope([[:space:]]|$)/ {
             exec_hits++
-            print "gamescope_extra=()"
+            print "read -ra gamescope_extra <<<\"${GAMESCOPE_ARGS:-}\""
             print "if gamescope --help 2>&1 | grep -q -- '\''--force-composition-rotation'\''; then"
             print "\tgamescope_extra+=(--force-composition-rotation)"
             print "fi"
@@ -200,30 +223,13 @@ _locachy_adapt_gamescope_session() {
                 exit 1
             }
         }
-    ' "$file" >"$file.locachy" || {
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'upstream gamescope-session shape changed; review cuts'
-        return 1
-    }
-    if grep -qE 'systemd-notify|kwriteconfig6|QT_QPA_PLATFORM_THEME=kde|STEAM_LAUNCH_WRAPPER_SCOPE|STEAM_ENABLE_FAN_CONTROL|STEAM_ENABLE_STATUS_LED_BRIGHTNESS|STEAM_ALLOW_DRIVE_UNMOUNT|STEAM_ALLOW_DRIVE_ADOPT|STEAM_ENABLE_DYNAMIC_BACKLIGHT|board_name|free_disk_space_megs' "$file.locachy" ||
-       ! grep -qF 'read -r -t 30 response_x_display response_wl_display' "$file.locachy" ||
-       ! grep -qF -- '--force-composition-rotation' "$file.locachy" ||
-       ! grep -qF 'exec gamescope "${gamescope_extra[@]}"' "$file.locachy" ||
-       ! bash -n "$file.locachy"; then
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'adapted gamescope-session failed post-cut verification'
-        return 1
-    fi
-    chmod 0755 -- "$file.locachy" && mv -f -- "$file.locachy" "$file"
+    ' 'systemd-notify|kwriteconfig6|QT_QPA_PLATFORM_THEME=kde|STEAM_LAUNCH_WRAPPER_SCOPE|STEAM_ENABLE_FAN_CONTROL|STEAM_ENABLE_STATUS_LED_BRIGHTNESS|STEAM_ALLOW_DRIVE_UNMOUNT|STEAM_ALLOW_DRIVE_ADOPT|STEAM_ENABLE_DYNAMIC_BACKLIGHT|board_name|free_disk_space_megs' \
+        'read -r -t 30 response_x_display response_wl_display' '--force-composition-rotation' \
+        '${GAMESCOPE_ARGS:-}' 'exec gamescope "${gamescope_extra[@]}"'
 }
 
 _locachy_adapt_holo_update() {
-    local file="$srcdir/$_locachy_upstream_pkgname/usr/bin/holo-update"
-    [[ -f $file && ! -L $file ]] || {
-        _locachy_recipe_error 'upstream usr/bin/holo-update is missing'
-        return 1
-    }
-    awk '
+    _locachy_edit_upstream usr/bin/holo-update '
         skip {
             if (index($0, "systemctl") > 0) saw_sys = 1
             if ($0 == "fi") {
@@ -242,26 +248,11 @@ _locachy_adapt_holo_update() {
         END {
             if (hits != 1 || done_blk != 1 || saw_sys != 1 || saw_exit7 != 1 || skip != 0) exit 1
         }
-    ' "$file" >"$file.locachy" || {
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'upstream holo-update shape changed; review cuts'
-        return 1
-    }
-    if grep -qE 'handheld-first-boot|systemctl' "$file.locachy" || ! bash -n "$file.locachy"; then
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'adapted holo-update failed post-cut verification'
-        return 1
-    fi
-    chmod 0755 -- "$file.locachy" && mv -f -- "$file.locachy" "$file"
+    ' 'handheld-first-boot|systemctl'
 }
 
 _locachy_adapt_session_select() {
-    local file="$srcdir/$_locachy_upstream_pkgname/usr/bin/steamos-session-select"
-    [[ -f $file && ! -L $file ]] || {
-        _locachy_recipe_error 'upstream usr/bin/steamos-session-select is missing'
-        return 1
-    }
-    awk '
+    _locachy_edit_upstream usr/bin/steamos-session-select '
         BEGIN {
             q = sprintf("%c", 39)
             mode = "head"
@@ -335,36 +326,14 @@ _locachy_adapt_session_select() {
                 exit 1
             }
         }
-    ' "$file" >"$file.locachy" || {
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'upstream steamos-session-select shape changed; review cuts'
-        return 1
-    }
-    if grep -qE 'pkexec|systemctl|qdbus|/dev/input/\.hidden' "$file.locachy" ||
-       ! grep -qF 'gaming-session.pid' "$file.locachy" ||
-       ! grep -qF 'steam -shutdown' "$file.locachy" ||
-       ! bash -n "$file.locachy"; then
-        rm -f -- "$file.locachy"
-        _locachy_recipe_error 'adapted steamos-session-select failed post-cut verification'
-        return 1
-    fi
-    chmod 0755 -- "$file.locachy" && mv -f -- "$file.locachy" "$file"
+    ' 'pkexec|systemctl|qdbus|/dev/input/\.hidden' 'gaming-session.pid' 'steam -shutdown'
 }
 
-_locachy_call_upstream() (
-    cd "$srcdir" || exit 1
-    pkgname=$_locachy_upstream_pkgname
-    pkgbase=$_locachy_upstream_pkgname
-    if [[ $# -gt 1 ]]; then
-        pkgdir=$2
-    fi
-    GIT_AUTHOR_NAME=locachy GIT_AUTHOR_EMAIL=build@localhost \
-    GIT_COMMITTER_NAME=locachy GIT_COMMITTER_EMAIL=build@localhost \
-    "_locachy_upstream_$1"
-)
+_locachy_upstream_env=(GIT_AUTHOR_NAME=locachy GIT_AUTHOR_EMAIL=build@localhost
+    GIT_COMMITTER_NAME=locachy GIT_COMMITTER_EMAIL=build@localhost)
 
 prepare() {
-    _locachy_call_upstream prepare || return
+    _locachy_call_upstream prepare "$srcdir" || return
     _locachy_adapt_gamescope_session || return
     _locachy_adapt_holo_update || return
     _locachy_adapt_session_select || return
@@ -386,7 +355,7 @@ _locachy_keep_data=(
 package() {
     local stage rel
     stage=$(mktemp -d "$srcdir/.locachy-stage.XXXXXX") || return
-    _locachy_call_upstream package "$stage" || { rm -rf -- "$stage"; return 1; }
+    _locachy_call_upstream package "$srcdir" "$stage" || { rm -rf -- "$stage"; return 1; }
 
     for rel in "${_locachy_keep_exec[@]}"; do
         [[ -f "$stage/$rel" && ! -L "$stage/$rel" ]] || {

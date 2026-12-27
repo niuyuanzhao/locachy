@@ -148,12 +148,12 @@ int buffer_byte(const struct buffer *b, size_t at)
 
 void buffer_copy(const struct buffer *b, size_t at, size_t len, char *out)
 {
-    if (at < b->gap) {
-        size_t n = b->gap - at < len ? b->gap - at : len;
-        memcpy(out, b->data + at, n);
-        out += n; at += n; len -= n;
-    }
-    if (len) memcpy(out, b->data + b->gap_end + (at - b->gap), len);
+    if (!len) return;
+    size_t span;
+    const char *text = buffer_chunk(b, at, &span);
+    size_t n = len < span ? len : span;
+    if (n) memcpy(out, text, n);
+    if (len > n) memcpy(out + n, b->data + b->gap_end + (at + n - b->gap), len - n);
 }
 
 char *buffer_dup(const struct buffer *b, size_t at, size_t len)
@@ -178,11 +178,14 @@ size_t buffer_line_start(const struct buffer *b, size_t line)
     return line < b->lines ? b->line[line] : buffer_length(b);
 }
 
+size_t buffer_line_end(const struct buffer *b, size_t line)
+{
+    return line < b->lines && line + 1 < b->lines ? b->line[line + 1] - 1 : buffer_length(b);
+}
+
 size_t buffer_line_length(const struct buffer *b, size_t line)
 {
-    if (line >= b->lines) return 0;
-    size_t end = line + 1 < b->lines ? b->line[line + 1] - 1 : buffer_length(b);
-    return end - b->line[line];
+    return buffer_line_end(b, line) - buffer_line_start(b, line);
 }
 
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes)

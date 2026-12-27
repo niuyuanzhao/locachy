@@ -52,7 +52,7 @@ class AudioPackages(unittest.TestCase):
         conf.mkdir(parents=True)
         (conf / "packages").write_text("# user leaves\nbase\n")
         (conf / "rc.conf").write_text('hibernate_after="30"\n')
-        args = types.SimpleNamespace(features="audio", containers="", encrypt=False)
+        args = installer.make_parser().parse_args(["--machine=generic", "--features=audio"])
         with mock.patch.object(installer, "update_source", return_value=("off", "main", "")):
             self.assertTrue(installer.apply_customizations(args, self.root))
             self.assertFalse(installer.apply_customizations(args, self.root))
@@ -65,7 +65,7 @@ class AudioPackages(unittest.TestCase):
         conf.mkdir(parents=True)
         (conf / "packages").write_text("base\n")
         (conf / "rc.conf").write_text('hibernate_after="30"\n')
-        args = types.SimpleNamespace(features="", containers="", encrypt=False)
+        args = installer.make_parser().parse_args(["--machine=generic"])
         with mock.patch.object(installer, "update_source", return_value=("off", "main", "")):
             self.assertFalse(installer.apply_customizations(args, self.root))
         self.assertEqual((conf / "packages").read_text(), "base\n")

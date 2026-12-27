@@ -50,9 +50,10 @@ int file_load(const char *path, int encoding, size_t line_limit, struct edit_fil
  * to their target as Qt's QSaveFile follows them: a new file beside it,
  * synced, given the old file's mode, and renamed over it. The new file is
  * the user's; the old owner and group are given back where the user may.
- * An existing file must be one the user may write. *st: the file as
- * written; final: the name written (a link's target). 0, or an errno. */
-int file_save(const char *path, const char *text, size_t len, const struct file_format *format,
+ * An existing file must be one the user may write, or is refused with
+ * EEXIST if must_be_new is set. *st: the file as written; final: the name
+ * written (a link's target). 0, or an errno. */
+int file_save(const char *path, const char *text, size_t len, const struct file_format *format, int must_be_new,
               struct stat *st, char *final, size_t final_size, uint8_t digest[DIGEST_SIZE]);
 
 /* The checksum of len bytes at data (GLib's SHA-1 over git's blob header and
@@ -64,7 +65,7 @@ int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]);
 
 /* The path a link chain ends at, as QSaveFile follows it (up to 128 links;
  * the target need not exist). */
-void file_resolve(const char *path, char *out, size_t size);
+int file_resolve(const char *path, char *out, size_t size);
 
 /* Normalize \r\n and \r (and U+2028/U+2029 when unicode_seps) to \n in place,
  * NUL-terminating the result. Optionally records the dominant EOL_* style. */

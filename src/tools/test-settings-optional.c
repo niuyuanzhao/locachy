@@ -44,6 +44,7 @@ static void settings_signal_programs(const char *comm_name, int sig) { (void)com
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
+#include "settings-rows-fixture.h"
 
 static int fixture_row(enum setting_id id, int slot)
 {
@@ -90,7 +91,7 @@ void keys_name_any(int on) { (void)on; }
 int keys_open(void) { return 0; }
 void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
-int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return 0; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
 int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
 int monitor_transform(const char *connector) { (void)connector; return 0; }
@@ -335,7 +336,7 @@ int main(void)
 
     /* FFmpeg there for something else, no program line: not installed. */
     fake_module(extm, 1);
-    assert(module_complete(extm) && !module_installed(extm));
+    assert(module_package_state(extm, 1) && !module_installed(extm));
     puts("PASS FFmpeg present without program_extdisplay is not the extended display installed");
 
     /* Enter installs the missing program line without removing anything. */
@@ -368,7 +369,7 @@ int main(void)
     /* The program line without FFmpeg: not installed either. */
     fake_pkg(extm->packages[0], 0, NULL);
     rc_set("program_extdisplay", module_rc_value("extdisplay", "program_extdisplay"));
-    assert(module_package_state(extm, 0) && !module_complete(extm) && !module_installed(extm));
+    assert(module_package_state(extm, 0) && !module_package_state(extm, 1) && !module_installed(extm));
     puts("PASS the program line without FFmpeg is not installed either");
 
     /* A module with two lines needs both. */
@@ -406,9 +407,9 @@ int main(void)
     assert(faces && faces->npackages >= 2);
     fake_pkg("test-provider", 1, faces->packages[0]);
     for (int k = 1; k < faces->npackages; k++) fake_pkg(faces->packages[k], 1, NULL);
-    assert(!pkg_installed(faces->packages[0]) && pkg_satisfied(faces->packages[0]) && module_complete(faces));
+    assert(!pkg_installed(faces->packages[0]) && pkg_satisfied(faces->packages[0]) && module_package_state(faces, 1));
     fake_pkg("test-provider", 0, NULL);
-    assert(!module_complete(faces) && module_package_state(faces, 0));
+    assert(!module_package_state(faces, 1) && module_package_state(faces, 0));
     puts("PASS a package something else provides counts, as pacman resolves it");
 
     /* Without modules.json there are no modules: one row says why. */

@@ -25,7 +25,10 @@ if ! systemd-sysusers "$sysusers" >/dev/null 2>&3 || ! getent passwd "$user" >/d
 fi
 
 # Containers receive directory binds so restarted servers publish new sockets.
-install -d -o "$user" -g "$user" -m 0700 "$pw_runtime" "$pulse_runtime"
+# PipeWire's directory lets root's group through and gives it the sockets made there:
+# a root program that gave up its capabilities (locachy-extdisplay-send) gets no further otherwise.
+install -d -o "$user" -g root -m 2710 "$pw_runtime"
+install -d -o "$user" -g "$user" -m 0700 "$pulse_runtime"
 install -d -o "$user" -g "$user" -m 0750 "$pw_runtime/host" "$pulse_runtime/host"
 install -d -o "$user" -g "$user" -m 0755 "$pw_runtime/restricted" "$pulse_runtime/restricted"
 # Migrate old root-owned state once; do not traverse a user-owned state tree.

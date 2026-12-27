@@ -38,11 +38,13 @@ struct syntax *syntax_new(int lang, char *why, size_t size);
 void syntax_free(struct syntax *s);
 
 /* An edit of the text (bytes, and lines with the bytes into them) since the
- * last parse; syntax_reset: all of it changed. */
-void syntax_edit(struct syntax *s, size_t start, size_t old_end, size_t new_end, size_t start_line,
-                 size_t start_col, size_t old_end_line, size_t old_end_col, size_t new_end_line,
-                 size_t new_end_col);
-void syntax_reset(struct syntax *s);
+ * last parse. */
+struct syntax_edit {
+    size_t start, old_end, new_end, start_line, start_col, old_line, old_col, new_line, new_col;
+};
+/* An incremental edit, or a full reset when edit is NULL. */
+void syntax_edit(struct syntax *s, const struct syntax_edit *edit);
+
 /* Parse what changed, for at most budget_ms milliseconds (0: to the end):
  * 1 when done, 0 when there is more to do (call it again, with the same
  * text), -1 when the text is past what is highlighted (SYNTAX_LIMIT). */
@@ -58,10 +60,10 @@ enum syntax_style {
     SYNTAX_STYLE_UNDERLINE = 4,
 };
 /* Paint both foreground colours and style flags in a single tree-sitter query
- * pass; either colour or styles may be NULL. Returns 1 when highlighted from
+ * pass; each output may be NULL. Returns 1 when highlighted from
  * the syntax tree, 0 when only defaults were filled. */
 int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
-                 uint32_t *colour, unsigned char *styles);
+                 uint32_t *colour, unsigned char *styles, const char **names);
 
 /* A fold's actual syntax-node bytes [start_byte, end_byte), and zero-based
  * occupied lines (end_line inclusive; an end at column zero belongs to the

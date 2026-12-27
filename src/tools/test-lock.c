@@ -18,6 +18,7 @@
 static struct spwd *fixture_getspnam(const char *name);
 #define getspnam fixture_getspnam
 #define screen_open test_screen_open
+#define screen_set_locked test_screen_set_locked
 #define screen_extended test_screen_extended
 #define screen_is_extended test_screen_is_extended
 #define screen_output_current test_screen_output_current
@@ -50,6 +51,13 @@ static struct spwd *fixture_getspnam(const char *name);
 #include "i18n-stub.h"
 #undef main
 #undef getspnam
+static int fixture_getspnam_r(const char *, struct spwd *, char *, size_t, struct spwd **);
+static int fixture_duress_login_check(const char *, const char *);
+#define getspnam_r fixture_getspnam_r
+#define duress_login_check fixture_duress_login_check
+#include "../progs/duress-shadow.c"
+#undef duress_login_check
+#undef getspnam_r
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -61,13 +69,22 @@ extern const char *auth_confdir;
 static char dir[PATH_MAX], confdir[PATH_MAX + 8];
 
 /* The account: a password ("x": shadow's hashes are not looked at), or none. */
-static char shadow_pw[8] = "x";
+static char shadow_pw[256] = "x";
 static struct spwd *fixture_getspnam(const char *name)
 {
     static struct spwd sp;
     sp.sp_namp = (char *)name;
     sp.sp_pwdp = shadow_pw;
     return &sp;
+}
+
+static int fixture_getspnam_r(const char *name, struct spwd *entry, char *buf, size_t size, struct spwd **found)
+{
+    *entry = *fixture_getspnam(name);
+    base_copy_z(buf, size, entry->sp_pwdp);
+    entry->sp_pwdp = buf;
+    *found = entry;
+    return 0;
 }
 
 /* The devices' switches in the fixture rc.conf, read by the lock at its start. */
@@ -81,11 +98,12 @@ static void set_devices(void)
 #define COLS 100
 #define ROWS 30
 static char grid[ROWS][COLS + 1];
-static int fake_ext, fake_out, fake_osk_state, fake_osk_out, fake_osk_toggles, fake_osk_sets;
+static int fake_ext, fake_out, fake_osk_state, fake_osk_out, fake_osk_toggles, fake_osk_sets, fake_locked;
 static struct fake_hit { int col, row, ncols, nrows, id; } fake_hits[2][3]; /* by HIT_* */
 static struct pointer_event fake_ptr[16], fake_ptr_cur;
 static int fake_ptr_head, fake_ptr_tail;
 int screen_open(const char *font) { (void)font; return 1; }
+void screen_set_locked(int on) { fake_locked = !!on; }
 int screen_extended(int on) { (void)on; return fake_ext; }
 int screen_is_extended(void) { return fake_ext; }
 int screen_output_current(void) { return fake_out; }
@@ -553,8 +571,35 @@ int main(int argc, char **argv)
     memset(script, 0, sizeof script);
     puts("PASS the lock's rotation button comes with the accelerometer, toggles from any screen, says why a write failed, and goes with it");
 
-    /* No usable password: one is set first (passwd), then it unlocks. */
+    /* Locked ("!" or "*") or missing shadow entry must NOT enter unauthenticated
+     * password setup; only a genuinely empty shadow field ("") does. */
     strcpy(shadow_pw, "!");
+    script[0].when = "Password:";
+    script[0].keys = "secret\n";
+    script[1].keys = NULL;
+    run();
+    assert(!setting && fake_locked);
+    strcpy(shadow_pw, "*");
+    script[0].when = "Password:";
+    script[0].keys = "secret\n";
+    script[1].keys = NULL;
+    run();
+    assert(!setting && fake_locked);
+    puts("PASS locked shadow entries (! / *) stay in normal authentication mode");
+
+    /* The login check a wipe depends on: 0 only when the password is certainly
+     * another one. libxcrypt refuses an unknown hash: that is -1, not 0. */
+    assert(fixture_duress_login_check(user, "secret") == 0); /* "*": no password to type */
+    const char *hash = crypt("secret", "$6$fixture$");
+    assert(hash && hash[0] != '*' && strlen(hash) < sizeof shadow_pw);
+    strcpy(shadow_pw, hash);
+    assert(fixture_duress_login_check(user, "secret") == 1 && fixture_duress_login_check(user, "other") == 0);
+    strcpy(shadow_pw, "$9$x");
+    assert(fixture_duress_login_check(user, "secret") == -1);
+    puts("PASS the login check: match 1, mismatch or no password 0, a hash crypt refuses -1 (never wipes)");
+
+    /* No password at all (empty shadow field): one is set first (passwd), then it unlocks. */
+    strcpy(shadow_pw, "");
     fingerprint_on = 1; /* not while setting one */
     script[0].when = "There is no password yet";
     script[0].keys = "n3w pass\n";
@@ -565,7 +610,7 @@ int main(int argc, char **argv)
     f = fopen(path, "r");
     assert(f && fgets(text, sizeof text, f) && strcmp(text, "n3w pass") == 0);
     fclose(f);
-    puts("PASS an account without a usable password sets one first (PAM passwd), then it unlocks");
+    puts("PASS an account with an empty shadow password sets one first (PAM passwd), then it unlocks");
     puts("ALL PASSED");
     return 0;
 }

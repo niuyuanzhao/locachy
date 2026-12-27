@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #endif
 #include "edit-layout.h"
+#include "edit-lsp.h"
 #include "edit-session.h"
 #include "file-io.h"
 #include <json-glib/json-glib.h>
@@ -27,6 +28,7 @@
 #define MAX_SIDEBAR_WIDTH 65536
 #define MAX_FONT_PX 96
 #define MAX_NAMES 4096u
+#define MAX_SELECTION 1024u
 #define SESSION_SUFFIX ".json"
 #define SESSION_VERSION 1
 /* ".NAME.owner": a name never starts with '.', so it is never a session. */
@@ -51,6 +53,14 @@ static int filename(const char *name, const char *prefix, const char *suffix, ch
     return 0;
 }
 
+/* fd is the user's own directory, which no one else may write: 0 or an errno. */
+static int trusted_directory(int fd, int private)
+{
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    return st.st_uid != EDIT_USER || (st.st_mode & 0022) || (private && (st.st_mode & 0777) != 0700) ? EACCES : 0;
+}
+
 static int session_directory(int create, int *out)
 {
     const char *home = NULL;
@@ -62,30 +72,15 @@ static int session_directory(int create, int *out)
     }
     if (!home || home[0] != '/' || strlen(home) >= MAX_PATH) return EINVAL;
     char path[MAX_PATH];
-    strcpy(path, home);
-    /* Ancestors need only search permission (a 0711 parent is fine): walk
-     * them with O_PATH, then open the home itself for reading. */
-    int fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    size_t length = strlen(home);
+    while (length > 1 && home[length - 1] == '/') length--;
+    memcpy(path, home, length);
+    path[length] = '\0';
+    /* No link and no dot component on the way; the ancestors need only search
+     * permission (a 0711 parent is fine). */
+    int fd = base_open_regular_nofollow(path);
     if (fd < 0) return errno;
-    int e = 0;
-    char *save = NULL;
-    for (char *part = strtok_r(path, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
-        if (!strcmp(part, ".") || !strcmp(part, "..")) { e = EINVAL; break; }
-        int next = openat(fd, part, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (next < 0) { e = errno; break; }
-        close(fd);
-        fd = next;
-    }
-    if (!e) {
-        int next = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (next < 0) e = errno;
-        else { close(fd); fd = next; }
-    }
-    if (!e) {
-        struct stat st;
-        if (fstat(fd, &st)) e = errno;
-        else if (st.st_uid != EDIT_USER || (st.st_mode & 0022)) e = EACCES;
-    }
+    int e = trusted_directory(fd, 0);
     /* Traverse without following symlinks; existing ~/.local/state may have
      * normal readable modes, while application directories must be 0700. */
     const char *parts[] = {".local", "state", "locachy", "edit", "sessions"};
@@ -97,10 +92,7 @@ static int session_directory(int create, int *out)
             next = openat(fd, parts[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         }
         if (next < 0) { e = errno; break; }
-        struct stat st;
-        if (fstat(next, &st)) e = errno;
-        else if (st.st_uid != EDIT_USER || (st.st_mode & 0022) ||
-                 (i >= 2 && (st.st_mode & 0777) != 0700)) e = EACCES;
+        e = trusted_directory(next, i >= 2);
         if (e) close(next);
         else { close(fd); fd = next; }
     }
@@ -156,7 +148,7 @@ static int finish_session_io(int dir, int lock, int error)
     return file_as_user(0) < 0 ? errno : error;
 }
 
-static int read_checkpoint(int dir, const char *name, char **out, size_t *length, int writing)
+static int read_checkpoint(int dir, const char *name, size_t limit, char **out, size_t *length, int writing)
 {
     int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno;
@@ -164,15 +156,10 @@ static int read_checkpoint(int dir, const char *name, char **out, size_t *length
     int e = fstat(fd, &st) ? errno :
             !private_file(&st) || (writing && !(st.st_mode & S_IWUSR)) ? EACCES :
             st.st_size <= 0 ? EINVAL :
-            (uint64_t)st.st_size > EDIT_SESSION_MAX_FILE ? EFBIG : 0;
-    char *data = NULL;
-    size_t n = e ? 0 : (size_t)st.st_size;
-    if (!e && !(data = malloc(n + 1))) e = ENOMEM;
-    if (!e) {
-        ssize_t got = base_read_regular_fd(fd, data, n + 1);
-        if (got < 0) e = errno;
-        else if ((size_t)got != n) e = EIO;
-    }
+            (uint64_t)st.st_size > limit ? EFBIG : 0;
+    size_t n = e ? 0 : (size_t)st.st_size, got = 0;
+    char *data = e ? NULL : base_read_regular_alloc(fd, &st, n, &got);
+    if (!e && (!data || got != n)) e = data ? EIO : errno;
     if (close(fd) && !e) e = errno;
     if (e) free(data);
     else { *out = data; *length = n; }
@@ -426,68 +413,22 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
     return 0;
 }
 
-/* Reject duplicate keys rather than accepting the last interpretation. */
-struct parse_check { GHashTable *objects; int duplicate; };
-static void member_seen(JsonParser *parser, JsonObject *object, const char *member, gpointer data)
-{
-    (void)parser;
-    struct parse_check *check = data;
-    GHashTable *names = g_hash_table_lookup(check->objects, object);
-    if (!names) {
-        names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-        g_hash_table_insert(check->objects, object, names);
-    }
-    if (!g_hash_table_add(names, g_strdup(member))) check->duplicate = 1;
-}
-
 static int session_json_decode(const char *data, size_t length, const struct session_field *fields, size_t count,
                                void *record)
 {
-    /* json-glib's string API is NUL-terminated. This format never emits NUL
-     * escapes (buffer bytes are base64), so reject them before parsing rather
-     * than accidentally validating only a truncated path/member/string. */
-    if (memchr(data, 0, length) || !base_utf8_valid(data, length)) return EINVAL;
-    for (size_t i = 0; i + 6 <= length; i++) {
-        if (memcmp(data + i, "\\u0000", 6)) continue;
-        size_t preceding = 0;
-        while (i > preceding && data[i - preceding - 1] == '\\') preceding++;
-        if (!(preceding & 1)) return EINVAL;
-    }
-    JsonParser *parser = json_parser_new();
-    json_parser_set_strict(parser, TRUE);
-    struct parse_check check = {g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_unref), 0};
-    g_signal_connect(parser, "object-member", G_CALLBACK(member_seen), &check);
-    int e = EINVAL;
-    if (json_parser_load_from_data(parser, data, (gssize)length, NULL) && !check.duplicate) {
-        JsonNode *root = json_parser_get_root(parser);
-        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-            struct session_json_budget budget = {0};
-            e = session_json_record(json_node_get_object(root), fields, count, record, SESSION_READ, &budget);
-        }
-    }
-    g_hash_table_unref(check.objects);
-    g_object_unref(parser);
+    JsonNode *root = ed_lsp_json_parse(data, (gssize)length, NULL);
+    struct session_json_budget budget = {0};
+    int e = root && JSON_NODE_HOLDS_OBJECT(root) ?
+        session_json_record(json_node_get_object(root), fields, count, record, SESSION_READ, &budget) : EINVAL;
+    if (root) json_node_unref(root);
     return e;
 }
 
-/* A new private file ".KIND-..." in DIR, its name in NAME: the descriptor,
- * or -1 with errno (EEXIST when 32 random names were all taken). */
-static int create_temporary(int dir, const char *kind, char name[80])
-{
-    int fd = -1;
-    for (int tries = 0; tries < 32; tries++) {
-        snprintf(name, 80, ".%s-%lu-%08x%08x", kind, (unsigned long)getpid(), g_random_int(), g_random_int());
-        fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0 || errno != EEXIST) break;
-    }
-    return fd;
-}
-
-/* A new temporary (create_temporary) holding DATA, private and synced: 0 or
- * an errno. *CREATED is set once the file exists; the caller removes it. */
+/* A new temporary holding DATA, private and synced: 0 or an errno. *CREATED
+ * is set once the file exists; the caller removes it. */
 static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length, int *created)
 {
-    int fd = create_temporary(dir, kind, name);
+    int fd = base_temp_open(dir, kind, name, 80, O_WRONLY, 0600);
     if (fd < 0) return errno;
     *created = 1;
     int e = base_write_all(fd, data, length, 0) < 0 ? errno : 0;
@@ -501,7 +442,6 @@ static int write_temporary(int dir, const char *kind, char name[80], const char 
 static int decode_record(const char *data, size_t length, int selection, void *out)
 {
     if (selection) {
-        if (length > 1024) return EINVAL;
         char *name = NULL;
         int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
         if (!e && !valid_name(name)) e = EINVAL;
@@ -526,7 +466,7 @@ static int load_record(const char *file, int selection, void *out)
     size_t length = 0;
     if (file_as_user(1) < 0) return errno;
     int e = locked_file(0, file, 0, &dir, &lock);
-    if (!e) e = read_checkpoint(dir, file, &data, &length, 0);
+    if (!e) e = read_checkpoint(dir, file, selection ? MAX_SELECTION : EDIT_SESSION_MAX_FILE, &data, &length, 0);
     e = finish_session_io(dir, lock, e);
     if (!e) e = decode_record(data, length, selection, out);
     free(data);
@@ -544,8 +484,8 @@ static int edit_session_write_record(const char *file, void *record, int selecti
     char *data = e ? NULL : json_to_string(root, FALSE);
     json_node_free(root);
     if (e || !data) return e ? e : ENOMEM;
-    size_t length = strlen(data);
-    if (length > EDIT_SESSION_MAX_FILE) { g_free(data); return EFBIG; }
+    size_t length = strlen(data), limit = selection ? MAX_SELECTION : EDIT_SESSION_MAX_FILE;
+    if (length > limit) { g_free(data); return EFBIG; }
     int dir = -1, lock = -1;
     if (file_as_user(1) < 0) { e = errno; g_free(data); return e; }
     e = locked_file(1, file, 1, &dir, &lock);
@@ -557,17 +497,17 @@ static int edit_session_write_record(const char *file, void *record, int selecti
         else if (errno != ENOENT) e = errno;
     }
     if (!e) {
-        e = read_checkpoint(dir, file, &previous, &previous_length, 1);
+        e = read_checkpoint(dir, file, limit, &previous, &previous_length, 1);
         if (e == ENOENT) e = 0;
         else if (!e) e = decode_record(previous, previous_length, selection, NULL);
     }
     if (!e) {
         char temp[80] = "", backup[80] = "";
         int written = 0, have_backup = 0;
-        e = write_temporary(dir, "checkpoint", temp, data, length, &written);
+        e = write_temporary(dir, ".checkpoint-", temp, data, length, &written);
         if (written) {
             if (!e && previous) {
-                e = write_temporary(dir, "previous", backup, previous, previous_length, &have_backup);
+                e = write_temporary(dir, ".previous-", backup, previous, previous_length, &have_backup);
                 if (!e && fsync(dir)) e = errno;
             }
             int renamed = 0;
@@ -595,7 +535,7 @@ done:
     return finish_session_io(dir, lock, e);
 }
 
-static int save_session(const char *name, const struct edit_session_state *state, int clean, int create)
+int edit_session_save(const char *name, const struct edit_session_state *state, int clean, int create)
 {
     char namebuf[FILENAME_SIZE];
     int e = filename(name, "", SESSION_SUFFIX, namebuf);
@@ -605,16 +545,6 @@ static int save_session(const char *name, const struct edit_session_state *state
     struct edit_session_state snapshot = *state;
     snapshot.recovered = !clean;
     return edit_session_write_record(namebuf, &snapshot, 0, create);
-}
-
-int edit_session_save(const char *name, const struct edit_session_state *state, int clean)
-{
-    return save_session(name, state, clean, 0);
-}
-
-int edit_session_create(const char *name, const struct edit_session_state *state, int clean)
-{
-    return save_session(name, state, clean, 1);
 }
 
 int edit_session_load(const char *name, struct edit_session_state *state)
@@ -640,7 +570,7 @@ int edit_session_remove(const char *name)
         else if (!private_file(&st)) e = EACCES;
         else {
             char removed[80];
-            int fd = create_temporary(dir, "removed", removed);
+            int fd = base_temp_open(dir, ".removed-", removed, sizeof removed, O_WRONLY, 0600);
             if (fd < 0) e = errno;
             else {
                 close(fd);

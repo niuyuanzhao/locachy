@@ -155,6 +155,41 @@ class UpdateTransaction(unittest.TestCase):
         tx.write_json(prepared / "result.json", value)
         return value
 
+    def test_elf_probe_uses_arch_loader_and_keeps_compatibility_rules(self):
+        root = self.root / "target"
+        (root / "usr/lib").mkdir(parents=True)
+        for architecture, machine in (("x86_64", 62), ("aarch64", 183)):
+            with self.subTest(architecture=architecture), mock.patch.dict(tx.lsys.ARCH_TABLE, {
+                architecture: dict(tx.lsys.ARCH_TABLE[architecture], ld_so="/usr/lib/fixture-loader"),
+            }):
+                program = "/usr/bin/example"
+                resolve = lambda cls, em: tx._aur_elf_resolve_cmd(root, cls, em, program, architecture)
+                prefix = ["chroot", root]
+                self.assertEqual(resolve(2, machine), [*prefix, "ldd", program])
+                loader = root / "usr/lib/fixture-loader"
+                loader.touch()
+                self.assertEqual(resolve(2, machine), [*prefix, "/usr/lib/fixture-loader", "--list", program])
+                loader.unlink()
+                self.assertIsNone(resolve(2, 0))
+                self.assertIsNone(resolve(1, 3))
+                if architecture == "x86_64":
+                    compat = root / "usr/lib/ld-linux.so.2"
+                    compat.touch()
+                    self.assertEqual(resolve(1, 3), [*prefix, "/usr/lib/ld-linux.so.2", "--list", program])
+                    compat.unlink()
+
+    def test_coinstall_cli_reports_the_unsatisfied_dependencies(self):
+        root = self.root / "target"
+        desc = root / "var/lib/pacman/local/example-2-1/desc"
+        desc.parent.mkdir(parents=True)
+        desc.write_text("%DEPENDS%\nfixture-assumed\n  libexample>=2  \nlibexample>=2\n\n")
+        code = subprocess.CompletedProcess([], 127, "libexample>=2\n", "fixture failure\n")
+        with mock.patch.object(tx.lsys, "arch_info", return_value={"assume_installed": ["fixture-assumed=1"]}), \
+                mock.patch.object(tx.subprocess, "run", return_value=code) as run, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(tx._cli(["check-coinstall-deps", str(root)]), 127)
+        run.assert_called_once_with(["chroot", str(root), "pacman", "-T", "libexample>=2"], capture_output=True, text=True)
+        self.assertEqual(err.getvalue(), "libexample>=2\nfixture failure\n")
+
     def test_snapshot_pins_database_config_and_recipe_without_shell(self):
         text = (self.directory / "pacman.conf").read_text()
         self.assertIn("https://mirror.example", text)
@@ -628,7 +663,7 @@ class UpdateTransaction(unittest.TestCase):
             local_packages=lambda db: {},
             local_recipes=lambda build=True: {},
             local_names=lambda r=None: set(),
-            declared_missing=lambda host: [],
+            _missing_targets=lambda host: ([], []),
         ), mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: ["fixture-keyring"], create=True), \
                 mock.patch.object(pkg.subprocess, "run", fail_keyring), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -825,7 +860,7 @@ class UpdateTransaction(unittest.TestCase):
                    "baseline_recipes": lambda: {"labwc-locachy": "/fixture"} if tracked else {},
                    "tracked_recipes": lambda recipes: dict(recipes), "local_packages": lambda db: dict(installed),
                    "local_recipes": lambda build=True: {}, "local_names": lambda recipes=None: set(),
-                   "declared_missing": lambda host: [], "plan": lambda *a, **k: rows,
+                   "_missing_targets": lambda host: ([], []), "plan": lambda *a, **k: rows,
                    "settle_source_update": lambda rows: rows, "save_plan": lambda rows: seq.append("save plan")}
         with contextlib.ExitStack() as stack:
             for name, value in patches.items():
@@ -1214,7 +1249,7 @@ class UpdateTransaction(unittest.TestCase):
             "local_packages": lambda db: {},
             "local_recipes": lambda build=True: {},
             "local_names": lambda r=None: set(),
-            "declared_missing": lambda host: [],
+            "_missing_targets": lambda host: ([], []),
             "plan": lambda *a, **k: pkg.Plan([]),
             "settle_source_update": lambda r: settled.append("settled") or r,
             "save_plan": lambda r: seq.append("save plan"),
@@ -1265,7 +1300,7 @@ class UpdateTransaction(unittest.TestCase):
             tracked_recipes=lambda b: {},
             local_names=lambda r=None: set(),
             recipe_outputs=lambda r=None: {},
-            declared_missing=lambda h: [],
+            _missing_targets=lambda h: ([], []),
             needed_gpu_packages=lambda *a, **k: [],
             containers=lambda: [],
             aur_versions=lambda names: {"python-dlib": "20.2-1", "optional-aur": "2-1"},
@@ -2154,7 +2189,7 @@ class ContainerParallelApply(unittest.TestCase):
             "local_packages": lambda db: {},
             "local_recipes": lambda build=True: {},
             "local_names": lambda r=None: set(),
-            "declared_missing": lambda host: [],
+            "_missing_targets": lambda host: ([], []),
             "plan": lambda *a, **k: pkg.Plan([]),
             "settle_source_update": lambda r: settled.append("settled") or r,
             "save_plan": lambda r: saved.append(r),

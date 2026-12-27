@@ -94,6 +94,94 @@ int __wrap_close(int fd)
     return __real_close(fd);
 }
 
+static int fail_copy_sync, fail_dir_read, short_cloud_read, fail_parent_sync, interrupt_write, fail_unlink, pending_interrupted_write;
+static char changed_child[PATH_MAX], synced_parent[PATH_MAX], preserved_info[PATH_MAX];
+ssize_t __real_write(int fd, const void *buf, size_t len);
+ssize_t __wrap_write(int fd, const void *buf, size_t len)
+{
+    struct stat st;
+    assert(!pending_interrupted_write || !copying.active || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode));
+    if (interrupt_write && copying.active && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        /* A slow write becomes interrupted after SIGTERM. A second write
+         * would succeed, so the test checks that no retry publishes it. */
+        interrupt_write = 0;
+        pending_interrupted_write = 1;
+        raise(SIGTERM);
+        errno = EINTR;
+        return -1;
+    }
+    return __real_write(fd, buf, len);
+}
+
+int __real_unlinkat(int fd, const char *path, int flags);
+int __wrap_unlinkat(int fd, const char *path, int flags)
+{
+    if (fail_unlink && !strcmp(path, "move-tree") && flags == AT_REMOVEDIR) {
+        fail_unlink = 0;
+        errno = EIO;
+        return -1;
+    }
+    return __real_unlinkat(fd, path, flags);
+}
+
+int __real_unlink(const char *path);
+int __wrap_unlink(const char *path)
+{
+    if (preserved_info[0] && !strcmp(base_path_name(path), "stop-trash")) {
+        struct stat st;
+        assert(lstat(preserved_info, &st) == 0);
+        errno = EIO;
+        return -1;
+    }
+    return __real_unlink(path);
+}
+int __real_fsync(int fd);
+int __wrap_fsync(int fd)
+{
+    struct stat st;
+    if (fail_copy_sync && copying.active && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        fail_copy_sync = 0;
+        errno = EIO;
+        return -1;
+    }
+    if (copying.active && (changed_child[0] || fail_parent_sync) && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        struct stat parent;
+        if (changed_child[0]) {
+            int source = open(changed_child, O_WRONLY | O_APPEND);
+            assert(source >= 0 && write(source, "new", 3) == 3 && close(source) == 0);
+            changed_child[0] = '\0';
+        }
+        if (fail_parent_sync && stat(synced_parent, &parent) == 0 && st.st_dev == parent.st_dev && st.st_ino == parent.st_ino) {
+            fail_parent_sync = 0;
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_fsync(fd);
+}
+
+struct dirent *__real_readdir(DIR *dir);
+struct dirent *__wrap_readdir(DIR *dir)
+{
+    if (fail_dir_read && copying.active && copying.temp[0]) {
+        fail_dir_read = 0;
+        errno = EIO;
+        return NULL;
+    }
+    return __real_readdir(dir);
+}
+
+ssize_t __real_read(int fd, void *buf, size_t len);
+ssize_t __wrap_read(int fd, void *buf, size_t len)
+{
+    if (short_cloud_read && cloud_job.child.pid && fd == cloud_job.fd && len <= sizeof(struct cloud_entry)) {
+        if (short_cloud_read++ == 1) return __real_read(fd, buf, len / 2);
+        short_cloud_read = 0;
+        return 0;
+    }
+    return __real_read(fd, buf, len);
+}
+
 static void write_file(const char *path, const char *text)
 {
     FILE *f = fopen(path, "we");
@@ -488,12 +576,19 @@ void base_open_on(const char *screen, char *const argv[], char *why, size_t size
 
 /* archive, called by the Extract and Compress menus: its argv, and the
  * status it ends with. */
-static char called[8][PATH_MAX];
-static int ncalled, call_status;
+static char called[14][PATH_MAX];
+static int ncalled, call_status, check_batches, batch_calls, batch_paths;
 int base_call(char *const argv[])
 {
-    for (ncalled = 0; argv[ncalled] && ncalled < 8; ncalled++) {
+    for (ncalled = 0; ncalled < 14 && argv[ncalled]; ncalled++) {
         snprintf(called[ncalled], sizeof called[0], "%s", argv[ncalled]);
+    }
+    if (check_batches) {
+        assert(!argv[ncalled] && ncalled >= 5);
+        batch_calls++;
+        batch_paths += ncalled - 4;
+        if (batch_calls == 2) return call_status;
+        return 0;
     }
     return call_status;
 }
@@ -501,13 +596,23 @@ int base_call(char *const argv[])
 /* "editor" is a host program: it sees the whole home. */
 int open_host(const char *name) { return strcmp(name, "editor") == 0; }
 
+static int swap_shared_parent;
 int open_shared_resolve(const char *path, char *real, char *why, size_t size)
 {
     char docs[300], downs[300];
     snprintf(docs, sizeof docs, "%s/Documents", scratch);
     snprintf(downs, sizeof downs, "%s/Downloads", scratch);
     if (!realpath(path, real)) real[0] = '\0';
-    if (base_path_has_prefix(real, docs) || base_path_has_prefix(real, downs)) return 1;
+    if (base_path_has_prefix(real, docs) || base_path_has_prefix(real, downs)) {
+        if (swap_shared_parent) {
+            swap_shared_parent = 0;
+            char old[PATH_MAX], renamed[PATH_MAX];
+            assert(base_path_join(old, sizeof old, docs, "clip-swap") == 0 &&
+                   base_path_join(renamed, sizeof renamed, docs, "clip-saved") == 0);
+            assert(rename(old, renamed) == 0 && symlink("../clip-private", old) == 0);
+        }
+        return 1;
+    }
     if (why && size) snprintf(why, size, "%.400s: not in a shared folder", path);
     return 0;
 }
@@ -752,7 +857,7 @@ static void copy_with(const char *what, const char *from, const char *dir, int c
     step = extra = 0;
     error = 0;
     copy_polls = saw_temp = saw_final = 0;
-    transfer(list, 1, dir, cut);
+    transfer(list, 1, dir, cut, NULL);
     if (script[step] == IDLE) step++; /* the copy ended while nothing was typed */
     assert(script[step] == END && extra == 0);
 }
@@ -1347,14 +1452,14 @@ int main(int argc, char **argv)
                        TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT,
                        TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, CLICK(5), K_LEFT, END });
     assert(here("Documents") && P->top == 0);
-    assert(go(at_home("Documents/many"), NULL) == 0);
+    assert(go_pane(P, at_home("Documents/many"), NULL, 1) == 0);
     side_hidden = 1;
     int old_side_sel = side_sel;
     mouse = (struct pointer_event){ .col = 2, .row = 4, .wheel = -1 };
     mods = 0;
     assert(pointer_command() == -1 && P->top == 3 && side_sel == old_side_sel);
     side_hidden = 0;
-    assert(go(at_home("Documents"), "many") == 0);
+    assert(go_pane(P, at_home("Documents"), "many", 1) == 0);
     assert(base_remove_tree(at_home("Documents/many")) == 0);
     puts("PASS a wheel over the file pane scrolls it when Places is hidden");
 
@@ -1554,7 +1659,7 @@ int main(int argc, char **argv)
     struct stat st;
     assert(stat(at_home("Documents/c.md"), &st) == 0 && (st.st_mode & 0777) == 0750);
     assert(tabs[cur_tab].split == 0);
-    go(at_home("Documents"), NULL);
+    go_pane(P, at_home("Documents"), NULL, 1);
 
     /* PCManFM features: live status bar metadata, Ctrl+Alt+1..5 & 's' sort menu
      * (By Extension, Mingle files and folders), 'C' columns menu + files.conf,
@@ -1598,7 +1703,7 @@ int main(int argc, char **argv)
     int places_before = nplaces;
     mk("Documents/subbm");
     put("Documents/subbm/deep.txt", 0);
-    go(at_home("Documents/subbm"), NULL);
+    go_pane(P, at_home("Documents/subbm"), NULL, 1);
     /* Shift+F4: program_term (term, then user-shell as the user) with this
      * folder as user-shell's DIR; never a shell of files' own. */
     open_answer = "ended /usr/local/bin/term /usr/local/lib/locachy/user-shell x 0";
@@ -1633,9 +1738,9 @@ int main(int argc, char **argv)
      * names it. */
 #define ARK_ITEM K_UP, K_UP, K_UP, K_UP, K_UP
     put("Documents/a.zip", 0);
-    go(at_home("Documents"), "a.zip");
+    go_pane(P, at_home("Documents"), "a.zip", 1);
     while (nclip > 0) free(clip[--nclip]);
-    while (nundo) undo_free(&undos[--nundo]);
+    while (nundo) undo_discard(&undos[nundo - 1]);
     P->view = VIEW_DETAILS;
     struct click ark[] = { { .id = HIT_FILE + index_of("a.zip"), .button = BTN_RIGHT, .clicks = 1 } };
     clicks = ark;
@@ -1645,8 +1750,8 @@ int main(int argc, char **argv)
            strcmp(called[4], at_home("Documents/a.zip")) == 0 && exists("Documents/a.zip"));
     run("Extract and trash archive", (const int[]){ CLICK(0), ARK_ITEM, '\n', K_DOWN, '\n', 'q', END });
     assert(!exists("Documents/a.zip") && strstr(msg, "Trash"));
-    go(at_home("Documents"), "c.md");
-    while (nundo) undo_free(&undos[--nundo]);
+    go_pane(P, at_home("Documents"), "c.md", 1);
+    while (nundo) undo_discard(&undos[nundo - 1]);
     struct click compress[] = { { .id = HIT_FILE + index_of("c.md"), .button = BTN_RIGHT, .clicks = 1 } };
     clicks = compress;
     run("Compress to \"c.tar.gz\"", (const int[]){ CLICK(0), ARK_ITEM, '\n', '\n', 'q', END });
@@ -1656,6 +1761,25 @@ int main(int argc, char **argv)
     run("Compress to... (cancelled)", (const int[]){ CLICK(0), ARK_ITEM, '\n', K_DOWN, K_DOWN, '\n', 'q', END });
     assert(ncalled == 4 && strcmp(called[1], "--add") == 0 && strstr(msg, "Cancelled"));
     call_status = 0;
+    mk("batch-archives");
+    for (int i = 0; i < 12; i++) {
+        char rel[64];
+        snprintf(rel, sizeof rel, "batch-archives/%02d.zip", i);
+        put(rel, 0);
+    }
+    go_pane(P, at_home("batch-archives"), NULL, 1);
+    mark_range(P, 0, P->nlist - 1, 1);
+    check_batches = 1;
+    call_status = ARCHIVE_BATCH_PARTIAL;
+    archive_action(CMD_EXTRACT_TRASH);
+    assert(batch_calls == 2 && batch_paths == 12 && error && P->nlist == 12);
+    /* As on release, reload clears marks; explicitly select the batch again. */
+    mark_range(P, 0, P->nlist - 1, 1);
+    batch_calls = batch_paths = call_status = 0;
+    archive_action(CMD_EXTRACT_TRASH);
+    assert(batch_calls == 2 && batch_paths == 12 && P->nlist == 0);
+    check_batches = 0;
+    go_pane(P, at_home("Documents"), NULL, 1);
 #undef ARK_ITEM
 
     /* A cloud drive, as the cloud service's status lists it: read by the
@@ -1687,7 +1811,7 @@ int main(int argc, char **argv)
     int calls = 0;
 #define CLOUD_CALLS() ({ FILE *c = fopen(at_home(".cloud-calls"), "r"); int n = 0, ch; \
                          while (c && (ch = fgetc(c)) != EOF) n += ch == '\n'; if (c) fclose(c); n; })
-    go(at_home("Documents"), NULL);
+    go_pane(P, at_home("Documents"), NULL, 1);
     run("cloud drives are places from the root-owned status; unsafe entries are not",
         (const int[]){ K_BOL, END });
     assert(nclouds == 2 && strcmp(clouds[0].path, at_home("Drives/remote")) == 0);
@@ -1696,7 +1820,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < nplaces; i++) if (strcmp(places[i], at_home("Drives/remote")) == 0) cloud_place = i;
     assert(cloud_place > 0);
 
-    go(at_home("Drives/remote"), NULL);
+    go_pane(P, at_home("Drives/remote"), NULL, 1);
     run("a cloud folder is read by the worker, not the interface",
         (const int[]){ WAIT, WAIT, WAIT, WAIT, END });
     assert(here("Drives/remote") && P->nlist == 1 && strcmp(P->list[0].name, "old.txt") == 0);
@@ -1756,6 +1880,10 @@ int main(int argc, char **argv)
         (const int[]){ KEY(K_F1 + 4, 0), WAIT, WAIT, WAIT, WAIT, END });
     assert(CLOUD_CALLS() == ++calls && P->nlist == listed && strstr(msg, "previous list"));
     unlink(at_home(".cloud-fail"));
+    short_cloud_read = 1;
+    run("EOF during a cloud listing keeps the previous list", (const int[]){ KEY(K_F1 + 4, 0), WAIT, WAIT, WAIT, WAIT, END });
+    assert(!short_cloud_read && CLOUD_CALLS() == ++calls && P->nlist == listed && strstr(msg, "previous list"));
+    unlink(at_home("Drives/remote/new.txt")); /* the refresh made it again */
 
     /* v into a cloud drive (its FUSE without rename2: refused here as rclone
      * refuses it): copied under its own name; the folder read after it keeps
@@ -1766,7 +1894,7 @@ int main(int argc, char **argv)
     clip[0] = strdup(at_home("Documents/cloud-in.txt")); /* as c leaves it */
     nclip = 1;
     clip_cut = 0;
-    go(at_home("Drives/remote"), NULL);
+    go_pane(P, at_home("Drives/remote"), NULL, 1);
     run("back in the cloud drive", (const int[]){ WAIT, WAIT, WAIT, WAIT, END });
     refuse_noreplace = 1;
     run("v into a cloud drive without rename2: copied; the read after it does not hide that",
@@ -1790,7 +1918,7 @@ int main(int argc, char **argv)
     nclip = kept_nclip;
     puts("PASS a paste into a cloud drive is written and told; the folder read after it reports only a failure");
 
-    go(at_home("Drives"), "remote");
+    go_pane(P, at_home("Drives"), "remote", 1);
     run("e unmounts a cloud drive through the service, not as a USB drive",
         (const int[]){ 'e', WAIT, WAIT, WAIT, END });
     assert(CLOUD_CALLS() == ++calls && strstr(msg, "unmounted"));
@@ -1818,7 +1946,7 @@ int main(int argc, char **argv)
         put(rel, 1700000000 + i);
     }
     assert(chmod(at_home("Views/v-01.txt"), 0755) == 0);
-    go(at_home("Views"), NULL);
+    go_pane(P, at_home("Views"), NULL, 1);
     P->view = VIEW_DETAILS;
     P->zoom[VIEW_ICONS] = zoom_default[VIEW_ICONS];
     P->zoom[VIEW_COMPACT] = zoom_default[VIEW_COMPACT];
@@ -1921,7 +2049,7 @@ int main(int argc, char **argv)
     assert(rmdir(at_home("Views/ico")) == 0);
     run("Icons: Backspace goes up to parent folder", (const int[]){ '\b', END });
     assert(here("") && strcmp(P->list[P->sel].name, "Views") == 0);
-    go(at_home("Views"), NULL);
+    go_pane(P, at_home("Views"), NULL, 1);
 
     /* 4. Compact view (Ctrl+2): column-major layout (top-to-bottom per column,
      *    then left-to-right), pixel icons, executable files do not collide with
@@ -1981,7 +2109,7 @@ int main(int argc, char **argv)
     assert(marked(P) == 0 && P->zoom[VIEW_COMPACT] == 2 && strlen(drawn_row(3, SIDE + 3)) > 0);
     P->zoom[VIEW_COMPACT] = zoom_default[VIEW_COMPACT];
     P->view = VIEW_DETAILS;
-    go(scratch, NULL);
+    go_pane(P, scratch, NULL, 1);
     assert(base_remove_tree(at_home("Views")) == 0);
 
     /* Native screens reflow one browser state, not a scaled first canvas. */
@@ -2050,7 +2178,7 @@ int main(int argc, char **argv)
     snprintf(final_big, sizeof final_big, "%s", at_home("Downloads/big.bin"));
     put_bytes(big, 1 << 20); /* 16 chunks */
     own("Documents/big.bin");
-    go(at_home("Documents"), NULL);
+    go_pane(P, at_home("Documents"), NULL, 1);
     copy_tick_interval = 0; /* every chunk looks at the keys */
     snprintf(watch_final, sizeof watch_final, "%s", final_big);
     copy_with("a copy: under a hidden name until whole, the keys looked at between chunks", big, downloads, 0,
@@ -2145,6 +2273,59 @@ int main(int argc, char **argv)
     assert(!error && size_of(at_home("Downloads/xfs/one.bin")) == 200000 && size_of(at_home("Downloads/xfs/two.bin")) == 10);
     assert(access(OTHER_FS "/xfs", F_OK) != 0 && temps_in(downloads) == 0);
     assert(base_remove_tree(at_home("Downloads/xfs")) == 0);
+    assert(mkdir(OTHER_FS "/xincomplete", 0755) == 0);
+    put_bytes(OTHER_FS "/xincomplete/a.bin", 10);
+    for (int defect = 0; defect < 3; defect++) {
+        fail_dir_read = defect == 0;
+        fail_copy_sync = defect == 1;
+        if (defect == 2) assert(mkfifo(OTHER_FS "/xincomplete/special", 0600) == 0);
+        copy_with("failed cross-filesystem move keeps its source", OTHER_FS "/xincomplete", downloads, 1, (const int[]){ END });
+        assert(error && !fail_dir_read && !fail_copy_sync && size_of(OTHER_FS "/xincomplete/a.bin") == 10);
+        assert(!exists("Downloads/xincomplete") && temps_in(downloads) == 0);
+    }
+    assert(unlink(OTHER_FS "/xincomplete/special") == 0);
+    snprintf(changed_child, sizeof changed_child, "%s", OTHER_FS "/xincomplete/a.bin");
+    copy_with("changed descendant prevents cross-filesystem deletion", OTHER_FS "/xincomplete", downloads, 1, (const int[]){ END });
+    assert(!changed_child[0] && error && size_of(OTHER_FS "/xincomplete/a.bin") == 13 && !exists("Downloads/xincomplete"));
+    assert(base_remove_tree(OTHER_FS "/xincomplete") == 0);
+    put_bytes(OTHER_FS "/move-leaf", 100);
+    snprintf(synced_parent, sizeof synced_parent, "%s", downloads);
+    fail_parent_sync = 1;
+    copy_with("failure syncing after publish withdraws the copy", OTHER_FS "/move-leaf", downloads, 1, (const int[]){ END });
+    assert(!fail_parent_sync && error && size_of(OTHER_FS "/move-leaf") == 100 && !exists("Downloads/move-leaf"));
+    assert(unlink(OTHER_FS "/move-leaf") == 0);
+    assert(mkdir(OTHER_FS "/move-tree", 0755) == 0);
+    put_bytes(OTHER_FS "/move-tree/child", 100);
+    fail_unlink = 1;
+    copy_with("failure after deleting source entries keeps full copy", OTHER_FS "/move-tree", downloads, 1, (const int[]){ END });
+    assert(!fail_unlink && error && strstr(msg, "A complete copy is at") &&
+           size_of(OTHER_FS "/move-tree/child") < 0 && size_of(at_home("Downloads/move-tree/child")) == 100);
+    assert(base_remove_tree(at_home("Downloads/move-tree")) == 0);
+    put_bytes(OTHER_FS "/move-tree/child", 100);
+    go_pane(P, OTHER_FS, "move-tree", 1);
+    snprintf(synced_parent, sizeof synced_parent, "%s", at_home(".local/share/Trash/files"));
+    fail_parent_sync = 1;
+    trash_items(P, (int[]){P->sel}, 1);
+    assert(!fail_parent_sync && error && size_of(OTHER_FS "/move-tree/child") == 100);
+    assert(!exists(".local/share/Trash/files/move-tree") && !exists(".local/share/Trash/info/move-tree.trashinfo"));
+    fail_unlink = 1;
+    trash_items(P, (int[]){P->sel}, 1);
+    assert(!fail_unlink && error && strstr(msg, "copy and record are in Trash") && size_of(OTHER_FS "/move-tree/child") < 0);
+    go_pane(P, TRASH_URL, "move-tree", 1);
+    assert(index_of("move-tree") >= 0 && exists(".local/share/Trash/info/move-tree.trashinfo"));
+    assert(rmdir(OTHER_FS "/move-tree") == 0);
+    go_pane(P, at_home("Documents"), NULL, 1);
+    pid_t interrupted = fork();
+    assert(interrupted >= 0);
+    if (!interrupted) {
+        interrupt_write = 1;
+        copy_with("SIGTERM interrupts the shared writer", big, downloads, 0, (const int[]){ END });
+        _exit(0);
+    }
+    int interrupted_status;
+    assert(waitpid(interrupted, &interrupted_status, 0) == interrupted && WIFSIGNALED(interrupted_status) &&
+           WTERMSIG(interrupted_status) == SIGTERM && !exists("Downloads/big.bin") && !temps_in(downloads));
+    puts("PASS readdir, sync and unsupported-entry failures preserve cross-filesystem move sources");
     if (!is_root) {
         assert(mkdir(OTHER_FS "/xbad", 0755) == 0);
         put_bytes(OTHER_FS "/xbad/a.bin", 10);
@@ -2221,7 +2402,7 @@ int main(int argc, char **argv)
     mk("Documents/folder");
     snprintf(doc, sizeof doc, "%s", at_home("Documents/doc.pdf"));
     snprintf(wtxt, sizeof wtxt, "%s", at_home("Documents/w.txt"));
-    go(at_home("Documents"), NULL);
+    go_pane(P, at_home("Documents"), NULL, 1);
     setenv("LOCACHY_BACKEND", "wayland", 1);
     int tasks_before = tasks, opens_before = opens;
     error = 0;
@@ -2242,7 +2423,7 @@ int main(int argc, char **argv)
     assert(error && strstr(msg, "packages opens from home only") && size_of(seat_calls) < 0 && tasks == tasks_before);
     open_file(at_home("Documents/folder"), 0, "program:view");
     assert(!error && here("Documents/folder") && size_of(seat_calls) < 0);
-    go(at_home("Documents"), NULL);
+    go_pane(P, at_home("Documents"), NULL, 1);
     puts("PASS window: another framebuffer program is refused clearly; a folder is browsed here");
 
     snprintf(rule, sizeof rule, "one");
@@ -2278,6 +2459,7 @@ int main(int argc, char **argv)
     snprintf(archive_log, sizeof archive_log, "%s", at_home(".archive-args"));
     snprintf(archive_fail, sizeof archive_fail, "%s", at_home(".archive-fail"));
     write_file(archive_client, "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$LOCACHY_BACKEND\" \"$@\" >\"$d/.archive-args\"\n"
+                               "[ ! -e \"$d/.archive-partial\" ] || exit 3\n"
                                "[ ! -e \"$d/.archive-fail\" ] || exit 2\n");
     assert(chmod(archive_client, 0755) == 0);
     archive_program = archive_client;
@@ -2302,7 +2484,12 @@ int main(int argc, char **argv)
     }
     put("Documents/to-trash.zip", 0);
     put(".archive-fail", 0);
-    reload_all();
+    reload_all(0);
+    P->sel = index_of("to-trash.zip");
+    put(".archive-partial", 0);
+    archive_action(CMD_EXTRACT_TRASH);
+    assert(error && strstr(msg, "original archives were kept") && exists("Documents/to-trash.zip"));
+    assert(unlink(at_home(".archive-partial")) == 0);
     P->sel = index_of("to-trash.zip");
     archive_action(CMD_EXTRACT_TRASH);
     assert(error && strstr(msg, "Cancelled") && exists("Documents/to-trash.zip"));
@@ -2338,9 +2525,15 @@ int main(int argc, char **argv)
     assert(mkdir(race_dir, 0755) == 0 && mkdir(at_home("Documents/race/a"), 0755) == 0 &&
            mkdir(at_home("Documents/race/b"), 0755) == 0 && mkdir(at_home("Documents/race/c"), 0755) == 0);
     write_file(src, "source\n");
+    char leftover[PATH_MAX], copied[PATH_MAX];
+    snprintf(leftover, sizeof leftover, "%s/Documents/race/" COPY_TEMP "%d-%u", scratch, (int)getpid(), copy_serial + 1);
+    snprintf(copied, sizeof copied, "%s/Documents/race/retry.txt", scratch);
+    write_file(leftover, "leftover\n");
+    assert(copy_item(src, copied, 0, NULL, -1) == 0 && same_text(leftover, "leftover\n"));
+    assert(unlink(leftover) == 0 && unlink(copied) == 0);
     snprintf(race_text, sizeof race_text, "other writer\n");
     snprintf(race_target, sizeof race_target, "%s", at_home("Documents/race/taken.txt"));
-    assert(go(race_dir, "src.txt") >= 0);
+    assert(go_pane(P, race_dir, "src.txt", 1) >= 0);
     run("F2 onto a name another writer creates in the gap: refused, neither replaced",
         (const int[]){ KEY(K_F1 + 1, 0), '\b', '\b', '\b', '\b', '\b', '\b', '\b', 't', 'a', 'k', 'e', 'n', '.', 't', 'x', 't', '\n',
                        END });
@@ -2357,12 +2550,12 @@ int main(int argc, char **argv)
 
     snprintf(race_target, sizeof race_target, "%s", at_home("Documents/race/copy.txt"));
     errno = 0;
-    assert(copy_item(src, at_home("Documents/race/copy.txt")) < 0 && errno == EEXIST && !race_target[0]);
+    assert(copy_item(src, at_home("Documents/race/copy.txt"), 0, NULL, -1) < 0 && errno == EEXIST && !race_target[0]);
     assert(same_text(at_home("Documents/race/copy.txt"), "other writer\n") && same_text(src, "source\n"));
     assert(entries_with(race_dir, COPY_TEMP) == 0);
     snprintf(race_target, sizeof race_target, "%s", at_home("Documents/race/moved.txt"));
     errno = 0;
-    assert(move_path(src, at_home("Documents/race/moved.txt")) < 0 && errno == EEXIST && !race_target[0]);
+    assert(copy_item(src, at_home("Documents/race/moved.txt"), 1, NULL, -1) < 0 && errno == EEXIST && !race_target[0]);
     assert(same_text(at_home("Documents/race/moved.txt"), "other writer\n") && same_text(src, "source\n"));
     puts("PASS copy and move onto a name another writer creates in the gap: refused, neither replaced, "
          "no partial copy left");
@@ -2373,21 +2566,21 @@ int main(int argc, char **argv)
     refuse_noreplace = 1;
     assert(no_rename2(race_dir) && entries_with(race_dir, COPY_TEMP) == 0);
     rename_unprotected = 0;
-    assert(copy_item(src, at_home("Documents/race/copy2.txt")) == 0 && !rename_unprotected);
+    assert(copy_item(src, at_home("Documents/race/copy2.txt"), 0, NULL, -1) == 0 && !rename_unprotected);
     assert(same_text(at_home("Documents/race/copy2.txt"), "source\n") && entries_with(race_dir, COPY_TEMP) == 0);
     errno = 0;
-    assert(copy_item(src, at_home("Documents/race/copy.txt")) < 0 && errno == EEXIST);
+    assert(copy_item(src, at_home("Documents/race/copy.txt"), 0, NULL, -1) < 0 && errno == EEXIST);
     assert(same_text(at_home("Documents/race/copy.txt"), "other writer\n") && entries_with(race_dir, COPY_TEMP) == 0);
     write_file(at_home("Documents/race/a/one.txt"), "one\n");
     assert(mkdir(at_home("Documents/race/d"), 0755) == 0);
     write_file(at_home("Documents/race/d/theirs.txt"), "theirs\n");
     errno = 0;
-    assert(copy_item(at_home("Documents/race/a"), at_home("Documents/race/d")) < 0 && errno == EEXIST);
+    assert(copy_item(at_home("Documents/race/a"), at_home("Documents/race/d"), 0, NULL, -1) < 0 && errno == EEXIST);
     assert(same_text(at_home("Documents/race/d/theirs.txt"), "theirs\n") && !exists("Documents/race/d/one.txt"));
-    assert(copy_item(at_home("Documents/race/a"), at_home("Documents/race/a2")) == 0);
+    assert(copy_item(at_home("Documents/race/a"), at_home("Documents/race/a2"), 0, NULL, -1) == 0);
     assert(same_text(at_home("Documents/race/a2/one.txt"), "one\n") && entries_with(race_dir, COPY_TEMP) == 0);
     char *moving[] = { src };
-    transfer(moving, 1, at_home("Documents/race/c"), 1);
+    transfer(moving, 1, at_home("Documents/race/c"), 1, NULL);
     refuse_noreplace = 0;
     assert(error && strstr(msg, "cannot move within itself without overwrite protection: nothing was moved"));
     assert(same_text(src, "source\n") && !exists("Documents/race/c/src.txt"));
@@ -2410,7 +2603,7 @@ int main(int argc, char **argv)
         kids[i] = fork();
         assert(kids[i] >= 0);
         if (kids[i] == 0) {
-            go(at_home(i ? "Documents/race/c" : "Documents/race/a"), NULL);
+            go_pane(P, at_home(i ? "Documents/race/c" : "Documents/race/a"), NULL, 1);
             toggle_bookmark();
             _exit(0);
         }
@@ -2437,7 +2630,7 @@ int main(int argc, char **argv)
     put("Documents/clip-src/a b 中.txt", 0);
     put("clip-private/private.txt", 0);
     assert(symlink("../../clip-private/private.txt", at_home("Documents/clip-src/private-link")) == 0);
-    go(at_home("Documents/clip-src"), "a b 中.txt");
+    go_pane(P, at_home("Documents/clip-src"), "a b 中.txt", 1);
     ui_command_invoke(&files_commands, CMD_COPY);
     assert(nclip == 1 && clip_published && clipboard_has_files());
     assert(strstr(wl_clip_uris, "/Documents/clip-src/a%20b%20%E4%B8%AD.txt\r\n") && !strncmp(wl_clip_gnome, "copy\n", 5));
@@ -2445,11 +2638,11 @@ int main(int argc, char **argv)
     ui_command_invoke(&files_commands, CMD_SELECT_ALL);
     ui_command_invoke(&files_commands, CMD_COPY);
     assert(nclip == 2 && !clip_published && wl_clip_revision == prev_rev && !strstr(wl_clip_uris, "private"));
-    go(at_home("clip-private"), "private.txt");
+    go_pane(P, at_home("clip-private"), "private.txt", 1);
     ui_command_invoke(&files_commands, CMD_CUT);
     assert(nclip == 1 && clip_cut && !clip_published && wl_clip_revision == prev_rev);
     wl_clip_revision++; /* The manager re-offers the older bytes unchanged. */
-    go(at_home("Downloads/clip-dst"), NULL);
+    go_pane(P, at_home("Downloads/clip-dst"), NULL, 1);
     ui_command_invoke(&files_commands, CMD_PASTE);
     assert(!nclip && !exists("clip-private/private.txt") && exists("Downloads/clip-dst/private.txt") &&
            !exists("Downloads/clip-dst/a b 中.txt"));
@@ -2457,18 +2650,103 @@ int main(int argc, char **argv)
 
     /* A new external cut is copy-only; a cut initiated here still moves. */
     const char *external[] = { at_home("Documents/clip-src/a b 中.txt") };
-    assert(clipboard_set_files(external, 1, 1) == CLIPBOARD_OK);
+    assert(clipboard_set_files_tracked(external, 1, 1, NULL) == CLIPBOARD_OK);
     ui_command_invoke(&files_commands, CMD_PASTE);
     assert(exists("Documents/clip-src/a b 中.txt") && exists("Downloads/clip-dst/a b 中.txt"));
-    go(at_home("Documents/clip-src"), "a b 中.txt");
+    go_pane(P, at_home("Documents/clip-src"), "a b 中.txt", 1);
     ui_command_invoke(&files_commands, CMD_CUT);
     assert(nclip == 1 && clip_cut && clip_published && !strncmp(wl_clip_gnome, "cut\n", 4));
-    go(at_home("Downloads/clip-dst"), NULL);
+    go_pane(P, at_home("Downloads/clip-dst"), NULL, 1);
     ui_command_invoke(&files_commands, CMD_PASTE);
     assert(!nclip && !exists("Documents/clip-src/a b 中.txt") && exists("Downloads/clip-dst/a b 中 (2).txt"));
     assert(clipboard_clear(0) == CLIPBOARD_OK);
     puts("PASS a foreign cut preserves the source; a local shared cut moves it once");
 
+    /* Adversarial external clipboard paste: a non-shared path on the system
+     * clipboard is refused (container cannot exfiltrate private host files). */
+    put("clip-private/secret.txt", 0);
+    const char *non_shared[] = { at_home("clip-private/secret.txt") };
+    assert(clipboard_set_files_tracked(non_shared, 1, 0, NULL) == CLIPBOARD_OK);
+    go_pane(P, at_home("Downloads/clip-dst"), NULL, 1);
+    error = 0;
+    ui_command_invoke(&files_commands, CMD_PASTE);
+    assert(error && !exists("Downloads/clip-dst/secret.txt"));
+    assert(clipboard_clear(0) == CLIPBOARD_OK);
+    assert(unlink(at_home("clip-private/secret.txt")) == 0);
+    puts("PASS external clipboard paste rejects non-shared paths");
+    mk("Documents/clip-swap");
+    put("Documents/clip-swap/unique.txt", 0);
+    put("clip-private/unique.txt", 0);
+    const char *swap[] = { at_home("Documents/clip-swap/unique.txt") };
+    assert(clipboard_set_files_tracked(swap, 1, 0, NULL) == CLIPBOARD_OK);
+    swap_shared_parent = 1;
+    ui_command_invoke(&files_commands, CMD_PASTE);
+    assert(!swap_shared_parent && error && !exists("Downloads/clip-dst/unique.txt"));
+    assert(clipboard_clear(0) == CLIPBOARD_OK);
+    puts("PASS replacing a checked clipboard source parent does not redirect the copy");
+
+    struct pane capped = { .nlist = MAX_FILES, .cap = MAX_FILES + 1 };
+    assert(!new_entry(&capped, "too-many", 0, 0, 0, 0, 0, 0, 0, 0));
+    puts("PASS file count is capped independently of spare capacity");
+
+    /* Adversarial removable-drive .trashinfo: absolute Path= and '..' components
+     * are rejected when loading trash://. */
+    mk("Drives/usb");
+    mk("Drives/usb/.Trash-1000");
+    mk("Drives/usb/.Trash-1000/files");
+    mk("Drives/usb/.Trash-1000/info");
+    put("Drives/usb/.Trash-1000/files/bad_abs.txt", 0);
+    put("Drives/usb/.Trash-1000/files/bad_dotdot.txt", 0);
+    put("Drives/usb/.Trash-1000/files/good_rel.txt", 0);
+    write_file(at_home("Drives/usb/.Trash-1000/info/bad_abs.txt.trashinfo"),
+               "[Trash Info]\nPath=/etc/passwd\nDeletionDate=2026-01-01T00:00:00\n");
+    write_file(at_home("Drives/usb/.Trash-1000/info/bad_dotdot.txt.trashinfo"),
+               "[Trash Info]\nPath=../../secret.txt\nDeletionDate=2026-01-01T00:00:00\n");
+    write_file(at_home("Drives/usb/.Trash-1000/info/good_rel.txt.trashinfo"),
+               "[Trash Info]\nPath=subdir/good_rel.txt\nDeletionDate=2026-01-01T00:00:00\n");
+    put("Drives/usb/.Trash-1000/files/pipe.txt", 0);
+    assert(mkfifo(at_home("Drives/usb/.Trash-1000/info/pipe.txt.trashinfo"), 0600) == 0);
+    go_pane(P, TRASH_URL, NULL, 1);
+    for (int i = 0; i < P->nlist; i++) assert(strcmp(P->list[i].name, "pipe.txt"));
+    int saw_bad_abs = 0, saw_bad_dotdot = 0, saw_good_rel = 0;
+    for (int i = 0; i < P->nlist; i++) {
+        if (!strcmp(P->list[i].name, "bad_abs.txt")) saw_bad_abs = 1;
+        if (!strcmp(P->list[i].name, "bad_dotdot.txt")) saw_bad_dotdot = 1;
+        if (!strcmp(P->list[i].name, "good_rel.txt")) saw_good_rel = 1;
+    }
+    assert(!saw_bad_abs && !saw_bad_dotdot && saw_good_rel);
+    char held_files[PATH_MAX];
+    snprintf(held_files, sizeof held_files, "%s", at_home("Drives/usb/held"));
+    assert(rename(at_home("Drives/usb/.Trash-1000/files"), held_files) == 0);
+    assert(symlink("../../../clip-private", at_home("Drives/usb/.Trash-1000/files")) == 0);
+    struct trash_root opened_roots[16];
+    int roots_n = trash_roots(opened_roots, 16);
+    for (int i = 0; i < roots_n; i++) {
+        assert(!strstr(opened_roots[i].path, "/Drives/usb/"));
+        close(opened_roots[i].files);
+        close(opened_roots[i].info);
+    }
+    assert(exists("clip-private/unique.txt") && exists("Drives/usb/held/good_rel.txt"));
+    go_pane(P, at_home("Documents"), NULL, 1);
+    assert(base_remove_tree(at_home("Drives/usb")) == 0);
+    puts("PASS Trash refuses untrusted metadata and does not enter a substituted files directory");
+
+    char share[PATH_MAX], alternate[PATH_MAX];
+    snprintf(share, sizeof share, "%s/.local/share", scratch);
+    snprintf(alternate, sizeof alternate, "%s/other-share", scratch);
+    assert(rename(share, alternate) == 0 && symlink("../other-share", share) == 0);
+    put("Documents/stop-trash", 0);
+    go_pane(P, at_home("Documents"), "stop-trash", 1);
+    ui_command_invoke(&files_commands, CMD_DELETE);
+    assert(!exists("Documents/stop-trash") && exists("other-share/Trash/files/stop-trash"));
+    go_pane(P, TRASH_URL, "stop-trash", 1);
+    assert(index_of("stop-trash") >= 0);
+    snprintf(preserved_info, sizeof preserved_info, "%s/other-share/Trash/info/stop-trash.trashinfo", scratch);
+    run("an interrupted Trash payload deletion leaves its record", (const int[]){ 'e', 'y', END });
+    preserved_info[0] = '\0';
+    assert(exists("other-share/Trash/files/stop-trash") && exists("other-share/Trash/info/stop-trash.trashinfo"));
+    run("an empty Trash removes a payload and then its record", (const int[]){ 'e', 'y', END });
+    assert(!exists("other-share/Trash/files/stop-trash") && !exists("other-share/Trash/info/stop-trash.trashinfo"));
     puts("ALL PASSED");
     return 0;
 }

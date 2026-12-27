@@ -58,24 +58,6 @@ const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_t
     return "";
 }
 
-static void handle_closed(struct wl_toplevel *t, struct zwlr_foreign_toplevel_handle_v1 *h)
-{
-    struct wl_toplevel_list *l = t->owner;
-    if (l->ops->keep_closed) return;
-    for (struct wl_toplevel **p = &l->first; *p; p = &(*p)->next) {
-        if (*p == t) {
-            *p = t->next;
-            break;
-        }
-    }
-    for (struct wl_toplevel *o = l->first; o; o = o->next) {
-        if (o->parent == h) o->parent = NULL; /* its handle is gone with it */
-    }
-    if (l->ops->on_closed) l->ops->on_closed(t);
-    zwlr_foreign_toplevel_handle_v1_destroy(h);
-    free(t);
-}
-
 /* zwlr_foreign_toplevel_handle_v1 events, in wire order: the window's state
  * kept, then its program's hook. */
 static int handle_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
@@ -122,7 +104,18 @@ static int handle_event(const void *impl, void *target, uint32_t opcode, const s
         break;
     }
     case 5: if (ops->on_done) ops->on_done(t); break;
-    case 6: handle_closed(t, target); break;
+    case 6: { /* closed */
+        if (ops->keep_closed) break;
+        struct wl_toplevel **p = &t->owner->first;
+        while (*p && *p != t) p = &(*p)->next;
+        if (*p) *p = t->next;
+        for (struct wl_toplevel *o = t->owner->first; o; o = o->next)
+            if (o->parent == target) o->parent = NULL;
+        if (ops->on_closed) ops->on_closed(t);
+        zwlr_foreign_toplevel_handle_v1_destroy(target);
+        free(t);
+        break;
+    }
     case 7: t->parent = (struct zwlr_foreign_toplevel_handle_v1 *)a[0].o; break;
     }
     return 0;
@@ -147,10 +140,6 @@ static void new_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
 static void manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m)
 {
     struct wl_toplevel_list *l = data;
-    if (l->ops->on_finished) {
-        l->ops->on_finished(l);
-        return;
-    }
     zwlr_foreign_toplevel_manager_v1_destroy(m);
     l->mgr = NULL;
 }

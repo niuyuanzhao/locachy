@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "base.h"
 
@@ -67,7 +68,6 @@ int ui_label_mnemonic(const char *label, char *out, size_t size);
 struct ui_edit_spec {
     unsigned flags;
     size_t max_bytes, max_chars; /* zero = no extra limit; size includes the NUL */
-    const char *placeholder;
     int (*allow)(uint32_t cp, void *);
     /* Nonzero consumes input; returned strings are borrowed for this step. */
     int (*ime)(const struct ui_input *, const char **commit, const char **notice, void *);
@@ -90,20 +90,19 @@ int ui_edit_replace(struct ui_edit *, const char *text);
 int ui_edit_step(struct ui_edit *, const struct ui_input *);
 void ui_edit_draw(struct ui_edit *, struct ui_rect, uint32_t fg, uint32_t bg,
                   uint32_t selected_fg, uint32_t selected_bg);
-size_t ui_edit_at_cell(const struct ui_edit *, int col, int row);
 void ui_edit_wipe(struct ui_edit *);
 
 typedef uint64_t ui_row_id; /* 0 = no stable ID */
-enum ui_list_layout { UI_LIST_ROWS, UI_LIST_ROW_GRID, UI_LIST_COLUMN_GRID };
+enum ui_list_layout { UI_LIST_ROWS, UI_LIST_ROW_GRID };
 enum ui_list_flags {
-    UI_LIST_WRAP = 1u << 0, UI_LIST_KEEP_COLUMN = 1u << 1, UI_LIST_KEEP_HEADING = 1u << 2,
+    UI_LIST_WRAP = 1u << 0, UI_LIST_KEEP_HEADING = 1u << 2,
     UI_LIST_WHEEL_SCROLL = 1u << 3,
 };
 struct ui_list {
     struct ui_rect area;
     enum ui_list_layout layout;
     unsigned flags;
-    int count, selected, top; /* top is a physical row, or column for COLUMN_GRID */
+    int count, selected, top; /* top is a physical row */
     int columns, row_height, wheel_rows, page_rows, hit_base;
     int (*height)(int item, void *);
     int (*heading_of)(int item, void *);
@@ -121,7 +120,7 @@ struct ui_rect ui_list_item_rect(const struct ui_list *, int item); /* clipped t
 enum ui_command_projection { UI_CMD_MENU = 1, UI_CMD_TOOLBAR = 4, UI_CMD_HELP = 8 };
 enum ui_command_state {
     UI_CMD_HIDDEN = 1, UI_CMD_DISABLED = 2, UI_CMD_CHECKED = 4, UI_CMD_RADIO = 8,
-    UI_CMD_SUBMENU = 16, UI_CMD_SEPARATOR = 32,
+    UI_CMD_SUBMENU = 16,
 };
 struct ui_chord { int key, mods; };
 struct ui_command_set;
@@ -201,17 +200,20 @@ struct ui_pane {
     struct ui_kv_row (*line)(int index, char *buf, size_t size, void *arg);
     void *arg;
     ui_pane_put_fn put;
+    /* Optional fit-and-capture for plain rows; receives the full source text. */
+    void (*put_fit)(int col, int row, const char *text, int width, int pad, uint32_t fg, uint32_t bg);
 };
 void ui_pane_draw(struct ui_pane *pane);
 enum ui_pane_result ui_pane_key(struct ui_pane *pane, int key, int mods);
 
 /* Hooks run with the caller's arg. Zero-initialize for blocking input. A custom
- * wait returns a normal key or 0 on a wakeup; tick runs before each frame. */
+ * wait returns a normal key or 0 on a wakeup. */
+struct ui_app;
 struct ui_modal {
     int (*wait)(void *arg);
-    void (*tick)(void *arg);
-    int tick_ms; /* positive: wake periodically when wait is NULL */
     void (*underlay)(void *arg); /* optional repaint before drawing the widget */
+    int *quit_flag; /* set on quit; a nested modal setting it also exits this modal */
+    struct ui_app *parent; /* fallback help and quit policy */
 };
 
 /* --- Single-line modal text prompt --- */
@@ -221,7 +223,7 @@ struct ui_prompt {
     const char *bar_title;   /* NULL: draw overlay box at bottom instead of clearing screen */
     const char *title;       /* heading/question */
     const char *hint;        /* optional dim helper line (NULL = none) */
-    unsigned line_flags;     /* UI_LINE_* flags passed to ui_line_edit_key */
+    unsigned line_flags;     /* UI_LINE_* flags for the default editor */
     int select_all;          /* 1: initial text starts selected */
     void (*on_help)(void *arg);
     void *arg;
@@ -293,7 +295,6 @@ struct ui_pick {
     int show_back;           /* 1: draw Back button on bottom row */
     const char *(*label)(int i, char *buf, size_t size, void *arg);
     int (*match)(int i, const char *filter, void *arg);   /* NULL: str_find_ci(label, filter) */
-    int (*is_current)(int i, void *arg);                  /* optional "   (now)" marker */
     void (*on_help)(void *arg);
     /* Optional custom key handler. Return: 0 unhandled, 1 handled (redraw),
      * 2 handled & reload/rebuild list, -1 cancel, UI_FORM_QUIT quit. */
@@ -315,10 +316,9 @@ struct ui_pick {
     struct ui_edit *query; /* optional caller-owned editor; implies filterable */
     ui_row_id (*id)(int item, void *arg);
     int (*on_event)(const struct ui_input *, int item, void *arg); /* on_key return contract, includes wake */
-    /* Runs if still open after input; nonzero cancels before the next frame. */
-    int (*after_step)(int item, void *arg);
     unsigned flags; /* ui_pick_flags */
     int wheel_rows; /* positive lines per notch; 0 uses the list default */
+    const char *const *strings; /* fixed labels, taking precedence over label */
 };
 /* Returns 1 with *chosen set on selection, 0 on cancel, UI_FORM_QUIT on Quit/Close. */
 int ui_pick_run(const struct ui_pick *p, int *chosen);
@@ -361,6 +361,7 @@ struct ui_field_spec {
     int noptions, min, max, step;
     const struct ui_edit_spec *edit;
     const struct ui_field_ops *ops;
+    unsigned text_flags;
 };
 
 struct ui_field {
@@ -463,12 +464,34 @@ struct ui_aur_prov_pick {
     void (*on_help)(void *arg);
     void *arg;
     struct ui_modal modal;
-    char *notice;
-    size_t notice_size;
-    int *notice_error;
 };
-/* Display a dependency and its saved provider, or the available choices. */
-void ui_aur_provider_format(const struct aur_prov_need *need, char *out, size_t size);
-int ui_pick_aur_providers(const struct ui_aur_prov_pick *spec);
+/* Selectable pause banner, with caller-specific copy and resume instructions.
+ * A positive key_width selects the key list; otherwise providers are shown. */
+struct ui_aur_pause {
+    const struct aur_key *keys;
+    int nkeys;
+    const struct aur_prov_list *providers;
+    const char *heading, *intro, *after, *ready, *more;
+    const char *command;
+    int selected, hit_base, key_width, reserve;
+    int elaborate_keys;
+};
+/* A zero-height area measures; a report stream serializes the key banner. */
+int ui_aur_pause_draw(const struct ui_aur_pause *pause, struct ui_rect area, uint32_t bg, FILE *report);
+/* Return an owned provider command or a copy of the active key command/fallback. */
+char *ui_aur_pause_copy_text(const struct aur_prov_list *providers, const char *tool,
+                            const char *key_command, const char *fallback);
+
+/* Zero initialize; reusable until reset, which also releases the key list. */
+struct ui_aur_pause_state {
+    struct aur_key *keys;
+    int nkeys, key_cap, key_error;
+    struct aur_prov_list providers;
+};
+enum { UI_AUR_PAUSE_KEYS = 1, UI_AUR_PAUSE_PROVIDERS = 2 };
+void ui_aur_pause_reset(struct ui_aur_pause_state *state);
+int ui_aur_pause_feed_line(struct ui_aur_pause_state *state, const char *line, unsigned want);
+int ui_aur_pause_scan_file(struct ui_aur_pause_state *state, const char *path, const char *providers_path, unsigned want);
+int ui_aur_pause_pick_providers_notice(const struct ui_aur_prov_pick *spec, struct ui_notice *notice, const char *saved);
 
 #endif

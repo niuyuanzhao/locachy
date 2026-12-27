@@ -1,8 +1,8 @@
 #!/bin/sh
-# test-view-render.sh: view-render's test, run as root in the development
-# root with the source at /work: the samples made (and those of the formats
-# checked here), then the renderer and its tests built normally and with
-# ASan/UBSan, and each run.
+# test-view-render.sh: view-render's test, as root with a user of uid 1000:
+# the samples made (and those of the formats checked here), then the renderer
+# and its tests built normally and with ASan/UBSan, and each run. Its files
+# have fixed names (/tmp/view-test*): one run at a time.
 set -eu
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 dir=/tmp/view-test
@@ -102,6 +102,48 @@ with open(os.path.join(out, 'sample.fodt'), 'w') as f:
             '</office:meta>' + STYLES + AUTO + body(image) + '</office:document>')
 shutil.copy(os.path.join(out, 'sample.fodt'), os.path.join(out, 'fodt-by-content'))
 
+# A reflowable HTML page whose layout is small at the original size but
+# grows past VIEW_MAX_PAGES when its relative font size changes.
+with open(os.path.join(out, 'layout-limit.html'), 'w') as f:
+    f.write('<!DOCTYPE html><html><body><p>layout marker</p>'
+            '<div style="height:200000em">large block</div></body></html>')
+package('output-limit.odt', ODT, [('content.xml', head + '<office:document-content ' + NS + '>' +
+        '<office:body><office:text><text:p>' + '<text:s text:c="1000"/>' * 12000 +
+        '</text:p></office:text></office:body></office:document-content>')])
+package('xml-limit.odt', ODT, [('content.xml', head + '<office:document-content ' + NS + '>' +
+        '<office:body><office:text><text:p>' + ' ' * (33 << 20) +
+        '</text:p></office:text></office:body></office:document-content>')])
+with zipfile.ZipFile(os.path.join(out, 'many-entries.cbz'), 'w') as z:
+    z.writestr('page.png', red)
+    for i in range(32768):
+        z.writestr(f'metadata/{i}', '')
+with zipfile.ZipFile(os.path.join(out, 'large-entry.cbz'), 'w', compression=zipfile.ZIP_DEFLATED) as z:
+    z.writestr('page.png', red + b'\0' * (64 << 20))
+
+# Append a valid PDF Info dictionary and a signature field with a legal
+# hour-only time-zone suffix. The wire test exercises both date callers.
+objects = [b'<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>',
+           b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+           b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>',
+           b'<< /FT /Sig /T (Date field) /V << /M (D:20260102030405+01) >> >>',
+           b'<< /CreationDate (D:20260102030405+01) >>']
+with open(os.path.join(out, 'short-timezone.pdf'), 'wb') as f:
+    f.write(b'%PDF-1.4\n')
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(f.tell())
+        f.write(f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n')
+    xref = f.tell()
+    f.write(b'xref\n0 6\n0000000000 65535 f \n')
+    for off in offsets:
+        f.write(f'{off:010d} 00000 n \n'.encode())
+    f.write(f'trailer\n<< /Size 6 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+
+# A real multi-row G4 strip (all white, each row a vertical-0 code).
+# The same fixture decoder also opens normal G3/G4 samples in this suite.
+with open(os.path.join(out, 'long-fax.fax'), 'wb') as f:
+    f.write(b'\xff' * 5000 + bytes.fromhex('001001'))  # 40000 rows + EOFB
+
 # Camera RAW: linear DNGs of 16-bit RGB, the left half red and the right
 # blue (no colour matrix: LibRaw keeps the camera's RGB; neutral as shot),
 # one turned by its Orientation (6: a quarter clockwise); a .nef that is none.
@@ -194,6 +236,9 @@ book = {
     '/style.css': b'.jay { color: #0000ff; font-weight: bold }',
 }
 chm('sample.chm', book)
+chm('table-limit.chm', dict(book, **{'/#TOCIDX': b'\0' * (22 << 20),
+                                    '/#TOPICS': b'\0' * (22 << 20),
+                                    '/#STRINGS': b'\0' * (22 << 20)}))
 shutil.copy(os.path.join(out, 'sample.chm'), os.path.join(out, 'chm-by-content'))
 # The binary table of contents: #TOPICS' entries name a title (#STRINGS)
 # and an #URLTBL entry, whose #URLSTR entry holds the URL after 8 bytes;
@@ -550,6 +595,56 @@ int main(int argc, char **argv)
     test_chm("btoc.chm", 1);
     r = open_doc("broken.chm", 12);
     check(r.status != 0 && strstr(r.text, "CHM"), "broken.chm: OPEN fails: %s", r.text);
+    const char *const refused[] = { "xml-limit.odt", "output-limit.odt", "table-limit.chm", "many-entries.cbz", "long-fax.fax" };
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        r = open_doc(refused[i], 12);
+        check(r.status == EFBIG, "%s: OPEN enforces the decode budget (%d: %s)", refused[i], r.status, r.text);
+    }
+    r = open_doc("large-entry.cbz", 12);
+    struct view_request q = { .op = VIEW_PAGE };
+    check(r.status == 0 && r.pages == 1 && call(&q, NULL).status == EFBIG,
+          "large-entry.cbz: lazy comic page read refuses oversized decoded entry");
+
+    r = open_doc("short-timezone.pdf", 12);
+    q = (struct view_request){ .op = VIEW_PDF_SIGNATURES };
+    struct view_signature *sigs = NULL;
+    if (!r.status) r = call(&q, (void **)&sigs);
+    check(r.status == 0 && r.count == 1 && sigs && !strcmp(sigs[0].date, "2026-01-02 03:04:05 +01:00"),
+          "PDF: an hour-only signature time zone defaults to zero minutes");
+    free(sigs);
+
+    r = open_doc("sample.chm", 12);
+    check(r.status == 0 && r.pages > 1, "CHM: open for budget lifetime test");
+    q = (struct view_request){ .op = VIEW_EXPORT, .mode = 512 };
+    r = call(&q, NULL);
+    check(r.status == EFBIG, "CHM: decoding work is bounded per request (%d: %s)", r.status, r.text);
+    q.mode = 8192;
+    struct view_reply first = call(&q, NULL), second = call(&q, NULL);
+    check(first.status == 0 && second.status == 0 && first.size && first.size == second.size,
+          "CHM: prior budget failure and repeated reads do not consume the next request's allowance");
+    q = (struct view_request){ .op = VIEW_LAYOUT, .ax = 420, .ay = 620, .bx = 18, .mode = 512 };
+    r = call(&q, NULL);
+    q = (struct view_request){ .op = VIEW_PAGE };
+    struct view_reply prior = call(&q, NULL);
+    check(r.status == VIEW_LAYOUT_RESTORED && strstr(r.text, "Decoded data exceeds") && !prior.status && fabsf(prior.pw - 400) < 0.5f,
+          "CHM: rollback verifies the old layout using its own work budget (%d: %s)", r.status, r.text);
+
+    r = open_doc("layout-limit.html", 12);
+    q = (struct view_request){ .op = VIEW_PAGE };
+    struct view_reply before = call(&q, NULL);
+    q = (struct view_request){ .op = VIEW_LAYOUT, .ax = 400, .ay = 100, .bx = 160 };
+    struct view_reply rejected = call(&q, NULL);
+    q = (struct view_request){ .op = VIEW_PAGE };
+    struct view_reply after = call(&q, NULL);
+    check(!r.status && !before.status && rejected.status == VIEW_LAYOUT_RESTORED && !after.status && before.pw == after.pw && before.ph == after.ph,
+          "LAYOUT: a page-limit failure preserves the old layout (%d: %s)", rejected.status, rejected.text);
+    r = open_doc("short-timezone.pdf", 12);
+    q = (struct view_request){ .op = VIEW_LAYOUT, .ax = 400, .ay = 100, .bx = 12 };
+    rejected = call(&q, NULL);
+    q = (struct view_request){ .op = VIEW_PAGE };
+    after = call(&q, NULL);
+    check(!r.status && rejected.status != 0 && rejected.status != VIEW_LAYOUT_RESTORED && after.status != 0,
+          "LAYOUT: an unrecoverable failure leaves no usable session");
     close(sock);
     int status = -1;
     pid_t got;
@@ -569,8 +664,11 @@ status=0
 for build in normal sanitize; do
     flags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE"
     [ "$build" = normal ] || flags="$flags -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-    # As make.sh builds it.
-    gcc $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" $(pkg-config --cflags $VIEW_PKGS) \
+    # Link the same renderer and libraries as make.sh. Keep the cancellation
+    # rendezvous and the exact libpaper suppression out of production.
+    test_flags=-DVIEW_RENDER_TEST
+    [ "$build" = normal ] || test_flags="$test_flags -DVIEW_TEST_PAPER_LSAN"
+    gcc $flags $test_flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" $(pkg-config --cflags $VIEW_PKGS) \
         "$src/progs/view-render.c" "$src/progs/view-image.c" \
         $BASE_TEST_LINK $(pkg-config --libs $VIEW_PKGS) -lmupdf -lchm -o "$dir/view-render-$build"
     # The test links view-image.c too, for ImageMagick's policy in it.

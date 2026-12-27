@@ -105,13 +105,15 @@ static int run_client(const char *dir, int (*fn)(int, char **), int argc, char *
     return WEXITSTATUS(status);
 }
 
+static int window_client_wrap(int argc, char **argv) { return seat_client(SEAT_CLIENT_WINDOW, argc, argv); }
+
 static int client(const char *dir, int argc, char **argv, const char *answer, char *got, size_t size)
 {
-    return run_client(dir, window_client, argc, argv, answer, got, size);
+    return run_client(dir, window_client_wrap, argc, argv, answer, got, size);
 }
 
-static int open_client_wrap(int argc, char **argv) { return app_client(0, argc, argv); }
-static int stop_client_wrap(int argc, char **argv) { return app_client(1, argc, argv); }
+static int open_client_wrap(int argc, char **argv) { return seat_client(SEAT_CLIENT_OPEN, argc, argv); }
+static int stop_client_wrap(int argc, char **argv) { return seat_client(SEAT_CLIENT_STOP, argc, argv); }
 
 static void wait_command(const char *packet, size_t len)
 {
@@ -381,7 +383,8 @@ int main(void)
     assert(client(dir, 2, view, "error the seat does not take window requests now", got, sizeof got) == 1);
     assert(strcmp(got, "window view /home/u/a b.pdf") == 0);
     char *shell[] = { "shell" }, *bad_page[] = { "settings", "bogus" };
-    assert(window_client(1, shell) == 2 && window_client(2, bad_page) == 2 && window_client(0, shell) == 2);
+    assert(seat_client(SEAT_CLIENT_WINDOW, 1, shell) == 2 && seat_client(SEAT_CLIENT_WINDOW, 2, bad_page) == 2 &&
+           seat_client(SEAT_CLIENT_WINDOW, 0, shell) == 2);
     char *app_vm[] = { "winmaint" }, *app_bad[] = { "window-view-1" }, *app_tor[] = { "--own-tor", "winmaint" };
     assert(run_client(dir, open_client_wrap, 1, app_vm, "ok open requested", got, sizeof got) == 0);
     assert(strcmp(got, "open winmaint") == 0);
@@ -389,11 +392,12 @@ int main(void)
     assert(strcmp(got, "stop winmaint") == 0);
     assert(run_client(dir, stop_client_wrap, 1, app_vm, "error no seat", got, sizeof got) == 1);
     assert(strcmp(got, "stop winmaint") == 0);
-    assert(app_client(1, 1, app_bad) == 2 && app_client(1, 2, app_tor) == 2 && app_client(1, 0, app_vm) == 2);
+    assert(seat_client(SEAT_CLIENT_STOP, 1, app_bad) == 2 && seat_client(SEAT_CLIENT_STOP, 2, app_tor) == 2 &&
+           seat_client(SEAT_CLIENT_STOP, 0, app_vm) == 2);
     char sock[300];
     snprintf(sock, sizeof sock, "%s/locachy-control.sock", dir);
     unlink(sock);
-    assert(window_client(2, settings) == 1); /* no window control: refused, not hung */
+    assert(seat_client(SEAT_CLIENT_WINDOW, 2, settings) == 1); /* no window control: refused, not hung */
     rmdir(dir);
     puts("PASS locachy-seat --window, --open, and --stop send one bounded request and report the answer");
     return 0;

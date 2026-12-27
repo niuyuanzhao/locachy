@@ -33,7 +33,7 @@ LOCachy 自己不保存混音器状态（`alsactl store`），所以每次设成
 
 ### 宿主与容器的音频边界
 
-`/run/pipewire` 与 `/run/pulse` 的目录权限均为 `0700`、属主为 `pipewire:pipewire`，只有音频守护进程与 root 可以进入。应用容器看不到原始 ALSA 设备，也接触不到宿主套接字或管理套接字：`locachy-app` 仅把 `restricted/` 目录绑定挂载到容器中（挂载目录而非单个套接字文件，这样即使音频服务重启并重建套接字，运行中的容器依然能重新连上）。
+`/run/pipewire` 的目录权限为 `2710`、属主为 `pipewire:root`，`/run/pulse` 为 `0700`、属主为 `pipewire:pipewire`，只有音频守护进程与 root 可以进入；前者也允许已放弃特权（capabilities）的 root 程序进入，例如发送本机画面和声音的程序。应用容器看不到原始 ALSA 设备，也接触不到宿主套接字或管理套接字：`locachy-app` 仅把 `restricted/` 目录绑定挂载到容器中（挂载目录而非单个套接字文件，这样即使音频服务重启并重建套接字，运行中的容器依然能重新连上）。
 
 按照 `50-locachy-access.conf`，所有 `"restricted"` 级别的 PipeWire 或 PulseAudio 客户端仅拥有 `default_permissions = "rx"`（只读与执行权限）：容器内的程序可以查看节点、播放音频和录音，但不能修改硬件配置文件、更改系统默认设备、调整其他程序的音频流、写入元数据或加载/卸载 PulseAudio 模块。宿主程序（包括 `/usr/local/bin/mixer`）通过 `/run/user/0/pipewire-0` 以 `"default"` 权限连接，可以完整管理设备、音频流、默认项与声卡配置文件。
 

@@ -175,13 +175,21 @@ class BootTransaction(unittest.TestCase):
         shutil.copyfile(SOURCE / "link/locachy_config.py", self.lib / "locachy_config.py")
         machine_facts(self.lib, "x86_64")
         script = (SOURCE / "link/locachy-boot").read_text()
+        # Keep the policy probe, but give it the synthetic mount table and
+        # block nodes. It must not inspect the build machine's root or swap.
+        probe = 'lsys.mountinfo_for("/", exact=True)'
+        exists = 'os.path.exists(source)'
+        self.assertEqual(script.count(probe), 1)
+        self.assertEqual(script.count(exists), 1)
+        script = script.replace(probe, 'lsys.mountinfo_for("/", exact=True, mountinfo="/proc/self/mountinfo")')
+        script = script.replace(exists, 'os.path.exists(os.environ["TEST_ROOT"] + "/root" + source)')
         # One pass, so the root inserted for one prefix is never rewritten for
         # another (a scratch directory under /var/ would be doubled).
         # Neither this host's root, devices nor command line.
         prefixes = re.compile("|".join(map(re.escape, ("/usr/", "/etc/", "/var/", "/efi", "/boot/", "/run/lock",
-                                                              "/sys/firmware/devicetree/", "/sys/devices",
-                                                              "/proc/1/root", "/proc/cmdline", "/proc/stat",
-                                                              "/sys/firmware/efi/efivars"))))
+                                                              "/sys/firmware/devicetree/", "/sys/devices", "/dev/block/",
+                                                              "/proc/1/root", "/proc/cmdline", "/proc/stat", "/proc/swaps",
+                                                              "/proc/self/mountinfo", "/sys/firmware/efi/efivars"))))
         script = prefixes.sub(lambda m: str(self.fs) + m.group(0), script)
         self.script = self.root / "boot.sh"
         self.script.write_text(script)
@@ -193,9 +201,13 @@ class BootTransaction(unittest.TestCase):
         self.running = self.fs / "proc/cmdline"
         self.running.parent.mkdir()
         self.running.write_text("quiet\n")
+        self.mountinfo = self.running.parent / "self/mountinfo"
+        self.mountinfo.parent.mkdir()
+        self.mountinfo.write_text("71 18 0:42 / / rw - overlay overlay rw\n")
+        (self.running.parent / "swaps").write_text("Filename Type Size Used Priority\n")
         self.kernel_package("/usr/lib/modules/fixture/vmlinuz", self.ORDER)
         self.helper = self.root / "double.py"
-        self.helper.write_text('''import fnmatch, gzip, os
+        self.helper.write_text('''import fnmatch, gzip, json, os
 from pathlib import Path
 import sys, time
 root = Path(os.environ["TEST_ROOT"])
@@ -213,6 +225,10 @@ if tool == "pacman":
         print(str(root / "root") + name)
 elif tool == "gen_init_cpio":
     (root / (role + ".producer")).touch()
+    for line in Path(args[0]).read_text().splitlines():
+        prefix = f"file {root}/root/etc/locachy/boot-policy "
+        if line.startswith(prefix):
+            (root / "boot-policy").write_bytes(Path(line[len(prefix):].rsplit(" ", 3)[0]).read_bytes())
     with (root / "producer-paths").open("a") as f:
         f.write(args[0] + "\\n")
     if os.environ.get("TEST_BLOCK"):
@@ -264,6 +280,28 @@ elif tool == "ukify":
     dst.write_bytes(head + (Path(src).read_bytes() if src else b"no initrd"))
 elif tool == "findmnt":
     print(root / "root/efi")
+elif tool == "lsblk":
+    assert "--inverse" in args and "blkid" in args, args
+    assert args[-1] == "/dev/mapper/fixture-root", args
+    mode = os.environ.get("TEST_LUKS_ROOT")
+    if mode == "missing":
+        sys.exit(32)
+    mapping = {"path": args[-1], "type": "crypt", "fstype": "btrfs"}
+    if mode == "mapped":
+        mapping["children"] = [{"path": "/dev/fixture-part", "type": "part", "fstype": "crypto_LUKS",
+                                "uuid": "8129ca5c-784a-47e7-921a-d7a952726599"}]
+    print(json.dumps({"blockdevices": [mapping]}))
+elif tool == "blkid":
+    if args == ["-c", "/dev/null", "-t", "LABEL=locachy-crypt", "-o", "device"]:
+        if os.environ.get("TEST_LUKS_ROOT") != "missing":
+            sys.exit(2)
+        print("/dev/fixture-part")
+    elif args == ["-p", "-o", "export", "/dev/fixture-part"] and os.environ.get("TEST_LUKS_ROOT") == "missing":
+        print("TYPE=crypto_LUKS\\nUUID=8129ca5c-784a-47e7-921a-d7a952726599")
+    elif args == ["-c", "/dev/null", "-t", "LABEL=locachy-swap-crypt", "-o", "device"]:
+        sys.exit(2)
+    else:
+        raise RuntimeError(args)
 elif tool == "modprobe":  # -S RELEASE -D NAME, or -aD ALIAS...
     base = root / "root/usr/lib/modules/fixture"
     needs = dict(line.split(":") for line in (base / "modules.dep").read_text().splitlines())
@@ -289,7 +327,7 @@ elif tool == "efi":
 else:
     raise RuntimeError(tool)
 ''')
-        for tool in ("pacman", "gen_init_cpio", "ukify", "findmnt", "sync", "efi", "modprobe", "modinfo", "depmod"):
+        for tool in ("pacman", "gen_init_cpio", "ukify", "findmnt", "lsblk", "blkid", "sync", "efi", "modprobe", "modinfo", "depmod"):
             self.write_double(tool)
         for path, text in ((self.bin / "uname", '#!/bin/sh\necho "${TEST_MACHINE:-x86_64}"\n'),
                            (self.fs / "usr/bin/kmod", "kmod")):
@@ -735,10 +773,34 @@ else:
             result = self.run_boot(*args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((self.root / "packed").read_text().split(), packed)
+            self.assertNotIn("require_luks=1", (self.root / "boot-policy").read_text())
         for args in (["--tpm"], [""], ["--luks", "--luks"]):
             wrong = subprocess.run([bash, script, "--required-modules", *args], env={"PATH": "/nonexistent"},
                                    capture_output=True, text=True, timeout=LIMIT)
             self.assertEqual((wrong.returncode, wrong.stdout), (2, ""), args)
+
+    def test_offline_luks_probe_uses_the_target_mount_and_stops_on_an_unreadable_backing_device(self):
+        cryptsetup = self.fs / "usr/bin/cryptsetup"
+        cryptsetup.write_text("cryptsetup")
+        cryptsetup.chmod(0o755)
+        (self.modules / "modules.builtin").write_text(
+            self.BUILTIN + "kernel/drivers/md/dm-crypt.ko\nkernel/fs/efivarfs/efivarfs.ko\n")
+        # Btrfs's subvolume is in the root field of proc mountinfo. The
+        # anonymous major:minor cannot be used as a block node.
+        self.mountinfo.write_text("71 18 0:42 /@installed / rw - btrfs /dev/mapper/fixture-root rw\n")
+        mapper = self.fs / "dev/mapper/fixture-root"
+        mapper.parent.mkdir(parents=True)
+        mapper.touch()
+        self.assertNothingMade(self.run_boot("--luks", TEST_LUKS_ROOT="unreadable"),
+                               "cannot identify the LUKS backing device for locachy-crypt")
+        self.assertFalse(self.target.exists())
+        for mode in ("mapped", "missing"):
+            with self.subTest(mode=mode):
+                result = self.run_boot("--luks", TEST_LUKS_ROOT=mode)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("no block topology for /dev/mapper/fixture-root" in result.stderr, mode == "missing")
+                self.assertIn("require_luks=1\nroot_luks_uuid=8129ca5c-784a-47e7-921a-d7a952726599\n",
+                              (self.root / "boot-policy").read_text())
 
     def test_the_boards_and_the_profiles_devicetrees_go_in_the_image(self):
         """Of the package's DeviceTrees, ukify gets those with the board in them (the first compatible of the

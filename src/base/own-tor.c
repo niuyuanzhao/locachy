@@ -10,18 +10,13 @@
 
 #include "base.h"
 #include "own-tor.h"
+#include "net-util.h"
 
 int own_tor_port(const char *value)
 {
-    unsigned long port = 0;
-    if (!value || value[0] == '\0') return OWN_TOR_DEFAULT_PORT;
-    if (value[0] == '0') return 0;
-    for (const char *p = value; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        port = port * 10 + (unsigned long)(*p - '0');
-        if (port > 65535) return 0;
-    }
-    return port == 9050 ? 0 : (int)port;
+    if (!value || !*value) return OWN_TOR_DEFAULT_PORT;
+    long long port = base_parse_uint(value, 1, 65535, 1);
+    return port < 0 || port == 9050 ? 0 : (int)port;
 }
 
 int own_tor_supported(const char *path)

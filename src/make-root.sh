@@ -48,30 +48,23 @@ die() { locachy_die make-root "$*"; }
 arch_fact() { python3 -I "$here/link/locachy_sys.py" arch "$@"; } # [--level LEVEL] FACT: locachy_sys.py's
 
 arguments=("$@")
-target= work_arg= cache_arg= level= cpu= install_id= resume=
+declare -A given=()
+level= resume=
 while [ "$#" -gt 0 ]; do
     case $1 in
-    --install-id)
-        [ "$#" -ge 2 ] || die "--install-id needs an ID"
-        install_id=$2; shift 2 ;;
     --resume) resume=1; shift ;;
-    --target-root|--work-dir|--cache-dir)
-        [ "$#" -ge 2 ] || die "$1 needs an absolute directory"
-        case $1 in
-        --target-root) [ -z "$target" ] || die "--target-root was given twice"; target=$2 ;;
-        --work-dir) [ -z "$work_arg" ] || die "--work-dir was given twice"; work_arg=$2 ;;
-        --cache-dir) [ -z "$cache_arg" ] || die "--cache-dir was given twice"; cache_arg=$2 ;;
-        esac
-        shift 2 ;;
-    --cpu)
-        [ "$#" -ge 2 ] || die "--cpu needs a CPU name (gcc's -march)"
-        [ -z "$cpu" ] || die "--cpu was given twice"; cpu=$2; shift 2 ;;
+    --install-id|--target-root|--work-dir|--cache-dir|--cpu)
+        [ "$#" -ge 2 ] || die "$1 needs a value (an ID, an absolute directory or gcc's -march name)"
+        [ -z "${given[$1]:-}" ] || die "$1 was given twice"
+        given[$1]=$2; shift 2 ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) [ -z "$level" ] || die "only one CPU level is accepted"; level=$1; shift ;;
     esac
 done
 [ "$#" -eq 0 ] || die "unexpected arguments"
+target=${given[--target-root]:-} work_arg=${given[--work-dir]:-} cache_arg=${given[--cache-dir]:-}
+cpu=${given[--cpu]:-} install_id=${given[--install-id]:-}
 level=${level:-$(arch_fact default_level)}
 target_arch=$(arch_fact --level "$level" arch) || die "LEVEL is, on this machine: $(arch_fact levels)"
 cpu=${cpu:-$level}
@@ -235,7 +228,7 @@ fi
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 
 repos=$here/link/locachy-repos
-grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no Arch mirror"
+grep -q '^[[:blank:]]*Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no Arch mirror"
 
 if [ -n "$resume" ]; then
     echo "== $level: build on mounted target $root, where the installation stopped (work: $work)"
@@ -272,27 +265,8 @@ for lv in $cachy; do packages+=("cachyos-$lv-mirrorlist"); done
 assume=()
 for name in $assume_installed; do assume+=(--assume-installed "$name"); done
 
-cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"
-if [ "$has_cachyos" = 0 ]; then :
-elif grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
-    cp /etc/pacman.d/cachyos-mirrorlist "$work/mirrors/"
-else
-    python3 -IB - "$here" >"$work/mirrors/cachyos-mirrorlist" <<'PY' || die "CachyOS mirror discovery failed"
-import sys
-sys.path.insert(0, sys.argv[1] + "/link")
-import locachy_install_keys as keys, locachy_sys as lsys
-for url in keys.cachyos_mirror_bases(lsys.load_helper("locachy-repos", extra_dirs=(sys.argv[1] + "/link",))):
-    print(f"Server = {url}$arch/$repo")
-PY
-fi
-for lv in $cachy; do
-    m=/etc/pacman.d/cachyos-$lv-mirrorlist
-    if grep -qs '^Server' "$m"; then grep '^Server' "$m" | sed "s/\\\$arch_$lv/x86_64_$lv/"
-    else sed -n 's|/\$arch/|/x86_64_'"$lv"'/|p' "$work/mirrors/cachyos-mirrorlist"; fi >"$work/mirrors/cachyos-$lv-mirrorlist"
-done
-if [ "$has_alhp" = 0 ]; then :
-elif grep -qs '^Server' /etc/pacman.d/alhp-mirrorlist; then grep '^Server' /etc/pacman.d/alhp-mirrorlist >"$work/mirrors/alhp-mirrorlist"
-else python3 -I "$repos" alhp-mirrors >"$work/mirrors/alhp-mirrorlist"; fi
+python3 -I "$here/link/locachy_install_keys.py" stage-mirrors "$work/mirrors" "$level" "$cpu" ||
+    die "the repositories' mirror lists could not be staged; the reason is above"
 for s in $repo_sections; do
     case ",${WITH_REPOS:-${repo_sections// /,}}," in *",$s,"*) ;; *) printf 'repo_%s="0"\n' "$s" ;; esac
 done >"$work/repos.rc"
@@ -329,11 +303,11 @@ teardown() {
     # caller owns the root/ESP mounts, which must stay intact on return.
     for ((i=${#owned_mounts[@]} - 1; i >= 0; i--)); do
         path=${owned_mounts[i]}
-        if [ "$path" = "$root/sys" ]; then
-            umount --lazy "$path" 2>/dev/null || failed=1
-        else
-            umount "$path" 2>/dev/null || failed=1
-        fi
+        case $path in
+        "$root/sys") umount --lazy "$path" || failed=1 ;;
+        "$root/dev") umount --recursive "$path" || failed=1 ;;
+        *) umount "$path" || failed=1 ;;
+        esac
     done
     owned_mounts=()
     [ "$failed" = 0 ] || die "a build mount could not be detached; target contents left intact"
@@ -362,14 +336,15 @@ if [ -n "$target" ]; then
     track_mount "$root/efi" -t tmpfs -o mode=0755,nosuid,nodev,noexec installer-esp
 fi
 track_mount "$root/var/cache/pacman/pkg" --bind "$cache"
-track_mount "$root/proc" -t proc proc -o nosuid,noexec,nodev
-track_mount "$root/sys" -o rbind,ro=recursive /sys
-for d in full null random tty urandom zero; do
-    touch "$root/dev/$d"
-    track_mount "$root/dev/$d" --bind "/dev/$d"
+for d in proc sys dev; do
+    ! mountpoint -q "$root/$d" || die "an API filesystem is already mounted at $root/$d"
 done
-ln -sfn /proc/self/fd "$root/dev/fd"
-track_mount "$root/dev/shm" -t tmpfs shm -o mode=1777,nosuid,nodev
+api_status=0
+locachy_mount_api_fs --ro-sys-bind "$root" || api_status=$?
+for d in proc sys dev; do
+    if mountpoint -q "$root/$d"; then owned_mounts+=("$root/$d"); fi
+done
+[ "$api_status" = 0 ] || die "could not mount the target's API filesystems"
 track_mount "$root/run" -t tmpfs run -o nosuid,nodev,mode=0755
 track_mount "$root/tmp" -t tmpfs tmp -o mode=1777,strictatime,nodev,nosuid
 
@@ -422,16 +397,14 @@ fi
 echo "== the system's repositories and keyring"
 python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors /etc/pacman.d --rc "$work/repos.rc" --root "$root" \
     >"$root/etc/pacman.conf" || die "locachy-repos failed"
-cp /etc/pacman.d/mirrorlist "$root/etc/pacman.d/mirrorlist"
-[ -z "$alhp" ] || cp "$work/mirrors/alhp-mirrorlist" "$root/etc/pacman.d/alhp-mirrorlist"
-# CachyOS's lists as this machine ranked them, over its packages' own (with
-# $arch_vN: the system's pacman is CachyOS's).
-for f in $([ "$has_cachyos" = 0 ] || echo cachyos-mirrorlist) \
-    $(for lv in $cachy; do echo "cachyos-$lv-mirrorlist"; done) .locachy-ranked; do
-    if [ "$f" = .locachy-ranked ] || grep -qs '^Server' "/etc/pacman.d/$f"; then
-        [ ! -f "/etc/pacman.d/$f" ] || cp "/etc/pacman.d/$f" "$root/etc/pacman.d/$f"
-    fi
-done
+# Install the same validated lists used by pacman above, not the raw inputs.
+cp -- "$work/mirrors/mirrorlist" "$root/etc/pacman.d/"
+[ -z "$alhp" ] || cp -- "$work/mirrors/alhp-mirrorlist" "$root/etc/pacman.d/"
+if [ "$has_cachyos" != 0 ]; then
+    cp -- "$work/mirrors/cachyos-mirrorlist" "$root/etc/pacman.d/"
+    for lv in $cachy; do cp -- "$work/mirrors/cachyos-$lv-mirrorlist" "$root/etc/pacman.d/"; done
+fi
+[ ! -f /etc/pacman.d/.locachy-ranked ] || cp -- /etc/pacman.d/.locachy-ranked "$root/etc/pacman.d/"
 # ALHP's keyring is not a package: its two files go where the keyring
 # packages put theirs.
 [ -z "$alhp" ] || cp "$repo_keys"/keyrings/alhp* "$root/usr/share/pacman/keyrings/"

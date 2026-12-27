@@ -141,7 +141,7 @@ static void incremental(void)
     CHECK(folds(s, &b, &f) == 2);
     uint64_t epoch = syntax_epoch(s);
     CHECK(buffer_splice(&b, 0, 0, "// prefix\n", 10) == 0);
-    syntax_edit(s, 0, 0, 10, 0, 0, 0, 0, 1, 0);
+    syntax_edit(s, &(struct syntax_edit){0, 0, 10, 0, 0, 0, 0, 1, 0});
     CHECK(syntax_epoch(s) != epoch && syntax_pending(s));
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     epoch = syntax_epoch(s);
@@ -154,7 +154,7 @@ static void incremental(void)
      * between the edit notification and completed incremental parse. */
     size_t start = buffer_line_start(&b, 2), end = buffer_line_start(&b, 5);
     buffer_splice(&b, start, end - start, NULL, 0);
-    syntax_edit(s, start, end, start, 2, 0, 5, 0, 2, 0);
+    syntax_edit(s, &(struct syntax_edit){start, end, start, 2, 0, 5, 0, 2, 0});
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
     n = folds(s, &b, &f);
@@ -164,12 +164,12 @@ static void incremental(void)
      * ranges, and reset immediately destroys even a valid old fold index. */
     epoch = syntax_epoch(s);
     CHECK(buffer_set(&b, "void f( {\n  if ( {\n", 19, 0) == 0);
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_epoch(s) != epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
     folds(s, &b, &f);
     CHECK(buffer_set(&b, "int x;\n", 7, 0) == 0);
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 0);
     syntax_free(s);
     buffer_free(&b);
@@ -184,12 +184,12 @@ static void syntax_not_braces(void)
     CHECK(folds(s, &b, &f) == 0);
     const char *siblings = "void a() {\n  x();\n} void b() {\n  y();\n}\n";
     CHECK(buffer_set(&b, siblings, strlen(siblings), 0) == 0);
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 2);
     size_t a = range(f, 2, 0, 2), z = range(f, 2, 2, 4);
     CHECK(f[a].parent == SIZE_MAX && f[z].parent == SIZE_MAX);
     CHECK(buffer_set(&b, "/* {\n comment }\n */\n", 20, 0) == 0);
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
     CHECK(folds(s, &b, &f) == 1);
     range(f, 1, 0, 2);
@@ -214,18 +214,18 @@ static void style(const char *lang, const char *text, const char *word, uint8_t 
     uint32_t *before = malloc(len * sizeof *before), *after = malloc(len * sizeof *after);
     CHECK(all && before && after);
     memset(all, 0xAD, len + 2);
-    syntax_paint(s, &b, 0, len, before, NULL);
-    syntax_paint(s, &b, 0, len, NULL, all + 1);
-    syntax_paint(s, &b, 0, len, after, NULL);
+    syntax_paint(s, &b, 0, len, before, NULL, NULL);
+    syntax_paint(s, &b, 0, len, NULL, all + 1, NULL);
+    syntax_paint(s, &b, 0, len, after, NULL, NULL);
     CHECK(memcmp(before, after, len * sizeof *before) == 0 && all[0] == 0xAD && all[len + 1] == 0xAD);
     uint8_t one = 0xFF;
-    syntax_paint(s, &b, at, at + 1, NULL, &one);
+    syntax_paint(s, &b, at, at + 1, NULL, &one, NULL);
     if (all[at + 1] != want || one != want) {
         fprintf(stderr, "FAIL %s '%s' @%s flags=%u (one=%u), expected %u\n", lang, word,
                 syntax_capture_at(s, &b, at), all[at + 1], one, want);
         exit(1);
     }
-    syntax_paint(s, &b, at, at, NULL, &one);
+    syntax_paint(s, &b, at, at, NULL, &one, NULL);
     CHECK(one == want);
     free(all);
     free(before);
@@ -250,7 +250,7 @@ static void styles(void)
     style("Markdown", "***both***\n", "both", SYNTAX_STYLE_BOLD | SYNTAX_STYLE_ITALIC);
     style("Markdown", "[link](https://example.org)\n", "link", SYNTAX_STYLE_UNDERLINE);
     uint8_t normal[4] = { 9, 9, 9, 9 };
-    syntax_paint(NULL, NULL, 0, 4, NULL, normal);
+    syntax_paint(NULL, NULL, 0, 4, NULL, normal, NULL);
     CHECK(normal[0] == 0 && normal[3] == 0);
     puts("PASS real highlight captures: Breeze keyword/constant bold, comment/docstring/type normal; Markdown bold/italic/underline compose");
 }
@@ -284,10 +284,10 @@ static void budget_and_off(void)
     CHECK(folds(s, &b, &f) == count * 2);
     printf("PASS actual 1 MiB C parse uses %d budget slices; no stale/incomplete fold ranges\n", slices);
     /* Cancelling a partial parse with a second edit resets its parser state. */
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_parse(s, &b, 1) == 0);
     CHECK(buffer_set(&b, "void x() {\n}\n", 13, 0) == 0);
-    syntax_edit(s, 0, len, 13, 0, 0, count * 5, 0, 2, 0);
+    syntax_edit(s, &(struct syntax_edit){0, len, 13, 0, 0, count * 5, 0, 2, 0});
     CHECK(syntax_parse(s, &b, 0) == 1 && folds(s, &b, &f) == 1);
     /* Above the existing highlighter limit both metadata APIs switch off. */
     len = (8u << 20) + 1;
@@ -295,11 +295,11 @@ static void budget_and_off(void)
     CHECK(text);
     memset(text, 'x', len);
     CHECK(buffer_set(&b, text, len, 1) == 0);
-    syntax_reset(s);
+    syntax_edit(s, NULL);
     CHECK(syntax_parse(s, &b, 1) == -1 && syntax_off(s) && !syntax_pending(s));
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     uint8_t flags = 99;
-    syntax_paint(s, &b, 0, 1, NULL, &flags);
+    syntax_paint(s, &b, 0, 1, NULL, &flags, NULL);
     CHECK(flags == 0);
     CHECK(syntax_parse(s, &b, 0) == -1);
     syntax_free(s);
@@ -317,7 +317,7 @@ static void fixture_query(void)
     size_t at = buffer_line_start(&b, 3) + 3;
     CHECK(strcmp(syntax_capture_at(s, &b, at), "comment.documentation") == 0);
     uint8_t flags = 99;
-    syntax_paint(s, &b, at, at + 1, NULL, &flags);
+    syntax_paint(s, &b, at, at + 1, NULL, &flags, NULL);
     CHECK(flags == 0); /* verified Breeze Documentation is not italic */
     syntax_free(s);
     buffer_free(&b);

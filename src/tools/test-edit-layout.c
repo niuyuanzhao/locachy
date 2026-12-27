@@ -19,10 +19,10 @@ int main(void)
     struct edit_layout l;
     assert(edit_layout_init(&l) == 0);
     rect_is(&l, 0, 0, 0, 101, 41);
-    assert(edit_layout_split(&l, 0, 1, 1) == 0);
+    assert(edit_layout_change(&l, 0, EDIT_LAYOUT_VERTICAL, 1) == 0);
     rect_is(&l, 0, 0, 0, 50, 41);
     rect_is(&l, 1, 51, 0, 50, 41);
-    assert(edit_layout_split(&l, 1, 2, 0) == 0);
+    assert(edit_layout_change(&l, 1, EDIT_LAYOUT_HORIZONTAL, 2) == 0);
     rect_is(&l, 1, 51, 0, 50, 20);
     rect_is(&l, 2, 51, 21, 50, 20);
     char *encoded = edit_layout_encode(&l);
@@ -46,17 +46,17 @@ int main(void)
     rect_is(&l, 0, 0, 0, 50, 41);
     assert(edit_layout_locate(l.root, full, -1,50, 35, &area) == l.root);
     assert(!edit_layout_locate(l.root, full, -1,0, 35, NULL));
-    assert(edit_layout_toggle(&l, 1) == 1);
+    assert(edit_layout_change(&l, 1, EDIT_LAYOUT_TOGGLE, 0) == 1);
     assert(s->vertical);
-    assert(edit_layout_remove(&l, 1) == 0);
+    assert(edit_layout_change(&l, 1, EDIT_LAYOUT_REMOVE, 0) == 0);
     rect_is(&l, 1, 51, 0, 50, 41);
-    assert(edit_layout_remove(&l, 0) == 0);
+    assert(edit_layout_change(&l, 0, EDIT_LAYOUT_REMOVE, 0) == 0);
     rect_is(&l, 0, 0, 0, 101, 41);
-    assert(edit_layout_remove(&l, 0) == -1);
-    assert(edit_layout_split(&l, 12, 1, 1) == -1);
+    assert(edit_layout_change(&l, 0, EDIT_LAYOUT_REMOVE, 0) == -1);
+    assert(edit_layout_change(&l, 12, EDIT_LAYOUT_VERTICAL, 1) == -1);
     for (int i = 0; i < 20; i++) {
-        assert(edit_layout_split(&l, 0, 1, i & 1) == 0);
-        assert(edit_layout_remove(&l, 0) == 0);
+        assert(edit_layout_change(&l, 0, (i & 1) ? EDIT_LAYOUT_VERTICAL : EDIT_LAYOUT_HORIZONTAL, 1) == 0);
+        assert(edit_layout_change(&l, 0, EDIT_LAYOUT_REMOVE, 0) == 0);
     }
     edit_layout_free(&l);
     assert(!l.root);

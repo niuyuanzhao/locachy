@@ -13,17 +13,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#ifdef __linux__
+#include <linux/openat2.h>
 #include <sys/fsuid.h>
-#include <sys/signalfd.h>
-#endif
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "base.h"
 #include "file-io.h"
+
+#ifndef SYS_openat2
+#define SYS_openat2 437 /* include/uapi/asm-generic/unistd.h */
+#endif
 
 int base_user(uid_t uid, struct base_user *out)
 {
@@ -39,7 +43,6 @@ int base_user(uid_t uid, struct base_user *out)
     return 0;
 }
 
-#ifdef __linux__
 int base_signalfd_open(const int *sigs, size_t n, int nonblock, sigset_t *oldmask)
 {
     if (!sigs || !n) { errno = EINVAL; return -1; }
@@ -74,8 +77,6 @@ int base_signalfd_drain(int fd, void (*cb)(int sig, void *), void *arg)
     }
 }
 
-void base_fsuid(int on, uid_t uid, gid_t gid) { setfsgid(on ? gid : 0); setfsuid(on ? uid : 0); }
-
 int base_as_user(int on)
 {
     static _Thread_local uid_t old_uid;
@@ -91,20 +92,55 @@ int base_as_user(int on)
         uid = user.uid; gid = user.gid;
         old_uid = (uid_t)setfsuid((uid_t)-1);
         old_gid = (gid_t)setfsgid((gid_t)-1);
-        base_fsuid(1, uid, gid);
+        setfsgid(gid);
+        setfsuid(uid);
     } else {
         setfsuid(uid);
         setfsgid(gid);
     }
     if ((uid_t)setfsuid((uid_t)-1) != uid || (gid_t)setfsgid((gid_t)-1) != gid) {
-        if (on) { setfsuid(old_uid); setfsgid(old_gid); }
+        if (on) {
+            setfsuid(old_uid);
+            setfsgid(old_gid);
+            if ((uid_t)setfsuid((uid_t)-1) != old_uid || (gid_t)setfsgid((gid_t)-1) != old_gid) _exit(127);
+        }
         errno = EPERM;
         return -1;
     }
     active = !!on;
     return 0;
 }
-#endif
+
+int base_user_enter(void)
+{
+    return geteuid() != 0 ? 0 : base_as_user(1) < 0 ? -1 : 1;
+}
+
+int base_user_leave(int entered, int result)
+{
+    int error = errno;
+    if (entered && base_as_user(0) < 0) _exit(127);
+    errno = error;
+    return result;
+}
+
+int base_user_open(const char *path, int flags, mode_t mode)
+{
+    int entered = base_user_enter();
+    return entered < 0 ? -1 : base_user_leave(entered, open(path, flags, mode));
+}
+
+int base_user_stat(const char *path, struct stat *st, int nofollow)
+{
+    int entered = base_user_enter();
+    return entered < 0 ? -1 : base_user_leave(entered, fstatat(AT_FDCWD, path, st, nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+}
+
+int base_user_unlink(const char *path)
+{
+    int entered = base_user_enter();
+    return entered < 0 ? -1 : base_user_leave(entered, unlink(path));
+}
 
 void base_close(int fd)
 {
@@ -344,21 +380,101 @@ ssize_t base_read_text(const char *path, char *out, size_t size)
     return n;
 }
 
-int base_memfd_sealed(const char *name, size_t size, const void *data)
+char *base_read_regular_alloc(int fd, const struct stat *st, size_t max, size_t *length)
 {
+    if (!S_ISREG(st->st_mode)) { errno = EINVAL; return NULL; }
+    if (max >= SSIZE_MAX || st->st_size < 0 || (uintmax_t)st->st_size > max) { errno = EFBIG; return NULL; }
+    size_t cap = st->st_size ? (size_t)st->st_size + 1 : max < 4095 ? max + 1 : 4096;
+    size_t used = 0;
+    char *buf = malloc(cap);
+    if (!buf) return NULL;
+    for (;;) {
+        ssize_t n = base_read_bytes_fd(fd, buf + used, cap - used);
+        if (n < 0) break;
+        used += (size_t)n;
+        if (used < cap) {
+            buf[used] = '\0';
+            *length = used;
+            return buf;
+        }
+        if (used > max) { errno = EFBIG; break; }
+        cap = cap > (max + 1) / 2 ? max + 1 : cap * 2;
+        char *next = realloc(buf, cap);
+        if (!next) break;
+        buf = next;
+    }
+    free(buf);
+    return NULL;
+}
+
+int base_stat_matches(const struct stat *a, const struct stat *b, unsigned fields)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           (!(fields & BASE_STAT_SIZE) || a->st_size == b->st_size) &&
+           (!(fields & BASE_STAT_MTIME) ||
+            (a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec)) &&
+           (!(fields & BASE_STAT_CTIME) ||
+            (a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec)) &&
+           (!(fields & BASE_STAT_MODE_OWNER) ||
+            (a->st_mode == b->st_mode && a->st_uid == b->st_uid && a->st_gid == b->st_gid));
+}
+
+int base_temp_open(int dirfd, const char *prefix, char *name, size_t size, int flags, mode_t mode)
+{
+    int fd = -1;
+    for (unsigned tries = 0; tries < 100; tries++) {
+        unsigned long long nonce;
+        if (getentropy(&nonce, sizeof nonce) < 0) break;
+        int n = snprintf(name, size, "%s%016llx", prefix, nonce);
+        if (n < 0 || (size_t)n >= size) { errno = ENAMETOOLONG; break; }
+        fd = openat(dirfd, name, flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) break;
+    }
+    if (size) name[0] = '\0';
+    return -1;
+}
+
+static int memfd_sized(const char *name, size_t size)
+{
+    if ((off_t)size < 0 || (uintmax_t)(off_t)size != size) { errno = EFBIG; return -1; }
     int fd = memfd_create(name ? name : "locachy", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0) return -1;
-    if ((off_t)size < 0 || (uintmax_t)(off_t)size != size) { errno = EFBIG; goto fail; }
-    if (data && size > 0) {
-        if (base_write_all(fd, data, size, 0) < 0 || lseek(fd, 0, SEEK_SET) < 0) goto fail;
-    } else if (ftruncate(fd, (off_t)size) < 0) goto fail;
-    int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-    if (data) seals |= F_SEAL_WRITE;
-    if (fcntl(fd, F_ADD_SEALS, seals) < 0) goto fail;
-    return fd;
-fail:
+    if (fd < 0 || ftruncate(fd, (off_t)size) == 0) return fd;
     base_close(fd);
     return -1;
+}
+
+static int memfd_seal(int fd, int readonly)
+{
+    return fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | (readonly ? F_SEAL_WRITE : 0));
+}
+
+int base_memfd_sealed(const char *name, size_t size, const void *data)
+{
+    int fd = memfd_sized(name, size);
+    if (fd < 0) return -1;
+    if ((!data || !size || (base_write_all(fd, data, size, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0)) &&
+        memfd_seal(fd, data != NULL) == 0) return fd;
+    base_close(fd);
+    return -1;
+}
+
+int base_memfd_create_mapped(const char *name, size_t size, void **map_out)
+{
+    if (!map_out) { errno = EINVAL; return -1; }
+    *map_out = NULL;
+    if (!size) { errno = EINVAL; return -1; }
+    int fd = memfd_sized(name, size);
+    if (fd < 0) return -1;
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { base_close(fd); return -1; }
+    *map_out = map;
+    return fd;
+}
+
+int base_memfd_finish_sealed(int fd, void *map, size_t size)
+{
+    return munmap(map, size) < 0 ? -1 : memfd_seal(fd, 1);
 }
 
 static int file_size_check(int fd, size_t bytes, int at_least)
@@ -490,6 +606,33 @@ int base_sticky_dir(const char *path)
     return rc;
 }
 
+int base_openat2(int dirfd, const char *path, int flags, unsigned long long resolve)
+{
+    const struct open_how how = { .flags = (unsigned)(flags | O_CLOEXEC), .resolve = resolve };
+    long fd = -1;
+    /* EAGAIN: a rename raced the lookup (openat2(2)); look it up again. */
+    for (int tries = 0; tries < 3 && fd < 0; tries++) {
+        fd = syscall(SYS_openat2, dirfd, path, &how, sizeof how);
+        if (fd < 0 && errno != EAGAIN && errno != EINTR) break;
+    }
+    return (int)fd;
+}
+
+int base_open_regular_nofollow(const char *path)
+{
+    if (!path || !*path) { errno = EINVAL; return -1; }
+    /* Reject dot components even though the resolver would safely accept '.'. */
+    const char *p = path;
+    while (*(p += strspn(p, "/"))) {
+        size_t len = strcspn(p, "/");
+        if (len > NAME_MAX || (len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.')) { errno = EINVAL; return -1; }
+        p += len;
+    }
+    if (p[-1] == '/') { errno = EISDIR; return -1; }
+    return base_openat2(AT_FDCWD, path, O_RDONLY | O_NONBLOCK, RESOLVE_NO_SYMLINKS);
+}
+
 static int remove_tree_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st;
@@ -526,21 +669,6 @@ static void mount_unescape(const char *src, size_t slen, char *dst, size_t dsize
     dst[o] = '\0';
 }
 
-static const char *next_tok(const char *p, const char **tok, size_t *len)
-{
-    *tok = p + strspn(p, " \t");
-    *len = strcspn(*tok, " \t\r\n");
-    return *len ? *tok + *len : NULL;
-}
-
-static void copy_tok(const char *tok, size_t len, char *dst, size_t dsize)
-{
-    if (!dsize) return;
-    if (len >= dsize) len = dsize - 1;
-    memcpy(dst, tok, len);
-    dst[len] = '\0';
-}
-
 struct base_mounts {
     struct base_mount_entry *entries;
     size_t count;
@@ -555,25 +683,32 @@ struct base_mounts *base_mount_load(const char *path)
     char *line = NULL;
     size_t cap = 0;
     int ok = 0;
+    /* What the kernel escapes in a name. A carriage return it does not: that belongs to the name. */
+    static const char blank[] = " \t\n";
     if (!m) goto done;
     while (getline(&line, &cap, f) >= 0) {
-        struct base_mount_entry e;
-        memset(&e, 0, sizeof e);
-        const char *p = line, *tok[6] = { 0 };
-        size_t len[6] = { 0 }, n = 0;
-        while (n < 6 && (p = next_tok(p, &tok[n], &len[n]))) n++;
-        if (n < 6 || sscanf(tok[2], "%u:%u", &e.major, &e.minor) != 2) continue;
-        e.mount_id = (int)strtol(tok[0], NULL, 10);
-        e.parent_id = (int)strtol(tok[1], NULL, 10);
-        mount_unescape(tok[3], len[3], e.root, sizeof e.root);
-        mount_unescape(tok[4], len[4], e.mountpoint, sizeof e.mountpoint);
-        copy_tok(tok[5], len[5], e.opts, sizeof e.opts);
-        /* Skip optional tagged fields up to "-" separator. */
-        while ((p = next_tok(p, &tok[0], &len[0])) != NULL && !(len[0] == 1 && tok[0][0] == '-')) {}
-        if (!p || !(p = next_tok(p, &tok[0], &len[0])) || !(p = next_tok(p, &tok[1], &len[1]))) continue;
-        copy_tok(tok[0], len[0], e.fstype, sizeof e.fstype);
-        mount_unescape(tok[1], len[1], e.source, sizeof e.source);
-        if (next_tok(p, &tok[2], &len[2])) copy_tok(tok[2], len[2], e.super_opts, sizeof e.super_opts);
+        struct base_mount_entry e = { 0 };
+        const char *fields[6] = { 0 };
+        char *save;
+        size_t n = 0;
+        const char *p;
+        for (p = strtok_r(line, blank, &save); p && n < 6; p = strtok_r(NULL, blank, &save))
+            fields[n++] = p;
+        if (n < 6 || sscanf(fields[2], "%u:%u", &e.major, &e.minor) != 2) continue;
+        e.mount_id = (int)strtol(fields[0], NULL, 10);
+        e.parent_id = (int)strtol(fields[1], NULL, 10);
+        mount_unescape(fields[3], strlen(fields[3]), e.root, sizeof e.root);
+        mount_unescape(fields[4], strlen(fields[4]), e.mountpoint, sizeof e.mountpoint);
+        base_copy_z(e.opts, sizeof e.opts, fields[5]);
+        /* Skip optional tagged fields up to the separator. */
+        while (p && strcmp(p, "-")) p = strtok_r(NULL, blank, &save);
+        const char *type = p ? strtok_r(NULL, blank, &save) : NULL;
+        const char *source = type ? strtok_r(NULL, blank, &save) : NULL;
+        if (!source) continue;
+        base_copy_z(e.fstype, sizeof e.fstype, type);
+        mount_unescape(source, strlen(source), e.source, sizeof e.source);
+        const char *options = strtok_r(NULL, blank, &save);
+        if (options) base_copy_z(e.super_opts, sizeof e.super_opts, options);
         if (!base_grow(&m->entries, &m->cap, m->count + 1, sizeof *m->entries)) goto done;
         m->entries[m->count++] = e;
     }
@@ -644,10 +779,11 @@ void base_mount_free(struct base_mounts *m)
     free(m);
 }
 
-int base_write_all(int fd, const void *data, size_t n, int is_socket)
+int base_write_all_cancel(int fd, const void *data, size_t n, int is_socket, const volatile sig_atomic_t *stop)
 {
     const unsigned char *p = data;
     while (n) {
+        if (stop && *stop) { errno = ECANCELED; return -1; }
         ssize_t w = is_socket ? send(fd, p, n, MSG_NOSIGNAL) : write(fd, p, n);
         if (w < 0 && errno == EINTR) continue;
         if (w < 0) return -1;
@@ -656,4 +792,9 @@ int base_write_all(int fd, const void *data, size_t n, int is_socket)
         n -= (size_t)w;
     }
     return 0;
+}
+
+int base_write_all(int fd, const void *data, size_t n, int is_socket)
+{
+    return base_write_all_cancel(fd, data, n, is_socket, NULL);
 }

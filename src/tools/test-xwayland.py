@@ -101,7 +101,7 @@ class Xinitrc(unittest.TestCase):
     def test_installed_with_a_persistent_xwayland_and_its_packages(self):
         rc = (SOURCE / "link/labwc-rc.xml").read_text()
         self.assertIn("<xwaylandPersistence>yes</xwaylandPersistence>", rc)
-        self.assertIn('"$src/link/labwc-xinitrc" /etc/locachy/labwc/xinitrc', (SOURCE / "make.sh").read_text())
+        self.assertIn("labwc-xinitrc:/etc/locachy/labwc/xinitrc", (SOURCE / "make.sh").read_text())
         packages = json.loads((SOURCE / "link/modules.json").read_text())["desktop"]["packages"]
         for package in ("xorg-xwayland", "xorg-xhost"):
             self.assertIn(package, packages)

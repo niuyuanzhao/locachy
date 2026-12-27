@@ -33,11 +33,13 @@ int duress_login_check(const char *user, const char *pw)
     } else {
         struct crypt_data *data = calloc(1, sizeof *data);
         const char *hash = data ? crypt_r(pw, stored, data) : NULL;
-        size_t want = strlen(stored);
-        int same = hash && hash[0] != '*' && strlen(hash) == want;
-        unsigned diff = 0;
-        for (size_t i = 0; same && i < want; i++) diff |= (unsigned char)hash[i] ^ (unsigned char)stored[i];
-        result = same && diff == 0 ? 1 : 0;
+        if (hash && hash[0] != '*') {
+            size_t want = strlen(stored);
+            int same = strlen(hash) == want;
+            unsigned diff = 0;
+            for (size_t i = 0; same && i < want; i++) diff |= (unsigned char)hash[i] ^ (unsigned char)stored[i];
+            result = same && diff == 0;
+        }
         if (data) {
             explicit_bzero(data, sizeof *data);
             free(data);

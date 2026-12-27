@@ -16,12 +16,13 @@
 #define keys_take test_keys_take
 #define keys_release test_keys_release
 #define screen_take test_screen_take
+#define screen_take_view test_screen_take_view
 #define screen_release test_screen_release
 #include "../base/control.c"
 #include <assert.h>
 #include <errno.h>
 
-static int taken_pointer = -1, keyboard_fd = -1, resumes, released, takes, unusable;
+static int taken_pointer = -1, keyboard_fd = -1, resumes, released, takes, unusable, views;
 void pointer_resume(void) { resumes++; }
 int pointer_take(int fd, const char *path)
 { assert(taken_pointer == -1 && strcmp(path, "/dev/input/event5") == 0); taken_pointer = fd; return 0; }
@@ -32,6 +33,13 @@ void keys_update(const int *fds, int count) { (void)fds; (void)count; abort(); }
 void keys_take(const int *fds, int count) { assert(count == 1); if (keyboard_fd >= 0) close(keyboard_fd); keyboard_fd = fds[0]; }
 void keys_release(void) { close(keyboard_fd); keyboard_fd = -1; }
 int screen_take(int fd) { close(fd); takes++; return !unusable || unusable-- == 0; }
+int screen_take_view(const char *name, int memfd, int eventfd, uint32_t w, uint32_t h, double scale)
+{
+    assert(strcmp(name, "view") == 0 && w == 1280 && h == 720 && scale == 1.5 && memfd != eventfd);
+    assert(close(memfd) == 0 && close(eventfd) == 0);
+    views++;
+    return 1;
+}
 void screen_release(void) { released++; }
 
 int main(void)
@@ -54,6 +62,15 @@ int main(void)
     assert(fcntl(old_keyboard, F_GETFD) < 0 && errno == EBADF);
     char message[32]; int n;
     assert(control_recv(pair[1], message, sizeof message, fds, &n) == 8 && n == 0 && strcmp(message, "released") == 0);
+    /* A view's screen instead of a lease: its two descriptors, then the keyboards as "take" has them. */
+    static const char view[] = "take-view\0" "1280\0" "720\0" "1500\0" "view";
+    const int given[3] = { data[0], data[1], data[0] };
+    control_shown();
+    assert(control_send(pair[1], view, sizeof view - 1, given, 3) == 0);
+    assert(control_service(NULL, 0, NULL) == 1 && views == 1 && takes == 1 && resumes == 2);
+    assert(keyboard_fd >= 0 && control_shown() == 1);
+    keys_release();
+    puts("PASS a view's screen comes with its size, scale and name, the keyboards after its two descriptors");
     /* A program that starts while its first lease is taken back before it came to use it: it waits for the next. */
     control_shown();
     takes = 0;

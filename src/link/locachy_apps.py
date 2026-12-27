@@ -66,30 +66,24 @@ class CatalogError(ValueError):
 
 
 # A preset requests access; saving it in packages grants that access only
-# after the user confirms it. Catalog updates never change a granted mode.
-GRANT_KEYS = frozenset(("host", "tor", "own_tor"))
+# after the user confirms it. Catalog updates never change a granted mode,
+# nor silently escalate container privileges (0 -> 1 or new directories).
+GRANT_KEYS = ("host", "tor", "own_tor")
+ESCALATION_BOOL_KEYS = frozenset(("network", "x11", "camera", "screencast", "gamepad"))
 _BOOL = (lambda v: v in ("0", "1"), "0 or 1")
 # Accept slash-led paths with at least one other character and no parent segment.
 _PATH = re.compile(r"/(?!$)(?!(?:[^/]*/)*\.\.(?:/|$))[^\n]+")
 _COMMAND = (lambda v: " " not in v and _PATH.fullmatch(v), "an absolute path")
 CHECKS = {
-    "host": _BOOL,
     "package": (lambda v: bool(PACKAGE.fullmatch(v)), "one package name"),
-    "extras": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
-    "optional": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
+    **dict.fromkeys(("extras", "optional"),
+                    (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces")),
     "command": _COMMAND,
     "wrapper": (lambda v: not v or _COMMAND[0](v), _COMMAND[1]),
     "arguments": (lambda v: len(v.encode()) <= 1000, "at most 1000 bytes (CONTAINER_ARGUMENTS, config.h)"),
-    "network": _BOOL,
-    "tor": _BOOL,
-    "own_tor": _BOOL,
+    **dict.fromkeys((*GRANT_KEYS, *ESCALATION_BOOL_KEYS, "seat_stop"), _BOOL),
     "own_tor_port": (lambda v: not v or (v.isdigit() and not v.startswith("0") and 1 <= int(v) <= 65535 and int(v) != 9050),
                      "a TCP port (1-65535, not 9050)"),
-    "camera": _BOOL,
-    "gamepad": _BOOL,
-    "seat_stop": _BOOL,
-    "screencast": _BOOL,
-    "x11": _BOOL,
     "directories": (lambda v: not v or all(_PATH.fullmatch(d) for d in v.split(":")),
                     "absolute paths separated by colons"),
     "desktop": (lambda v: all(DESKTOP.fullmatch(d) for d in v.split()), "desktop file names separated by spaces"),
@@ -248,15 +242,24 @@ def _directory(path):
 
 def switch(catalog, presets, meta):
     """Atomically switch catalog to presets and meta."""
-    _directory(os.path.dirname(catalog))
-    staging = catalog + ".new"
-    lsys.remove_path(staging)
-    write_catalog(presets, staging, meta)
-    if os.path.lexists(catalog):
-        cfg.exchange_paths(staging, catalog)
-        lsys.remove_path(staging)  # the previous catalog
-    else:
-        os.rename(staging, catalog)
+    parent = os.path.dirname(catalog)
+    _directory(parent)
+    staging = tempfile.mkdtemp(prefix=".apps-", dir=parent)
+    try:
+        lsys.remove_path(staging)
+        write_catalog(presets, staging, meta)
+        if os.path.lexists(catalog):
+            cfg.exchange_paths(staging, catalog)
+            lsys.remove_path(staging)  # the previous catalog
+        else:
+            os.rename(staging, catalog)
+        staging = ""
+        # Remove leftover staging directories from earlier interrupted switches.
+        for leftover in glob.glob(os.path.join(glob.escape(parent), ".apps-*")):
+            lsys.remove_path(leftover)
+    finally:
+        if staging and os.path.lexists(staging):
+            lsys.remove_path(staging)
 
 
 def copy_catalog(src, dest):
@@ -330,10 +333,23 @@ def packages(values):
     return " ".join(((values.get("package") or "") + " " + (values.get("extras") or "")).split())
 
 
+def _is_privilege_escalation(key, current_val, new_val):
+    """Return True if changing key from current_val to new_val widens access."""
+    if key in ESCALATION_BOOL_KEYS:
+        return new_val == "1" and current_val != "1"
+    if key == "directories":
+        old_dirs = {d for d in (current_val or "").split(":") if d}
+        new_dirs = {d for d in (new_val or "").split(":") if d}
+        return bool(new_dirs - old_dirs)
+    return False
+
+
 def merge_changes(current, base, new):
-    """Updates for keys still following their base preset; never change grants."""
+    """Updates for keys still following their base preset; never change grants
+    or silently escalate container privileges."""
     return {key: new.get(key) for key in sorted(set(base) | set(new))
-            if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)}
+            if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)
+            and not _is_privilege_escalation(key, current.get(key), new.get(key))}
 
 
 def _preset_base(path, old):
@@ -366,7 +382,7 @@ def compare(apps_dir, commit, conf_dir, signers):
         values = new[name][1]
         if changes := merge_changes(current, base[1], values):
             preview.append((name, list(changes), packages(current), packages(current | changes)))
-        for key in ("host", "tor", "own_tor"):
+        for key in GRANT_KEYS:
             before, after = current.get(key) == "1", values.get(key) == "1"
             if before != after:
                 (reviews.append((name, before, after)) if key == "host"
@@ -473,21 +489,16 @@ def generation(operation, cbase):
         raise ValueError(_("unknown generation operation"))
     state = os.path.join(cbase, "generation.state")
     ino = lambda name: (str(os.lstat(p).st_ino) if os.path.lexists(p := os.path.join(cbase, name)) else "-")
-    for step in (0, 1):
-        if step == 1:
-            if operation == "recover":
-                return
-            if operation == "build":
+    for request in (None, operation) if operation != "recover" else (None,):
+        if request is not None:
+            if request == "build":
                 if not all(os.path.lexists(os.path.join(cbase, part + ".new")) for part in ("upper", "work", "built")):
                     raise RuntimeError(_("the new build is incomplete"))
-                fd = os.open(cbase, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                try:
+                with lsys.owned_fd(os.open(cbase, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)) as fd:
                     if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
                         error = ctypes.get_errno()
                         raise OSError(error, os.strerror(error), cbase)
                     lsys.sync_directory(fd)
-                finally:
-                    os.close(fd)
                 cfg.atomic_write_bytes(state, b"build\n", 0o600)
             else:
                 if not os.path.isdir(os.path.join(cbase, "upper.prev")):

@@ -122,6 +122,7 @@ static void test_say(const char *, ...) __attribute__((format(printf, 1, 2)));
 #undef base_deadline_left_ms
 
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
+int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 
 static char dir[512];
 static char mounted[32];     /* the ESP at /efi in this process: its tree is DIR/esp-NAME */

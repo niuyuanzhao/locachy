@@ -22,6 +22,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "base.h"
+#include "control-center.h"
+#include "periph.h"
+#include "update-state.h"
+/* The runtime state files in STATUS_TEST_RUN, a directory of this test's own (-D). */
+#undef TABLET_STATE
+#undef KEEP_AWAKE_STATE
+#undef LOCACHY_PERIPH_STATE
+#undef UPDATE_STATE_FILE
+#define TABLET_STATE STATUS_TEST_RUN "/tablet"
+#define KEEP_AWAKE_STATE STATUS_TEST_RUN "/keep-awake"
+#define LOCACHY_PERIPH_STATE STATUS_TEST_RUN "/periph-state"
+#define UPDATE_STATE_FILE STATUS_TEST_RUN "/update-state"
+
 #include "../base/rc.c"
 #include "../base/status.c"
 #include "../base/power-supply.c"
@@ -200,6 +214,40 @@ static int send_power_uevent(void)
     return 0;
 }
 
+/* What one round of the caller's poll reports; the watch alone, at most limit ms. */
+static int poll_once(int limit, int *ms)
+{
+    struct pollfd p[BASE_STATUS_POLL_MAX];
+    int n = base_status_poll_prepare(p, BASE_STATUS_POLL_MAX, ms);
+    int wait = *ms < 0 || *ms > limit ? limit : *ms;
+    return base_status_poll_dispatch(p, n, poll(p, (nfds_t)n, wait), 0);
+}
+
+/* The one watch of the runtime state: each file sets its own bit. A change
+ * from before the watch was opened is reported at once, without an event. */
+static void test_run_watch(void)
+{
+    enum { ALL = BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE };
+    static const struct { const char *path; int bit; } files[] = {
+        { TABLET_STATE, BASE_STATUS_TABLET }, { KEEP_AWAKE_STATE, BASE_STATUS_AWAKE },
+        { UPDATE_STATE_FILE, BASE_STATUS_CHANGED }, { LOCACHY_PERIPH_STATE, BASE_STATUS_CHANGED },
+    };
+    int ms;
+    assert(mkdir(STATUS_TEST_RUN, 0700) == 0);
+    write_file(TABLET_STATE, "tablet=\"1\"\n", 0644);
+    assert((poll_once(0, &ms) & ALL) == ALL && ms == 0);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        int seen = 0;
+        write_file(files[i].path, "x=\"1\"\n", 0644);
+        for (int64_t until = now_ms() + LIMIT_MS; !(seen & files[i].bit) && now_ms() < until;) seen |= poll_once(LIMIT_MS, &ms);
+        assert(seen == files[i].bit);
+        assert(rename(files[i].path, STATUS_TEST_RUN "/other") == 0);
+        for (seen = 0; !(seen & files[i].bit);) seen |= poll_once(LIMIT_MS, &ms);
+        assert(seen == files[i].bit);
+    }
+    puts("PASS runtime state: one watch, each file reports its own change, and one from before the watch at once");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -207,6 +255,7 @@ int main(int argc, char **argv)
     const char *dir = argv[1];
     char supplies[1024], bat[1100];
     assert(mkdir(dir, 0700) == 0);
+    test_run_watch(); /* before anything else opens the watch or another source */
     write_file(RC_CONF, "service_bluetooth=\"1\"\n", 0644);
     write_file(BLUETOOTHD, "#!/bin/sh\nexit 0\n", 0755);
     snprintf(supplies, sizeof supplies, "%s/power_supply", dir);

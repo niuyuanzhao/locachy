@@ -8,5 +8,5 @@ prepare() {
     if declare -F _locachy_upstream_prepare >/dev/null; then
         _locachy_upstream_prepare || return
     fi
-    patch --batch --forward --fuzz=0 -d "$srcdir/intel-vaapi-driver-irql" -Np1 -i "$srcdir/vpp-bt709.patch"
+    _locachy_apply_patches "$srcdir/intel-vaapi-driver-irql" vpp-bt709.patch
 }

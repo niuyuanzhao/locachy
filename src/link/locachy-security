@@ -49,15 +49,17 @@ helper = partial(lsys.load_helper, script_file=__file__)
 
 def read_values(path=None):
     """The last valid assignment, with no shell evaluation or interpolation."""
-    values = {}
-    security = {"login_skip", "auto_lock", "lock_mode", "duress_enabled"} | set(BIOMETRIC_RC.values())
-    with Path(path or RC_CONF).open(encoding="utf-8") as source:
-        for line in source:
-            match = re.fullmatch(r'\s*([A-Za-z0-9_]+)=(?:"([^"\r\n]*)"|([^\s#"\r\n]*))\s*(?:#.*)?', line.rstrip("\r\n"))
-            if match:
-                values[match[1]] = match[2] if match[2] is not None else match[3]
-            elif any(re.match(r"\s*" + name + r"\s*=", line) for name in security):
-                raise RuntimeError("invalid security policy assignment")
+    security = {"login_skip", "auto_lock", "lock_mode", "duress_enabled", *BIOMETRIC_RC.values()}
+    text = Path(path or RC_CONF).read_text(encoding="utf-8")
+    for line in text.split("\n"):
+        key, sep, raw = line.partition("=")
+        key = key.strip()
+        if not sep or key not in security:
+            continue
+        parsed = cfg.parse_conf_text(line).get(key)
+        if parsed is None or (not raw.startswith('"') and any(c.isspace() or c == '"' for c in parsed)):
+            raise RuntimeError("invalid security policy assignment")
+    values = cfg.parse_conf_text(text)
     if values.get("lock_mode", "low") not in ("low", "normal", "high"):
         raise RuntimeError("invalid threat level")
     return values
@@ -146,10 +148,10 @@ def apply_policy(kind, value):
         cfg.transaction(SUDO_PAM, partial(_pam_transform, insert=insert))
         if kind == "remove-duress":
             subprocess.run([str(DURESS), "clear"], check=True)
-        if kind not in ("login-skip", "auto-lock", *BIOMETRIC_RC):
+        if kind in ("lock-mode", "duress", "remove-duress", "refresh"):
             if not BOOT.is_file():
                 raise RuntimeError("boot image builder is not installed")
-            subprocess.run([str(BOOT)], check=True)
+            subprocess.run([str(BOOT), "--no-prev"], check=True)
         if locachy_jobs.execution_mode() != "offline":
             os.kill(1, signal.SIGHUP)
         cfg.remove(MARKER)

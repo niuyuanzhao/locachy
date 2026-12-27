@@ -179,7 +179,7 @@ _base_pkg() { # DEFINE PKG...: DEFINE and the packages' flags, where all are ins
 
 base_features() {
     BASE_CFLAGS= BASE_LIBS= BASE_HAVE= IME_CFLAGS= IME_LIBS=
-    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio jsonc png wayland pipewire canberra openssl ime
+    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio jsonc png wayland gbm pipewire canberra openssl ime
     for _feature in "$@"; do
         case $_feature in
         freetype) _base_pkg CONFIG_FREETYPE freetype2 fontconfig ;;
@@ -191,6 +191,7 @@ base_features() {
         jsonc) _base_pkg CONFIG_JSONC json-c ;;
         png) _base_pkg CONFIG_PNG libpng ;;
         wayland) ! command -v wayland-scanner >/dev/null 2>&1 || _base_pkg CONFIG_WAYLAND wayland-client wayland-cursor xkbcommon ;;
+        gbm) _base_pkg CONFIG_GBM gbm ;;
         pipewire) _base_pkg CONFIG_PIPEWIRE libpipewire-0.3 ;;
         canberra) _base_pkg CONFIG_CANBERRA libcanberra ;;
         openssl) _base_pkg CONFIG_OPENSSL openssl ;;

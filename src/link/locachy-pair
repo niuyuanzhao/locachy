@@ -40,22 +40,74 @@ def read_psk_line(stream) -> str:
     return line.decode("ascii").lower()
 
 
+def public_status(args):
+    if args.cmd == "init":
+        data = peers.init_host(args.dir)
+        lines = [f"{key}={data[key]}" for key in ("host_id", "host_cert_sha256")]
+    else:
+        host = peers.load_host(args.dir) or {}
+        items = peers.list_peers(args.dir)
+        data = dict(initialized=bool(host), host_id=host.get("host_id", ""),
+                    host_cert_sha256=host.get("host_cert_sha256", ""), peer_count=len(items),
+                    **{f"{scope}_peers": sum(scope in p["scopes"] for p in items) for scope in peers.VALID_SCOPES})
+        lines = [f"initialized\t{int(data['initialized'])}", f"host_id\t{data['host_id']}",
+                 f"host_cert_sha256\t{data['host_cert_sha256']}", f"peers\t{data['peer_count']}"]
+    lsys.emit_status(data, args, lines, sort_keys=True)
+    return 0
+
+
+def public_peers(args):
+    listing = args.cmd == "list"
+    changing = args.cmd == "scopes"
+    revoking = args.cmd in ("revoke", "remove", "rm")
+    if listing:
+        records = peers.list_peers(args.dir, scope=args.scope)
+    elif revoking:
+        records = [peers.revoke_peer(args.peer, args.dir)]
+    else:
+        scopes = peers.normalize_scopes(args.scopes) if changing else None
+        rec = peers.get_peer(args.peer, args.dir)
+        if rec is None:
+            raise peers.PeerStoreError(f"peer not found: {args.peer}")
+        if scopes and not confirm(args.yes, "change scopes", f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
+                                   f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
+            print("Scopes unchanged.", file=sys.stderr)
+            return 1
+        records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir) if scopes else rec]
+    items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
+    if listing:
+        data = items
+        lines = ([f"{it['peer_id']}\t{it['name']}\t{','.join(it['scopes'])}\t{it['created_at']}\t"
+                  f"{it['client_cert_sha256'][:16]}" for it in items] if args.machine else
+                 [f"{it['peer_id']}  {it['name']}  [{','.join(it['scopes'])}]  "
+                  f"cert={it['client_cert_sha256'][:16] or '-'}  created={it['created_at']}"
+                  for it in items] or ["No paired devices."])
+    elif revoking:
+        data = {"revoked": items[0]}
+        lines = [f"Revoked peer: {items[0]['name']} ({items[0]['peer_id']})"]
+    else:
+        data = items[0]
+        lines = [f"{k}={','.join(v) if isinstance(v, list) else v}" for k, v in data.items()]
+    lsys.emit_status(data, args, lines, sort_keys=True)
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="locachy-pair", description="Manage LOCachy once-forever paired peers.")
     p.add_argument("--dir", default=None, help="Override peer store directory (default /etc/locachy/peers)")
     lsys.add_subcommands(p.add_subparsers(dest="cmd", required=True), {
-        "init": {"help": "Initialize host identity and TLS certificate", "json": True},
-        "status": {"help": "Show host identity and peer counts", "json": True},
-        "list": {"help": "List paired peers", "json": True,
+        "init": {"help": "Initialize host identity and TLS certificate", "json": True, "func": public_status},
+        "status": {"help": "Show host identity and peer counts", "json": True, "func": public_status},
+        "list": {"help": "List paired peers", "json": True, "func": public_peers,
                  "args": (("--scope", {"choices": peers.VALID_SCOPES}), ("--machine", {"action": "store_true"}))},
-        "show": {"help": "Show non-secret metadata for one peer", "json": True, "args": (("peer",),)},
-        **{name: {"help": "Revoke and remove a paired peer", "json": True, "args": (("peer",),)}
+        "show": {"help": "Show non-secret metadata for one peer", "json": True, "func": public_peers, "args": (("peer",),)},
+        **{name: {"help": "Revoke and remove a paired peer", "json": True, "func": public_peers, "args": (("peer",),)}
            for name in ("revoke", "remove", "rm")},
-        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "args": (
+        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "func": public_peers, "args": (
             ("peer",), ("scopes", {"nargs": "+", "metavar": "scope", "help": ", ".join(peers.VALID_SCOPES)}),
             ("--yes", {"action": "store_true", "help": "Confirm the change without the terminal question"}),
         )},
-        "add": {"help": "Add a once-forever paired peer", "args": (
+        "add": {"help": "Add a once-forever paired peer", "func": pair_or_export, "args": (
             ("--name", {"required": True, "help": "Human-readable device label"}),
             ("--scope", {"action": "append", "help": "Add a scope (or a comma-separated list)"}),
             ("--scopes", {"dest": "scope", "action": "extend", "nargs": "+",
@@ -73,60 +125,18 @@ def main() -> int:
                 ("--uri", "Print only the compact locachy-pair://v1 URI for extdisplay"),
                 ("--json", "Print full JSON bundle"), ("--yes", "Confirm pairing without the terminal question"))),
         )},
-        "export-client": {"help": "Unpack a pairing token into a client credential directory", "args": (
+        "export-client": {"help": "Unpack a pairing token into a client credential directory", "func": pair_or_export, "args": (
             ("--token", {"required": True, "help": "locachy-pair-v1:... token (or '-' for stdin)"}),
             ("--out-dir", {"help": "Output directory for client credentials "
                                    "(default: client/PEER_ID in the peer store, where the peripheral service reads them)"}),
+            ("--force", {"action": "store_true", "help": "Overwrite existing client credentials"}),
         )},
     })
     args = p.parse_args()
-    if args.cmd in ("init", "status", "list", "show", "scopes", "revoke", "remove", "rm"):
-        if args.cmd == "init":
-            data = peers.init_host(args.dir)
-            lines = [f"host_id={data['host_id']}", f"host_cert_sha256={data['host_cert_sha256']}"]
-        elif args.cmd == "status":
-            host = peers.load_host(args.dir)
-            items = peers.list_peers(args.dir)
-            data = {"initialized": host is not None, "host_id": host["host_id"] if host else "",
-                    "host_cert_sha256": host["host_cert_sha256"] if host else "", "peer_count": len(items),
-                    **{f"{scope}_peers": sum(scope in p["scopes"] for p in items) for scope in peers.VALID_SCOPES}}
-            lines = [f"initialized\t{int(data['initialized'])}", f"host_id\t{data['host_id']}",
-                     f"host_cert_sha256\t{data['host_cert_sha256']}", f"peers\t{data['peer_count']}"]
-        else:
-            if args.cmd == "list":
-                records = peers.list_peers(args.dir, scope=args.scope)
-            elif args.cmd in ("show", "scopes"):
-                scopes = peers.normalize_scopes(args.scopes) if args.cmd == "scopes" else None
-                rec = peers.get_peer(args.peer, args.dir)
-                if rec is None:
-                    raise peers.PeerStoreError(f"peer not found: {args.peer}")
-                if scopes and not confirm(args.yes, "change scopes",
-                                          f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
-                                          f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
-                    print("Scopes unchanged.", file=sys.stderr)
-                    return 1
-                records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir) if scopes else rec]
-            else:
-                records = [peers.revoke_peer(args.peer, args.dir)]
-            items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
-            if args.cmd == "list":
-                data = items
-                if args.machine:
-                    lines = [f"{it['peer_id']}\t{it['name']}\t{','.join(it['scopes'])}\t{it['created_at']}\t"
-                             f"{it['client_cert_sha256'][:16]}" for it in items]
-                else:
-                    lines = [f"{it['peer_id']}  {it['name']}  [{','.join(it['scopes'])}]  "
-                             f"cert={it['client_cert_sha256'][:16] or '-'}  created={it['created_at']}"
-                             for it in items] or ["No paired devices."]
-            elif args.cmd in ("show", "scopes"):
-                data = items[0]
-                lines = [f"{k}={','.join(v) if isinstance(v, list) else v}" for k, v in data.items()]
-            else:
-                data = {"revoked": items[0]}
-                lines = [f"Revoked peer: {items[0]['name']} ({items[0]['peer_id']})"]
-        lsys.emit_status(data, args, lines, sort_keys=True)
-        return 0
+    return args.func(args)
 
+
+def pair_or_export(args):
     export = args.cmd == "export-client"
     if export:
         bundle = peers.decode_bundle_token(sys.stdin.read() if args.token == "-" else args.token)
@@ -148,18 +158,21 @@ def main() -> int:
     if export or args.out_dir:
         store = peers._store_path(args.dir)
         out = Path(args.out_dir) if args.out_dir else store / "client" / bundle["peer_id"]
+        if export and not args.force and (out / "peer.json").exists():
+            raise peers.PeerStoreError(f"client credentials already exist at {out}; pass --force to overwrite")
         # Every directory from the store down is private, as the peripheral
         # service requires (root-owned, no access for others); elsewhere
         # only the credential directory itself is.
         between = [d for d in reversed(out.parents) if d == store or store in d.parents]
         for directory in (*between, out):
             locachy_config.ensure_private_dir(directory, err_cls=peers.PeerStoreError)
+        exclusive = export and not args.force
         for key, fname in (("host_cert_pem", "host-cert.pem"), ("client_cert_pem", "client-cert.pem"),
                            ("client_key_pem", "client-key.pem")):
             if bundle.get(key):
-                locachy_config.atomic_write_bytes(out / fname, bundle[key].encode("utf-8"), mode=0o600)
+                locachy_config.atomic_write_bytes(out / fname, bundle[key].encode("utf-8"), mode=0o600, exclusive=exclusive)
         meta = {"version": 1, **{k: bundle.get(k, "") for k in _CLIENT_META_KEYS}}
-        locachy_config.write_json_atomic(out / "peer.json", meta, mode=0o600, locked=False)
+        locachy_config.write_json_record(out / "peer.json", meta, locked=False, exclusive=exclusive)
     if export:
         print(f"Saved client credentials for peer {bundle['peer_id']} (host {bundle['host_id']}) to {out}")
         return 0

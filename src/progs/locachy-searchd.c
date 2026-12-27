@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -83,6 +84,9 @@
 #define SEARCH_ROOTS_MAX         32
 #define SEARCH_CLIENTS_MAX       16
 #define SEARCH_REQ_LINE_MAX      256
+#define SEARCH_CLIENT_IDLE_MS    5000   /* no input or output progress */
+#define SEARCH_RESULT_LINE_MAX   (SEARCH_PATH_MAX + SEARCH_NAME_MAX + SEARCH_SNIPPET_MAX + 64)
+#define SEARCH_RESPONSE_MAX      (160 + SEARCH_MAX_RESULTS * SEARCH_RESULT_LINE_MAX + 2)
 #define SEARCH_GHOST_TOP_N       20
 #define SEARCH_CRAWL_SLICE_DIRS  16
 #define SEARCH_WATCH_MIN_BUDGET  64
@@ -286,7 +290,10 @@ struct doc_worker {
 struct client_conn {
     int    fd;
     char   inbuf[SEARCH_REQ_LINE_MAX + 1];
-    size_t inlen;
+    size_t inlen, outlen, outoff, outcap;
+    int64_t deadline_ms;
+    char *outbuf;
+    int eof;
 };
 
 struct daemon_state {
@@ -528,6 +535,13 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
 
 /* --- Document text extraction (locachy-docscan, one file at a time) --- */
 
+static void skip_doc(struct daemon_state *ds, int64_t id)
+{
+    if (tx_step(ds, 0) == 0 && search_index_set_text(ds->idx, id, SEARCH_TEXT_SKIPPED, NULL, 0) != SEARCH_OK)
+        say("locachy-searchd: cannot update the text state of file %lld: %s",
+            (long long)id, search_index_errmsg(ds->idx));
+}
+
 static void worker_end(struct daemon_state *ds, int result)
 {
     struct doc_worker *w = &ds->worker;
@@ -539,10 +553,7 @@ static void worker_end(struct daemon_state *ds, int result)
             (long long)w->file_id, search_index_errmsg(ds->idx));
         ok = 0;
     }
-    if (!ok && w->file_id > 0 && tx_step(ds, 0) == 0 &&
-        search_index_set_text(ds->idx, w->file_id, SEARCH_TEXT_SKIPPED, NULL, 0) != SEARCH_OK)
-        say("locachy-searchd: cannot update the text state of file %lld: %s",
-            (long long)w->file_id, search_index_errmsg(ds->idx));
+    if (!ok && w->file_id > 0) skip_doc(ds, w->file_id);
     base_child_close(&w->child);
     /* An uninterruptible child can outlive the bounded kill wait. */
     pid_t reap = w->child.reaped ? 0 : w->child.pid;
@@ -562,30 +573,33 @@ static enum doc_readiness doc_state(const struct daemon_state *ds)
 
 /* --- Query socket (tools/SEARCH.md, "Query socket protocol") --- */
 
-/* len bytes to a client; a client that takes nothing for 2 s fails. 0, or -1. */
-static int client_write(int fd, const char *buf, size_t len)
+/* Only the poll loop sends bytes, one bounded response at a time. */
+static int client_queue(struct client_conn *c, const char *buf, size_t len)
 {
-    for (size_t sent = 0; sent < len;) {
-        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
-        struct pollfd p = { .fd = fd, .events = POLLOUT };
-        if (n >= 0) sent += (size_t)n;
-        else if (errno != EINTR && ((errno != EAGAIN && errno != EWOULDBLOCK) || poll(&p, 1, 2000) <= 0)) return -1;
+    if (len > SEARCH_RESPONSE_MAX - c->outlen) { errno = ENOBUFS; return -1; }
+    if (len > c->outcap - c->outlen) {
+        size_t cap = c->outcap ? c->outcap * 2 : 512;
+        while (cap < c->outlen + len) cap *= 2;
+        if (cap > SEARCH_RESPONSE_MAX) cap = SEARCH_RESPONSE_MAX;
+        char *p = realloc(c->outbuf, cap);
+        if (!p) return -1;
+        c->outbuf = p;
+        c->outcap = cap;
     }
+    memcpy(c->outbuf + c->outlen, buf, len);
+    c->outlen += len;
     return 0;
 }
-
-struct query_ctx { struct daemon_state *ds; struct client_conn *conn; };
 
 /* One request line: "S" (the status line), or "Q <names|content|all> <query>"
  * (the status line, layer 1 rows, then layer 2 rows, at most
  * SEARCH_MAX_RESULTS in all); every reply ends with "E", alone for a bad
  * request. Hits gone from disk leave the index after the reply. */
-static int handle_query_line(const char *line, size_t len, void *arg)
+static int handle_query_line(struct daemon_state *ds, struct client_conn *c, size_t len)
 {
-    const struct query_ctx *ctx = arg;
-    struct daemon_state *ds = ctx->ds;
-    int fd = ctx->conn->fd;
-    if (len && line[len - 1] == '\r') ctx->conn->inbuf[--len] = '\0';
+    const char *line = c->inbuf;
+    int output = 0;
+    if (len && line[len - 1] == '\r') c->inbuf[--len] = '\0';
     static const struct { const char *name; int layers; } scopes[] = { { "names", 1 }, { "content", 2 }, { "all", 3 } };
     const char *sp = len >= 4 && len <= SEARCH_REQ_LINE_MAX && line[0] == 'Q' && line[1] == ' ' ? strchr(line + 2, ' ') : NULL;
     size_t slen = sp ? (size_t)(sp - line - 2) : 0;
@@ -608,12 +622,12 @@ static int handle_query_line(const char *line, size_t len, void *arg)
                               (long long)files, (long long)docs,
                               ds->crawl.full || ds->crawl.items.n || doc_state(ds) >= DOC_READY,
                               !ds->cfg.search_docs ? "off" : ds->doc_paused_bat ? "paused" : "on");
-            (void)client_write(fd, sline, (size_t)sn);
+            output = client_queue(c, sline, (size_t)sn);
         }
     }
     int64_t gone[2 * SEARCH_GHOST_TOP_N];
     size_t ngone = 0, sent = 0;
-    for (int layer = 1; hits && layer <= 2 && sent < SEARCH_MAX_RESULTS; layer++) {
+    for (int layer = 1; !output && hits && layer <= 2 && sent < SEARCH_MAX_RESULTS; layer++) {
         if (!(layers & layer)) continue;
         size_t count = 0, dropped = 0;
         int rc = search_index_query(ds->idx, layer, query, SEARCH_MAX_RESULTS - sent, hits, &count);
@@ -623,16 +637,16 @@ static int handle_query_line(const char *line, size_t len, void *arg)
         }
         (void)search_index_filter_ghosts(hits, &count, SEARCH_GHOST_TOP_N, gone + ngone, SEARCH_GHOST_TOP_N, &dropped);
         ngone += dropped;
-        char rline[SEARCH_PATH_MAX + SEARCH_NAME_MAX + SEARCH_SNIPPET_MAX + 64];
+        char rline[SEARCH_RESULT_LINE_MAX];
         for (size_t i = 0; i < count; i++) {
             int n = snprintf(rline, sizeof rline, "R %d %s\t%s\t%s\t%s\n",
                              hits[i].layer, search_kind_name(hits[i].kind), hits[i].path, hits[i].name, hits[i].snippet);
-            if (n > 0 && (size_t)n < sizeof rline && client_write(fd, rline, (size_t)n) != 0) break;
+            if (n > 0 && (size_t)n < sizeof rline && (output = client_queue(c, rline, (size_t)n)) < 0) break;
         }
         sent += count;
     }
     free(hits);
-    (void)client_write(fd, "E\n", 2);
+    if (output < 0 || client_queue(c, "E\n", 2) < 0) return -1;
     for (size_t i = 0; i < ngone; i++)
         if (tx_step(ds, 0) == 0 && search_index_delete(ds->idx, 0, gone[i]) != SEARCH_OK)
             say("locachy-searchd: cannot drop file %lld: %s", (long long)gone[i], search_index_errmsg(ds->idx));
@@ -640,6 +654,46 @@ static int handle_query_line(const char *line, size_t len, void *arg)
 }
 
 /* --- Poll loop --- */
+
+static int client_step(struct daemon_state *ds, struct client_conn *c, short events)
+{
+    if (base_monotonic_ms() >= c->deadline_ms || (events & (POLLERR | POLLNVAL))) return -1;
+    if (c->outoff < c->outlen && (events & (POLLOUT | POLLHUP))) {
+        ssize_t n = send(c->fd, c->outbuf + c->outoff, c->outlen - c->outoff, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            c->outoff += (size_t)n;
+            c->deadline_ms = base_monotonic_ms() + SEARCH_CLIENT_IDLE_MS;
+            if (c->outoff == c->outlen) {
+                c->outoff = c->outlen = c->outcap = 0;
+                free(c->outbuf);
+                c->outbuf = NULL;
+            }
+        } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) ||
+                   (events & POLLHUP)) return -1;
+    }
+    if (c->outlen) return 0; /* Backpressure: finish the current reply first. */
+    if (c->eof) return -1;
+    char *end = memchr(c->inbuf, '\n', c->inlen);
+    if (!end && (events & (POLLIN | POLLHUP)) && c->inlen < sizeof c->inbuf) {
+        ssize_t n = recv(c->fd, c->inbuf + c->inlen, sizeof c->inbuf - c->inlen, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+        if (n <= 0) return -1; /* A partial request at EOF gets no reply. */
+        c->inlen += (size_t)n;
+        c->deadline_ms = base_monotonic_ms() + SEARCH_CLIENT_IDLE_MS;
+        end = memchr(c->inbuf, '\n', c->inlen);
+    }
+    size_t len = end ? (size_t)(end - c->inbuf) : c->inlen;
+    if (memchr(c->inbuf, '\0', len) || (!end && c->inlen == sizeof c->inbuf)) {
+        c->eof = 1;
+        return client_queue(c, "E\n", 2);
+    }
+    if (!end) return 0;
+    *end++ = '\0';
+    if (handle_query_line(ds, c, len) < 0) return -1;
+    c->inlen -= len + 1;
+    memmove(c->inbuf, end, c->inlen);
+    return 0;
+}
 
 enum { SEARCH_STOP = 1, SEARCH_RELOAD = 2 };
 static void signal_event(int sig, void *arg)
@@ -813,22 +867,51 @@ int main(void)
                         const struct search_pending_doc *job = &ds.doc_queue[ds.doc_head++];
                         ds.doc_count--;
                         struct stat st;
-                        if (lstat(job->path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-                            st.st_size > SEARCH_DOCSCAN_MAX_FILE) {
-                            if (tx_step(&ds, 0) == 0 && search_index_set_text(ds.idx, job->file_id, SEARCH_TEXT_SKIPPED, NULL, 0) != SEARCH_OK)
-                                say("locachy-searchd: cannot update the text state of file %lld: %s",
-                                    (long long)job->file_id, search_index_errmsg(ds.idx));
+                        int fd = base_openat2(AT_FDCWD, job->path, O_PATH, RESOLVE_NO_SYMLINKS);
+                        int valid = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                                    st.st_size > 0 && st.st_size <= SEARCH_DOCSCAN_MAX_FILE;
+                        if (!valid) {
+                            base_close(fd);
+                            skip_doc(&ds, job->file_id);
                             continue;
+                        }
+                        struct base_child_sandbox sb = { .flags = BASE_SANDBOX_NNP | BASE_SANDBOX_NONDUMPABLE };
+                        const struct base_child_sandbox *sb_ptr = NULL;
+                        if (getuid() == 0 || geteuid() == 0) {
+                            struct base_user primary;
+                            int have_primary = base_user(SEARCH_USER_UID, &primary) == 0;
+                            uid_t puid = have_primary ? primary.uid : (uid_t)SEARCH_USER_UID;
+                            gid_t pgid = have_primary ? primary.gid : (gid_t)SEARCH_USER_UID;
+                            if (st.st_uid == puid) {
+                                sb.uid = puid;
+                                sb.gid = pgid;
+                            } else if (st.st_uid == 0 || (st.st_mode & S_IROTH)) {
+                                sb.uid = (uid_t)65534;
+                                sb.gid = (gid_t)65534;
+                            } else {
+                                base_close(fd);
+                                skip_doc(&ds, job->file_id);
+                                continue;
+                            }
+                            sb.flags |= BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS |
+                                        BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_NEWNET;
+                            sb_ptr = &sb;
                         }
                         char *buf = malloc(SEARCH_DOCSCAN_MAX_OUT + 1);
                         sigset_t empty;
                         sigemptyset(&empty);
                         char *const argv[] = { (char *)bin, (char *)job->path, NULL };
                         struct base_deadline deadline = { CLOCK_MONOTONIC, now + SEARCH_DOCSCAN_TIMEOUT_MS };
+                        /* Carry the metadata-only probe on otherwise unused stdin.
+                         * The worker opens the original path with its own credentials. */
+                        struct base_fd_map probe = { .src = fd, .dst = STDIN_FILENO };
                         struct base_child_spec spec = { .path = bin, .argv = argv, .mask = &empty,
                             .flags = BASE_CHILD_DEFAULT_NULL | BASE_CHILD_CLOSE_FDS | BASE_CHILD_GROUP,
+                            .map = &probe, .nmaps = 1, .sandbox = sb_ptr,
                             .out = { .buf = buf, .cap = SEARCH_DOCSCAN_MAX_OUT + 1 }, .deadline = &deadline };
-                        if (!buf || base_child_start(&ds.worker.child, &spec) < 0) {
+                        int started = buf ? base_child_start(&ds.worker.child, &spec) : -1;
+                        base_close(fd);
+                        if (started < 0) {
                             say("locachy-searchd: cannot start %s: %s; extraction waits for the next change", bin, strerror(errno));
                             free(buf);
                             ds.doc_count = -1;
@@ -849,8 +932,10 @@ int main(void)
             { ds.ws.inotify_fd, POLLIN, 0 },
         };
         size_t polled_clients = ds.client_count, nchild = 0;
-        for (size_t i = 0; i < polled_clients; i++)
-            pfds[FIXED_FDS + i] = (struct pollfd){ .fd = ds.clients[i].fd, .events = POLLIN };
+        for (size_t i = 0; i < polled_clients; i++) {
+            const struct client_conn *c = &ds.clients[i];
+            pfds[FIXED_FDS + i] = (struct pollfd){ .fd = c->fd, .events = c->outlen ? POLLOUT : POLLIN };
+        }
         struct pollfd *child_fds = pfds + FIXED_FDS + polled_clients;
 
         if (!crawl_live && !ds.sweep_at_ms && ds.ws.unwatched.n)
@@ -867,6 +952,8 @@ int main(void)
                 if (ds.moves[i].ts_ms + SEARCH_BATCH_MS < dl) dl = ds.moves[i].ts_ms + SEARCH_BATCH_MS;
             if (dstate == DOC_PAUSED && ds.next_bat_check_ms < dl) dl = ds.next_bat_check_ms;
             if (ds.sweep_at_ms && ds.sweep_at_ms < dl) dl = ds.sweep_at_ms;
+            for (size_t i = 0; i < polled_clients; i++)
+                if (ds.clients[i].deadline_ms < dl) dl = ds.clients[i].deadline_ms;
             if (dl < INT64_MAX) {
                 timeout = base_deadline_left_ms(&(struct base_deadline){ CLOCK_MONOTONIC, dl });
                 if (timeout < 0) timeout = 0;
@@ -920,29 +1007,15 @@ int main(void)
         /* Clients from the last one down, so swap-remove keeps the rest in place. */
         for (size_t k = polled_clients; k > 0; k--) {
             size_t ci = k - 1;
-            if (!(pfds[FIXED_FDS + ci].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             struct client_conn *c = &ds.clients[ci];
-            char tmp[512];
-            ssize_t n = recv(c->fd, tmp, sizeof tmp, 0);
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
-            struct query_ctx ctx = { &ds, c };
-            struct base_lines lines = { .buf = c->inbuf, .cap = sizeof c->inbuf, .len = c->inlen,
-                                       .flags = BASE_LINES_LF, .line = handle_query_line, .arg = &ctx };
-            if (n <= 0) {
-                base_lines_finish(&lines); /* A partial request at EOF gets no reply. */
-            } else {
-                const char *nul = memchr(tmp, '\0', (size_t)n);
-                if (base_lines_feed(&lines, tmp, nul ? (size_t)(nul - tmp) : (size_t)n) == 0 && !nul) {
-                    c->inlen = lines.len;
-                    continue;
-                }
-                (void)client_write(c->fd, "E\n", 2);
-            }
-            close(ds.clients[ci].fd);
-            ds.clients[ci] = ds.clients[--ds.client_count];
+            if (client_step(&ds, c, pfds[FIXED_FDS + ci].revents) == 0) continue;
+            close(c->fd);
+            free(c->outbuf);
+            *c = ds.clients[--ds.client_count];
         }
         if (pfds[1].revents & POLLIN) {
-            for (;;) {
+            /* Yield even if the listener never runs out of connections. */
+            for (int accepted = 0; accepted < SEARCH_CLIENTS_MAX; accepted++) {
                 int cfd = accept4(ds.listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (cfd < 0) {
                     if (errno == EINTR) continue;
@@ -955,7 +1028,8 @@ int main(void)
                 socklen_t clen = sizeof cred;
                 if (ds.client_count < SEARCH_CLIENTS_MAX && getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
                     (cred.uid == 0 || cred.uid == (uid_t)SEARCH_USER_UID))
-                    ds.clients[ds.client_count++] = (struct client_conn){ .fd = cfd };
+                    ds.clients[ds.client_count++] = (struct client_conn){ .fd = cfd,
+                        .deadline_ms = base_monotonic_ms() + SEARCH_CLIENT_IDLE_MS };
                 else close(cfd);
             }
         }
@@ -966,7 +1040,10 @@ int main(void)
         worker_end(&ds, 0);
     }
     tx_step(&ds, 1);
-    for (size_t i = 0; i < ds.client_count; i++) close(ds.clients[i].fd);
+    for (size_t i = 0; i < ds.client_count; i++) {
+        close(ds.clients[i].fd);
+        free(ds.clients[i].outbuf);
+    }
     close(ds.listen_fd);
     (void)unlink(sock_path);
     close(sig_fd);

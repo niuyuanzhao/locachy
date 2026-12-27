@@ -19,6 +19,12 @@ def send(message):
     global fragment
     body = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode()
     frame = f"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncOnTeNt-LeNgTh: {len(body)}\r\n\r\n".encode() + body
+    # Large fixtures need not exercise fragmentation again.
+    if len(body) > 65536:
+        view = memoryview(frame)
+        while view:
+            view = view[os.write(1, view):]
+        return
     # Vary every boundary, including multibyte UTF-8 and header delimiter.
     while frame:
         n = [1, 2, 7, 3, 31, 5, 128][fragment % 7]
@@ -75,6 +81,9 @@ def main():
             if request["id"] == "apply-test":
                 assert request["result"]["applied"] is True
                 send({"method": "window/logMessage", "params": {"type": 3, "message": "apply acknowledged"}})
+            elif request["id"] == "apply-large":
+                assert request["result"]["applied"] is False
+                send({"method": "window/logMessage", "params": {"type": 3, "message": "large edit acknowledged"}})
             elif request["id"] == "apply-timeout":
                 assert request["result"]["applied"] is False
                 send({"method": "window/logMessage", "params": {"type": 3, "message": "apply expired"}})
@@ -120,9 +129,10 @@ def main():
             # More than pipe capacity: client must drain this without blocking stdout.
             os.write(2, b"server stderr test\n" * 12000)
             send({"id": "configuration-test", "method": "workspace/configuration", "params": {"items": [{"section": "test"}, {"section": "missing"}]}})
-            if MODE == "flood":
-                for _ in range(1300):
-                    send({"method": "window/logMessage", "params": {"type": 3, "message": "flood"}})
+            if MODE in ("flood", "queue-bytes"):
+                message = "flood" if MODE == "flood" else "x" * 65536
+                for _ in range(1300 if MODE == "flood" else 32):
+                    send({"method": "window/logMessage", "params": {"type": 3, "message": message}})
         elif method == "workspace/didChangeConfiguration":
             assert params["settings"]["test"]["flag"] is True
         elif method == "textDocument/didOpen":
@@ -183,6 +193,12 @@ def main():
             elif command == "apply-timeout":
                 send({"id": "apply-timeout", "method": "workspace/applyEdit", "params": {"label": "Expire", "edit": edit(next(iter(documents)))}})
                 reply(request, None)
+            elif command == "apply-large":
+                uri = next(iter(documents))
+                change = {"range": rng(), "newText": "a" * (16 * 1024 * 1024 - 1024)}
+                send({"id": "apply-large", "method": "workspace/applyEdit",
+                      "params": {"edit": {"changes": {uri: [change]}}}})
+                reply(request, None)
             elif command == "capabilities":
                 send({"method": "window/logMessage", "params": {"type": 3, "message": json.dumps(client_capabilities["workspace"], sort_keys=True)}})
                 reply(request, None)
@@ -222,7 +238,10 @@ def main():
             uri = next(iter(documents))
             reply(request, [{"name": "alpha", "kind": 12, "location": {"uri": uri, "range": rng()}}])
         elif method == "completionItem/resolve":
-            assert params["data"] == {"token": 3}
+            if MODE == "completion-defaults":
+                assert params["data"] == ("d" * 131072 if params["label"] != "own" else "explicit")
+            else:
+                assert params["data"] == {"token": 3}
             reply(request, {**params, "documentation": {"kind": "markdown", "value": "Resolved **help**"}})
         elif method == "codeAction/resolve":
             assert params["data"] == {"fix": 1}
@@ -233,8 +252,14 @@ def main():
             assert uri in documents
             d = documents[uri]
             if method == "textDocument/completion":
-                reply(request, {"isIncomplete": True, "items": [{"label": "alpha", "kind": 3, "detail": "function", "insertTextFormat": 1,
-                    "textEdit": {"insert": rng(0, 0), "replace": rng(), "newText": "alpha"}, "additionalTextEdits": [{"range": rng(0, 0), "newText": "prefix"}], "data": {"token": 3}}]})
+                if MODE == "completion-defaults":
+                    items = [{"label": f"item {i}"} for i in range(256)]
+                    reply(request, {"itemDefaults": {"data": "d" * 131072}, "items": [*items, {"label": "own", "data": "explicit"}]})
+                elif MODE == "completion-shape-limit":
+                    reply(request, [{"label": "a"}] * 90000)
+                else:
+                    reply(request, {"isIncomplete": True, "items": [{"label": "alpha", "kind": 3, "detail": "function", "insertTextFormat": 1,
+                        "textEdit": {"insert": rng(0, 0), "replace": rng(), "newText": "alpha"}, "additionalTextEdits": [{"range": rng(0, 0), "newText": "prefix"}], "data": {"token": 3}}]})
             elif method == "textDocument/signatureHelp":
                 reply(request, {"activeSignature": 0, "activeParameter": 1, "signatures": [{"label": "alpha(int a, int b)", "documentation": "signature", "parameters": [{"label": [6, 11]}, {"label": "int b"}]}]})
             elif method == "textDocument/hover":

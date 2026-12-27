@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <security/pam_appl.h>
@@ -92,6 +93,7 @@ static int converse(int n, const struct pam_message **msg, struct pam_response *
             explicit_bzero(line, sizeof line);
             if (!r[i].resp) {
                 for (int k = 0; k < i; k++) {
+                    if (r[k].resp) explicit_bzero(r[k].resp, strlen(r[k].resp));
                     free(r[k].resp);
                 }
                 free(r);
@@ -125,6 +127,9 @@ int auth_start(struct auth *a, const char *service, const char *user, int what)
         close(up[0]);
         close(down[1]);
         struct child c = { down[0], up[1] };
+        /* This child sees passwords. Exec by a PAM module resets dumpability. */
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+            dprintf(STDERR_FILENO, "auth: cannot disable process dumps: %s\n", strerror(errno));
         struct pam_conv conv = { converse, &c };
         pam_handle_t *h = NULL;
 #ifdef AUTH_TEST

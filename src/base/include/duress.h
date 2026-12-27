@@ -47,6 +47,10 @@
 
 #define DURESS_MIN_LENGTH 8
 
+/* Hash to lowercase hexadecimal, optionally copying to out_fd (-1 to skip).
+ * Return 0 on EOF, -1 on I/O error or if the stream exceeds limit. */
+int base_sha256_stream(int in_fd, int out_fd, long long limit, long long *bytes, char hex[65]);
+
 int duress_configured(void);            /* 1: a valid verifier is there */
 int duress_has_luks(void);              /* 1: a locachy-crypt or locachy-swap-crypt LUKS2 partition */
 int duress_luks_paths(char paths[][160], int max); /* their device paths; their count */

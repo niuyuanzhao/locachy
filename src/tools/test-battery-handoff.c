@@ -32,7 +32,7 @@ static void test_emulate_kernel_behaviour_write(const char *path, const char *mo
     fclose(f);
 }
 
-#define BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode) test_emulate_kernel_behaviour_write((path), (mode))
+#define BAT_CHARGE_FIXTURE_WRITE test_emulate_kernel_behaviour_write
 
 #define main battery_history_main
 #include "../progs/battery-history.c"
@@ -616,7 +616,7 @@ static void test_sw_single_pack_swap(int64_t t0)
            strcmp(line, "auto [inhibit-charge]") == 0);
     assert(rel_exists(old_bl));
 
-    /* Swap in SANYO #2222 at 50%: its own charge is released to auto, and the old baseline is left alone. */
+    /* Swap in SANYO #2222 at 50%: the old actuator is released to auto without replaying a saved pack value. */
     put_txt("sys/BAT0/manufacturer", "SANYO\n");
     put_txt("sys/BAT0/model_name", "45N1029\n");
     put_txt("sys/BAT0/serial_number", "2222\n");
@@ -629,7 +629,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     charge_status_for("BAT0", "manual", 80, 80, 0);
     assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "[auto] inhibit-charge") == 0);
-    assert(rel_exists(old_bl) && !rel_exists(new_bl));
+    assert(!rel_exists(old_bl) && !rel_exists(new_bl));
 
     /* SANYO #2222 reaches 85%: inhibits and writes its own baseline independently. */
     put_txt("sys/BAT0/energy_now", "51000000\n"); /* 85% >= 80% */
@@ -637,10 +637,9 @@ static void test_sw_single_pack_swap(int64_t t0)
     assert(record_snapshot(0) == 1);
     assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "auto [inhibit-charge]") == 0);
-    assert(rel_exists(old_bl) && rel_exists(new_bl));
+    assert(!rel_exists(old_bl) && rel_exists(new_bl));
 
-    /* Old pack returns at 70% (below start): its own baseline restores auto and is removed;
-     * SANYO's baseline remains untouched. */
+    /* Old pack returns at 70% (below start): release the outgoing hold again. */
     put_txt("sys/BAT0/manufacturer", "Panasonic\n");
     put_txt("sys/BAT0/model_name", "CF-VZSU1QJS\n");
     put_txt("sys/BAT0/serial_number", "9001\n");
@@ -654,7 +653,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     charge_status_for("BAT0", "manual", 80, 80, 0);
     assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "[auto] inhibit-charge") == 0);
-    assert(!rel_exists(old_bl) && rel_exists(new_bl));
+    assert(!rel_exists(old_bl) && !rel_exists(new_bl));
 }
 
 int main(int argc, char **argv)

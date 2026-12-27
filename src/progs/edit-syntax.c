@@ -120,7 +120,6 @@ static const struct style {
     { "attribute", 0x2980B9, 0x165584, 0 },           /* Attribute */
     { "boolean", 0x27AEAE, 0x006465, SYNTAX_STYLE_BOLD },             /* Constant */
     { "character", 0x3DAEE9, 0x045880, 0 },           /* Char */
-    { "character.special", 0x3DAEE9, 0x045880, 0 },   /* SpecialChar */
     { "comment", 0x7A7C7D, 0x484D53, 0 },             /* Comment */
     { "comment.documentation", 0xA43340, 0x8F324B, 0 }, /* Documentation */
     { "comment.error", 0xDA4453, 0x942939, 0 },       /* Warning */
@@ -129,7 +128,6 @@ static const struct style {
     { "comment.note", 0xC45B00, 0x874000, 0 },
     { "conditional", 0xFDBC4B, 0x795000, SYNTAX_STYLE_BOLD },         /* ControlFlow */
     { "constant", 0x27AEAE, 0x006465, SYNTAX_STYLE_BOLD },            /* Constant */
-    { "constant.builtin", 0x27AEAE, 0x006465, SYNTAX_STYLE_BOLD },
     { "constructor", 0x8E44AD, 0x673585, 0 },         /* Function */
     { "delimiter", 0x3F8058, 0x315A41, 0 },           /* Operator (Kate's symbols) */
     { "embedded", COLOUR_NORMAL, 0, 0 },
@@ -176,10 +174,8 @@ static const struct style {
     { "text.title", 0x8E44AD, 0x673585, SYNTAX_STYLE_BOLD },          /* Function */
     { "text.uri", 0x27AE60, 0x1A6038, SYNTAX_STYLE_UNDERLINE },            /* Others */
     { "type", 0x2980B9, 0x165584, 0 },                /* DataType */
-    { "type.builtin", 0x2980B9, 0x165584, 0 },
     { "variable", COLOUR_NORMAL, 0, 0 },
     { "variable.builtin", 0x609CA0, 0x315B63, 0 },    /* BuiltIn */
-    { "variable.parameter", COLOUR_NORMAL, 0, 0 },
 };
 #define NTHEME ((int)(sizeof theme / sizeof theme[0]))
 
@@ -285,7 +281,7 @@ int syntax_detect(const char *path, const struct buffer *b)
         if (i == 10 && b->lines > 20) i = b->lines - 10;
         char line[512];
         size_t start = buffer_line_start(b, i);
-        range_text(b, start, start + buffer_line_length(b, i), line, sizeof line);
+        range_text(b, start, buffer_line_end(b, i), line, sizeof line);
         const char *k = strstr(line, "kate:"), *hl = k ? strstr(k, " hl ") : NULL;
         if (hl) {
             char name[64];
@@ -558,30 +554,22 @@ void syntax_free(struct syntax *s)
 
 const char *syntax_off(const struct syntax *s) { return s && s->off ? s->off_why : NULL; }
 
-void syntax_edit(struct syntax *s, size_t start, size_t old_end, size_t new_end, size_t start_line, size_t start_col,
-                 size_t old_end_line, size_t old_end_col, size_t new_end_line, size_t new_end_col)
+void syntax_edit(struct syntax *s, const struct syntax_edit *edit)
 {
     if (!s) return;
     invalidate_folds(s);
     s->dirty = 1;
     if (s->partial) { ts_parser_reset(s->parser); s->partial = 0; }
-    if (!s->tree || new_end > SYNTAX_LIMIT || old_end > SYNTAX_LIMIT) return;
+    if (!s->tree) return;
+    if (!edit) { ts_tree_delete(s->tree); s->tree = NULL; return; }
+    if (edit->new_end > SYNTAX_LIMIT || edit->old_end > SYNTAX_LIMIT) return;
     TSInputEdit e = {
-        .start_byte = (uint32_t)start, .old_end_byte = (uint32_t)old_end, .new_end_byte = (uint32_t)new_end,
-        .start_point = { (uint32_t)start_line, (uint32_t)start_col },
-        .old_end_point = { (uint32_t)old_end_line, (uint32_t)old_end_col },
-        .new_end_point = { (uint32_t)new_end_line, (uint32_t)new_end_col },
+        .start_byte = (uint32_t)edit->start, .old_end_byte = (uint32_t)edit->old_end, .new_end_byte = (uint32_t)edit->new_end,
+        .start_point = { (uint32_t)edit->start_line, (uint32_t)edit->start_col },
+        .old_end_point = { (uint32_t)edit->old_line, (uint32_t)edit->old_col },
+        .new_end_point = { (uint32_t)edit->new_line, (uint32_t)edit->new_col },
     };
     ts_tree_edit(s->tree, &e);
-}
-
-void syntax_reset(struct syntax *s)
-{
-    if (!s) return;
-    invalidate_folds(s);
-    if (s->tree) { ts_tree_delete(s->tree); s->tree = NULL; }
-    if (s->partial) { ts_parser_reset(s->parser); s->partial = 0; }
-    s->dirty = 1;
 }
 
 int syntax_pending(const struct syntax *s) { return s && !s->off && s->dirty; }
@@ -615,7 +603,7 @@ int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
         s->off = 1;
         snprintf(s->off_why, sizeof s->off_why, "Highlighting is off: the file is larger than %u MiB.",
                  SYNTAX_LIMIT >> 20);
-        syntax_reset(s);
+        syntax_edit(s, NULL);
         s->dirty = 0;
         return -1;
     }
@@ -870,9 +858,15 @@ static void paint_inline(struct syntax *s, const struct buffer *b, TSTreeCursor 
     ts_tree_cursor_goto_parent(walk);
 }
 
-static int syntax_range(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
-                        uint32_t *colour, unsigned char *styles, const char **names)
+int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
+                 uint32_t *colour, unsigned char *styles, const char **names)
 {
+    if ((!colour && !styles && !names) || from >= to) return 0;
+    uint32_t normal = colour ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
+    for (size_t i = 0; i < to - from; i++) {
+        if (colour) colour[i] = normal;
+        if (styles) styles[i] = 0;
+    }
     if (!s || s->off || !s->tree || !buf) return 0;
     paint_tree(&loaded[s->lang], s->tree, buf, from, to, from, to, colour, styles, names);
     if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
@@ -883,21 +877,9 @@ static int syntax_range(struct syntax *s, const struct buffer *buf, size_t from,
     return 1;
 }
 
-int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
-                 uint32_t *colour, unsigned char *styles)
-{
-    if ((!colour && !styles) || from >= to) return 0;
-    uint32_t normal = colour ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
-    for (size_t i = 0; i < to - from; i++) {
-        if (colour) colour[i] = normal;
-        if (styles) styles[i] = 0;
-    }
-    return syntax_range(s, buf, from, to, colour, styles, NULL);
-}
-
 const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)
 {
     const char *name = "";
-    syntax_range(s, b, at, at + 1, NULL, NULL, &name);
+    syntax_paint(s, b, at, at + 1, NULL, NULL, &name);
     return name;
 }

@@ -464,9 +464,12 @@ static void unit(void)
     blob_put(b);
     free(back);
     free(data);
-    assert(mime_bit("text/plain;charset=UTF-8") == M_TEXT && kind_of("UTF8_STRING") == M_TEXT &&
-           kind_of("TEXT") == M_TEXT && kind_of(NULL) == M_TEXT && kind_of("image/png") == M_PNG &&
-           kind_of("IMAGE/PNG") == 0 && kind_of("application/x-unknown") == 0 &&
+    const char *const tested[] = { "text/plain;charset=UTF-8", "UTF8_STRING", "TEXT", "image/png",
+                                  "IMAGE/PNG", "application/x-unknown" };
+    const unsigned expected[] = { M_TEXT, M_TEXT, M_TEXT, M_PNG, 0, 0 };
+    for (size_t i = 0; i < sizeof tested / sizeof *tested; i++)
+        assert(mime_bit(tested[i], clipboard_text_mime_rank(tested[i])) == expected[i]);
+    assert(mime_bit(NULL, 0) == M_TEXT &&
            !blob_new("", CLIPBOARD_DEFAULT_LIMIT + 1));
     puts("PASS MIME kinds: text aliases one kind, PNG another, unknown types and oversize data refused");
     struct offer_types t = { 0 };

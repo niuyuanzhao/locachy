@@ -202,51 +202,28 @@ static struct ui_notice installer_notice;
  * off (keys reach this program through evdev only), and back. */
 static int console = -1, console_kb = -1;
 
+static const struct { const char *name, *option; size_t offset; } secrets[] = {
+    { "passphrase", "--luks-passphrase-file", offsetof(struct choices, passphrase) },
+    { "password", "--password-file", offsetof(struct choices, password) },
+};
+
 static void remove_secrets(void)
 {
-    static const char *const names[] = { "passphrase", "password" };
-    char path[512];
-    for (size_t i = 0; i < 2; i++) { snprintf(path, sizeof path, "%s/%s", RUN_DIR, names[i]); unlink(path); }
+    for (size_t i = 0; i < sizeof secrets / sizeof *secrets; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", RUN_DIR, secrets[i].name);
+        unlink(path);
+    }
 }
 
 static void on_fatal(int sig) { base_console_restore(console, console_kb); remove_secrets(); signal(sig, SIG_DFL); raise(sig); }
 static void at_exit(void) { remove_secrets(); base_console_restore(console, console_kb); }
 
-static int jlen(struct json_object *a)
-{
-    return a && json_object_is_type(a, json_type_array) ? (int)json_object_array_length(a) : 0;
-}
-
-static const char *jtext(struct json_object *a, int i)
-{
-    const char *s = json_object_get_string(json_object_array_get_idx(a, (size_t)i));
-    return s ? s : "";
-}
-
-static int jhas(struct json_object *a, const char *s)
-{
-    for (int i = 0; i < jlen(a); i++)
-        if (strcmp(jtext(a, i), s) == 0) return 1;
-    return 0;
-}
-
-/* The nonempty strings of array a into rows of stride bytes, at most max;
- * fallback (NULL-terminated) when there are none: how many. */
-static int load_texts(struct json_object *a, char *rows, size_t stride, int max, const char *const *fallback)
-{
-    int n = 0;
-    for (int i = 0; i < jlen(a) && n < max; i++)
-        if (jtext(a, i)[0]) base_copy_z(rows + (size_t)n++ * stride, stride, jtext(a, i));
-    if (n == 0)
-        for (; fallback && *fallback; fallback++) base_copy_z(rows + (size_t)n++ * stride, stride, *fallback);
-    return n;
-}
-
 /* Named items (name, and text from key) of array a, at most max: how many. */
-static int load_named(struct json_object *a, struct named *items, int max, const char *key)
+static int load_named(struct json_object *a, struct named *items, int max, const char *key, const char *flag)
 {
     int n = 0;
-    for (; n < jlen(a) && n < max; n++) {
+    for (; n < jobj_arr_len(a) && n < max; n++) {
         struct json_object *o = json_object_array_get_idx(a, (size_t)n);
         memset(&items[n], 0, sizeof items[n]);
         const struct json_field fields[] = {
@@ -254,7 +231,7 @@ static int load_named(struct json_object *a, struct named *items, int max, const
             { key, JSON_F_STR, items[n].text, sizeof items[n].text, 0 },
         };
         jobj_decode_fields(o, fields, sizeof fields / sizeof *fields);
-        items[n].flag = json_object_get_boolean(jobj_get(o, "host"));
+        items[n].flag = json_object_get_boolean(jobj_get(o, flag));
     }
     return n;
 }
@@ -294,8 +271,7 @@ static int load_description(void)
 {
     static char buf[1 << 20];
     char *const argv[] = { INSTALL_CMD, "--describe-json", NULL };
-    if (base_run_capture(argv, buf, sizeof buf, NULL, 0, 0) != 0) return -1;
-    struct json_object *d = jobj_parse_object(buf);
+    struct json_object *d = base_run_json(argv, buf, sizeof buf, 0);
     if (!d) return -1;
     if (stopped_installation) json_object_put(stopped_installation);
     stopped_installation = jobj_obj(d, "installation");
@@ -307,13 +283,13 @@ static int load_description(void)
                         jobj_str(def, text_opts[i].wire_key, ""));
     defaults.swap_gib = (int)jobj_int64(def, "swap_gib", 0);
     defaults.copy_network = json_object_get_boolean(jobj_get(def, "copy_network"));
-    nrepos = load_texts(jobj_get(d, "repo_sections"), (repo_names)[0], sizeof (repo_names)[0], 4, NULL);
-    for (int i = 0; i < nrepos; i++) defaults.repo_on[i] = (unsigned char)jhas(jobj_get(def, "repos"), repo_names[i]);
+    nrepos = jobj_arr_copy_strs(jobj_get(d, "repo_sections"), (repo_names)[0], sizeof (repo_names)[0], 4, 0, NULL);
+    for (int i = 0; i < nrepos; i++) defaults.repo_on[i] = (unsigned char)jobj_arr_has(jobj_get(def, "repos"), repo_names[i]);
     static const char *const roles[] = { "shared", "data", "compute", NULL };
     static const char *const raids[] = { "single", "raid0", "raid1", "raid10", NULL };
     static const char *const english[] = { "en_US.UTF-8", NULL };
-    storage_roles.n = load_texts(jobj_get(d, "storage_roles"), (storage_roles.word)[0], sizeof (storage_roles.word)[0], 8, roles);
-    storage_raids.n = load_texts(jobj_get(d, "storage_raids"), (storage_raids.word)[0], sizeof (storage_raids.word)[0], 8, raids);
+    storage_roles.n = jobj_arr_copy_strs(jobj_get(d, "storage_roles"), (storage_roles.word)[0], sizeof (storage_roles.word)[0], 8, 0, roles);
+    storage_raids.n = jobj_arr_copy_strs(jobj_get(d, "storage_raids"), (storage_raids.word)[0], sizeof (storage_raids.word)[0], 8, 0, raids);
     o = jobj_get(d, "winmaint");
     struct json_object *offered = jobj_get(o, "has_winmaint");
     has_winmaint = !offered || json_object_get_boolean(offered);
@@ -324,35 +300,32 @@ static int load_description(void)
     if (winmaint_max_gib < winmaint_min_gib) winmaint_max_gib = 4096;
     if (winmaint_default_gib < winmaint_min_gib) winmaint_default_gib = winmaint_min_gib < 48 ? 48 : winmaint_min_gib;
     if (winmaint_default_gib > winmaint_max_gib) winmaint_default_gib = winmaint_max_gib;
-    nlanguages = load_texts(jobj_get(d, "languages"), (languages)[0], sizeof (languages)[0], MAX_LANGUAGES, english);
+    nlanguages = jobj_arr_copy_strs(jobj_get(d, "languages"), (languages)[0], sizeof (languages)[0], MAX_LANGUAGES, 0, english);
     if (ui_lang < 0 || ui_lang >= nlanguages) ui_lang = 0;
     if (c.lang < 0 || c.lang >= nlanguages) c.lang = 0;
     o = jobj_get(d, "levels");
-    nlevels = load_texts(jobj_get(o, "supported"), (levels)[0], sizeof (levels)[0], 8, NULL);
+    nlevels = jobj_arr_copy_strs(jobj_get(o, "supported"), (levels)[0], sizeof (levels)[0], 8, 0, NULL);
     base_copy_z(level_auto, sizeof level_auto, jobj_str(o, "auto", ""));
     base_copy_z(cpu_model, sizeof cpu_model, jobj_str(o, "cpu_model", ""));
-    nimes = load_named(jobj_get(d, "ime"), imes, 8, "label");
-    nmodules = load_named(jobj_get(d, "modules"), modules, MAX_ITEMS, "description");
+    nimes = load_named(jobj_get(d, "ime"), imes, 8, "label", "host");
+    nmodules = load_named(jobj_get(d, "modules"), modules, MAX_ITEMS, "description", "host");
     struct json_object *mdefs = jobj_get(d, "module_defaults");
     for (int i = 0; i < nmodules; i++) {
         for (int l = 0; l < nlanguages; l++) {
             struct json_object *ldef = jobj_get(mdefs, languages[l]);
-            modules[i].def[l] = (unsigned char)jhas(ldef ? ldef : jobj_get(mdefs, languages[0]), modules[i].name);
+            modules[i].def[l] = (unsigned char)jobj_arr_has(ldef ? ldef : jobj_get(mdefs, languages[0]), modules[i].name);
         }
     }
-    ncontainers = load_named(jobj_get(d, "containers"), containers, MAX_ITEMS, NULL);
+    ncontainers = load_named(jobj_get(d, "containers"), containers, MAX_ITEMS, NULL, "host");
     for (int i = 0; i < ncontainers; i++)
-        containers[i].def[0] = (unsigned char)jhas(jobj_get(d, "container_defaults"), containers[i].name);
-    nmachines = load_named(jobj_get(d, "machines"), machines, 16, "description");
+        containers[i].def[0] = (unsigned char)jobj_arr_has(jobj_get(d, "container_defaults"), containers[i].name);
+    nmachines = load_named(jobj_get(d, "machines"), machines, 16, "description", "host");
     defaults.machine = base_text_index(machines, sizeof machines[0], nmachines, jobj_str(d, "machine_detected", ""));
     if (defaults.machine < 0) defaults.machine = 0; /* the generic one */
-    a = jobj_get(d, "kernels");
-    nkernels = load_named(a, kernels, 8, "source");
-    for (int i = 0; i < nkernels; i++)
-        kernels[i].flag = json_object_get_boolean(jobj_get(json_object_array_get_idx(a, (size_t)i), "running"));
-    nkeymaps = load_texts(jobj_get(d, "keymaps"), (keymaps)[0], sizeof (keymaps)[0], MAX_LIST, NULL);
+    nkernels = load_named(jobj_get(d, "kernels"), kernels, 8, "source", "running");
+    nkeymaps = jobj_arr_copy_strs(jobj_get(d, "keymaps"), (keymaps)[0], sizeof (keymaps)[0], MAX_LIST, 0, NULL);
     base_copy_z(zones[0], sizeof zones[0], "auto"); /* first: from the network */
-    nzones = 1 + load_texts(jobj_get(d, "timezones"), (zones + 1)[0], sizeof (zones + 1)[0], MAX_LIST - 1, NULL);
+    nzones = 1 + jobj_arr_copy_strs(jobj_get(d, "timezones"), (zones + 1)[0], sizeof (zones + 1)[0], MAX_LIST - 1, 0, NULL);
     o = jobj_get(d, "tpm");
     tpm_usable = json_object_get_boolean(jobj_get(o, "usable"));
     tpm_setup_mode = json_object_get_boolean(jobj_get(o, "setup_mode"));
@@ -361,9 +334,9 @@ static int load_description(void)
     base_copy_z(hsi_id, sizeof hsi_id, jobj_str(o, "id", ""));
     a = jobj_get(o, "checks");
     nhsi_failing = 0;
-    for (int i = 0; i < jlen(a) && nhsi_failing < MAX_HSI_CHECKS; i++) {
-        if (strncmp(jtext(a, i), "\u2718", strlen("\u2718")) == 0)
-            base_copy_z(hsi_failing[nhsi_failing++], sizeof hsi_failing[0], jtext(a, i));
+    for (int i = 0; i < jobj_arr_len(a) && nhsi_failing < MAX_HSI_CHECKS; i++) {
+        if (strncmp(jobj_arr_str(a, i), "\u2718", strlen("\u2718")) == 0)
+            base_copy_z(hsi_failing[nhsi_failing++], sizeof hsi_failing[0], jobj_arr_str(a, i));
     }
     o = jobj_get(d, "source");
     base_copy_z(source_text, sizeof source_text, jobj_str(o, "text", ""));
@@ -376,7 +349,7 @@ static int load_description(void)
     esp_bytes = jobj_int64(d, "esp_bytes", 0);
     min_root_bytes = jobj_int64(d, "min_root_bytes", 0);
     a = jobj_get(d, "disks");
-    for (ndisks = 0; ndisks < jlen(a) && ndisks < MAX_DISKS; ndisks++) {
+    for (ndisks = 0; ndisks < jobj_arr_len(a) && ndisks < MAX_DISKS; ndisks++) {
         struct json_object *j = json_object_array_get_idx(a, (size_t)ndisks), *kids = jobj_get(j, "children");
         struct disk *k = &disks[ndisks];
         memset(k, 0, sizeof *k);
@@ -392,7 +365,7 @@ static int load_description(void)
         k->free_tail = free_tail;
         k->size = jobj_int64(j, "size", 0);
         k->log_sec = (int)jobj_int64(j, "log_sec", 0);
-        for (k->nparts = 0; k->nparts < jlen(kids) && k->nparts < MAX_PARTS; k->nparts++) {
+        for (k->nparts = 0; k->nparts < jobj_arr_len(kids) && k->nparts < MAX_PARTS; k->nparts++) {
             struct json_object *p = json_object_array_get_idx(kids, (size_t)k->nparts), *m = jobj_get(p, "mountpoints");
             struct part *q = &k->parts[k->nparts];
             const struct json_field pf[] = {
@@ -402,7 +375,7 @@ static int load_description(void)
             };
             jobj_decode_fields(p, pf, sizeof pf / sizeof pf[0]);
             q->size = jobj_int64(p, "size", 0);
-            for (int i = 0; i < jlen(m); i++) base_append(q->mounts, sizeof q->mounts, ",", "%s", jtext(m, i));
+            for (int i = 0; i < jobj_arr_len(m); i++) base_append(q->mounts, sizeof q->mounts, ",", "%s", jobj_arr_str(m, i));
         }
     }
     json_object_put(d);
@@ -1305,13 +1278,6 @@ static int quit_setup(void *arg);
 static void help_screen(void *arg);
 static int confirmation_open;
 
-static int installer_modal_wait(void *arg)
-{
-    int key = key_get();
-    if (key_action(key, keys_modifiers()) != ACT_QUIT) return key;
-    quit_setup(arg);
-    return K_REPAINT;
-}
 
 /* A line typed at the bottom via ui_prompt_ask: 1 with Enter, 0 with Esc. */
 static int prompt(const char *label, char *text, size_t size, int hidden)
@@ -1330,7 +1296,7 @@ static int pick(const char *title, const char *const *items, int n, int current)
 {
     struct ui_pick p = {
         .bar_title = _("installer"), .empty = _("Nothing has that in its name."),
-        .filterable = 1, .on_help = help_screen, .modal.wait = installer_modal_wait,
+        .filterable = 1, .modal.parent = &app,
     };
     return ui_pick_strings(&p, title, items, n, current);
 }
@@ -1418,26 +1384,23 @@ __attribute__((format(printf, 2, 3))) static void arg(struct args *a, const char
 
 static int append_secrets(struct args *a, int encrypt_flags)
 {
-    const struct { const char *name, *text, *opt; int active; } secs[2] = {
-        { "passphrase", c.passphrase, "--luks-passphrase-file", c.encrypt != ENC_OFF },
-        { "password", c.password, "--password-file", 1 },
-    };
     mkdir(RUN_DIR, 0700);
-    for (int i = 0; i < 2; i++) {
-        if (!secs[i].active) continue;
+    for (size_t i = 0; i < sizeof secrets / sizeof *secrets; i++) {
+        if (!i && c.encrypt == ENC_OFF) continue;
         char path[512];
-        snprintf(path, sizeof path, "%s/%s", RUN_DIR, secs[i].name);
+        snprintf(path, sizeof path, "%s/%s", RUN_DIR, secrets[i].name);
+        const char *text = (const char *)&c + secrets[i].offset;
         unlink(path);
         int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return -1;
-        size_t len = strlen(secs[i].text);
-        int ok = write(fd, secs[i].text, len) == (ssize_t)len;
+        size_t len = strlen(text);
+        int ok = write(fd, text, len) == (ssize_t)len;
         if (close(fd) != 0 || !ok) return -1;
         if (i == 0 && encrypt_flags) {
             arg(a, "--encrypt");
             if (c.encrypt == ENC_TPM) arg(a, "--tpm");
         }
-        arg(a, "%s=%s", secs[i].opt, path);
+        arg(a, "%s=%s", secrets[i].option, path);
     }
     return 0;
 }
@@ -1546,11 +1509,10 @@ static int run_source_not_newest;
  * keys' full fingerprints (nothing else from the output): it is there in
  * the terminal (t) whatever the output said (locachy-build's "Trust them:"
  * names a program of the target only) and whatever that shell's PATH. */
-static struct aur_key *wanted;
-static int nwanted, wanted_cap, resumable, resumed_run, key_feed_failed;
+static struct ui_aur_pause_state pause_state;
+static int resumable, resumed_run;
 static int untouched; /* it stopped before anything was written: the choices can still change */
 static char *trust_command;
-static struct aur_prov_list pending_prov;
 static int prov_sel, prov_prompted;
 static off_t log_read;
 static char progress_buf[1024];
@@ -1562,7 +1524,8 @@ static struct base_lines progress = {
 
 static void reset_wanted(void)
 {
-    nwanted = key_feed_failed = untouched = 0;
+    ui_aur_pause_reset(&pause_state);
+    untouched = 0;
     free(trust_command);
     trust_command = NULL;
 }
@@ -1583,23 +1546,22 @@ static int progress_line(const char *s, size_t len, void *arg)
     }
     if (!strncmp(s, "Continuing the installation ", 28) || !strncmp(s, "Continuing installation preflight;", 34)) {
         reset_wanted();
-        pending_prov.count = 0;
         error_line[0] = '\0';
     } else if (!strncmp(s, "Installation completed.", 23)) completed = 1;
     else if (!strncmp(s, "Source: ", 8)) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
     else if (!strncmp(s, "Source (not the newest): ", 25)) { base_copy_z(run_source, sizeof run_source, s + 25); run_source_not_newest = 1; }
-    else if (aur_prov_feed(&pending_prov, s)) {}
+    else if (ui_aur_pause_feed_line(&pause_state, s, UI_AUR_PAUSE_PROVIDERS)) {}
     else if (!strncmp(s, "Source key to trust: ", 21)) {
-        int added = aur_key_feed(&wanted, &nwanted, &wanted_cap, s);
-        if (added) {
-            key_feed_failed |= added < 0;
+        if (ui_aur_pause_feed_line(&pause_state, s, UI_AUR_PAUSE_KEYS)) {
             free(trust_command);
             trust_command = NULL;
         }
     } else if (!strncmp(s, "Continue with: ", 15)) resumable = 1;
     else if (!strcmp(s, "Nothing was written to a disk.")) untouched = 1;
-    else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") installing ")) { pkg_done = n; pkg_total = m; }
-    else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") downloading ")) { pkg_fetched = n; pkg_total = m; }
+    else if (sscanf(s, "(%d/%d) ", &n, &m) == 2) {
+        int *count = strstr(s, ") installing ") ? &pkg_done : strstr(s, ") downloading ") ? &pkg_fetched : NULL;
+        if (count) { *count = n; pkg_total = m; }
+    }
 check_err:
     if (!strncmp(s, "locachy-install: ", 17) || !strncmp(s, "make-root: ", 11)) base_copy_z(error_line, sizeof error_line, s);
     return 0;
@@ -1607,6 +1569,7 @@ check_err:
 
 static void read_progress(void)
 {
+
     char path[512], buf[16384];
     snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1616,7 +1579,7 @@ static void read_progress(void)
         base_lines_feed(&progress, buf, (size_t)got);
     }
     close(fd);
-    if (!trust_command && !key_feed_failed && aur_key_command(wanted, nwanted, INSTALL_CMD, 0, &trust_command) < 0)
+    if (!trust_command && !pause_state.key_error && aur_key_command(pause_state.keys, pause_state.nkeys, INSTALL_CMD, 0, &trust_command) < 0)
         trust_command = NULL;
 }
 
@@ -1644,7 +1607,7 @@ static void refresh_providers(void *arg)
 {
     (void)arg;
     char path[512];
-    aur_prov_refresh(&pending_prov, installer_providers_path(path, sizeof path));
+    aur_prov_refresh(&pause_state.providers, installer_providers_path(path, sizeof path));
 }
 
 /* Explicit wizard states: WaitingForTrust, WaitingForProviders, ResumableFailure
@@ -1658,13 +1621,14 @@ enum { I_START = 1 << M_START, I_STEPS = 1 << M_STEPS, I_RUN = 1 << M_RUN, I_DON
        I_STOPPED = I_RESUME | I_FAILED, I_SETTLED = I_STOPPED | I_DONE,
        I_OUTCOME = I_SETTLED | I_RUN, I_WIZARD = I_START | I_STEPS, I_ALL = I_OUTCOME | I_WIZARD };
 static int mode = M_START, step, selected, log_all;
-static struct ui_pane out_pane = { .put = textsel_put };
+static struct ui_pane out_pane;
 static int log_follow = 1; /* keep output pane pinned to the newest lines unless scrolled */
 static struct ui_log install_log;
 
 /* resumed: an installation continued; its output after what it printed. */
 static void start_install(char *const argv[], int resumed)
 {
+
     char path[512];
     snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
     mkdir(RUN_DIR, 0700);
@@ -1700,7 +1664,6 @@ static void start_install(char *const argv[], int resumed)
     ui_log_reset(&install_log);
     reset_wanted();
     resumable = 0;
-    pending_prov.count = 0;
     prov_sel = prov_prompted = 0;
     resumed_run = resumed;
     log_read = previous;
@@ -1729,12 +1692,12 @@ static int check_install(void)
          * or pause for AUR providers in preflight or target: fetch the public,
          * secret-free resume status so c stays available and providers read from
          * the right root. */
-        if (!resumable || pending_prov.count > 0) {
+        if (!resumable || pause_state.providers.count > 0) {
             char out[8192];
-            if (base_run_capture((char *const[]){ INSTALL_CMD, "--resume-status", NULL }, out, sizeof out, NULL, 0, 0) == 0) {
-                struct json_object *record = jobj_parse_object(out);
+            struct json_object *record = base_run_json((char *const[]){ INSTALL_CMD, "--resume-status", NULL }, out, sizeof out, 0);
+            if (record) {
                 const char *phase = jobj_str(record, "phase", "");
-                if (jlen(jobj_arr(record, "argv")) && (!phase[0] || !strcmp(phase, "target") || !strcmp(phase, "preflight"))) {
+                if (jobj_arr_len(jobj_arr(record, "argv")) && (!phase[0] || !strcmp(phase, "target") || !strcmp(phase, "preflight"))) {
                     if (stopped_installation) json_object_put(stopped_installation);
                     stopped_installation = record;
                     resumable = 1;
@@ -1742,9 +1705,9 @@ static int check_install(void)
             }
         }
         char prov_path[512];
-        aur_prov_finalize(&pending_prov, installer_providers_path(prov_path, sizeof prov_path));
+        aur_prov_finalize(&pause_state.providers, installer_providers_path(prov_path, sizeof prov_path));
         prov_sel = prov_prompted = 0;
-        mode = pending_prov.count ? M_PROVIDERS : (nwanted || key_feed_failed) ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
+        mode = pause_state.providers.count ? M_PROVIDERS : (pause_state.nkeys || pause_state.key_error) ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
     }
     return ok ? 0 : 1;
 }
@@ -1763,7 +1726,7 @@ static void power(int reboot)
 enum {
     IBTN_CHOOSE = 1, IBTN_QUIT, IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START,
     IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_BACK_SUM, IBTN_CONTINUE, IBTN_PROVIDERS,
-    IC_SELECT_ALL, IC_SCROLL, IC_PROV_MOVE, IC_PROV_OPEN, IBTN_HELP = K_F1,
+    IC_SCROLL, IC_PROV_MOVE, IC_PROV_OPEN, IBTN_HELP = K_F1,
 };
 static const struct {
     int id, key, alternate;
@@ -1788,7 +1751,7 @@ static const struct {
     { 0, 0, 0, I_STEPS, NULL, { "y, n", N_("A question: y yes; n, Esc or Enter no") } },
     { IBTN_TERM, 't', 0, I_OUTCOME, N_("t: terminal"), { "t", N_("A terminal (a root shell)") } },
     { IBTN_COPY, K_ACT_COPY, 0, I_OUTCOME, N_("Ctrl+C: copy"), { "Ctrl+C", N_("Copy what is selected, else the command shown") } },
-    { IC_SELECT_ALL, K_ACT_SELECT_ALL, 0, I_OUTCOME, NULL, { "Ctrl+A, Ctrl+C", N_("Copy the whole output") } },
+    { 0, 0, 0, I_OUTCOME, NULL, { "Ctrl+A, Ctrl+C", N_("Copy the whole output") } },
     { IC_SCROLL, K_PGUP, K_PGDN, I_OUTCOME, NULL, { "PgUp, PgDn", N_("Scroll the output") } },
     { 0, 0, 0, I_OUTCOME, NULL, { "Esc, q", N_("Clear the selection") } },
     { IBTN_REBOOT, 'r', 0, I_SETTLED, N_("r: reboot"), { "r", N_("Reboot (asks first)") } },
@@ -1852,12 +1815,6 @@ static int entry_is_title(int k, void *arg) { (void)arg; return k < 0 || k >= ne
 
 #define COPY_OUTPUT_MAX (256 * 1024)
 
-static struct ui_kv_row out_pane_line(int index, char *buf, size_t size, void *arg)
-{
-    (void)buf; (void)size; (void)arg;
-    return (struct ui_kv_row){ .value = ui_log_line(&install_log, (size_t)index, NULL), .indent = 2 };
-}
-
 static const char *sidebar_step_label(int i, char *buf, size_t size, void *arg)
 {
     (void)arg;
@@ -1884,20 +1841,12 @@ static void draw_entry_row(int i, struct ui_rect area, int is_sel, int focused, 
 enum { PAGE_TOP = 2 }; /* first progress row; also used by pointer coverage */
 #define IHIT_PROV_BASE (UI_APP_HIT_USER + 100)
 
-struct stopped_layout {
-    const char *command;
-    char provider_cmd[512];
-    int unresolved, tail;
-};
-
 static void draw_progress_body(struct ui_rect area, int focused, void *arg)
 {
     (void)focused;
-    const struct stopped_layout *pause = arg;
-    const char *cmd = pause->command;
-    int unresolved = pause->unresolved, tail = pause->tail;
+    const struct ui_aur_pause *pause = arg;
     char line[1024], t[32];
-    int cols = area.cols, bottom = area.row + area.rows;
+    int bottom = area.row + area.rows;
     int r = area.row + PAGE_TOP - 1;
     if (r >= bottom) return;
     double until = job ? base_monotonic() : ended;
@@ -1910,56 +1859,14 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
     } else if (mode == M_DONE) {
         snprintf(line, sizeof line, _("LOCachy is installed (%s). Take the installation medium out, then reboot."), t);
         textsel_put(2, r, line, ACCENT_TEXT, BG);
-    } else if (mode == M_TRUST) {
-        /* Not a failure: a person's decision, which nothing makes by itself. */
-        int keys_bottom = bottom - tail > r + 1 ? bottom - tail : r + 1;
-        int key_slots = keys_bottom - (r + 1);
-        textsel_put(2, r, _("Waiting for you: source signing keys to trust. None is trusted by itself."), WARN, BG);
-        int show = nwanted > key_slots ? (key_slots > 1 ? key_slots - 1 : 0) : nwanted, hidden = nwanted - show;
-        for (int i = 0; i < show && r + 1 < bottom; i++) {
-            char pad[96];
-            snprintf(line, sizeof line, "%s %s", ui_pad(pad, sizeof pad, wanted[i].name, 28), wanted[i].fpr);
-            textsel_put(4, ++r, line, FG, BG);
-        }
-        if (hidden > 0 && r + 1 < bottom) {
-            if (cmd[0]) snprintf(line, sizeof line, _("... and %d more (all %d keys are in the command below)"), hidden, nwanted);
-            else snprintf(line, sizeof line, _("... and %d more (see the output for fingerprints)"), hidden);
-            textsel_put(4, ++r, line, DIM, BG);
-        }
-    } else if (mode == M_PROVIDERS) {
-        int list_bottom = bottom - tail > r + 1 ? bottom - tail : r + 1;
-        prov_sel = pending_prov.count > 0 ? base_clamp(prov_sel, 0, pending_prov.count - 1) : 0;
-        textsel_put(2, r, _("Waiting for you: AUR dependency providers to choose. None is guessed by itself."), WARN, BG);
-        for (int i = 0; i < pending_prov.count && r + 1 < list_bottom; i++) {
-            const struct aur_prov_need *p = &pending_prov.items[i];
-            int sel = i == prov_sel;
-            uint32_t row_bg = sel ? ACCENT : BG, row_fg = sel ? ON_ACCENT : p->chosen[0] ? DIM : FG;
-            ui_aur_provider_format(p, line, sizeof line);
-            ++r;
-            if (sel) screen_fill(0, r, cols, 1, row_bg);
-            textsel_put(4, r, line, row_fg, row_bg);
-            ui_hit(0, r, cols, 1, IHIT_PROV_BASE + i);
-        }
-        /* TRANSLATORS: c is the c key; keep it. */
-        if (!unresolved && r + 1 < bottom)
-            textsel_put(2, ++r, _("All providers chosen: c continues where the installation stopped."), ACCENT_TEXT, BG);
+    } else if (mode == M_TRUST || mode == M_PROVIDERS) {
+        struct ui_rect banner = { area.col, r, area.cols, bottom - r };
+        r = ui_aur_pause_draw(pause, banner, BG, NULL) - 1;
     } else {
         textsel_put(2, r, _("The installation failed. Nothing more is written; the output below says why."), ERROR, BG);
         if (error_line[0] && r + 1 < bottom) textsel_put(4, ++r, error_line, ERROR, BG);
         if (mode == M_RESUMABLE && r + 1 < bottom)
             textsel_put(2, ++r, _("Deal with the cause (t: a terminal); then c continues where the installation stopped."), DIM, BG);
-    }
-    if (mode == M_TRUST || unresolved > 0) {
-        /* TRANSLATORS: Enter, s and t are key names; keep them. */
-        if (r + 1 < bottom)
-            textsel_put(2, ++r, mode == M_TRUST
-                        ? cmd[0] ? _("Check each with its upstream project; then trust them in the terminal (t):")
-                                 : _("Cannot prepare the complete key command; see the output for fingerprints.")
-                        : _("Press Enter or s to choose from the list, or record each choice in the terminal (t):"), FG, BG);
-        if (cmd[0] && r + 1 < bottom)
-            r = textsel_put_command(4, 6, r + 1, bottom, cols, cmd, ACCENT_TEXT, BG) - 1;
-        if (cmd[0] && r + 1 < bottom)
-            textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
     }
     /* TRANSLATORS: b is the b key; keep it. */
     if (untouched && r + 1 < bottom)
@@ -1990,12 +1897,6 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
         uint32_t col = skipped ? DIM : now_on ? ACCENT_TEXT : stage == s && ((1u << mode) & I_STOPPED) ? ERROR : FG;
         textsel_put(4, r, line, col, BG);
     }
-}
-
-static void draw_selection(struct ui_app *a, void *arg)
-{
-    (void)a; (void)arg;
-    if ((1u << mode) & I_OUTCOME) textsel_draw(ON_ACCENT, ACCENT);
 }
 
 static void installer_sync(struct ui_app *a, void *arg)
@@ -2040,13 +1941,14 @@ static void installer_sync(struct ui_app *a, void *arg)
         a->arg = NULL;
         a->list_is_title = entry_is_title;
         a->pane = NULL;
-        a->pane_visible = 0;
+        a->pane_visible = a->pane_textsel = 0;
         build_step(mode == M_START ? -1 : step, cols - (sw ? sw + 2 : 0) - 4);
         a->list_count = nentries;
         a->list_sel = -1;
         for (int k = 0; k < nentries; k++) {
-            if (entries[k].id == selected && !entry_is_title(k, NULL)) { a->list_sel = k; break; }
-            if (a->list_sel < 0 && !entry_is_title(k, NULL)) a->list_sel = k;
+            if (entry_is_title(k, NULL)) continue;
+            if (a->list_sel < 0 || entries[k].id == selected) a->list_sel = k;
+            if (entries[k].id == selected) break;
         }
         if (a->list_sel >= 0) selected = entries[a->list_sel].id;
     } else {
@@ -2056,36 +1958,42 @@ static void installer_sync(struct ui_app *a, void *arg)
         a->focus = UI_FOCUS_LIST;
         char logp[512], where[64] = "";
         snprintf(logp, sizeof logp, "%s/%s", RUN_DIR, INSTALL_LOG);
-        if (ui_log_tail_path(&install_log, logp) < 0 && errno != EAGAIN) {
-            ui_notice_set(&installer_notice, THEME_ERROR, _("Cannot read %s: %s"), logp, strerror(errno));
-            ui_log_reset(&install_log);
-        }
-        out_pane.nlines = (int)(install_log.count + !!install_log.used);
-        out_pane.line = out_pane_line;
+        static char pane_title_buf[640];
+        a->pane = &out_pane;
+        ui_app_sync_log_pane(a, &install_log, logp, pane_title_buf);
         out_pane.bg = PANE;
         out_pane.fg = FG;
-        a->pane = &out_pane;
-        a->pane_visible = 1;
+        a->pane_visible = a->pane_textsel = 1;
         a->pane_pct = 55;
         a->pane_min_rows = 5;
-        /* Size and paint the same paused state and wrapped command. */
-        static struct stopped_layout pause;
-        pause.unresolved = mode == M_PROVIDERS ? aur_prov_unresolved(&pending_prov) : 0;
-        if (pause.unresolved) aur_prov_command(&pending_prov, INSTALL_CMD, pause.provider_cmd, sizeof pause.provider_cmd);
-        pause.command = mode == M_TRUST && trust_command ? trust_command : pause.unresolved ? pause.provider_cmd : "";
-        pause.tail = (mode == M_TRUST || pause.unresolved ? 2 : 1) + untouched +
-                     textsel_put_command(4, 6, 0, -1, cols, pause.command, 0, 0);
+        static struct ui_aur_pause pause;
+        static char provider_cmd[512];
+        int unresolved = mode == M_PROVIDERS ? aur_prov_unresolved(&pause_state.providers) : 0;
+        if (unresolved) aur_prov_command(&pause_state.providers, INSTALL_CMD, provider_cmd, sizeof provider_cmd);
+        const char *cmd = mode == M_TRUST && trust_command ? trust_command : unresolved ? provider_cmd : NULL;
+        prov_sel = pause_state.providers.count > 0 ? base_clamp(prov_sel, 0, pause_state.providers.count - 1) : 0;
+        pause = (struct ui_aur_pause){
+            .keys = pause_state.keys, .nkeys = pause_state.nkeys, .key_width = mode == M_TRUST ? 28 : 0,
+            .providers = &pause_state.providers, .selected = prov_sel, .hit_base = IHIT_PROV_BASE,
+            .heading = mode == M_TRUST ? NULL :
+                                        _("Waiting for you: AUR dependency providers to choose. None is guessed by itself."),
+            .more = mode != M_TRUST ? NULL : cmd ? _("... and %d more (all %d keys are in the command below)") :
+                                                   _("... and %d more (see the output for fingerprints)"),
+            .intro = mode == M_TRUST ? cmd ? _("Check each with its upstream project; then trust them in the terminal (t):") :
+                                            _("Cannot prepare the complete key command; see the output for fingerprints.") :
+                     unresolved ? _("Press Enter or s to choose from the list, or record each choice in the terminal (t):") : NULL,
+            .after = cmd && *cmd ? _("Ctrl+C copies the command; c then continues where the installation stopped.") : NULL,
+            .ready = mode == M_PROVIDERS && !unresolved ? _("All providers chosen: c continues where the installation stopped.") : NULL,
+            .command = cmd, .reserve = untouched,
+        };
         a->arg = &pause;
-        int need_body = (mode == M_TRUST || mode == M_PROVIDERS)
-                      ? 2 + (mode == M_TRUST ? nwanted : pending_prov.count) + pause.tail + !!run_source[0] : 0;
+        int need_body = mode == M_TRUST || mode == M_PROVIDERS
+                      ? 1 + ui_aur_pause_draw(&pause, (struct ui_rect){ .cols = cols }, 0, NULL) + untouched + !!run_source[0] : 0;
         if (need_body > 0) {
             int avail = rows - 2 - (installer_notice.text[0] ? 1 : 0);
             int want_pane = avail - need_body - 1;
             if (want_pane < a->pane_min_rows) want_pane = a->pane_min_rows;
-            if (avail > 0) {
-                int pct = base_clamp(want_pane * 100 / avail, 1, a->pane_pct);
-                a->pane_pct = pct;
-            }
+            if (avail > 0) a->pane_pct = base_clamp(want_pane * 100 / avail, 1, a->pane_pct);
         }
         ui_app_layout_calc(a, cols, rows);
         int vis = a->layout.pane.rows;
@@ -2093,20 +2001,17 @@ static void installer_sync(struct ui_app *a, void *arg)
         if (out_pane.nlines > 0 && vis > 0)
             snprintf(where, sizeof where, _("lines %d-%d of %d"), out_pane.top + 1,
                      out_pane.top + vis > out_pane.nlines ? out_pane.nlines : out_pane.top + vis, out_pane.nlines);
-        static char pane_title_buf[640];
         /* TRANSLATORS: PgUp/PgDn and Ctrl+A, Ctrl+C are key names; keep them. */
         snprintf(pane_title_buf, sizeof pane_title_buf,
                  _("Output: %s   %s   Ctrl+A, Ctrl+C: copy all   PgUp/PgDn: scroll"), logp, where);
-        a->pane_title = pane_title_buf;
-        textsel_frame();
     }
 }
 
-static void go_page(int next_mode, int s)
+static void go_page(int next_mode, int s, enum ui_app_focus focus)
 {
     mode = next_mode;
     if (mode == M_STEPS) app.sidebar_sel = step = base_clamp(s, 0, NSTEPS - 1);
-    app.focus = UI_FOCUS_LIST;
+    app.focus = focus;
     app.list_top = 0;
     selected = mode == M_START ? R_START_INSTALL : 0;
 }
@@ -2147,7 +2052,7 @@ static void begin_install_current(void)
     for (int s = 0; s < NSTEPS; s++) {
         if (problem(s, why, sizeof why)) {
             ui_notice_set(&installer_notice, THEME_ERROR, "%s: %s", _(step_names[s]), why);
-            go_page(M_STEPS, s);
+            go_page(M_STEPS, s, UI_FOCUS_LIST);
             return;
         }
     }
@@ -2232,40 +2137,36 @@ struct extra_disk_form {
     char rtexts[8][96];
     const char *ritems[8];
     const char *eitems[3];
+    struct ui_field_spec fields[EDF_SAVE];
 };
 
 static int extra_disk_form_rebuild(struct ui_field *out, int max, void *arg)
 {
     struct extra_disk_form *f = arg;
     enum { ATTACH = 1, FORMAT = 2, COMPUTE = 4 };
-    static const struct ui_field_spec fields[] = {
-        { .id = EDF_ACTION, .kind = UI_FIELD_CHOICE, .label = N_("Disk mode:"),
-          .offset = offsetof(struct extra_disk_form, action), .size = sizeof f->action, .noptions = 5 },
-        { .id = EDF_PART, .kind = UI_FIELD_ACTION, .label = N_("Partition to attach (existing data is kept)"), .modes = ATTACH },
-        { .id = EDF_NAME, .kind = UI_FIELD_TEXT, .label = N_("Volume name:"), .modes = ATTACH | FORMAT,
+    struct ui_field_spec *fields = f->fields;
+    const struct ui_field_spec spec[] = {
+        { .id = EDF_ACTION, .kind = UI_FIELD_CHOICE, .label = _("Disk mode:"),
+          .offset = offsetof(struct extra_disk_form, action), .size = sizeof f->action, .options = f->actions, .noptions = 5 },
+        { .id = EDF_PART, .kind = UI_FIELD_ACTION, .label = _("Partition to attach (existing data is kept)"), .modes = ATTACH,
+          .hint = f->part[0] ? f->part : _("Enter: choose") },
+        { .id = EDF_NAME, .kind = UI_FIELD_TEXT, .label = _("Volume name:"), .modes = ATTACH | FORMAT,
           .offset = offsetof(struct extra_disk_form, name), .size = sizeof f->name },
-        { .id = EDF_ROLE, .kind = UI_FIELD_CHOICE, .label = N_("Volume role"), .modes = ATTACH | FORMAT,
-          .offset = offsetof(struct extra_disk_form, role), .size = sizeof f->role },
-        { .id = EDF_ENCRYPT, .kind = UI_FIELD_CHOICE, .label = N_("Volume encryption"), .modes = FORMAT,
-          .offset = offsetof(struct extra_disk_form, encrypt), .size = sizeof f->encrypt, .noptions = 3 },
-        { .id = EDF_COMPUTE, .kind = UI_FIELD_TOGGLE, .label = N_("Use as default Compute storage?"), .modes = COMPUTE,
+        { .id = EDF_ROLE, .kind = UI_FIELD_CHOICE, .label = _("Volume role"), .modes = ATTACH | FORMAT,
+          .offset = offsetof(struct extra_disk_form, role), .size = sizeof f->role, .options = f->ritems, .noptions = storage_roles.n },
+        { .id = EDF_ENCRYPT, .kind = UI_FIELD_CHOICE, .label = _("Volume encryption"), .modes = FORMAT,
+          .offset = offsetof(struct extra_disk_form, encrypt), .size = sizeof f->encrypt, .options = f->eitems, .noptions = 3 },
+        { .id = EDF_COMPUTE, .kind = UI_FIELD_TOGGLE, .label = _("Use as default Compute storage?"), .modes = COMPUTE,
           .offset = offsetof(struct extra_disk_form, compute_storage), .size = sizeof f->compute_storage },
-        { .id = EDF_SAVE, .kind = UI_FIELD_SUBMIT, .label = N_("Save") },
+        { .id = EDF_SAVE, .kind = UI_FIELD_SUBMIT, .label = _("Save") },
     };
+    memcpy(fields, spec, sizeof spec);
     unsigned modes = f->action == EXTRA_ATTACH ? ATTACH :
                      f->action == EXTRA_FMT_EXT4 || f->action == EXTRA_FMT_BTRFS ? FORMAT : 0;
     if (modes && strcmp(vocab_word(&storage_roles, f->role), "data")) modes |= COMPUTE;
-    size_t n = ui_form_emit_fields(out, (size_t)max, fields, sizeof fields / sizeof *fields, f, modes, f);
-    for (size_t i = 0; i < n; i++) {
-        struct ui_field *row = &out[i];
-        row->label = _(row->label);
-        switch (row->id) {
-        case EDF_ACTION: row->choices = f->actions; break;
-        case EDF_PART: row->empty_hint = f->part[0] ? f->part : _("Enter: choose"); break;
-        case EDF_ROLE: row->choices = f->ritems; row->nchoices = storage_roles.n; break;
-        case EDF_ENCRYPT: row->choices = f->eitems; break;
-        case EDF_COMPUTE: row->on_label = _("yes"); row->off_label = _("no"); break;
-        }
+    size_t n = ui_form_emit_fields(out, (size_t)max, fields, sizeof spec / sizeof *spec, f, modes, f);
+    for (size_t i = 0; i < n; i++) if (out[i].id == EDF_COMPUTE) {
+        out[i].on_label = _("yes"); out[i].off_label = _("no");
     }
     return (int)n;
 }
@@ -2412,14 +2313,14 @@ static void act(int id, int key)
     }
     case R_START_INSTALL:
         if (!described) reread();
-        if (described) go_page(M_STEPS, S_NETWORK);
+        if (described) go_page(M_STEPS, S_NETWORK, UI_FOCUS_LIST);
         break;
     case R_START_RESCUE: run_on_screen((char *const[]){ RESCUE_CMD, NULL }); break;
     case R_START_TERM:
     case R_TERMINAL: run_on_screen((char *const[]){ TERM_CMD, NULL }); reread(); break;
     case R_START_REBOOT: power(1); break;
     case R_START_OFF: power(0); break;
-    case R_NEXT: go_page(M_STEPS, step + 1); break;
+    case R_NEXT: go_page(M_STEPS, step + 1, UI_FOCUS_LIST); break;
     case R_NET_SETUP: run_on_screen((char *const[]){ TERM_CMD, NMTUI, NULL }); reread(); break;
     case R_SWAP:
         snprintf(text, sizeof text, "%d", c.swap_gib);
@@ -2512,7 +2413,7 @@ static void act(int id, int key)
         if (refresh_installer("begin") == 0) begin_install_current();
         break;
     default:
-        if (id >= R_PROBLEM && id < R_PROBLEM + NSTEPS) go_page(M_STEPS, id - R_PROBLEM);
+        if (id >= R_PROBLEM && id < R_PROBLEM + NSTEPS) go_page(M_STEPS, id - R_PROBLEM, UI_FOCUS_LIST);
         else if (id >= R_CONTAINER && id < R_CONTAINER + ncontainers) {
             c.container_on[id - R_CONTAINER] ^= 1;
             c.containers_touched = 1;
@@ -2555,7 +2456,7 @@ static void act(int id, int key)
                 .bar_title = _("installer"), .info = { title, info_disk, NULL }, .label_width = 32, .show_back = 1,
                 .notice = f.notice, .rebuild = extra_disk_form_rebuild,
                 .on_action = extra_disk_form_action, .validate = extra_disk_form_validate,
-                .on_help = help_screen, .tab_nav = 1, .arg = &f, .modal.wait = installer_modal_wait,
+                .tab_nav = 1, .arg = &f, .modal.parent = &app,
             }) != 1) return;
             if (f.action == EXTRA_NONE) {
                 extra_remove(existing);
@@ -2603,81 +2504,60 @@ static int save_provider_cb(const char *cap, const char *pkg, char *err, size_t 
 
 static void choose_providers(int focus_idx)
 {
-    int notice_error = 0;
-    struct ui_aur_prov_pick spec = {
-        .bar_title = _("installer"), .list = &pending_prov, .focus_idx = focus_idx,
-        .save = save_provider_cb, .refresh = refresh_providers, .on_help = help_screen,
-        .notice = installer_notice.text,
-        .notice_error = &notice_error, .modal.wait = installer_modal_wait,
-    };
-    int r = ui_pick_aur_providers(&spec);
-    if (notice_error) installer_notice.role = THEME_ERROR;
-    refresh_providers(NULL);
-    if (r == 1 && aur_prov_unresolved(&pending_prov) == 0)
+    ui_aur_pause_pick_providers_notice(&(struct ui_aur_prov_pick){
+        .bar_title = _("installer"), .list = &pause_state.providers, .focus_idx = focus_idx,
+        .save = save_provider_cb, .refresh = refresh_providers, .modal.parent = &app,
         /* TRANSLATORS: c is the c key; keep it. */
-        ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("AUR providers saved; c continues."));
-    else if (r == 0) ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("Provider choice cancelled."));
+    }, &installer_notice, _("AUR providers saved; c continues."));
+}
+
+static char *installer_copy_source(int all, void *arg)
+{
+    (void)arg;
+    if (!all) return ui_aur_pause_copy_text(mode == M_PROVIDERS ? &pause_state.providers : NULL,
+                                           INSTALL_CMD, trust_command, error_line);
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    off_t end = fd < 0 ? 0 : lseek(fd, 0, SEEK_END), start = end > COPY_OUTPUT_MAX ? end - COPY_OUTPUT_MAX : 0;
+    size_t size = end > 0 ? (size_t)(end - start) : 0;
+    char *text = fd >= 0 && end > 0 ? malloc(size + 1) : NULL;
+    ssize_t got = text ? pread(fd, text, size, start) : -1;
+    base_close(fd);
+    if (got <= 0) {
+        free(text);
+        ui_notice_set(&installer_notice, THEME_ERROR, "%s", _("There is no output to copy yet."));
+        return NULL;
+    }
+    text[got] = '\0';
+    char *nl = start > 0 ? memchr(text, '\n', (size_t)got) : NULL;
+    if (nl) memmove(text, nl + 1, strlen(nl + 1) + 1);
+    return text;
 }
 
 static void outcome_command(int id, int key)
 {
-    int is_copy = id == IBTN_COPY, select_all = log_all && is_copy;
-    if (!is_copy) log_all = 0;
-    if (id == IC_SELECT_ALL) {
-        textsel_clear();
-        log_all = 1;
-        ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("The whole output is selected: Ctrl+C copies it."));
-        return;
+    if (id == IBTN_COPY) { ui_app_copy_pane(&app); return; }
+    log_all = 0;
+    if (id == IC_PROV_MOVE && pause_state.providers.count > 0)
+        prov_sel = base_clamp(prov_sel + (key == K_UP ? -1 : 1), 0, pause_state.providers.count - 1);
+    else if (id == IBTN_PROVIDERS || (id == IC_PROV_OPEN && pause_state.providers.count > 0)) {
+        textsel_clear(); choose_providers(id == IC_PROV_OPEN ? prov_sel : -1);
+    } else if (id == IBTN_TERM) {
+        run_on_screen((char *const[]){ TERM_CMD, NULL });
+        if (mode == M_PROVIDERS) refresh_providers(NULL);
     }
-    if (is_copy) {
-        char *text, cmd[512];
-        const char *from;
-        if (select_all) {
-            char path[512];
-            snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
-            int fd = open(path, O_RDONLY | O_CLOEXEC);
-            off_t end = fd < 0 ? 0 : lseek(fd, 0, SEEK_END), start = end > COPY_OUTPUT_MAX ? end - COPY_OUTPUT_MAX : 0;
-            size_t size = end > 0 ? (size_t)(end - start) : 0;
-            text = fd >= 0 && end > 0 ? malloc(size + 1) : NULL;
-            ssize_t got = text ? pread(fd, text, size, start) : -1;
-            if (fd >= 0) close(fd);
-            if (got <= 0) {
-                free(text);
-                ui_notice_set(&installer_notice, THEME_ERROR, "%s", _("There is no output to copy yet."));
-                return;
-            }
-            text[got] = '\0';
-            char *nl = start > 0 ? memchr(text, '\n', (size_t)got) : NULL;
-            from = nl ? nl + 1 : text;
-        } else {
-            text = textsel_get();
-            if (text && text[0]) from = text;
-            else if (mode == M_PROVIDERS && aur_prov_unresolved(&pending_prov) > 0) {
-                aur_prov_command(&pending_prov, INSTALL_CMD, cmd, sizeof cmd);
-                from = cmd;
-            } else from = trust_command ? trust_command : error_line;
-        }
-        if (*from || select_all) textsel_copy_to_notice(0, from, &installer_notice);
-        else ui_notice_set(&installer_notice, THEME_ACCENT_TEXT, "%s", _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
-        free(text);
-        return;
-    }
-    if (pending_prov.count > 0) {
-        if (id == IC_PROV_MOVE) { prov_sel = base_clamp(prov_sel + (key == K_UP ? -1 : 1), 0, pending_prov.count - 1); return; }
-        if (id == IC_PROV_OPEN) { textsel_clear(); choose_providers(prov_sel); return; }
-    }
-    if (id == IBTN_TERM) { run_on_screen((char *const[]){ TERM_CMD, NULL }); if (mode == M_PROVIDERS) refresh_providers(NULL); }
     else if (id == IC_SCROLL) {
         int max_top = out_pane.nlines > out_pane.area.rows ? out_pane.nlines - out_pane.area.rows : 0;
         out_pane.top = base_clamp(out_pane.top + (key == K_PGUP ? -10 : 10), 0, max_top);
         log_follow = out_pane.top >= max_top;
-    } else if (id == IBTN_PROVIDERS) { textsel_clear(); choose_providers(-1); }
-    else if (id == IBTN_REBOOT || id == IBTN_POWEROFF) power(id == IBTN_REBOOT);
-    else if (id == IBTN_BACK_SUM) { go_page(M_STEPS, S_SUMMARY); reread(); }
+    } else if (id == IBTN_REBOOT || id == IBTN_POWEROFF) power(id == IBTN_REBOOT);
+    else if (id == IBTN_BACK_SUM) { go_page(M_STEPS, S_SUMMARY, UI_FOCUS_LIST); reread(); }
     else if (id == IBTN_CONTINUE) {
         if (mode == M_PROVIDERS) {
             refresh_providers(NULL);
-            if (aur_prov_unresolved(&pending_prov) > 0) {
+            if (aur_prov_unresolved(&pause_state.providers) > 0) {
                 /* TRANSLATORS: s is the s key; keep it. */
                 ui_notice_set(&installer_notice, THEME_ERROR, "%s", _("Choose the remaining AUR provider(s) first (s)."));
                 return;
@@ -2693,12 +2573,9 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
 {
     (void)ptr; (void)arg;
     switch (ev) {
-    case UI_APP_EV_SIDEBAR: { /* moving through the steps keeps the focus where it is */
-        enum ui_app_focus focus = a->focus;
-        go_page(M_STEPS, index);
-        a->focus = focus;
+    case UI_APP_EV_SIDEBAR:
+        go_page(M_STEPS, index, a->focus);
         return UI_APP_REDRAW;
-    }
     case UI_APP_EV_SELECT:
         if (index >= 0 && index < nentries) selected = entries[index].id;
         for (int k = 0; k < nentries; k++) {
@@ -2710,12 +2587,11 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         return UI_APP_REDRAW;
     case UI_APP_EV_CANCEL:
         if (!((1u << mode) & I_OUTCOME)) return UI_APP_CONT;
-        log_all = 0;
-        textsel_clear();
+        ui_app_clear_pane_selection(a);
         return UI_APP_REDRAW;
     case UI_APP_EV_BACK:
         if (mode != M_STEPS) return UI_APP_CONT;
-        go_page(M_START, 0);
+        go_page(M_START, 0, UI_FOCUS_LIST);
         return UI_APP_REDRAW;
     case UI_APP_EV_BUTTON: {
         if (index >= IBTN_TERM && index <= IBTN_PROVIDERS) outcome_command(index, 0);
@@ -2724,15 +2600,13 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         else if (index == IBTN_STEPS && mode == M_STEPS)
             a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
         else if ((index == IBTN_PREV || index == IBTN_NEXT) && mode == M_STEPS)
-            go_page(M_STEPS, step + (index == IBTN_PREV ? -1 : 1));
-        else if (index == IBTN_START) go_page(M_START, 0);
+            go_page(M_STEPS, step + (index == IBTN_PREV ? -1 : 1), UI_FOCUS_LIST);
+        else if (index == IBTN_START) go_page(M_START, 0, UI_FOCUS_LIST);
         return UI_APP_REDRAW;
     }
     case UI_APP_EV_KEY: {
         if ((1u << mode) & I_OUTCOME) {
-            int action = key_list_action(key, mods);
-            int id = action == ACT_COPY ? IBTN_COPY : action == ACT_SELECT_ALL ? IC_SELECT_ALL :
-                     key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META)) ? 0 : command_key(key);
+            int id = key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META)) ? 0 : command_key(key);
             outcome_command(id, key);
             return UI_APP_REDRAW;
         }
@@ -2760,7 +2634,7 @@ static int installer_tick(struct ui_app *a, void *arg)
     (void)a; (void)arg;
     if (job) check_install();
     else if (mode == M_PROVIDERS) refresh_providers(NULL);
-    if (mode == M_PROVIDERS && !prov_prompted && aur_prov_unresolved(&pending_prov) > 0) {
+    if (mode == M_PROVIDERS && !prov_prompted && aur_prov_unresolved(&pause_state.providers) > 0) {
         prov_prompted = 1;
         textsel_clear();
         choose_providers(-1);
@@ -2771,11 +2645,10 @@ static int installer_tick(struct ui_app *a, void *arg)
 static int installer_input(struct ui_app *a, const struct ui_input *in, void *arg)
 {
     (void)arg;
-    int key = in->key, command = command_key(key);
-    if (command == IBTN_PREV || command == IBTN_NEXT) {
-        int was_in = a->focus == UI_FOCUS_LIST;
-        go_page(M_STEPS, step + (command == IBTN_PREV ? -1 : 1));
-        if (!was_in) a->focus = UI_FOCUS_SIDEBAR;
+    int key = in->key;
+    if (mode == M_STEPS && (key == K_PGUP || key == K_PGDN)) {
+        go_page(M_STEPS, step + (key == K_PGUP ? -1 : 1),
+                a->focus == UI_FOCUS_LIST ? UI_FOCUS_LIST : UI_FOCUS_SIDEBAR);
         return UI_APP_REDRAW;
     }
     const struct pointer_event *e = in->pointer.event;
@@ -2786,18 +2659,11 @@ static int installer_input(struct ui_app *a, const struct ui_input *in, void *ar
         log_follow = out_pane.top + out_pane.area.rows >= out_pane.nlines;
         return UI_APP_REDRAW;
     }
-    int on_prov = mode == M_PROVIDERS && hit >= IHIT_PROV_BASE && hit < IHIT_PROV_BASE + pending_prov.count;
+    int on_prov = mode == M_PROVIDERS && hit >= IHIT_PROV_BASE && hit < IHIT_PROV_BASE + pause_state.providers.count;
     if (on_prov && e->button == BTN_LEFT && e->pressed) {
         prov_sel = hit - IHIT_PROV_BASE;
         textsel_clear();
         choose_providers(prov_sel);
-        return UI_APP_REDRAW;
-    }
-    int on_btn = hit >= UI_APP_HIT_BUTTON && hit < UI_APP_HIT_USER;
-    struct ui_notice copy_feedback = {0};
-    if (!e->wheel && textsel_pointer_copy(e, !on_btn && !on_prov, textsel_copy_notice, &copy_feedback) != TEXTSEL_NONE) {
-        if (copy_feedback.text[0]) installer_notice = copy_feedback;
-        log_all = 0;
         return UI_APP_REDRAW;
     }
     return UI_APP_PASS;
@@ -2855,7 +2721,11 @@ int main(int argc, char **argv)
         .focus = UI_FOCUS_LIST, .notice_buf = &installer_notice, .single_click_activate = 1, .wheel_moves_sel = 1,
         .translate_buttons = 1,
         .on_event = app_on_event, .on_input = installer_input, .on_tick = installer_tick,
-        .on_help = help_screen, .on_quit = quit_setup, .post_paint = draw_selection, .on_sync = installer_sync,
+        .on_help = help_screen, .on_quit = quit_setup, .on_sync = installer_sync,
+        .pane_select_body = 1, .pane_select_all = &log_all,
+        .pane_copy_source = installer_copy_source,
+        .pane_no_selection = N_("Nothing selected: drag over text, or double-click a word, or triple-click a line."),
+        .pane_all_selected = N_("The whole output is selected: Ctrl+C copies it."),
     };
     if (stopped_installation) {
         /* Only the backend's non-secret status enters the new UI. Secrets
@@ -2873,7 +2743,7 @@ int main(int argc, char **argv)
             setenv("LOCACHY_LANG", lang_code(ui_lang), 1);
             base_language_reload();
             if (!strcmp(action, "continue")) continue_install_current();
-            else { go_page(M_STEPS, S_SUMMARY); begin_install_current(); }
+            else { go_page(M_STEPS, S_SUMMARY, UI_FOCUS_LIST); begin_install_current(); }
         }
     }
     ui_app_run(&app);

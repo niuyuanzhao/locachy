@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@
 #include "control-center.h"
 #include "file-io.h"
 #include "osk.h"
+#include "panel.h"
 #include "session.h"
 #include "ui-app.h"
 
@@ -77,6 +79,20 @@ static const struct ui_edit_spec password_spec = { .flags = UI_EDIT_PASSWORD | U
 static struct ui_edit password = { .spec = &password_spec, .text = typed, .size = sizeof typed };
 static int submitted;        /* Enter pressed: give it when the password is asked */
 static char status_line[256];
+static volatile sig_atomic_t stop_signal;
+
+static void on_stop_signal(int sig)
+{
+    stop_signal = sig;
+}
+
+static void lock_cleanup(void)
+{
+    explicit_bzero(pending_pw, sizeof pending_pw);
+    explicit_bzero(typed, sizeof typed);
+    ui_edit_wipe(&password);
+    for (int k = 0; k < NWAYS; k++) auth_stop(&ways[k].a);
+}
 
 static void start_way(struct way *w)
 {
@@ -204,13 +220,21 @@ static void draw_output(int output, int is_input, void *arg)
 
 int main(void)
 {
+    /* Protect typed passwords from dumps; do not leave the screen unlocked on error. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        say("lock: cannot disable process dumps: %s", strerror(errno));
     signal(SIGPIPE, SIG_IGN);
+    stop_signal = 0;
+    struct sigaction sa = { .sa_handler = on_stop_signal };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
     struct base_user account;
     base_copy_z(user, sizeof user, base_user(1000, &account) == 0 ? account.name : "");
     struct spwd *sp = user[0] ? getspnam(user) : NULL;
-    /* No password, or one that cannot be used (locked, "!" or "*"). */
-    setting = user[0] && (!sp || !sp->sp_pwdp || !sp->sp_pwdp[0] ||
-                         sp->sp_pwdp[0] == '!' || sp->sp_pwdp[0] == '*');
+    /* Only genuinely empty shadow password fields allow initial password setup;
+     * missing shadow entries or locked accounts ("!" / "*") fail closed. */
+    setting = user[0] && sp != NULL && sp->sp_pwdp != NULL && sp->sp_pwdp[0] == '\0';
     {
         char mode[16] = "";
         struct conf_field fields[NWAYS + 2] = {
@@ -226,7 +250,11 @@ int main(void)
             for (int i = 1; i < NWAYS; i++) ways[i].on = 0;
     }
     screen_direct_only();
-    if (!screen_open(BASE_FONT)) return 1;
+    screen_set_locked(1);
+    if (!screen_open(BASE_FONT)) {
+        lock_cleanup();
+        return 1;
+    }
     screen_extended(1); /* a failure keeps the safe mirrored canvas */
     keys_open();
     pointer_open();
@@ -247,6 +275,11 @@ int main(void)
     if (ctl >= 0) control_send(ctl, "locked", 6, NULL, 0); /* process 1 may let the machine sleep */
     int last_minute = (int)(time(NULL) / 60);
     for (;;) {
+        if (stop_signal) {
+            int sig = (int)stop_signal;
+            lock_cleanup();
+            return 128 + sig;
+        }
         struct pollfd extra[NWAYS + 1];
         int wait = 1000;
         int64_t now = base_monotonic_ms();
@@ -258,6 +291,7 @@ int main(void)
         }
         extra[NWAYS] = (struct pollfd){ .fd = sensors, .events = POLLIN };
         int key = key_poll_many(extra, NWAYS + 1, wait);
+        if (stop_signal) continue;
         int dirty = key == K_SHOWN || key == K_REPAINT;
         int has_input = key && !dirty;
         if (extra[NWAYS].revents) {
@@ -295,9 +329,7 @@ int main(void)
             dirty = 1;
             if (!w->a.done) continue;
             if (w->a.status == 0) {
-                explicit_bzero(pending_pw, sizeof pending_pw);
-                for (int k = 0; k < NWAYS; k++) auth_stop(&ways[k].a);
-                ui_edit_wipe(&password);
+                lock_cleanup();
                 return 0;
             }
             if (!w->rc) {

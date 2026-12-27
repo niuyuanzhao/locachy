@@ -2,7 +2,7 @@
 
 `extdisplay` turns a LOCachy computer into an extended display for another computer over a Thunderbolt/USB4 link or the local network. The sender creates a virtual display, streams it to LOCachy, and forwards LOCachy keyboard, trackpad, mouse, multi-touch touchscreen, and stylus pen input back to the sender.
 
-It also works the other way round: a paired computer shows this computer's desktop and uses it. There are two entries on home, two ways to use it, and no third:
+It also works the other way round: a paired computer shows this computer's screen in a window and uses it. What is in front here is what it sees: home and the programs opened from it, the shared desktop, or gaming mode. There are two entries on home, two ways to use it, and no third:
 
 - **Extended display** (`extdisplay`): this computer is a screen for the other one. While it is open, paired computers may also show this computer's screen, if you switch that on.
 - **Send screen** (`sendscreen`): this computer sends its picture to a paired computer, and its own screen becomes an information panel.
@@ -20,6 +20,8 @@ While neither is open, nothing listens and nothing is sent (see [Showing This Co
 | `progs/extdisplay-ipc.h`, `progs/extdisplay-client.c` | `SOCK_SEQPACKET` IPC with sealed read-only memfd frames. |
 | `progs/extdisplay-setup.[ch]` | The frontend's client of the broker: pairing and link status, and one engine per view of this computer's screen, with what it tells of the view. |
 | `progs/extdisplay-sender.c`, `extdisplay-encode.[ch]` (`locachy-extdisplay-send`) | The side that sends: the engine of one view (`--stream`), and the command that dials another LOCachy receiver. |
+| `progs/extdisplay-audio.[ch]` | The sound of a view, from the host's PipeWire. |
+| `base/include/view-screen.h`, `base/uinput.c` | A view of home and the programs opened from it: the screen in shared memory they draw on, and the keyboard and pointer they get from the other computer. |
 | `progs/extdisplay-broker.c`, `extdisplay-broker-net.c`, `extdisplay-broker-pump.c`, `extdisplay-broker-tls.c`, `extdisplay-broker.h`, `extdisplay-broker-protocol.h` | Broker: Thunderbolt interface lease in an isolated network namespace, LAN listener in `locachy-net`, and one TLS 1.2 PSK lobby. |
 | `progs/extdisplay-pair.[ch]` | Pairing by code: SPAKE2+ (Botan's C FFI), the sealed messages after it, and the credential handed to a sender (also when remembered on the cable). |
 | `progs/extdisplay-advertise.c`, `extdisplay-discovery.[ch]` | Interface-scoped mDNS/DNS-SD discovery on the cable and eligible LAN links. |
@@ -122,7 +124,7 @@ While a host is using the display:
 - All keyboard input (including `Super+Space`, `Super+Esc`, `Super+L`, `Ctrl+Alt+Del`, `Ctrl+Q`, `Esc`, `q`, volume/brightness, and `Ctrl+Alt+F12`), trackpad gestures, and mouse movements are forwarded to the sender via exclusive raw keyboard routing (`BASE_RAW_EXCLUSIVE`), with no local keyboard exceptions.
 - When `"capsLock"` is negotiated, macOS is the sole Caps Lock authority: `capsLockState` broadcasts Mac's real Caps Lock state to all connected receivers (updating local keyboard state and LEDs without touching Num Lock), and pressing Caps Lock on a receiver sends `capsLockToggle` without flipping local state ahead of Mac's confirmation.
 - When `"screenState"` is negotiated, the sender reports its own screen after `streamConfig`: `{"type":"screenState","on":false}` while the Mac's displays sleep or its session is locked, `"on":true` when they are back. The receiver's panel follows it: the panel turns off (connector DPMS on the leased outputs) and shows no pictures, while keyboard, pointer, touch and pen input still go to the sender, so a key pressed here wakes the Mac and the panel comes back with it. The link, the sleep inhibitor and the idle-lock deferral stay as they are. If a connector refuses DPMS, the receiver logs the reason and keeps its last picture. A receiver or sender without it never negotiates it, and its panel keeps the last picture as before.
-- **Frames are paced by the receiver**, like the pull pacing of RFB/VNC: no frame rate is set per machine or per resolution. The receiver's `hello` carries `"frameAck":true`, and it answers every `video` message with exactly one `{"type":"frameShown"}`, in order, once it is done with it: the picture is on the screen (page flip or plane commit done), or it was dropped (it failed to decode, a newer picture replaced it first, or the panel is off). It is never sent earlier and never skipped. A sender that sees `frameAck` keeps at most two video messages without `frameShown` (`EXTDISPLAY_FRAME_WINDOW`: one on the wire or decoding, one queued). While that window is full it keeps capturing but holds only the newest picture, which goes out (as a keyframe when `kf` asked for one) as soon as a `frameShown` arrives; input echoes, `ping`/`pong`, `capsLockState`, `screenState`, `release` and `closing` are never held back. A `frameShown` that matches no frame, or comes without `frameAck` in `hello`, ends the session with that reason. A sender that does not know `frameAck` ignores `frameShown` and keeps its own frame rate.
+- **Frames are paced by the receiver**, like the pull pacing of RFB/VNC: no frame rate is set per machine or per resolution. The receiver's `hello` carries `"frameAck":true`, and it answers every `video` message with exactly one `{"type":"frameShown"}`, in order, once it is done with it: the picture is on the screen (page flip or plane commit done), or it was dropped (it failed to decode, a newer picture replaced it first, or the panel is off). It is never sent earlier and never skipped. A sender that sees `frameAck` keeps at most two video messages without `frameShown` (`EXTDISPLAY_FRAME_WINDOW`: one on the wire or decoding, one queued). While that window is full it keeps capturing but holds only the newest picture, which goes out (as a keyframe when `kf` asked for one) as soon as a `frameShown` arrives; input echoes, `ping`/`pong`, `capsLockState`, `screenState`, `release` and `closing` are never held back. A `frameShown` that matches no frame, or comes without `frameAck` in `hello`, ends the session with that reason. A sender that does not know `frameAck` ignores `frameShown` and keeps its own frame rate. When this computer is the one that sends to a viewer, it measures how many pictures may be under way instead of keeping to two (see [A View on the Wire](#a-view-on-the-wire)).
 - When the sender accepts `"touch"` and `"tablet"`, direct touchscreen multi-touch frames (1-finger tap/drag/long-press right-click, 2-finger pan/scroll, 2-finger pinch zoom) and active stylus pen events (proximity in/out, pen/eraser switching, sub-pixel position, pressure, X/Y tilt, hover distance, rotation, barrel buttons, with stylus-proximity palm rejection) map strictly onto the extended display's bounds while relative mice/touchpads continue roaming across all displays.
 - Local keyboard actions (Home, Search, Lock, Ctrl+Alt+Del) and three-finger home/switch swipes are suppressed while the live extended display is focused (`base_session_hold`); the physical power button and lid switch remain handled out of band by process 1.
 - Closing the lid force-exits `extdisplay` (stopping the worker and returning the Thunderbolt interface lease before sleep, without auto-reconnecting) and applies the union of the lid-close and cable-unplug lock rules.
@@ -135,12 +137,29 @@ While a host is using the display:
 
 There are two ways. In the first this computer is an extended display and may also be shown; in the second it only sends. Both use the same pairing: a computer paired for one is paired for the other. One of the two is open at a time: opening one ends the other. While neither is open, nothing listens for this and no computer can show this one. The shared display (desktop) must be installed for both.
 
+### What the Other Computer Shows
+
+While a paired computer shows this one (a view), its window is one more screen of this computer, and what this computer is used for is on that screen:
+
+| In front | What the window shows |
+|---|---|
+| Home, and the programs opened from it | The same programs, at the window's size and scale. They run without the shared desktop, as on this computer's own screen. |
+| The shared desktop | The desktop, on a screen of its own that is made for this window. |
+| Gaming mode | Steam Big Picture as a full-screen window of the shared desktop, with the window's size and rate (see [Gaming window mode](GAMING.md#gaming-window-mode)). |
+
+- **Beginning.** What is in use here when the view begins goes there, with this computer's keyboard and mouse: the program, or the shared desktop. Otherwise home is there.
+- **Going from one to another.** Open a program, the desktop or `gaming` from home there, as usual. The view goes on: the window keeps its place and size, stays full screen, and a captured pointer stays captured.
+- **This computer's own screens** show the panel of Extended display or Send screen meanwhile. With several screens, a program that was not in use stays on its own, and a screen without a program says `LOCachy: shown on another computer`. Neither home nor the desktop is on them; only with `extdisplay_send_screens="extend"` the desktop, while it is in front, is on them too ([In both ways](#in-both-ways)).
+- **Home key.** `Super+Esc` goes home there. At home there, `Super+Esc` on this computer's own keyboard goes on to the panel here, and from the panel back to the view. On the other computer's keyboard it only goes home.
+- **Ending.** What was in the view comes back to this computer's own screens. If the panel has the only one, it waits behind the panel, and home opens it again. The same goes for the shared desktop with its windows.
+- **A gaming session that already has this computer's own screens** does not end the view, and the view does not end it: it keeps these screens and this computer's keyboard, mouse and controllers. The view shows home, which the other computer uses with its own keyboard and mouse. To play there, end the session and open `gaming` at home in the view.
+
 ### While Extended Display Is Open
 
-Both directions work, also at the same time: this computer can be another one's extended display, and paired computers can open this computer's own desktop in a window and use it. For the second, switch on **Allow paired computers to show this screen** (`extdisplay_send`, off by default). It is remembered, and it only allows: the other computer decides whether it shows this screen, and this one sends nothing until it does. On a Mac with the companion that is the switch **Show NAME's screen**, remembered for each computer; the picture is sent while both switches are on.
+Both directions work, also at the same time: this computer can be another one's extended display, and paired computers can show this computer's own screen in a window and use it. For the second, switch on **Allow paired computers to show this screen** (`extdisplay_send`, off by default). It is remembered, and it only allows: the other computer decides whether it shows this screen, and this one sends nothing until it does. On a Mac with the companion that is the switch **Show NAME's screen**, remembered for each computer; the picture is sent while both switches are on.
 
 - **Switching it on.** Press `S` on `extdisplay`'s setup screen, or use the row in **Settings → Input & Output → Display & Monitor**: both are the same option. Switching it off ends a view that is open. The option is for this way only: Send screen neither needs it nor changes it.
-- **While nobody has it open**, `extdisplay` listens as it always does, and its advertisement also says that this computer may be shown. There is no virtual screen, no capture and no encoder, and its screens and locking are as without the option.
+- **While nobody has it open**, `extdisplay` listens as it always does, and its advertisement also says that this computer may be shown. There is no virtual screen, no capture, no encoder and no recording of sound, and its screens and locking are as without the option.
 - **Going home from `extdisplay`** ends nothing while the option is on: it listens and sends in the background until you quit it. With the option off, it is paused in the background like any other program; if you then switch the option on in Settings, it applies when you return to `extdisplay`.
 - **One at a time.** One computer has it open at a time, another is told that this one is busy. The same computer opening a new view replaces its older one.
 - **Over what.** The Thunderbolt/USB4 cable, and the local network if **Extended display over the network** is on, with the same interfaces, port, firewall openings and Tor rule as for the extended display.
@@ -153,14 +172,14 @@ Open **Send screen** on home. Opening it is the command to send: the picture goe
 - **The other computer** must be paired, and needs a program that can show this one: on a Mac, the companion. The Mac opens the picture by itself, whatever its switch **Show NAME's screen** says. Closing its window ends the picture; it then comes back only when you open Send screen again, or if that switch is on.
 - **Pairing a computer** works as in Extended display, from here: `P` shows a code for the network, and a new computer on the Thunderbolt/USB4 cable is listed as **not paired yet** and remembered with `R` (see [Pairing a New Host](#pairing-a-new-host)). It cannot show this screen before that.
 - **Several computers.** The panel lists those that are there and the paired ones that are not. The choice is made as in [Choosing a Host](#choosing-a-host), with the same countdown and the same default host (`D`, `extdisplay_default_host`). Select another one and press `Enter`: the picture goes there and ends where it was. A computer whose picture was cut off, by a pulled cable or a dropped connection, has it again as soon as it is back; the others wait ten seconds for that. One you moved the picture away from does not take it back while another one has it.
-- **The panel** says who shows this screen and over which link, the picture's size and scale, the pictures sent a second and how many both computers agreed on at most, the codec and what encodes it, the data rate, and the delay from taking a picture here until it is on the other screen. A value that is not known yet is shown as that. It is measured once a second, and only while the panel is on the screen.
-- **Keyboard and mouse.** When the picture starts, this computer's own keyboard, mouse and controllers go to the desktop that is sent; a pairing question that is open here is answered first. Touch screens and their pens stay with the panel. When the picture ends they come back to the panel, which says why, and Send screen waits for the next computer.
-- **Locking.** While this computer is locked, the lock screen has its screen, the other computer gets no picture, and what is typed there does not arrive. After unlocking, all goes on as before.
+- **The panel** says who shows this screen, and below that the numbers of the view (see [Statistics](#statistics)).
+- **Keyboard and mouse.** When the picture starts, this computer's own keyboard, mouse and controllers go with it to what is shown there. Touch screens and their pens stay with the panel. The panel says whether the keyboard and mouse work here or there. When the picture ends they come back to the panel, which says why, and Send screen waits for the next computer.
+- **Locking.** While this computer is locked, the lock screen has its screen, the other computer gets no picture and no sound, and what is typed there does not arrive. After unlocking, all goes on as before.
 
-| Key | On the panel |
+| Key | What it does |
 |---|---|
-| `Enter` | The keyboard and mouse go to the desktop; with another computer selected, the picture goes to that one |
-| `Super+Esc` | On the desktop: back to the panel. On the panel: home, and the sending goes on |
+| `Enter` | The keyboard and mouse go to what is shown there; with another computer selected, the picture goes to that one |
+| `Super+Esc` | There: home, and at home there back to the panel. On the panel: to what is shown there; while nothing is shown, home here, and Send screen goes on waiting |
 | `Up`, `Down` | Select a computer |
 | `D`, `P`, `R` | Set or clear the default, pair by code, remember a new computer on the cable |
 | `F1` | All keys |
@@ -169,38 +188,71 @@ Open **Send screen** on home. Opening it is the command to send: the picture goe
 ### In Both Ways
 
 - **Who can.** Only a computer paired for Extended display (see [Pairing a New Host](#pairing-a-new-host)); the cable's session code is not enough. Removing its pairing ends its view.
-- **Size and frame rate.** The picture has exactly the pixels of the window that shows it, one for one: nothing is scaled. Resizing the window resizes this desktop, and full screen takes that screen's pixels. The largest picture is 8192 pixels on a side and 8192 × 4608 in all; a larger window gets a smaller picture. There are never more pictures a second than the refresh rate of the screen that shows them, 240 at most.
-- **Input.** Keyboard, pointer, scrolling and touch come from the other computer; this computer's own keyboard, mouse and controllers go on working in what is shown.
-- **A locked computer shows and accepts nothing.** While this computer is locked the other one gets no picture, and what is typed there does not arrive. Unlock it here to go on. While the gaming session has this computer there is no desktop to show: the view ends, the other computer says so and asks again by itself.
+- **Size and frame rate.** The picture has exactly the pixels of the window that shows it, one for one: nothing is scaled. Resizing the window gives what is shown another size, home and its programs as well as the desktop and gaming mode, and full screen takes that screen's pixels. The largest picture is 8192 pixels on a side and 8192 × 4608 in all; a larger window gets a smaller picture. There are never more pictures a second than the refresh rate of the screen that shows them, 240 at most.
+- **Input.** Keyboard, pointer, scrolling and touch come from the other computer; this computer's own keyboard, mouse and controllers go on working in what is shown. The keys for another console (`Ctrl+Alt+F1` to `F12`) and SysRq are not taken from the other computer.
+- **Sound.** The other computer plays what this one plays, if it asks for it. A Mac with the companion does; its switch **Sound** is on at first, is remembered for each computer, and silences only the Mac. This computer needs the `audio` module.
+  - With `extdisplay_send_screens="only"` this computer's speakers are silent meanwhile, also when the Mac's switch is off. The sound output here is then called **Viewing computer**: the volume keys, the Control Center, the mixer and Steam's slider set how loud it is there. It begins at 100% each time. This computer's own volume and chosen output stay as they were and are back when the view ends, however it ends.
+  - With `"extend"` both computers play. The volume and mute here do not change what the other computer gets.
+  - When the sound service here is started again, the sound comes back by itself. The picture never waits for the sound.
+- **A locked computer shows and accepts nothing.** While this computer is locked the other one gets no picture and no sound, and what is typed there does not arrive. Unlock it here to go on. What is done at the other computer counts as use of this one, so that it does not lock itself meanwhile. Gaming mode in front in the view counts by itself, because input from a controller is not noticed.
+- **When there is nothing to show.** If the shared desktop ends or cannot start, the view ends, and the other computer says so and asks again by itself. A computer that draws with its processor alone (no driver for its graphics, as in a virtual machine with a plain display card) can start the desktop only on its own screen: open **Graphical Session** there once, then send.
 
 | `rc.conf` key | Default | What it controls |
 |---|---|---|
 | `extdisplay_send` | `"0"` | `"1"` allows paired computers to show this computer's screen while Extended display is open. |
-| `extdisplay_send_screens` | `"only"` | This computer's own screens while one has it open beside Extended display (**Screens while it is shown elsewhere**). `"only"`: they are off, the picture is only there, and they come back when the view ends, however it ends. `"extend"`: they stay on, and the picture is one more screen beside them. In Send screen this computer's screen shows the panel. |
+| `extdisplay_send_screens` | `"only"` | What the shared desktop and the sound have beside the view, in both ways (**Screens while it is shown elsewhere**). `"only"`: nothing. The view is the desktop's only screen, so all its windows are there, this computer's own screens show the panel, and its speakers are silent. `"extend"`: the desktop keeps this computer's screens and the view is one more beside them, as a monitor plugged in would be; the speakers play too. The panel is on these screens while the desktop is not in front, and stays there while they show another computer's picture. Screens and sound are as before when the view ends, however it ends. |
+
+### Statistics
+
+The panel of Send screen shows these numbers. They are measured once a second, and only while the panel is on the screen. A value that is not known yet is shown as that.
+
+| Row | What it says |
+|---|---|
+| **Link** | Thunderbolt/USB4 cable, wired network or wireless network |
+| **Size** | The picture's pixels, and the scale |
+| **Pictures** | How many are sent a second, and how many both computers agreed on at most |
+| **Video** | The codec, and what encodes it. **(copied by the CPU)** means that a hardware encoder got the last picture through memory, as it always does for home and the programs opened from it. |
+| **Data** | Megabits a second |
+| **Delay** | From taking the last picture here until it is on the other screen, or **no change on the screen** while there are no new pictures |
+
+In both ways the log (**System Log** on home, `L`) gets one line every ten seconds while pictures are sent, and one when the view ends:
+
+```text
+locachy-extdisplay-send: N pictures in S s (R a second), ENCODER CODEC, on the GPU alone, copying A ms, encoding B ms, from capture to shown C ms, at worst D ms; dropped: E for newer ones, F unfinished, G of sound
+```
+
+- **on the GPU alone** or **through the CPU**: whether the CPU touched the last picture.
+- **copying** and **encoding** are averages for one picture; **from capture to shown** is the median, then the longest.
+- **dropped**: pictures that a newer one replaced before they were sent, which is normal when the screen changes faster than pictures can be sent; pictures of home that were drawn on while they were copied; and messages of sound that would have been too late.
+
+A Mac with the companion writes a line of its own, from receiving a picture to showing it; the companion's README explains it.
 
 ### A View on the Wire
 
-TLS, framing, the frame window (`frameAck`, `frameShown`) and `ping`/`pong` are those of the extended display. The viewer dials, as every host does, with an identity that begins with `v`; the receiver therefore knows a view from the handshake. It is never a candidate for the display, and a connection made with `p` never becomes one. A view and a display session are two connections, and neither waits for the other.
+TLS, framing, `frameAck` with `frameShown`, and `ping`/`pong` are those of the extended display. The number of pictures under way is not fixed at two: the engine measures the time from sending a picture to its `frameShown` and has as many under way as that time needs, from 2 to 16 (`EXTDISPLAY_VIEW_WINDOW_MAX`), and fewer again when they only queue. A viewer whose window cannot be seen holds `frameShown` back; nothing more is encoded or sent then until it can be seen again. The viewer dials, as every host does, with an identity that begins with `v`; the receiver therefore knows a view from the handshake. It is never a candidate for the display, and a connection made with `p` never becomes one. A view and a display session are two connections, and neither waits for the other.
 
 1. With Extended display open the receiver answers the handshake with `{"type":"viewing"}`, or with `{"type":"refused","reason":"off"|"busy"}` and closes. In Send screen it holds the viewer first, as it holds hosts for the display: `{"type":"held"}`, with `"showing":NAME` while another computer has the picture, and again when that changes; `viewing` follows when this one is chosen here. The viewer sends nothing before `viewing`.
-2. The viewer then takes the display's part: it sends `hello` with the size and scale of its window, `"displayMaxFrameRate"` (the refresh rate of the screen the window is on, 1 to 240), `"frameAck":true` and `"displayConfig":true`, and may list `"motion"` in `input`. This computer answers `welcome`, which echoes `displayConfig` and the optional inputs both know, then `streamConfig` and video.
+2. The viewer then takes the display's part: it sends `hello` with the size and scale of its window, `"displayMaxFrameRate"` (the refresh rate of the screen the window is on, 1 to 240), `"frameAck":true` and `"displayConfig":true`, and may list `"motion"` in `input` and `"audio":["pcm-s16le-48000-2"]` for sound. This computer answers `welcome`, which echoes `displayConfig`, the optional inputs both know and the format of the sound (`"audio":"pcm-s16le-48000-2"`), then `streamConfig` and video. When something else comes to the front here, the stream goes on without another `streamConfig`.
 3. `{"type":"displayConfig","pixelsWide":W,"pixelsHigh":H,"scale":S,"displayMaxFrameRate":R}`, sent by the viewer at any time after `welcome` (`scale` as in `hello`), asks for another size or rate. Each one is answered, in order, by exactly one `streamConfig`, also when nothing changed, and the next video message after it is a keyframe of that size. The viewer sends the next one only after that answer, so while a window is dragged only its newest size waits. `frameShown` goes on across it, one for every video message.
 4. `streamConfig` has even sizes, never larger than asked; `framesPerSecond` is the lower of the viewer's `displayMaxFrameRate` and what this computer's output and encoder do at that size.
 5. `{"type":"motion","dx":DX,"dy":DY}` moves the pointer by that many stream pixels, for a viewer that has captured its own pointer, as in games; `pointer` stays absolute. `button` takes the evdev codes 272 to 279.
-6. While this computer is locked it sends `{"type":"screenState","on":false}` and no video, and drops input.
-7. When this computer ends the view, or a newer view of the same host or another computer chosen here replaces it, the viewer gets `{"type":"closing"}`.
-8. When there is no desktop to show (an exclusive gaming session has this computer, or its shared display ended or cannot start), its last message is `{"type":"unavailable","reason":"gaming"|"stopped"}`, at any time after `viewing` and without `closing`. The viewer shows the reason and asks again by itself.
+6. A message of sound begins with the four bytes `LAU1` in place of a video message's start code, then the position of its first frame (32 bits, big-endian, it wraps), then at most 128 frames of 16-bit little-endian stereo at 48 kHz. It gets no `frameShown` and waits for no picture. Nothing is sent while nothing plays, but the position goes on: a message that does not begin where the last one ended comes after a silence, or after sound that was dropped.
+7. While this computer is locked it sends `{"type":"screenState","on":false}`, no video and no sound, and drops input.
+8. When this computer ends the view, or a newer view of the same host or another computer chosen here replaces it, the viewer gets `{"type":"closing"}`.
+9. When there is nothing to show (the shared display ended or cannot start), its last message is `{"type":"unavailable","reason":"stopped"}`, at any time after `viewing` and without `closing`. The viewer shows the reason and asks again by itself. The reason `"gaming"`, for an exclusive gaming session, comes only from a computer whose process 1 does not know a view's screen yet.
 
 `extdisplay-broker` has the port, the cable and the advertisement for both directions. After `send on` it passes each view to `extdisplay` as `viewer SLOT LINK PEERID NAME` with the decrypted stream attached, and reports its end once as `viewer-ended SLOT REASON` (`peer-closed`, `released`, `replaced`, `off`, `unpaired` or `error`). For Send screen the frontend says `send now` before anything else, and then `lan start wired`: viewers are then announced as candidates, like hosts for the display, `choose SLOT` opens one, and `viewer` and `viewer-ended` follow as above. One broker runs at a time; a second one says `waiting` and goes on when the first has ended.
 
-For each view `extdisplay` starts one engine, `locachy-extdisplay-send --stream 3 --viewer NAME --control 4`. On the control descriptor it answers `stats` with one line of what was agreed and sent (`stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS`, also unasked after every `streamConfig`), and says `state locked` or `state shown`, and `state gaming` or `state stopped` before it ends for want of the shared display; it never waits for the panel. Only the engine asks process 1 to keep the shared display running, makes the virtual output, captures and encodes, and it ends with its stream.
+For each view `extdisplay` starts one engine, `locachy-extdisplay-send --stream 3 --viewer NAME --control 4`. On the control descriptor it answers `stats` with one line of what was agreed and sent (`stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY`, also unasked after every `streamConfig`; `ZERO_COPY` is `1` when the CPU did not touch the last picture), and says `state locked` or `state shown`, and `state stopped` (or `state gaming`, as above) before it ends for want of something to show; it never waits for the panel. Only the engine asks process 1 to keep the shared display running, makes the virtual output, captures, encodes and records the sound, and it ends with its stream.
+
+On the same connection to process 1 (`display-hold` on `/run/locachy/power.sock`) the engine gives it the view's screen, `view-screen W H SCALE_MILLI` (and ` extend` at its end with `extdisplay_send_screens="extend"`) with the shared memory and an eventfd, again for each new size. Process 1 puts home or the program opened from it on that memory and says what is in front, now and at each change: `front host` (the picture is in the memory, and input comes from the engine's own keyboard and pointer devices), `front desktop` or `front gaming` (the picture is the virtual output's, and input goes to the compositor by its protocols).
 
 ## Linux Host Sender (`locachy-extdisplay-send`)
 
 Any LOCachy desktop can also act as the **sender** for another LOCachy receiver (such as a handheld or secondary laptop), using the same TLS v2 profile. The Linux command takes a receiver address explicitly. While waiting to be chosen it shows the receiver's status; add `--request` to ask to take over. If the receiver switches to another host, the sender reports the switch and exits successfully. Press `Ctrl+C` (or send `SIGTERM`) to give up the display before exiting.
 
 - **Virtual display creation**: `labwc-locachy` (`locachy-vout`) exposes a root-only `$XDG_RUNTIME_DIR/locachy-vout.sock` interface forwarded via `labwc-control` (`virtual-add EXTD-...` / `virtual-remove EXTD-...`) so `locachy-extdisplay-send` creates a transient headless output beside existing physical displays without overwriting saved physical monitor profiles. You may also target an existing output with `--output NAME`.
-- **Capture & low-latency encode**: captures the virtual output via `ext-image-copy-capture-v1` (`base/wl-capture.c`) and encodes 4-byte Annex-B H.264/HEVC access units (`progs/extdisplay-encode.c`, preferring VA-API → NVENC → software `libx264`/`libx265` with zero B-frames and inline parameter sets on every IDR).
+- **Capture & low-latency encode**: captures the virtual output via `ext-image-copy-capture-v1` (`base/wl-capture.c`), in GPU memory (dma-bufs) where the compositor offers it, and encodes 4-byte Annex-B H.264/HEVC access units (`progs/extdisplay-encode.c`: VA-API or NVENC on the GPU the pictures are on, without the CPU touching a pixel where the driver allows it, otherwise another GPU or software `libx264`/`libx265`; zero B-frames and inline parameter sets on every IDR).
 - **Output-pinned remote input**: `zwlr_virtual_pointer_manager_v1` (pinned to the virtual output name across layout reloads by `labwc-locachy`'s `virtual-output-ipc.patch`) handles pointer, scroll, and single-finger touch input strictly clamped inside the virtual display; `zwp_virtual_keyboard_manager_v1` tracks held keys and releases all keys/buttons on `cancel` or disconnect.
 - **Combined secondary display + native controller mode**: pass `--gamepad <hid-id>` with `--peer <peer_id>` to attach the receiver's game controller over `locachy-periph` (`tools/PERIPHERALS.md`) for the lifetime of the display session (turning a paired handheld into a secondary touch screen and controller: buttons, sticks, motion sensors and rumble through the handheld's own driver; its trackpads are not shared).
 
@@ -222,7 +274,9 @@ src/tools/test-extdisplay-input.sh
 src/tools/test-extdisplay-discovery.sh
 src/tools/test-extdisplay-broker.sh
 # Also wired in test-interaction-regressions.sh:
-# extdisplay-encode (H.264/HEVC encode->decode round-trip), extdisplay-sender (TLS 1.2 PSK E2E)
+# extdisplay-encode (H.264/HEVC encode->decode round-trip), extdisplay-sender (TLS 1.2 PSK E2E, and views),
+# extdisplay-audio (a view's sound, on a PipeWire of its own), wl-capture (pictures from memory and from the GPU),
+# init-screen (what a view shows, the lock, gaming mode there), gaming-window (tools/GAMING.md)
 ```
 
 Real DRM/compositor multi-display + VA-API/NVENC streaming from a Linux host to a physical handheld receiver remains to be verified on real hardware.

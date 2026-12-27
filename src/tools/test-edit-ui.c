@@ -64,6 +64,8 @@
 #define ime_process_key test_ime_process_key
 #define ime_get_commit test_ime_get_commit
 #define ime_get_overlay test_ime_get_overlay
+#define ui_ime_line_callback test_ui_ime_line_callback
+#define ui_ime_draw_overlay test_ui_ime_draw_overlay
 
 #define main edit_main
 #ifndef EDIT_TEST_SOURCE
@@ -279,13 +281,13 @@ static int edit_defaults_scrollbar, edit_defaults_minimap, edit_defaults_marks, 
 static int edit_defaults_sidebar, edit_defaults_side_view;
 __attribute__((constructor)) static void legacy_view_borders(void)
 {
-    edit_defaults_scrollbar = view_scrollbar_default;
-    edit_defaults_minimap = view_minimap_default;
-    edit_defaults_marks = view_marks_default;
-    edit_defaults_icons = view_icons_default;
+    edit_defaults_scrollbar = tab_defaults.scrollbar;
+    edit_defaults_minimap = tab_defaults.minimap;
+    edit_defaults_marks = tab_defaults.marks;
+    edit_defaults_icons = tab_defaults.icons;
     edit_defaults_sidebar = sidebar;
     edit_defaults_side_view = side_view;
-    view_scrollbar_default = view_minimap_default = 0;
+    tab_defaults.scrollbar = tab_defaults.minimap = 0;
     sidebar = 0;
     side_view = SIDE_PROJECTS;
 }
@@ -507,6 +509,25 @@ int ime_get_overlay(char *row1, char *row2, size_t size)
     return composing;
 }
 
+int ui_ime_line_callback(const struct ui_input *in, const char **text, const char **notice, void *arg)
+{
+    struct ui_ime_line_state *state = arg;
+    *notice = NULL;
+    int taken = ime_process_key(in->key);
+    *text = ime_get_commit();
+    if (state) state->passthrough = !taken && *text && **text;
+    return taken || (*text && **text);
+}
+
+int ui_ime_draw_overlay(const struct ui_ime_overlay *o)
+{
+    char row[512], unused[512];
+    if (o->row < 0 || !ime_get_overlay(row, unused, sizeof row)) return 0;
+    if (o->fill) screen_fill(0, o->row, o->width, 1, o->bg);
+    screen_text(o->col, o->row, row, o->preedit_fg, o->bg);
+    return 1;
+}
+
 /* Helpers. */
 static int is_root;
 
@@ -559,7 +580,7 @@ static void click(int col, int row, int button, int pressed, int clicks)
 
 static char *text_of(struct doc *d)
 {
-    return buffer_dup(&d->buf, 0, doc_len(d));
+    return buffer_dup(&d->buf, 0, buffer_length(&d->buf));
 }
 
 static int text_is(struct doc *d, const char *want)
@@ -793,12 +814,12 @@ static void test_indent(void)
     key(K_DOWN, 0);
     key(K_BOL, 0);
     key(K_BOL, 0);
-    CHECK(t->cursor == line_start(d, 1));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 1));
     key('\t', 0); /* in the leading space: indent to the next multiple */
     CHECK(text_is(d, "a   b\n    x\n"));
     key(K_EOL, 0);
     key(K_BOL, 0); /* Smart Home: the first non-space */
-    CHECK(t->cursor == line_start(d, 1) + 4);
+    CHECK(t->cursor == buffer_line_start(&d->buf, 1) + 4);
     key('\b', 0); /* only spaces to its left: one level less */
     CHECK(text_is(d, "a   b\nx\n"));
     key('i', KEYS_CTRL);
@@ -837,7 +858,7 @@ static void test_brackets_comments(void)
     CHECK(grid[y0 + 1][4 + 2].fg == 0x2980B9); /* int: a type (DataType) */
     puts("PASS highlighting drawn: a string #F44F4F, a type #2980B9, other text the normal colour");
 
-    t->cursor = t->anchor = line_start(d, 1) + 3;
+    t->cursor = t->anchor = buffer_line_start(&d->buf, 1) + 3;
     key('d', KEYS_CTRL);
     CHECK(text_is(d, "f(\"(\", a[1]);\n  // int x;\n  int y;\n")); /* C: after the indentation */
     key('d', KEYS_CTRL | KEYS_SHIFT);
@@ -845,8 +866,8 @@ static void test_brackets_comments(void)
     key('/', KEYS_CTRL);
     key('/', KEYS_CTRL);
     CHECK(text_is(d, "f(\"(\", a[1]);\n  int x;\n  int y;\n"));
-    t->anchor = line_start(d, 1);
-    t->cursor = line_start(d, 3);
+    t->anchor = buffer_line_start(&d->buf, 1);
+    t->cursor = buffer_line_start(&d->buf, 3);
     key('/', KEYS_CTRL); /* lines: at their least indentation, not the line the selection ends at */
     CHECK(text_is(d, "f(\"(\", a[1]);\n  // int x;\n  // int y;\n"));
     key('/', KEYS_CTRL);
@@ -965,7 +986,7 @@ static void test_search_ui(void)
     key('r', KEYS_ALT); /* then replaces it and finds the next */
     CHECK(text_is(d, "X bar foo\nFoo baz\nlast line here\n") && t->anchor == 6);
     key('f', KEYS_ALT); /* Find All */
-    CHECK(ui_of(d)->nhl == 1);
+    CHECK(d->ui->nhl == 1);
     draw();
     CHECK(on_screen("1 match found") >= 0);
     puts("PASS power search (Ctrl+R): regular expression, \\U\\1, Replace All as one undo step and its count, "
@@ -976,11 +997,11 @@ static void test_search_ui(void)
     CHECK(bar_kind == BAR_GOTO && strcmp(bar.line.text, "1") == 0);
     keys("-1");
     key('\n', 0);
-    CHECK(bar_kind == BAR_NONE && t->cursor == line_start(d, 3));
+    CHECK(bar_kind == BAR_NONE && t->cursor == buffer_line_start(&d->buf, 3));
     key('g', KEYS_CTRL);
     keys("2");
     key('\n', 0);
-    CHECK(t->cursor == line_start(d, 1));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 1));
     key('g', KEYS_CTRL);
     keys("0");
     key('\n', 0);
@@ -1018,11 +1039,11 @@ static void test_view(void)
     }
     strcat(text, "\n");
     struct tab *t = open_text("wrap.txt", text);
-    int shift, n = layout(t, text_width(0, t), 0, row_buf, MAX_ROWS, &shift);
+    int shift, n = layout(t, MAX(view_geometry(0, t).width, 2), 0, row_buf, MAX_ROWS, &shift);
     /* 132 cells: "ab " and 64 wide characters (131), the 65th on the next row. */
     CHECK(n == 2 && row_buf[1] == 3 + 64 * 3 && shift == 0);
-    n = layout(t, text_width(0, t), 1, row_buf, MAX_ROWS, &shift);
-    CHECK(n == 2 && shift == 4 && byte_at(t->doc, row_buf[1]) == 'w' && byte_at(t->doc, row_buf[1] - 1) == ' ');
+    n = layout(t, MAX(view_geometry(0, t).width, 2), 1, row_buf, MAX_ROWS, &shift);
+    CHECK(n == 2 && shift == 4 && buffer_byte(&t->doc->buf, row_buf[1]) == 'w' && buffer_byte(&t->doc->buf, row_buf[1] - 1) == ' ');
     draw();
     int y0 = view_geometry(0, tab_of(0)).y;
     CHECK(grid[y0 + 1][4].cp == 0x4E2D && grid[y0 + 3][4 + 4].cp == 'w'); /* indented as the line is */
@@ -1042,7 +1063,7 @@ static void test_view(void)
     key(K_EOL, 0);
     CHECK(t->cursor == 3 + 63 * 3); /* the row's end, before its last character */
     key(K_EOL, 0);
-    CHECK(t->cursor == line_end(t->doc, 0));
+    CHECK(t->cursor == buffer_line_end(&t->doc->buf, 0));
     puts("PASS dynamic word wrap: CJK and words, continuation rows indented (80%), Home/End by rows, the cursor's "
          "cell on the wrapped row");
 
@@ -1053,7 +1074,7 @@ static void test_view(void)
     CHECK(!t->numbers && gutter(t) == 2 && grid[y0][2].cp == 'a');
     editor_dispatch(EA_NUMBERS, active, 0);
     editor_dispatch(EA_WRAP, active, 0); /* View > Dynamic Word Wrap: the menu's only */
-    CHECK(!t->wrap && line_rows(t, text_width(0, t), 0) == 1);
+    CHECK(!t->wrap && line_rows(t, MAX(view_geometry(0, t).width, 2), 0) == 1);
     editor_dispatch(EA_WRAP, active, 0);
     key(K_F1 + 9, 0); /* F10 alone is no key, F11 is not line numbers */
     key(K_F1 + 10, 0);
@@ -1066,7 +1087,7 @@ static void test_view(void)
     CHECK(on_screen("OVERWRITE") == ROWS - 1 && t->doc->overwrite);
     t->cursor = t->anchor = 0;
     keys("XY");
-    CHECK(byte_at(t->doc, 0) == 'X' && byte_at(t->doc, 1) == 'Y' && byte_at(t->doc, 2) == ' ');
+    CHECK(buffer_byte(&t->doc->buf, 0) == 'X' && buffer_byte(&t->doc->buf, 1) == 'Y' && buffer_byte(&t->doc->buf, 2) == ' ');
     key(K_INS, 0);
     puts("PASS F11 line numbers, F10 dynamic word wrap, the status bar (line:column, INSERT/OVERWRITE, tabs, "
          "encoding, line ends, mode), overwrite typing");
@@ -1248,7 +1269,7 @@ static void test_disk(void)
     struct doc *d = t->doc;
     put_file(at_dir("ext.txt"), "two\n");
     disk_events();
-    CHECK(d->disk == DISK_MODIFIED && ui_of(d)->nnotes == 1);
+    CHECK(d->disk == DISK_MODIFIED && d->ui->nnotes == 1);
     draw();
     CHECK(on_screen("was modified on disk.") >= 0 && on_screen("[Reload]") >= 0 && on_screen("[Ignore]") >= 0);
     CHECK(on_screen("[Enable Auto Reload]") >= 0);
@@ -1257,25 +1278,25 @@ static void test_disk(void)
     row_text(row, line, sizeof line);
     int col = (int)(strstr(line, "[Reload]") - line);
     click(col + 1, row, BTN_LEFT, 1, 1);
-    CHECK(text_is(d, "two\n") && d->disk == DISK_NONE && ui_of(d)->nnotes == 0);
+    CHECK(text_is(d, "two\n") && d->disk == DISK_NONE && d->ui->nnotes == 0);
     puts("PASS changed on disk: Kate's message and buttons (Enable Auto Reload, Reload, Ignore), Reload gives the "
          "new text");
 
     keys("x");
     key('s', KEYS_CTRL);
     disk_events();
-    CHECK(d->disk == DISK_NONE && ui_of(d)->nnotes == 0);
+    CHECK(d->disk == DISK_NONE && d->ui->nnotes == 0);
     put_file(at_dir("ext.txt"), "xtwo\n"); /* the same bytes again: no change */
     disk_events();
-    CHECK(d->disk == DISK_NONE && ui_of(d)->nnotes == 0);
+    CHECK(d->disk == DISK_NONE && d->ui->nnotes == 0);
     keys("y");
     put_file(at_dir("ext.txt"), "other\n");
     disk_events();
-    CHECK(d->disk == DISK_MODIFIED && ui_of(d)->nnotes == 1);
+    CHECK(d->disk == DISK_MODIFIED && d->ui->nnotes == 1);
     note_action(d, 0, MSG_IGNORE);
     put_file(at_dir("ext.txt"), "other again\n");
     disk_events();
-    CHECK(ui_of(d)->nnotes == 0); /* not asked again for the same */
+    CHECK(d->ui->nnotes == 0); /* not asked again for the same */
     puts("PASS its own save, and the same bytes written again, ask nothing; Ignore is not asked again");
 
     CHECK(unlink(at_dir("ext.txt")) == 0);
@@ -1300,7 +1321,7 @@ static void test_disk(void)
     t = open_text("repo/f.txt", "v1\n");
     put_file(at_dir("repo/f.txt"), "v2\n");
     disk_events();
-    CHECK(text_is(t->doc, "v2\n") && ui_of(t->doc)->nnotes == 0);
+    CHECK(text_is(t->doc, "v2\n") && t->doc->ui->nnotes == 0);
     puts("PASS Auto Reload If State Is In Version Control: git has the old text, so it is reloaded at once");
 }
 
@@ -1401,7 +1422,7 @@ static void test_context_menu(void)
 
     push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push(K_DOWN, 0, NULL); push('\n', 0, NULL); /* Select All */
     click(4, y, BTN_RIGHT, 1, 1);
-    CHECK(t->anchor == 0 && t->cursor == doc_len(t->doc) && !strcmp(clip[1], "worldhello \n"));
+    CHECK(t->anchor == 0 && t->cursor == buffer_length(&t->doc->buf) && !strcmp(clip[1], "worldhello \n"));
     t->anchor = 5; t->cursor = 10;
     push('\n', 0, NULL); push(27, 0, NULL); /* Cut is disabled outside the selection. */
     click(4 + 2, y, BTN_RIGHT, 1, 1);
@@ -1459,7 +1480,7 @@ static void test_notes(void)
     struct tab *t = cur_tab();
     /* As KTextEditor: NUL bytes are characters like others, no message, not
      * read-only, and saved back as they were. */
-    CHECK(!t->doc->readonly && ui_of(t->doc)->nnotes == 0 && doc_len(t->doc) == 6);
+    CHECK(!t->doc->readonly && t->doc->ui->nnotes == 0 && buffer_length(&t->doc->buf) == 6);
     key(K_EOL, 0);
     keys("e");
     key('s', KEYS_CTRL);
@@ -1478,15 +1499,15 @@ static void test_notes(void)
     draw();
     CHECK(on_screen("Line Length") >= 0 && on_screen("[Temporarily raise limit and reload file]") >= 0);
     keys("z");
-    CHECK(byte_at(t->doc, 0) == 'q'); /* read-only */
+    CHECK(buffer_byte(&t->doc->buf, 0) == 'q'); /* read-only */
     note_action(t->doc, 0, MSG_RAISE_LIMIT);
-    CHECK(!t->doc->readonly && t->doc->buf.lines == 1 && ui_of(t->doc)->limit == 32768);
+    CHECK(!t->doc->readonly && t->doc->buf.lines == 1 && t->doc->ui->limit == 32768);
     if (is_root) {
         put_file(at_dir("secret"), "s\n");
         CHECK(chown(at_dir("secret"), 0, 0) == 0 && chmod(at_dir("secret"), 0600) == 0);
         CHECK(open_file(at_dir("secret")));
         draw();
-        CHECK(on_screen("could not be loaded") >= 0 && doc_len(cur_tab()->doc) == 0);
+        CHECK(on_screen("could not be loaded") >= 0 && buffer_length(&(cur_tab()->doc)->buf) == 0);
         keys("pwned");
         push('o', 0, NULL); /* the error's OK */
         key('s', KEYS_CTRL);
@@ -1584,6 +1605,66 @@ static void test_correctness(const char *which)
         step();
         draw();
         CHECK(on_screen("newdir") >= 0);
+    } else if (strcmp(which, "tree-read-failure") == 0) {
+        CHECK(mkdir(at_dir("tree-failure"), 0755) == 0);
+        CHECK(mkdir(at_dir("tree-failure/sub"), 0755) == 0);
+        put_file(at_dir("tree-failure/top.txt"), "top\n");
+        CHECK(open_file(at_dir("tree-failure/top.txt")));
+        struct node *top = node_find(project, at_dir("tree-failure/top.txt"));
+        struct node *sub = node_find(project, at_dir("tree-failure/sub"));
+        CHECK(top && sub);
+        node_expand(project, sub);
+        CHECK(sub->expanded);
+        CHECK(rename(at_dir("tree-failure"), at_dir("tree-moved")) == 0);
+        refresh_project();
+        CHECK(project->top->nkids == 2 && project->top->kids[0] == sub && sub->expanded);
+        CHECK(project->top->kids[1] == top && strstr(toast, "Cannot read the project"));
+    } else if (strcmp(which, "tree-skip-entry") == 0) {
+        for (int git = 0; git < 2; git++) {
+            const char *dir = git ? "bad-git" : "bad-folder";
+            char root[PATH_MAX], keep[PATH_MAX], link[PATH_MAX], cmd[PATH_MAX + 128];
+            base_copy_z(root, sizeof root, at_dir(dir));
+            CHECK(!mkdir(root, 0755));
+            CHECK(!base_path_join(keep, sizeof keep, root, "good.txt")); put_file(keep, "good\n");
+            CHECK(!base_path_join(link, sizeof link, root, "self")); CHECK(!symlink("self", link));
+            if (git) {
+                snprintf(cmd, sizeof cmd, "cd %s && git init -q && git add good.txt self", root);
+                sh(cmd);
+                if (is_root) { snprintf(cmd, sizeof cmd, "chown -R 1000:1000 %s", root); sh(cmd); }
+            }
+            CHECK(open_file(keep) && project && project->git == git);
+            CHECK(node_find(project, keep) && project->top->skipped == 1);
+            refresh_project(); CHECK(strstr(toast, "Skipped 1 project entry"));
+            char **paths; int truncated, skipped;
+            int n = project_files(project, &paths, 20, &truncated, &skipped);
+            CHECK(n == 1 && !strcmp(paths[0], keep) && !truncated && skipped == 1);
+            project_files_free(paths, n);
+            qo_build(); CHECK(strstr(toast, "Skipped 1 project entry")); qo_free();
+        }
+    } else if (strcmp(which, "tree-git-submodule") == 0) {
+        char cmd[4096];
+        CHECK(mkdir(at_dir("suborigin"), 0755) == 0);
+        CHECK(mkdir(at_dir("superrepo"), 0755) == 0);
+        put_file(at_dir("suborigin/tracked.txt"), "tracked\n");
+        put_file(at_dir("superrepo/top.txt"), "root\n");
+        snprintf(cmd, sizeof cmd, "cd %s && git init -q && git add tracked.txt && "
+                 "git -c user.email=test@example.invalid -c user.name=Test commit -qm init", at_dir("suborigin"));
+        sh(cmd);
+        snprintf(cmd, sizeof cmd, "cd %s && git init -q && git add top.txt && "
+                 "git -c protocol.file.allow=always submodule add -q %s nested", at_dir("superrepo"), at_dir("suborigin"));
+        sh(cmd);
+        if (is_root) {
+            snprintf(cmd, sizeof cmd, "chown -R 1000:1000 %s", at_dir("superrepo"));
+            sh(cmd);
+        }
+        CHECK(open_file(at_dir("superrepo/top.txt")) && project->git);
+        CHECK(node_find(project, at_dir("superrepo/nested/tracked.txt")));
+        char **paths;
+        int truncated, skipped;
+        int n = project_files(project, &paths, 20, &truncated, &skipped), found = 0;
+        for (int i = 0; i < n; i++) found |= !strcmp(paths[i], at_dir("superrepo/nested/tracked.txt"));
+        CHECK(found && !truncated);
+        project_files_free(paths, n);
     } else if (strcmp(which, "tree-empty") == 0) {
         CHECK(mkdir(at_dir("empty-tree"), 0755) == 0);
         CHECK(open_file(at_dir("empty-tree/missing.txt")));
@@ -1609,7 +1690,7 @@ static void test_correctness(const char *which)
         CHECK(t->anchor == 20 && t->cursor == 23);
         t->cursor = t->anchor = 0; /* scope survives deselection and navigation */
         key('f', KEYS_ALT);
-        CHECK(ui_of(t->doc)->nhl == 2);
+        CHECK(t->doc->ui->nhl == 2);
         key('l', KEYS_ALT);
         keys("X");
         key('a', KEYS_ALT);
@@ -1662,7 +1743,7 @@ static void test_correctness(const char *which)
         click(col + 2, row, BTN_LEFT, 1, 1);
         CHECK(!t->doc->readonly);
         keys("X");
-        CHECK(byte_at(t->doc, 0) == 'X');
+        CHECK(buffer_byte(&t->doc->buf, 0) == 'X');
         CHECK(strcmp(file_bytes(at_dir("bad-encoding-again.txt")), "bad \xff\n") == 0);
     } else if (strcmp(which, "reload-safety") == 0) {
         struct tab *t = open_text("reload-failure.txt", "original\n");
@@ -1718,13 +1799,50 @@ static void test_correctness(const char *which)
         key('s', KEYS_CTRL | KEYS_SHIFT);
         CHECK(qhead == qtail && ndocs == 1 && doc_for_path(at_dir("save-as-target.txt")) == source);
         CHECK(strcmp(file_bytes(at_dir("save-as-target.txt")), "source\n") == 0);
+    } else if (strcmp(which, "save-all-shift") == 0) {
+        open_text("earlier.txt", "earlier\n");
+        struct doc *second = new_doc(1);
+        CHECK(second && show_doc(active, second));
+        keys("second");
+        open_text("third.txt", "third\n");
+        keys("X");
+        snprintf(pick_result, sizeof pick_result, "%s", test_dir);
+        push('s', 0, NULL); /* Save Documents */
+        for (const char *p = "earlier.txt"; *p; p++) push(*p, 0, NULL);
+        push('\n', 0, NULL);
+        push(K_LEFT, 0, NULL); push('\n', 0, NULL); /* Close Other && Save */
+        editor_dispatch(EA_CLOSE_ALL, active, EDITOR_MENU);
+        CHECK(qhead == qtail && ndocs == 0);
+        CHECK(!strcmp(file_bytes(at_dir("earlier.txt")), "second\n"));
+        CHECK(!strcmp(file_bytes(at_dir("third.txt")), "Xthird\n"));
+    } else if (strcmp(which, "many-tabs") == 0) {
+        enum { LAST_TAB = 1002 };
+        for (int i = 0; i <= LAST_TAB; i++) {
+            struct doc *d = new_doc(1);
+            CHECK(d && show_doc(0, d));
+        }
+        struct doc *last = spaces[0].tabs[LAST_TAB].doc;
+        editor_dispatch(EA_SPLIT_V, active, EDITOR_MENU);
+        CHECK(nspaces == 2 && spaces[1].ntabs == 1);
+        draw();
+        struct edit_rect area = space_rect(0);
+        /* Locate the last tab using its rendered (numbered) label. */
+        char row[COLS * 4 + 1];
+        row_text(area.y, row, sizeof row);
+        char *name = strstr(row, "Untitled (1003)");
+        CHECK(name && name - row < area.x + area.w);
+        int col = (int)(name - row);
+        click(col, area.y, BTN_LEFT, 1, 1);
+        CHECK(active == 0 && cur_tab()->doc == last);
+        click(col, area.y, BTN_MIDDLE, 1, 1);
+        CHECK(nspaces == 2 && spaces[0].ntabs == LAST_TAB && spaces[1].tabs[0].doc == last);
     } else if (strcmp(which, "selection-no-scope") == 0) {
         struct tab *t = open_text("selection-no-scope.txt", "one\ntwo\n");
         key('r', KEYS_CTRL);
         for (int i = 0; i < 4 && bar.mode != SEARCH_REGEX; i++) key('m', KEYS_ALT);
         CHECK(bar.mode == SEARCH_REGEX);
         bar.selection_only = 1; /* toggled with nothing selected: no saved range */
-        ui_of(t->doc)->scope_valid = 0;
+        t->doc->ui->scope_valid = 0;
         key('d', KEYS_ALT); /* the Find field again */
         key('a', KEYS_CTRL);
         keys("^");
@@ -1732,7 +1850,7 @@ static void test_correctness(const char *which)
         key('\n', 0);
         CHECK(bar.match == MATCH_MISMATCH && t->cursor == 0 && t->anchor == 0);
         key('f', KEYS_ALT);
-        CHECK(ui_of(t->doc)->nhl == 0 && bar.match == MATCH_MISMATCH);
+        CHECK(t->doc->ui->nhl == 0 && bar.match == MATCH_MISMATCH);
         key('l', KEYS_ALT);
         keys("X");
         key('a', KEYS_ALT);
@@ -1827,7 +1945,7 @@ static void test_large(void)
     key(K_EOL, KEYS_CTRL);
     draw();
     double end_ms = ms() - t0;
-    CHECK(line_of(t->doc, t->cursor) == lines);
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == lines);
     key(K_UP, 0);
     t0 = ms();
     key(K_BOL, KEYS_CTRL);
@@ -1838,7 +1956,7 @@ static void test_large(void)
     key('v', KEYS_CTRL); /* the pattern at once, one search */
     draw();
     double find_ms = ms() - t0;
-    CHECK(bar.match == MATCH_FOUND && line_of(t->doc, t->cursor) == lines - 1);
+    CHECK(bar.match == MATCH_FOUND && buffer_line_of(&t->doc->buf, t->cursor) == lines - 1);
     key(27, 0);
     key(K_EOL, 0);
     keys("!");

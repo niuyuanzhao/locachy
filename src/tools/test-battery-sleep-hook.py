@@ -96,10 +96,19 @@ def main():
         check("pre: service answers ok and the hook exits 0", res.returncode == 0 and
               ack[:1] == [str(daemon.pid)] and ack[2:] == ["ok"], f"rc={res.returncode} ack={ack} {res.stderr}")
 
+        # At this charge level the service would try to inhibit if it were not
+        # latched; a plain fixture would expose that as a bare write or marker.
+        put(bat / "energy_now", "46000000\n")
         put(rc, 'battery_charge_end="90"\n')
-        check("an rc.conf change reaches the service through its own watch (no SIGHUP)",
-              wait_for(lambda: any(r[3] == "90" for r in charge_status(hist) if len(r) == 6)),
-              repr(charge_status(hist)))
+        check("settings reload cannot re-arm a hold between pre and post",
+              wait_for(lambda: any(r[2:4] == ["suspended", "90"] for r in charge_status(hist) if len(r) == 6))
+              and (bat / "charge_behaviour").read_text(encoding="ascii").strip() == "[auto] inhibit-charge"
+              and not list(hist.glob(".charge-BAT0.*")), repr(charge_status(hist)))
+        put(bat / "energy_now", "25000000\n")
+        res = run_hook(env, "post", "suspend")
+        check("post notifies the service and it resumes evaluating the policy",
+              res.returncode == 0 and wait_for(lambda: any(r[2:5] == ["manual", "90", "90"]
+                                                        for r in charge_status(hist) if len(r) == 6)), res.stderr)
 
         # An inhibited pack whose release readback cannot confirm "auto" (a plain
         # file reads back the bare word): the service acknowledges "error".
@@ -126,6 +135,9 @@ def main():
         check("post: exits 0", res.returncode == 0, res.stderr)
         res = run_hook(env, "bogus")
         check("an unknown phase is a usage error (exit 2)", res.returncode == 2, res.stderr)
+        put(bat / "charge_behaviour", "auto [inhibit-charge]\n")
+        daemon.terminate()
+        check("shutdown with an unverified release exits nonzero", daemon.wait(timeout=15) != 0)
     finally:
         daemon.terminate()
         try:

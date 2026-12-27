@@ -39,6 +39,8 @@
 #define RETRY_EXISTS_MAX_MS 1000
 #define RETRY_MAX_MS 5000
 #define TAKEOVER_DELAY_MS 200
+#define MAX_SENDS 32
+#define MAX_TRANSFER_MS 120000 /* safety cap even for a continuously draining peer */
 static size_t limit = CLIPBOARD_DEFAULT_LIMIT;
 static int transfer_ms = 2000;
 static uint64_t generation;
@@ -72,7 +74,9 @@ struct offer {
     size_t index, total;
     int pipe, data_fd;
     int64_t until;
+    struct offer *pending_next;
 };
+static struct offer *pending_offers;
 struct source {
     struct ext_data_control_source_v1 *object;
     struct contents data;
@@ -95,10 +99,12 @@ struct sending {
     int fd;
     size_t offset;
     struct blob *blob;
-    int64_t until;
+    int64_t until; /* stall deadline: last progress plus transfer_ms */
+    int64_t hard_until;
     struct sending *next;
 };
 static struct sending *sends;
+static size_t send_count;
 enum barrier_phase {
     CLIENT_REQUEST, BARRIER_CAPTURE, BARRIER_FINISH, BARRIER_INTERRUPTED
 };
@@ -162,12 +168,24 @@ static struct blob *find_format(const struct contents *c, const char *mime)
     return best;
 }
 
+static void pending_offer_unlink(struct offer *o)
+{
+    for (struct offer **p = &pending_offers; *p; p = &(*p)->pending_next) {
+        if (*p == o) {
+            *p = o->pending_next;
+            o->pending_next = NULL;
+            return;
+        }
+    }
+}
+
 /* Drop or replace an offer. A failed transfer preserves the previous saved bytes. */
 static void offer_replace(struct offer **slot, struct offer *next)
 {
     struct offer *o = *slot;
     *slot = next;
     if (!o) return;
+    pending_offer_unlink(o);
     if (o->pipe >= 0) close(o->pipe);
     if (o->data_fd >= 0) close(o->data_fd);
     if (o->object) ext_data_control_offer_v1_destroy(o->object);
@@ -191,12 +209,15 @@ static void source_send(void *data, struct ext_data_control_source_v1 *object, c
 {
     (void)object;
     struct source *s = data;
-    struct blob *b = find_format(&s->data, mime);
+    struct blob *b = send_count < MAX_SENDS ? find_format(&s->data, mime) : NULL;
     struct sending *send = b ? calloc(1, sizeof *send) : NULL;
     if (!send || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) { free(send); close(fd); return; }
     b->refs++;
-    *send = (struct sending){ .fd = fd, .blob = b, .until = base_monotonic_ms() + transfer_ms, .next = sends };
+    int64_t now = base_monotonic_ms();
+    *send = (struct sending){ .fd = fd, .blob = b, .until = now + transfer_ms,
+                              .hard_until = now + MAX_TRANSFER_MS, .next = sends };
     sends = send;
+    send_count++;
 }
 
 static const struct ext_data_control_source_v1_listener source_listener = {
@@ -223,21 +244,24 @@ static int add_file_uri_format(struct contents *c, const struct blob *gnome)
 
 static void publish(int which, int force);
 
-/* Shared wl_callback listener: either a selection's published sync (data points
- * into selections[]) or a client barrier sync. */
-static void sync_done(void *data, struct wl_callback *callback, uint32_t serial)
+static void publish_done(void *data, struct wl_callback *callback, uint32_t serial)
+{
+    (void)serial;
+    struct selection *sel = data;
+    wl_callback_destroy(callback);
+    sel->published = NULL;
+    publish((int)(sel - selections), 0);
+}
+
+static void barrier_done(void *data, struct wl_callback *callback, uint32_t serial)
 {
     (void)serial;
     wl_callback_destroy(callback);
-    struct selection *sel = data;
-    if (sel >= selections && sel < selections + CLIPBOARD_SELECTIONS) {
-        sel->published = NULL;
-        publish((int)(sel - selections), 0);
-    } else {
-        ((struct client *)data)->callback = NULL;
-    }
+    ((struct client *)data)->callback = NULL;
 }
-static const struct wl_callback_listener sync_listener = { .done = sync_done };
+
+static const struct wl_callback_listener publish_listener = { .done = publish_done };
+static const struct wl_callback_listener barrier_listener = { .done = barrier_done };
 
 static void publish(int which, int force)
 {
@@ -260,6 +284,12 @@ static void publish(int which, int force)
         snprintf(s->marker, sizeof s->marker, "application/x-locachy-clipboard-%016" PRIx64 "%016" PRIx64,
                  nonce[0], nonce[1]);
         s->object = ext_data_control_manager_v1_create_data_source(manager);
+        if (!s->object) {
+            contents_replace(&s->data, NULL);
+            free(s);
+            sel->failed = disconnected = 1;
+            return;
+        }
         ext_data_control_source_v1_add_listener(s->object, &source_listener, s);
         for (size_t i = 0; i < s->data.count; i++)
             ext_data_control_source_v1_offer(s->object, s->data.formats[i].mime);
@@ -273,7 +303,7 @@ static void publish(int which, int force)
     else ext_data_control_device_v1_set_selection(device, obj);
     sel->published_revision = sel->revision;
     sel->published = wl_display_sync(display);
-    if (sel->published) wl_callback_add_listener(sel->published, &sync_listener, sel);
+    if (sel->published) wl_callback_add_listener(sel->published, &publish_listener, sel);
     else sel->failed = disconnected = 1;
 }
 
@@ -353,10 +383,16 @@ static void device_offer(void *data, struct ext_data_control_device_v1 *d, struc
 {
     (void)data; (void)d;
     struct offer *o = calloc(1, sizeof *o);
-    if (!o) { disconnected = 1; return; }
+    if (!o) {
+        if (object) ext_data_control_offer_v1_destroy(object);
+        disconnected = 1;
+        return;
+    }
     o->object = object;
     o->pipe = o->data_fd = -1;
     o->until = base_monotonic_ms() + transfer_ms;
+    o->pending_next = pending_offers;
+    pending_offers = o;
     ext_data_control_offer_v1_add_listener(object, &offer_listener, o);
 }
 
@@ -364,6 +400,7 @@ static void new_selection(int which, struct ext_data_control_offer_v1 *object)
 {
     struct selection *sel = &selections[which];
     struct offer *o = object ? ext_data_control_offer_v1_get_user_data(object) : NULL;
+    if (o) pending_offer_unlink(o);
     int initial = sel->initial;
     sel->initial = 0;
     if (o && sel->source) {
@@ -421,7 +458,8 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
     if (seat && manager && !device) {
         for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) selections[i].initial = 1;
         device = ext_data_control_manager_v1_get_data_device(manager, seat);
-        ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
+        if (device) ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
+        else disconnected = 1;
     }
 }
 static void global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
@@ -470,6 +508,10 @@ static void drop_display(void)
         if (c->callback) { wl_callback_destroy(c->callback); c->callback = NULL; c->phase = BARRIER_INTERRUPTED; }
         else if (c->phase == BARRIER_CAPTURE) c->phase = BARRIER_FINISH;
     }
+    while (pending_offers) {
+        struct offer *o = pending_offers;
+        offer_replace(&o, NULL);
+    }
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
         if (selections[i].offer) selections[i].failed = 1;
         offer_replace(&selections[i].offer, NULL);
@@ -509,34 +551,56 @@ static void client_reply(struct client *c, int status, int data)
     c->fd = -1;
 }
 
-/* The selections as a sync left them, kept (blob references, no second copy
- * of the bytes) for a RESTORE of that sync's generation: a freeze asks for
- * it after its freezer write, when a copy that came in between, or one the
- * freeze cut short, would otherwise stand. Dropped after HOLD_MS. */
+/* Recent snapshots left by sync (blob references, no second copy of bytes)
+ * kept in a small ring for a RESTORE of that sync's generation: a freeze asks
+ * for it after its freezer write, when a copy that came in between, or one the
+ * freeze cut short, would otherwise stand, without unrelated syncs clobbering
+ * an in-flight freeze snapshot. Dropped after HOLD_MS. */
 #define HOLD_MS 10000
-static struct held {
-    struct contents saved;
-    int present;
-    uint64_t revision;
-} held[CLIPBOARD_SELECTIONS];
-static uint64_t held_generation;
-static int64_t held_until;
+#define HOLD_SLOTS 8
+struct held_slot {
+    struct {
+        struct contents saved;
+        int present;
+        uint64_t revision;
+    } sel[CLIPBOARD_SELECTIONS];
+    uint64_t generation;
+    int64_t until;
+};
+static struct held_slot held_ring[HOLD_SLOTS];
+static size_t held_next;
 
-static void hold_snapshot(int capture)
+static void hold_slot_clear(struct held_slot *slot)
 {
+    for (int i = 0; i < CLIPBOARD_SELECTIONS; i++)
+        contents_replace(&slot->sel[i].saved, NULL);
+    slot->generation = 0;
+    slot->until = 0;
+}
+
+static int hold_snapshot(void)
+{
+    struct held_slot snapshot = { .generation = generation };
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
-        struct selection *sel = &selections[i];
-        if (contents_replace(&held[i].saved, capture ? &sel->saved : NULL) < 0) {
-            hold_snapshot(0); /* A release cannot allocate or fail. */
-            return;
+        const struct selection *sel = &selections[i];
+        if (contents_replace(&snapshot.sel[i].saved, &sel->saved) < 0) {
+            hold_slot_clear(&snapshot);
+            return CLIPBOARD_FAILED;
         }
-        if (capture) {
-            held[i].present = sel->present;
-            held[i].revision = sel->revision;
-        }
+        snapshot.sel[i].present = sel->present;
+        snapshot.sel[i].revision = sel->revision;
     }
-    if (capture) held_generation = generation;
-    held_until = capture ? base_monotonic_ms() + HOLD_MS : 0;
+    struct held_slot *slot = NULL;
+    for (size_t i = 0; i < HOLD_SLOTS; i++) {
+        struct held_slot *entry = &held_ring[i];
+        if (entry->until && entry->generation == generation) { slot = entry; break; }
+        if (!entry->until && !slot) slot = entry;
+    }
+    if (!slot) slot = &held_ring[held_next++ % HOLD_SLOTS];
+    hold_slot_clear(slot);
+    snapshot.until = base_monotonic_ms() + HOLD_MS;
+    *slot = snapshot;
+    return CLIPBOARD_OK;
 }
 
 static void barrier_step(struct client *c)
@@ -560,8 +624,7 @@ static void barrier_step(struct client *c)
                 return;
             }
             c->message.generation = generation;
-            hold_snapshot(1);
-            client_reply(c, CLIPBOARD_OK, -1);
+            client_reply(c, hold_snapshot(), -1);
             return;
         }
         /* Take over any prefetched selection immediately before sync/freeze finishes. */
@@ -572,13 +635,19 @@ static void barrier_step(struct client *c)
     c->snapshot = generation;
     if (!display) return;
     c->callback = wl_display_sync(display);
-    wl_callback_add_listener(c->callback, &sync_listener, c);
+    if (c->callback) wl_callback_add_listener(c->callback, &barrier_listener, c);
+    else { c->phase = BARRIER_INTERRUPTED; disconnected = 1; }
 }
 
-static void sweep(void)
+static int64_t sweep(void)
 {
     int64_t t = base_monotonic_ms();
-    if (held_until && t >= held_until) hold_snapshot(0);
+    int64_t next = INT64_MAX;
+    for (size_t i = 0; i < HOLD_SLOTS; i++) {
+        struct held_slot *slot = &held_ring[i];
+        if (slot->until && t >= slot->until) hold_slot_clear(slot);
+        if (slot->until && slot->until < next) next = slot->until;
+    }
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
         struct selection *sel = &selections[i];
         if (sel->offer && t >= sel->offer->until)
@@ -590,7 +659,7 @@ static void sweep(void)
     }
     for (struct sending **p = &sends; *p;) {
         struct sending *s = *p;
-        int done = t >= s->until;
+        int done = t >= s->until || (s->hard_until > 0 && t >= s->hard_until);
         if (!done) {
             char buf[65536];
             size_t left = s->blob->size - s->offset;
@@ -601,12 +670,13 @@ static void sweep(void)
                 ssize_t w = write(s->fd, buf, (size_t)n);
                 if (w > 0) {
                     s->offset += (size_t)w;
-                    s->until = t + transfer_ms; /* no-progress deadline, not a payload-size deadline */
+                    int64_t last_progress_ms = base_monotonic_ms();
+                    s->until = last_progress_ms + transfer_ms;
                     if (s->offset >= s->blob->size) done = 1;
                 } else if (w < 0 && errno != EINTR && errno != EAGAIN) done = 1;
             }
         }
-        if (done) { *p = s->next; close(s->fd); blob_drop(s->blob); free(s); }
+        if (done) { *p = s->next; if (send_count) send_count--; close(s->fd); blob_drop(s->blob); free(s); }
         else p = &s->next;
     }
     for (struct client **p = &clients; *p;) {
@@ -618,6 +688,7 @@ static void sweep(void)
             free(c);
         } else p = &c->next;
     }
+    return next;
 }
 
 int main(int argc, char **argv)
@@ -740,16 +811,18 @@ int main(int argc, char **argv)
                     display_watch(NULL, 0);
                     retry.at = -1; retry.delay = RETRY_FIRST_MS;
                     registry = wl_display_get_registry(display);
-                    wl_registry_add_listener(registry, &registry_listener, NULL);
+                    if (registry) wl_registry_add_listener(registry, &registry_listener, NULL);
+                    else drop_display();
                 }
             }
         }
         struct pollfd display_poll = { .fd = -1 };
+        int64_t next;
         do {
             if (display && (wl_display_dispatch_pending(display) < 0 || disconnected)) drop_display();
             for (struct client *c = clients; c; c = c->next)
                 if (c->phase != CLIENT_REQUEST) barrier_step(c);
-            sweep();
+            next = sweep();
             if (!display) break;
             int rc = wl_poll_prepare(display, &display_poll);
             if (!rc) break;
@@ -767,16 +840,13 @@ int main(int argc, char **argv)
         p[1] = display ? display_poll : (struct pollfd){ .fd = -1 };
         p[2] = (struct pollfd){ .fd = !display ? retry.fd : -1, .events = POLLIN };
         p[3] = (struct pollfd){ .fd = sigfd, .events = POLLIN };
-        int64_t deadlines[2 + 2 * CLIPBOARD_SELECTIONS] = { !display ? retry.at : -1, held_until ? held_until : -1 };
+        if (!display && retry.at >= 0 && retry.at < next) next = retry.at;
         for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
             struct selection *sel = &selections[i];
             p[4 + i] = (struct pollfd){ .fd = sel->offer ? sel->offer->pipe : -1, .events = POLLIN };
-            deadlines[2 + 2 * i] = sel->offer ? sel->offer->until : -1;
-            deadlines[3 + 2 * i] = device && sel->takeover_at ? sel->takeover_at : -1;
+            if (sel->offer && sel->offer->until < next) next = sel->offer->until;
+            if (device && sel->takeover_at && sel->takeover_at < next) next = sel->takeover_at;
         }
-        int64_t next = INT64_MAX;
-        for (size_t j = 0; j < sizeof deadlines / sizeof *deadlines; j++)
-            if (deadlines[j] >= 0 && deadlines[j] < next) next = deadlines[j];
         size_t i = 4 + CLIPBOARD_SELECTIONS;
         for (struct client *c = clients; c; c = c->next) {
             p[i++] = (struct pollfd){ .fd = c->fd, .events = c->phase == CLIENT_REQUEST ? POLLIN : 0 };
@@ -785,6 +855,7 @@ int main(int argc, char **argv)
         for (struct sending *s = sends; s; s = s->next) {
             p[i++] = (struct pollfd){ .fd = s->fd, .events = POLLOUT };
             if (s->until < next) next = s->until;
+            if (s->hard_until > 0 && s->hard_until < next) next = s->hard_until;
         }
         const struct base_deadline deadline = { CLOCK_MONOTONIC, next };
         int timeout = next == INT64_MAX ? -1 : base_deadline_left_ms(&deadline);
@@ -886,13 +957,17 @@ int main(int argc, char **argv)
                             if (!b) b = find_format(&sel->saved, CLIPBOARD_MIME_URI);
                         }
                         if (!b) status = CLIPBOARD_NO_TEXT;
-                        else if (op == CLIPBOARD_GET) { c->message.length = b->size; response_fd = b->fd; }
+                        else if (op == CLIPBOARD_GET) {
+                            response_fd = base_memfd_open_ro(b->fd, b->size);
+                            if (response_fd < 0) status = CLIPBOARD_FAILED;
+                            else c->message.length = b->size;
+                        }
                     }
                     break;
                 case CLIPBOARD_SET: {
                     if (data < 0 || c->message.length > limit ||
                         base_memfd_check(data, (size_t)c->message.length,
-                                         F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW, 0) < 0) {
+                                         F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL, 0) < 0) {
                         status = CLIPBOARD_FAILED;
                         break;
                     }
@@ -920,18 +995,23 @@ int main(int argc, char **argv)
                     barrier_step(c);
                     replied = 1;
                     break;
-                case CLIPBOARD_RESTORE:
-                    if (!held_until || held_generation != c->message.generation) {
-                        status = CLIPBOARD_FAILED;
+                case CLIPBOARD_RESTORE: {
+                    int64_t now = base_monotonic_ms();
+                    status = CLIPBOARD_FAILED;
+                    for (size_t j = 0; j < HOLD_SLOTS; j++) {
+                        struct held_slot *slot = &held_ring[j];
+                        if (!slot->until || slot->until <= now || slot->generation != c->message.generation) continue;
+                        for (int k = 0; k < CLIPBOARD_SELECTIONS; k++) {
+                            struct selection *hsel = &selections[k];
+                            if (hsel->revision == slot->sel[k].revision && !hsel->offer && !hsel->failed) continue;
+                            selection_commit(k, &slot->sel[k].saved, slot->sel[k].present, SELECTION_LOCAL);
+                        }
+                        hold_slot_clear(slot);
+                        status = CLIPBOARD_OK;
                         break;
                     }
-                    for (int k = 0; k < CLIPBOARD_SELECTIONS; k++) {
-                        struct selection *hsel = &selections[k];
-                        if (hsel->revision == held[k].revision && !hsel->offer && !hsel->failed) continue;
-                        selection_commit(k, &held[k].saved, held[k].present, SELECTION_LOCAL);
-                    }
-                    hold_snapshot(0);
                     break;
+                }
                 case CLIPBOARD_STATUS:
                     c->message.generation = generation;
                     c->message.length = display && device ? 1 : 0;
@@ -940,7 +1020,8 @@ int main(int argc, char **argv)
                 default: status = CLIPBOARD_FAILED; break;
                 }
                 if (!replied) client_reply(c, status, response_fd);
-                if (data >= 0) close(data);
+                base_close(response_fd);
+                base_close(data);
             }
             if (p[0].revents & POLLIN) {
                 int cfd = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -964,7 +1045,8 @@ int main(int argc, char **argv)
     display_watch(NULL, 0);
     while (clients) { struct client *c = clients; clients = c->next; if (c->fd >= 0) close(c->fd); free(c); }
     while (sends) { struct sending *s = sends; sends = s->next; close(s->fd); blob_drop(s->blob); free(s); }
-    hold_snapshot(0);
+    send_count = 0;
+    for (size_t i = 0; i < HOLD_SLOTS; i++) hold_slot_clear(&held_ring[i]);
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) contents_replace(&selections[i].saved, NULL);
     close(listener); unlink(path); close(sigfd);
     return status;

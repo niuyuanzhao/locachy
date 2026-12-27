@@ -305,6 +305,7 @@ def main():
         print("SKIP: test-winiso.py needs Linux, curl and openssl")
         return 77
     with tempfile.TemporaryDirectory(prefix="locachy-winiso-test.") as tmp:
+        os.chmod(tmp, 0o755)  # as root, its curl runs as nobody and reads the certificate here
         result = run(Path(tmp))
     if args.live or os.environ.get("LOCACHY_WINISO_LIVE") == "1":
         result |= run_live()
@@ -696,10 +697,10 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     got = [e["range"] for e in world.log[mark:] if e["kind"] == "iso"]
     pl_final = final_of("11", "pl-PL")
     pl_st = os.lstat(pl_final) if pl_final.exists() else None
-    check("a complete partial file (HTTP 416 to its range) is verified and kept via fd hard-link (same inode, nlink=1, dl/ cleared)",
+    check("a complete partial file (HTTP 416 to its range) is verified and kept in a fresh inode (new ino, nlink=1, dl/ cleared)",
           r.returncode == 0 and got == [f"bytes={len(world.isos[pl])}-"]
           and pl_final.read_bytes() == world.isos[pl]
-          and pl_st is not None and pl_st.st_ino == pl_ino and pl_st.st_nlink == 1 and not pl_part.exists(),
+          and pl_st is not None and pl_st.st_ino != pl_ino and pl_st.st_nlink == 1 and not pl_part.exists(),
           f"{r.returncode} {got} ino={pl_st.st_ino if pl_st else None}/{pl_ino} {r.stderr!r}")
     r = winiso("path", "windows")
     check("path windows gives the ISO the last fetch verified",
@@ -779,10 +780,10 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     finally:
         os.close(fd)
     g_st = os.lstat(good_final)
-    check("link_verified_fd installs the exact opened/hashed inode (same ino, nlink=1, 0644, dl/ entry removed)",
+    check("link_verified_fd copies into a fresh root-owned inode while hashing (new ino, nlink=1, 0644, dl/ entry removed)",
           got_h == hashlib.sha256(b"verified-bytes-0123456789").hexdigest()
           and good_final.read_bytes() == b"verified-bytes-0123456789"
-          and g_st.st_ino == good_ino and g_st.st_nlink == 1 and not good_p.exists()
+          and g_st.st_ino != good_ino and g_st.st_nlink == 1 and not good_p.exists()
           and stat.S_IMODE(g_st.st_mode) == 0o644,
           f"ino={g_st.st_ino}/{good_ino} nlink={g_st.st_nlink} mode={oct(stat.S_IMODE(g_st.st_mode))}")
     good_final.unlink(missing_ok=True)

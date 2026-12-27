@@ -14,6 +14,7 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 
+#include "input-match.h"
 #include "internal.h"
 
 #ifndef INPUT_DEV_DIR
@@ -24,6 +25,16 @@ int base_input_bit(const unsigned long *bits, unsigned code)
 {
     const unsigned width = CHAR_BIT * sizeof *bits;
     return (bits[code / width] >> (code % width)) & 1;
+}
+
+int base_evdev_sync_released(int fd, const uint8_t *held, size_t max_code, uint16_t *out_codes, size_t out_cap)
+{
+    unsigned long down[KEY_MAX / (CHAR_BIT * sizeof(long)) + 1] = {0};
+    if (ioctl(fd, EVIOCGKEY(sizeof down), down) < 0) return -1;
+    size_t count = 0;
+    for (size_t code = 0; code < max_code && code <= KEY_MAX && count < out_cap; code++)
+        if (held[code] && !base_input_bit(down, (unsigned)code)) out_codes[count++] = (uint16_t)code;
+    return (int)count;
 }
 
 static int event_entry_filter(const struct dirent *de)

@@ -3,8 +3,10 @@
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "textsel.h"
 #include "ui-app.h"
 
 /* Device-free UI fixtures supply the single-output screen interface. The
@@ -13,6 +15,14 @@ extern __typeof__(screen_draw_outputs) screen_draw_outputs __attribute__((weak))
 extern __typeof__(screen_output_select) screen_output_select __attribute__((weak));
 /* Keep declarative labels and log diagnostics usable in fixtures without i18n. */
 static __typeof__(base_tr) app_translate __attribute__((weakref("base_tr")));
+/* Pane text selection lives in textsel.c so apps without pane_textsel do not pull
+ * textsel.o and clipboard.o into device-free fixtures that mock the clipboard. */
+extern __typeof__(textsel_frame) textsel_frame __attribute__((weak));
+extern __typeof__(textsel_put) textsel_put __attribute__((weak));
+extern __typeof__(textsel_put_fit) textsel_put_fit __attribute__((weak));
+extern __typeof__(textsel_draw) textsel_draw __attribute__((weak));
+extern __typeof__(ui_app_pane_input) ui_app_pane_input __attribute__((weak));
+extern __typeof__(ui_app_clear_pane_selection) ui_app_clear_pane_selection __attribute__((weak));
 
 static int step_selectable(int target, int count, int scan_dir, int (*is_title)(int, void *), void *arg)
 {
@@ -108,6 +118,7 @@ static void app_paint(int output, int is_input, void *arg)
     app->frame_output = output;
     app->frame_is_input = is_input;
     if (app->on_frame) app->on_frame(app, cols, rows, app->arg);
+    if (app->pane_textsel && textsel_frame) textsel_frame();
     if (app->custom_frame) goto done; /* on_frame owns paint and hits */
     ui_app_layout_calc(app, cols, rows);
     const struct ui_app_layout *l = &app->layout;
@@ -182,13 +193,25 @@ static void app_paint(int output, int is_input, void *arg)
     if (l->pane.rows > 0 && app->pane) {
         uint32_t bar_bg = app->focus == UI_FOCUS_PANE ? acc : panel, bar_fg = app->focus == UI_FOCUS_PANE ? on_acc : acc_t;
         screen_fill(l->pane_bar.col, l->pane_bar.row, l->pane_bar.cols, 1, bar_bg);
-        ui_draw_fit(l->pane_bar.col + 1, l->pane_bar.row, app->pane_title, l->pane_bar.cols - 2, 0, bar_fg, bar_bg);
-        ui_hit(l->pane_bar.col, l->pane_bar.row, l->pane_bar.cols, 1, UI_APP_HIT_PANE);
-        app->pane->area = l->pane;
-        app->pane->hit = UI_APP_HIT_PANE;
-        if (!app->pane->bg) app->pane->bg = panel;
-        if (!app->pane->fg) app->pane->fg = fg;
-        ui_pane_draw(app->pane);
+        struct ui_pane *p = app->pane;
+        p->area = l->pane;
+        p->hit = UI_APP_HIT_PANE;
+        if (!p->bg) p->bg = panel;
+        if (!p->fg) p->fg = fg;
+        if (app->pane_prepare) {
+            screen_fill(p->area.col, p->area.row, p->area.cols, p->area.rows, p->bg);
+            ui_hit(p->area.col, p->area.row, p->area.cols, p->area.rows, p->hit);
+            p->area = app->pane_prepare(app, p->area, app->arg);
+        }
+        ui_hit(l->pane_bar.col, l->pane_bar.row, l->pane_bar.cols, 1, p->hit);
+        if (app->pane_textsel && textsel_put_fit)
+            textsel_put_fit(l->pane_bar.col + 1, l->pane_bar.row, app->pane_title, l->pane_bar.cols - 2, 0, bar_fg, bar_bg);
+        else ui_draw_fit(l->pane_bar.col + 1, l->pane_bar.row, app->pane_title, l->pane_bar.cols - 2, 0, bar_fg, bar_bg);
+        struct ui_pane draw = *p;
+        if (app->pane_textsel && app->pane_prepare && textsel_put_fit) draw.put_fit = textsel_put_fit;
+        if (app->pane_textsel && !draw.put && textsel_put) draw.put = textsel_put;
+        ui_pane_draw(&draw);
+        p->top = draw.top;
     }
 
     if (l->footer.rows > 0) {
@@ -226,6 +249,11 @@ notice:
     }
 done:
     if (app->post_paint) app->post_paint(app, app->arg);
+    if (app->pane_textsel && is_input) {
+        if (app->layout.pane.rows || app->pane_select_hit || app->pane_select_body || app->pane_select_footer) {
+            if (textsel_draw) textsel_draw(theme_rgb(THEME_ON_ACCENT, 0x101820), theme_rgb(THEME_ACCENT, 0x80C0FF));
+        } else if (ui_app_clear_pane_selection) ui_app_clear_pane_selection(app);
+    }
     if (!is_input) {
         app->sidebar_top = sb_top; app->list_top = list_top;
         if (saved_pane) *saved_pane = pane;
@@ -344,6 +372,8 @@ int ui_app_step(struct ui_app *app, int key, int mods)
         int r = app->on_input(app, &in, app->arg);
         if (r != UI_APP_PASS) return app_result(app, r, NULL);
     }
+    int pane_result = app->pane_textsel && ui_app_pane_input ? ui_app_pane_input(app, &in) : UI_APP_PASS;
+    if (pane_result != UI_APP_PASS) return app_result(app, pane_result, NULL);
     if (key == K_SHOWN) return emit(app, UI_APP_EV_SHOWN, 0, &in, 1);
     struct ui_pointer ptr = in.pointer;
     enum ui_pointer_kind pk = in.pointer_kind;
@@ -399,6 +429,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
                 int help = app->help.lines || app->on_help;
                 if (i < app->nbuttons || (i == app->nbuttons && help && app->auto_help_btn)) {
                     int id = i == app->nbuttons ? K_F1 : app->buttons[i].id;
+                    if (app->button_back && id == app->button_back) return UI_APP_BACK;
                     if (id == K_F1 && help && (i == app->nbuttons || app->translate_buttons))
                         return ui_app_step(app, K_F1, 0);
                     return emit(app, UI_APP_EV_BUTTON, id, &in, 0);
@@ -410,7 +441,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
 
     if (act == ACT_HELP && (app->on_help || app->help.lines)) {
         if (app->on_help) app->on_help(app->arg);
-        else if (ui_help(app->help.title, app->help.lines) == ACT_QUIT) {
+        else if (ui_help(app_translate ? app_translate(app->help.title) : app->help.title, app->help.lines) == ACT_QUIT) {
             if (!app->on_quit || app->on_quit(app->arg)) return UI_APP_QUIT;
             key_close_kept();
         }

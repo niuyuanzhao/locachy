@@ -9,7 +9,9 @@
  * One request is one message (struct view_request); each gets one reply
  * (struct view_reply), with the same serial, and for bulk results a sealed
  * memfd passed with it (SCM_RIGHTS) holding size bytes. One request is
- * handled at a time; SIGUSR1 to view-render aborts the current RENDER or
+ * handled at a time. Only VIEW_SAVE and VIEW_PDF_WRITE carry a request fd:
+ * an empty read/write regular file staged by the interface. The interface
+ * publishes it only after success. SIGUSR1 aborts the current RENDER or
  * SEARCH (its reply has status ECANCELED).
  *
  * Coordinates are a page's own, in points (1/72 inch), unrotated, with the
@@ -27,6 +29,8 @@
 #define VIEW_USER 1000          /* the user it runs as */
 #define VIEW_USER_CSS ".config/locachy/view.css" /* in the user's home: for reflowed documents */
 #define VIEW_TEXT 4096
+#define VIEW_MAX_PAGES 200000   /* OPEN and LAYOUT reject more pages */
+#define VIEW_LAYOUT_RESTORED 1  /* VIEW_LAYOUT status: failed, but the old layout is still in place */
 #define VIEW_MAX_PIXELS (64u << 20) /* one RENDER at most this many pixels: else EFBIG */
 
 enum view_op {
@@ -57,10 +61,11 @@ enum view_op {
                      * Encryption ...), then for PDF "Font\tNAME (TYPE, embedded or not)". */
     VIEW_EXPORT,    /* Reply: memfd: the text of every page (UTF-8), pages separated by \f. */
     VIEW_EMBEDDED,  /* Reply: memfd: "INDEX\tNAME\tBYTES\n" lines for the files in the document. */
-    VIEW_SAVE,      /* page: the embedded file's index; text: where (written as the user). */
+    VIEW_SAVE,      /* page: the embedded file's index; request fd: its staged destination. */
     VIEW_LAYOUT,    /* ax, ay, bx: w, h, em (points) for a reflowable document; page: the one
                      * at the top now. Reply: pages, page (where that position is now, by
-                     * MuPDF's bookmarks). */
+                     * MuPDF's bookmarks). On failure VIEW_LAYOUT_RESTORED means the old
+                     * layout is still usable; any other error invalidates the session. */
     VIEW_RESOLVE,   /* text: an internal link's URI. Reply: page, x, y (-1: none). */
     VIEW_BBOX,      /* page, zoom: initial full-page raster scale (pixels/point).
                      * Reply memfd: one normalized view_rect of nonwhite page content;
@@ -89,9 +94,10 @@ enum view_op {
                         * ending in a NUL. Rejected (MaxLen, the document's
                         * validation): EINVAL, nothing changed, text says why. */
     VIEW_PDF_SIGNATURES, /* Reply: count struct view_signature in the memfd. */
-    VIEW_PDF_WRITE,    /* text: the path to save to, as the user; mode
-                        * VIEW_PDF_INVALIDATE_SIGNATURES: consented. EPERM: a signed
-                        * document changed, its signatures would break. */
+    VIEW_PDF_WRITE,    /* request fd: the staged destination; mode bits:
+                        * VIEW_PDF_INVALIDATE_SIGNATURES (consent given),
+                        * VIEW_PDF_PREVIOUS_PUBLISHED (previous WRITE was published).
+                        * EPERM: a signed document changed, its signatures would break. */
     VIEW_WORDS,        /* page, (ax, ay) to (bx, by): the words with a point in that
                         * rectangle (Okular's Area and Table Selection read words).
                         * Reply: count struct view_rect (a word's box; hit: its line,
@@ -120,11 +126,12 @@ enum view_op {
 #define VIEW_PDF_HAS_FORMS     32u
 #define VIEW_PDF_HAS_XFA       64u
 #define VIEW_PDF_HAS_SIGNED   128u /* signed signature fields: saving changes needs consent */
-#define VIEW_PDF_MORE         256u /* ANNOTS, FIELDS: more than VIEW_PDF_ITEMS on the page */
-#define VIEW_PDF_INVALIDATE_SIGNATURES 1 /* WRITE's mode */
+#define VIEW_PDF_MORE         256u /* ANNOTS, FIELDS or SIGNATURES: limited list */
+#define VIEW_PDF_INVALIDATE_SIGNATURES 1 /* PDF_WRITE's mode */
+#define VIEW_PDF_PREVIOUS_PUBLISHED 2    /* PDF_WRITE's mode */
 #define VIEW_PDF_POINTS  512   /* points in a CREATE */
 #define VIEW_PDF_STROKES 64    /* ink strokes in a CREATE */
-#define VIEW_PDF_ITEMS   1024  /* annotations or fields of a page listed */
+#define VIEW_PDF_ITEMS   1024  /* annotations, fields or signatures listed */
 #define VIEW_PDF_OPTIONS 4096  /* choice options of a page listed */
 
 /* Annotation types (MuPDF's names in view-render): those a CREATE makes,
@@ -213,6 +220,7 @@ enum { VIEW_SELECT_CHARS, VIEW_SELECT_WORDS, VIEW_SELECT_LINES };
 #define VIEW_IS_IMAGE       32u /* single image or multi-page TIFF (Browse/Info capable) */
 #define VIEW_HAS_NAMES      64u /* comic book or folder: OPEN memfd carries page names */
 #define VIEW_EMPTY_GALLERY 128u /* folder/comic OPEN failed because it has no images */
+#define VIEW_MARKDOWN_FALLBACK 256u /* Markdown formatting failed; opened as plain text */
 
 struct view_request {
     uint32_t op, serial;   /* serial: copied into the reply */
@@ -310,8 +318,9 @@ struct view_outline {
 /* view-client.c, used by view (and the tests): start view-render as the
  * user in its sandbox, its end of the socket in *sock: its pid, or -1. */
 pid_t view_spawn(int *sock);
-/* Send r (its serial set from a counter): 0, or -1. */
-int view_send(int sock, struct view_request *r);
+/* Send r (its serial set from a counter) and optionally fd (-1: none).
+ * The caller retains fd. Returns 0 or -1. */
+int view_send(int sock, struct view_request *r, int fd);
 /* Receive one reply, *fd its memfd or -1 (the caller closes it): 0, or -1
  * (view-render has gone: start it again). */
 int view_recv(int sock, struct view_reply *r, int *fd);

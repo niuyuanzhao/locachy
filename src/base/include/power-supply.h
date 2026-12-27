@@ -68,7 +68,44 @@ enum power_supply_limit { POWER_LIMIT_START = 1, POWER_LIMIT_END = 2 };
 struct power_supply_limits {
     int start_pct, end_pct;
     unsigned present, valid;
+    int inactive;  /* 0: bounds active, 1: disabled normally, <0: explicit EC mode. */
 };
+
+enum power_charge_backend {
+    POWER_CHARGE_NONE, POWER_CHARGE_THRESHOLD, POWER_CHARGE_EC_SUSTAIN,
+    POWER_CHARGE_BEHAVIOUR, POWER_CHARGE_EC_IDLE, POWER_CHARGE_CURRENT, POWER_CHARGE_PROFILE,
+    POWER_CHARGE_COUNT,
+};
+
+struct power_charge {
+    enum power_charge_backend backend;
+    int version, error;
+    char supply[256];  /* Empty for a pack-local or character-device control. */
+    struct power_supply_limits limits;
+};
+
+struct power_charge_value {
+    int current, maximum;
+    char mode[32];
+};
+
+/* Probe in priority order; allow_global is only for a single system pack.
+ * A present, malformed threshold file blocks less precise controls. */
+void power_charge_probe(const char *root, const char *pack, int allow_global, struct power_charge *out);
+/* Read limits if desired is NULL; otherwise write its selected fields and read back. */
+int power_charge_limits(const char *pack, const struct power_charge *ctl,
+                        const struct power_supply_limits *desired, struct power_supply_limits *actual);
+int power_charge_parse_modes(const char *line, const char *normal, const char *hold, char active[32]);
+const char *power_charge_key(enum power_charge_backend backend);
+const char *power_charge_mode(enum power_charge_backend backend, int hold);
+int power_charge_read(const char *pack, const struct power_charge *ctl, struct power_charge_value *out);
+int power_charge_set(const char *pack, const struct power_charge *ctl, const struct power_charge_value *value,
+                     void (*fixture_write)(const char *, const char *));
+/* Overrideable transport for the ioctl fixture, never called for an alternate
+ * sysfs root unless the fixture explicitly supplies a character-device path. */
+int power_charge_ec_ioctl(int fd, unsigned long request, void *message);
+/* Test store override: 0 delegates, positive means handled, negative is errno. */
+int power_charge_limit_store(int dir, const char *attr, const char *value);
 
 struct power_supply_pack {
     int peripheral;
@@ -98,10 +135,8 @@ typedef void (*power_supply_visit)(const char *name, const struct power_supply_p
 int power_supply_sample(const char *root, const char *name, unsigned flags, struct power_supply_pack *pack);
 int power_supply_snapshot(const char *root, unsigned flags, struct power_supply_snapshot *snapshot,
                           power_supply_visit visit, void *arg);
-int power_supply_read_limits(const char *root, const char *name, struct power_supply_limits *out);
-/* Update bits selected in desired->valid. actual, if given, receives readback
- * even after a partial write. Kernel sysfs stores cannot be rolled back atomically;
- * one cooperative lock covers read, EC-safe writes, and verification. */
+/* Write selected fields and report effective readback, including rounding.
+ * On partial failure attempt to restore the previous pair under the same lock. */
 int power_supply_set_limits(const char *root, const char *name,
                             const struct power_supply_limits *desired, struct power_supply_limits *actual);
 

@@ -265,16 +265,23 @@ struct audio_pw_bind {
     struct spa_hook proxy_listener, obj_listener; /* both, as long as proxy is set */
 };
 
+struct audio_stream_data {
+    struct audio_state *owner;
+    struct pw_stream *stream;
+    struct spa_hook listener;
+    int monitor;
+};
+
 struct audio_pw {
     int disconnected;
     struct pw_loop *loop;
     struct pw_context *ctx;
     struct pw_core *core;
     struct pw_registry *registry;
-    struct spa_hook core_listener, reg_listener, test_listener, mon_listener;
+    struct spa_hook core_listener, reg_listener;
     struct audio_pw_bind *meta_bind;
     uint32_t meta_id;
-    struct pw_stream *test_stream, *mon_stream;
+    struct audio_stream_data stream_data[2];
 };
 
 static int pw_global_inited, pw_active_conns;
@@ -648,72 +655,59 @@ static const struct pw_registry_events pw_reg_cbs = {
 
 static void on_test_state(void *data, enum pw_stream_state old, enum pw_stream_state state, const char *error)
 {
-    struct audio_state *st = data;
+    const struct audio_stream_data *s = data;
+    struct audio_state *st = s->owner;
     (void)old;
-    if (state == PW_STREAM_STATE_ERROR) {
+    if (!s->monitor && state == PW_STREAM_STATE_ERROR) {
         base_copy_z(st->test_err, sizeof st->test_err, error && error[0] ? error : _("Speaker test stream error"));
         st->test.stage = AUDIO_TEST_IDLE;
         st->test_done_pending = 1;
     }
 }
 
-static void on_test_process(void *data)
+static void on_stream_process(void *data)
 {
-    struct audio_state *st = data;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(st->pw->test_stream);
+    const struct audio_stream_data *s = data;
+    struct audio_state *st = s->owner;
+    struct pw_stream *stream = s->stream;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(stream);
     if (!b) return;
-    struct spa_buffer *buf = b->buffer;
-    float *dst = buf->datas[0].data;
-    if (dst && buf->datas[0].chunk) {
-        uint32_t stride = 2u * (uint32_t)sizeof(float), max_f = buf->datas[0].maxsize / stride;
-        uint32_t nf = (b->requested > 0 && b->requested < (uint64_t)max_f) ? (uint32_t)b->requested :
-                      (b->requested == 0 && max_f > 1024u) ? 1024u : max_f;
-        if (!audio_test_fill_frames(&st->test, dst, nf)) st->test_done_pending = 1;
-        buf->datas[0].chunk->offset = 0;
-        buf->datas[0].chunk->stride = (int32_t)stride;
-        buf->datas[0].chunk->size = nf * stride;
+    struct spa_data *d = &b->buffer->datas[0];
+    if (d->data && d->chunk) {
+        if (!s->monitor) {
+            uint32_t stride = 2u * (uint32_t)sizeof(float), max_f = d->maxsize / stride;
+            uint32_t nf = (b->requested > 0 && b->requested < (uint64_t)max_f) ? (uint32_t)b->requested :
+                          (b->requested == 0 && max_f > 1024u) ? 1024u : max_f;
+            if (!audio_test_fill_frames(&st->test, d->data, nf)) st->test_done_pending = 1;
+            d->chunk->offset = 0;
+            d->chunk->stride = (int32_t)stride;
+            d->chunk->size = nf * stride;
+        } else if (d->chunk->offset < d->maxsize) {
+            uint32_t off = d->chunk->offset, sz = d->chunk->size, avail = d->maxsize - off;
+            const float *p = (const float *)((const uint8_t *)d->data + off);
+            uint32_t n = (sz < avail ? sz : avail) / (uint32_t)sizeof(float);
+            float pk = 0.0f;
+            for (uint32_t i = 0; i < n; i++) { float a = fabsf(p[i]); if (a > pk) pk = a; }
+            if (pk > 1.0f) pk = 1.0f;
+            if (pk > st->mon_peak) st->mon_peak = pk;
+        }
     }
-    pw_stream_queue_buffer(st->pw->test_stream, b);
+    pw_stream_queue_buffer(stream, b);
 }
 
-static void on_mon_process(void *data)
-{
-    struct audio_state *st = data;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(st->pw->mon_stream);
-    if (!b) return;
-    struct spa_buffer *buf = b->buffer;
-    const uint8_t *raw = buf->datas[0].data;
-    if (raw && buf->datas[0].chunk && buf->datas[0].chunk->offset < buf->datas[0].maxsize) {
-        uint32_t off = buf->datas[0].chunk->offset, sz = buf->datas[0].chunk->size;
-        uint32_t avail = buf->datas[0].maxsize - off;
-        if (sz > avail) sz = avail;
-        const float *p = (const float *)(raw + off);
-        uint32_t n = sz / (uint32_t)sizeof(float);
-        float pk = 0.0f;
-        for (uint32_t i = 0; i < n; i++) { float a = fabsf(p[i]); if (a > pk) pk = a; }
-        if (pk > 1.0f) pk = 1.0f;
-        if (pk > st->mon_peak) st->mon_peak = pk;
-    }
-    pw_stream_queue_buffer(st->pw->mon_stream, b);
-}
-
-static const struct pw_stream_events pw_test_cbs = {
-    .version = PW_VERSION_STREAM_EVENTS,
-    .state_changed = on_test_state,
-    .process = on_test_process,
-};
-
-static const struct pw_stream_events pw_mon_cbs = {
-    .version = PW_VERSION_STREAM_EVENTS,
-    .process = on_mon_process,
+static const struct pw_stream_events pw_stream_cbs = {
+    .version = PW_VERSION_STREAM_EVENTS, .state_changed = on_test_state, .process = on_stream_process,
 };
 
 static void pw_stream_stop_impl(struct audio_state *st, int is_monitor)
 {
     if (!st || !st->pw) return;
-    struct pw_stream **sp = is_monitor ? &st->pw->mon_stream : &st->pw->test_stream;
-    struct spa_hook *hook = is_monitor ? &st->pw->mon_listener : &st->pw->test_listener;
-    if (*sp) { spa_hook_remove(hook); pw_stream_destroy(*sp); *sp = NULL; }
+    struct audio_stream_data *s = &st->pw->stream_data[!!is_monitor];
+    if (s->stream) {
+        spa_hook_remove(&s->listener);
+        pw_stream_destroy(s->stream);
+        s->stream = NULL;
+    }
 }
 
 static int pw_stream_start_impl(struct audio_state *st, int is_monitor, uint32_t node_id,
@@ -722,9 +716,7 @@ static int pw_stream_start_impl(struct audio_state *st, int is_monitor, uint32_t
     (void)node_id;
     if (!st || !st->pw || !st->pw->core || !node_name || !node_name[0]) return -1;
     pw_stream_stop_impl(st, is_monitor);
-    struct pw_stream **sp = is_monitor ? &st->pw->mon_stream : &st->pw->test_stream;
-    struct spa_hook *hook = is_monitor ? &st->pw->mon_listener : &st->pw->test_listener;
-    const struct pw_stream_events *cbs = is_monitor ? &pw_mon_cbs : &pw_test_cbs;
+    struct audio_stream_data *s = &st->pw->stream_data[!!is_monitor];
     const char *name = is_monitor ? "locachy-mixer-peak" : "locachy-mixer-test";
     struct pw_properties *p;
     if (is_monitor) {
@@ -742,8 +734,10 @@ static int pw_stream_start_impl(struct audio_state *st, int is_monitor, uint32_t
             PW_KEY_APP_NAME, "LOCachy Mixer", PW_KEY_NODE_NAME, name,
             PW_KEY_NODE_DESCRIPTION, "Speaker Test", PW_KEY_TARGET_OBJECT, node_name, NULL);
     }
-    if (!(*sp = pw_stream_new(st->pw->core, name, p))) return -1;
-    pw_stream_add_listener(*sp, hook, cbs, st);
+    if (!(s->stream = pw_stream_new(st->pw->core, name, p))) return -1;
+    s->owner = st;
+    s->monitor = is_monitor;
+    pw_stream_add_listener(s->stream, &s->listener, &pw_stream_cbs, s);
     uint8_t buf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
     struct spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT(
@@ -752,7 +746,7 @@ static int pw_stream_start_impl(struct audio_state *st, int is_monitor, uint32_t
     else { info.position[0] = SPA_AUDIO_CHANNEL_FL; info.position[1] = SPA_AUDIO_CHANNEL_FR; }
     const struct spa_pod *params[1] = { spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info) };
     enum pw_stream_flags flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT;
-    if (pw_stream_connect(*sp, is_monitor ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0) {
+    if (pw_stream_connect(s->stream, is_monitor ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0) {
         pw_stream_stop_impl(st, is_monitor);
         return -1;
     }
@@ -813,17 +807,20 @@ static int pw_set_prop_impl(struct audio_state *st, uint32_t node_id, int is_mut
     return 0;
 }
 
-static int pw_set_default_impl(struct audio_state *st, enum audio_node_kind kind, const char *node_name)
+static int write_default(struct audio_state *st, const char *key, const char *node_name)
 {
     if (!st || !st->pw || !st->pw->meta_bind || !st->pw->meta_bind->proxy || !node_name || !node_name[0]) return -1;
-    const char *key = kind == AUDIO_NODE_SINK ? "default.configured.audio.sink" :
-                      kind == AUDIO_NODE_SOURCE ? "default.configured.audio.source" : NULL;
     char name[1024], json[sizeof name + 16];
     if (!key || spa_json_encode_string(name, (int)sizeof name, node_name) >= (int)sizeof name) return -1;
     snprintf(json, sizeof json, "{\"name\":%s}", name);
-    int r = pw_metadata_set_property((struct pw_metadata *)st->pw->meta_bind->proxy, PW_ID_CORE, key,
-                                     "Spa:String:JSON", json);
-    if (r < 0) return -1;
+    return pw_metadata_set_property((struct pw_metadata *)st->pw->meta_bind->proxy, PW_ID_CORE, key,
+                                    "Spa:String:JSON", json) < 0 ? -1 : 0;
+}
+
+static int pw_set_default_impl(struct audio_state *st, enum audio_node_kind kind, const char *node_name)
+{
+    if (write_default(st, kind == AUDIO_NODE_SINK ? "default.configured.audio.sink" :
+                      kind == AUDIO_NODE_SOURCE ? "default.configured.audio.source" : NULL, node_name) < 0) return -1;
     pw_loop_iterate(st->pw->loop, 0);
     return 0;
 }
@@ -1030,15 +1027,21 @@ int audio_iterate(struct audio_state *st)
     return ch;
 }
 
-int audio_sync_wait(struct audio_state *st, int timeout_ms)
+/* Wait for the graph sync or the policy manager's default-node notification. */
+static int audio_wait(struct audio_state *st, int timeout_ms, const char *sink)
 {
     if (!st || !st->connected) return -1;
-    int64_t deadline = timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : base_monotonic_ms();
+    int64_t deadline = base_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+#ifdef CONFIG_PIPEWIRE
     int second_sync = 0;
+#endif
     for (;;) {
         (void)audio_iterate(st);
         if (!st->connected) return -1;
-        if (st->sync_done) {
+        if (sink) {
+            const char *cur = audio_default_name(st, AUDIO_NODE_SINK);
+            if (cur && !strcmp(cur, sink)) return 0;
+        } else if (st->sync_done) {
 #ifdef CONFIG_PIPEWIRE
             if (!second_sync && !st->ops && st->pw && st->pw->core && (st->nnodes + st->ndevices > 0)) {
                 second_sync = 1;
@@ -1047,8 +1050,6 @@ int audio_sync_wait(struct audio_state *st, int timeout_ms)
                 pw_loop_iterate(st->pw->loop, 0);
                 continue;
             }
-#else
-            (void)second_sync;
 #endif
             return 0;
         }
@@ -1057,10 +1058,21 @@ int audio_sync_wait(struct audio_state *st, int timeout_ms)
         int fd = audio_poll_fd(st);
         if (fd < 0) return -1;
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int wait_ms = left > 1000 ? 1000 : (int)left;
-        int r = poll(&pfd, 1, wait_ms);
+        int r = poll(&pfd, 1, left > 1000 ? 1000 : (int)left);
         if (r < 0 && errno != EINTR) return -1;
     }
+}
+
+int audio_sync_wait(struct audio_state *st, int timeout_ms)
+{
+    return audio_wait(st, timeout_ms, NULL);
+}
+
+int audio_wait_default_sink(struct audio_state *st, int timeout_ms, const char *sink)
+{
+    if (!sink) return -1;
+    (void)audio_sync_wait(st, timeout_ms);
+    return audio_wait(st, timeout_ms, sink);
 }
 
 int audio_set_prop(struct audio_state *st, uint32_t node_id, int is_mute, int val)
@@ -1096,6 +1108,30 @@ int audio_set_default(struct audio_state *st, enum audio_node_kind kind, const c
     if (!ops->set_default || ops->set_default(st, kind, node_name) < 0) return -1;
     st->dirty = 1;
     return 0;
+}
+
+int audio_set_current_sink(struct audio_state *st, const char *node_name)
+{
+#ifdef CONFIG_PIPEWIRE
+    if (write_default(st, "default.audio.sink", node_name) < 0) return -1;
+    /* Before the loop: an answer that says otherwise comes later and counts. */
+    base_copy_z(st->def_audio_sink, sizeof st->def_audio_sink, node_name);
+    pw_loop_iterate(st->pw->loop, 0);
+    return 0;
+#else
+    (void)st; (void)node_name;
+    return -1;
+#endif
+}
+
+struct pw_core *audio_pw_core(const struct audio_state *st)
+{
+#ifdef CONFIG_PIPEWIRE
+    return st && st->pw && !st->pw->disconnected ? st->pw->core : NULL;
+#else
+    (void)st;
+    return NULL;
+#endif
 }
 
 int audio_set_route(struct audio_state *st, uint32_t stream_id, const char *target)

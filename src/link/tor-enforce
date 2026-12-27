@@ -44,8 +44,9 @@ NS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT}
 TOR_USER=${LOCACHY_TOR_USER:-tor}
 TABLE="inet locachy-tor"
 
-# Private or link-local IPv4 CIDR (RFC 1918, RFC 6598, RFC 3927) only: a rogue
-# DHCP server naming public address space as a link subnet never bypasses Tor.
+# Private or link-local IPv4 CIDR (RFC 1918, RFC 3927) only: a rogue DHCP
+# server naming public address space or CGNAT (100.64.0.0/10, overlaps Tailscale)
+# as a link subnet never bypasses Tor.
 private_lan_cidr() {
     awk -F'[./]' '
         !/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { exit 1 }
@@ -56,7 +57,6 @@ private_lan_cidr() {
             if (a == 10 && p >= 8) exit 0
             if (a == 172 && b >= 16 && b <= 31 && p >= 12) exit 0
             if (a == 192 && b == 168 && p >= 16) exit 0
-            if (a == 100 && b >= 64 && b <= 127 && p >= 10) exit 0
             if (a == 169 && b == 254 && p >= 16) exit 0
             exit 1
         }' <<<"$1"
@@ -130,6 +130,7 @@ EOF
     if [ "$front" = mihomo ]; then
         cat <<EOF
         fib daddr type local tcp dport $LOCACHY_CLASH_PORT counter name dropped reject with tcp reset
+        fib daddr type local tcp dport 9090 counter name dropped reject with tcp reset
         fib daddr type local tcp dport $LOCACHY_CLASH_TOR_PORT meta skuid != $uid counter name dropped reject with tcp reset
 EOF
     fi

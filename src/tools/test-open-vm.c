@@ -14,7 +14,11 @@
 #define CONTAINERS_CONF FIXTURE_CONF
 #include "../base/open.c"
 #include <assert.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+
+extern int base_screenshot_save_rgb(const char *path, const uint32_t *pixels, size_t stride_px,
+                                    uint32_t w, uint32_t h, char *saved_path, size_t saved_size);
 
 static void put(const char *name, const char *text)
 {
@@ -142,5 +146,58 @@ int main(void)
     /* A reserved prefix no VM's tag matches is no one's. */
     assert(strcmp(owner(all, "qemu", "QEMU (locachy-vm[nosuch])"), "") == 0);
     puts("PASS a plain container's windows are not a VM's, even when its app ids include qemu");
+
+    /* URI normalization and scheme filtering (open_normalize, open_type). */
+    char norm[256], type[OPEN_TYPE];
+    assert(open_normalize("file:///tmp/a", norm, sizeof norm) == 0 && !strcmp(norm, "/tmp/a"));
+    assert(open_normalize("FILE:///tmp/a%20b", norm, sizeof norm) == 0 && !strcmp(norm, "/tmp/a b"));
+    assert(open_normalize("file://localhost/tmp/a", norm, sizeof norm) == 0 && !strcmp(norm, "/tmp/a"));
+    assert(open_normalize("FILE://LOCALHOST/tmp/a", norm, sizeof norm) == 0 && !strcmp(norm, "/tmp/a"));
+    assert(open_normalize("file:/etc/shadow", norm, sizeof norm) < 0);
+    assert(open_normalize("FILE:/etc/passwd", norm, sizeof norm) < 0);
+    assert(open_normalize("file://otherhost/tmp/a", norm, sizeof norm) < 0);
+    assert(open_normalize("file:///tmp/a%00b", norm, sizeof norm) < 0);
+    assert(open_type("https://example.org/x", type, sizeof type) == 0 &&
+           !strcmp(type, "x-scheme-handler/https"));
+    assert(open_type("javascript:alert(1)", type, sizeof type) < 0);
+    assert(open_type("JavaScript:alert(1)", type, sizeof type) < 0);
+    assert(open_type("data:text/html,hi", type, sizeof type) < 0);
+    assert(open_type("vbscript:msgbox(1)", type, sizeof type) < 0);
+    assert(open_type("file:/etc/shadow", type, sizeof type) < 0);
+    assert(open_type("FILE:/etc/passwd", type, sizeof type) < 0);
+    puts("PASS open_normalize rejects malformed file: URIs and open_type rejects dangerous schemes");
+
+    /* base_unix_listen creates a 0600 socket without group/other bits. */
+    char sock_dir[] = "/tmp/locachy-listen-test.XXXXXX";
+    assert(mkdtemp(sock_dir));
+    char sock_path[108];
+    struct stat st;
+    assert(snprintf(sock_path, sizeof sock_path, "%s/s", sock_dir) < (int)sizeof sock_path);
+    int lfd = base_unix_listen(sock_path, SOCK_SEQPACKET, 0600);
+    assert(lfd >= 0 && lstat(sock_path, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
+    close(lfd);
+    assert(unlink(sock_path) == 0 && rmdir(sock_dir) == 0);
+    puts("PASS base_unix_listen creates a 0600 socket without group or other bits");
+
+    /* base_screenshot_save_rgb refuses a symlink target (ELOOP) and preserves the target file. */
+    char victim[512], linkp[512];
+    snprintf(victim, sizeof victim, "%s/shot-victim", CONTAINERS_CONF);
+    snprintf(linkp, sizeof linkp, "%s/shot-link.png", CONTAINERS_CONF);
+    FILE *vf = fopen(victim, "wb");
+    assert(vf && fwrite("KEEP", 1, 4, vf) == 4 && fclose(vf) == 0);
+    struct stat vbefore, vafter;
+    assert(lstat(victim, &vbefore) == 0);
+    unlink(linkp);
+    assert(symlink(victim, linkp) == 0);
+    const uint32_t px[4] = { 0x00ff0000u, 0x0000ff00u, 0x000000ffu, 0x00ffffffu };
+    errno = 0;
+    assert(base_screenshot_save_rgb(linkp, px, 2, 2, 2, NULL, 0) < 0 && errno == ELOOP);
+    char got[8] = "";
+    vf = fopen(victim, "rb");
+    assert(vf && fread(got, 1, sizeof got, vf) == 4 && fclose(vf) == 0 && !memcmp(got, "KEEP", 4));
+    assert(lstat(victim, &vafter) == 0 && vafter.st_uid == vbefore.st_uid && vafter.st_gid == vbefore.st_gid);
+    unlink(linkp);
+    unlink(victim);
+    puts("PASS base_screenshot_save_rgb refuses a symlink target (ELOOP) without modifying or chowning the target");
     return 0;
 }

@@ -30,8 +30,8 @@ STATE/LAYER.lifecycle.lock, taken by tor-client and clash-client for their
 whole run (inherited by tor and mihomo, which die with them: pdeathsig);
 policy.lock is never held while a daemon starts or stops.
 
-Exit status: 0 applied (or queued: no locachy-net yet); 1 failed, the network
-blocked; 2 usage or a refused request, nothing changed; 3 a stale daemon
+Exit status: 0 applied (or queued: no locachy-net yet); 1 failed, existing
+protection kept or a block installed; 2 usage or refusal; 3 a stale daemon
 generation, nothing touched; 4 failed and the block could not be loaded.
 """
 import argparse
@@ -59,7 +59,7 @@ import locachy_sys  # noqa: E402 (netns_argv: the one way into a network namespa
 
 HERE = Path(__file__).resolve().parent
 LIB_DIR = Path("/usr/local/lib/locachy")
-RC = Path(os.environ.get("LOCACHY_NETWORK_RC", "/etc/locachy/rc.conf"))
+RC = Path(os.environ.get("LOCACHY_NETWORK_RC", locachy_config.RC_CONF))
 STATE = Path(os.environ.get("LOCACHY_NETWORK_STATE", "/var/lib/locachy/network"))
 NS = os.environ.get("LOCACHY_NETWORK_NETNS", "locachy-net")
 TOR_ENFORCE = os.environ.get("LOCACHY_TOR_ENFORCE", str(HERE / "tor-enforce"))
@@ -71,6 +71,7 @@ FRONTS = ("mihomo", "bridges")
 MODES = ("tun", "proxy")
 TRANSITION = "locachy-transition"
 _SHARED = None
+_REPORTED_SYSFS_MISMATCHES = set()
 _ = gettext.gettext
 
 
@@ -105,7 +106,7 @@ def drain_fd(fd, bufsize=65536):
 
 
 class Failed(Exception):
-    """The transition failed with the block in place."""
+    """The policy failed without removing active protections."""
 
 
 class Unprotected(Exception):
@@ -301,7 +302,7 @@ def is_lan_interface(entry: InterfaceAddress) -> bool:
 
 
 def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
-                        sys_net=Path("/sys/class/net")) -> tuple[InterfaceAddress, ...]:
+                        sys_net=None) -> tuple[InterfaceAddress, ...]:
     """Discover addresses without policy filtering or wildcard fallback.
 
     Prefixes match interface names; link and address flags stay separate.
@@ -315,6 +316,7 @@ def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
     if not isinstance(links, list):
         raise ValueError(_("ip address output is not a list"))
     result = []
+    sys_net = Path("/sys/class/net" if sys_net is None else sys_net)
     for link in links:
         if not isinstance(link, dict):
             raise ValueError(_("invalid ip link record"))
@@ -324,10 +326,18 @@ def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
         if prefix and not name.startswith(prefix):
             continue
         index = int(link.get("ifindex", 0))
+        driver = ""
+        sys_link = sys_net / name
         try:
-            driver = os.path.basename(os.readlink(Path(sys_net) / name / "device/driver"))
+            sys_index = int((sys_link / "ifindex").read_text(encoding="ascii"))
+            if index > 0 and sys_index == index:
+                driver = os.path.basename(os.readlink(sys_link / "device/driver"))
+            elif name not in _REPORTED_SYSFS_MISMATCHES:
+                _REPORTED_SYSFS_MISMATCHES.add(name)
+                print(_("{name}: ignoring device facts: sysfs ifindex {sys_index} does not match network ifindex {index}")
+                      .format(name=name, sys_index=sys_index, index=index), file=sys.stderr)
         except FileNotFoundError:
-            driver = ""
+            pass
         link_flags = frozenset(link.get("flags", ()))
         for info in link.get("addr_info", ()):
             try:
@@ -343,10 +353,24 @@ def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
     return tuple(result)
 
 
-def configured():
+def select_interface_addresses(*, family=socket.AF_UNSPEC, prefix=(), scopes=None, require_up=False,
+                               predicate=None, sys_net=None) -> tuple[InterfaceAddress, ...]:
+    """Discover usable addresses in kernel order, with no fallback or wildcard.
+
+    Callers choose their interfaces and whether link-local addresses are useful
+    via predicate. Unspecified addresses and incomplete/failed DAD never match.
+    sys_net may name the network namespace's privately mounted sysfs net class.
+    """
+    return tuple(entry for entry in interface_addresses(prefix=prefix, family=family, sys_net=sys_net)
+                 if not entry.address.is_unspecified and not entry.flags & {"tentative", "dadfailed"}
+                 and (scopes is None or entry.scope in scopes) and (not require_up or "UP" in entry.link_flags)
+                 and (predicate is None or predicate(entry)))
+
+
+def configured(*, missing_ok=True):
     """The policy rc.conf has, as the daemons read it (tor-client, clash-client,
     locachy_rc.sh): a layer is on when its service line has a command."""
-    values = locachy_config.read_rc(RC)
+    values = locachy_config.read_rc(RC, missing_ok=missing_ok)
     tor = (values.get("tor_front") if values.get("tor_front") in FRONTS else "none") if values.get("service_tor") else "off"
     clash = ("proxy" if values.get("clash_mode") == "proxy" else "tun") if values.get("service_clash") else "off"
     return {"tor": tor, "clash": clash}
@@ -391,9 +415,47 @@ GUARD = _DROP_TRANSITION + f"""table inet {TRANSITION} {{
 """
 
 
+def nft(*args, input=None):
+    """Read or change the policy tables only in their owning namespace."""
+    return subprocess.run(locachy_sys.netns_argv(("nft", *args), NS, required=True),
+                          input=input, text=True, capture_output=True, timeout=30, check=True).stdout
+
+
+def reconcile_target(state, save):
+    """Do not mistake missing rc.conf for an explicit request to go direct."""
+    try:
+        return configured(missing_ok=False)
+    except FileNotFoundError:
+        off = dict(tor="off", clash="off")
+    previous = state["applied"] is not None or state["guard"] or state["desired"] not in (None, off)
+    ns_exists = Path("/run/netns", NS).exists()
+    tables, detail = set(), ""
+    if ns_exists:
+        try:
+            tables = {item["table"]["name"] for item in json.loads(nft("-j", "list", "tables"))["nftables"]
+                      if "table" in item and item["table"]["family"] == "inet"}
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+            detail = _("; cannot confirm firewall state: {error}").format(error=locachy_sys.command_detail(exc))
+    protected = tables & {"locachy-tor", "locachy-clash", TRANSITION}
+    if not (previous or protected or detail):
+        return off
+    error = _("{path} is missing; restore it before reconciling the network policy").format(path=RC) + detail
+    state.update(phase="failed", error=error)
+    if ns_exists and not protected:
+        # After reboot, the persisted state can be all that remains of the policy.
+        try:
+            nft("-f", "-", input=GUARD)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            state.update(guard=False, error=f"{error}; {locachy_sys.command_detail(exc)}")
+            save()
+            raise Unprotected(state["error"]) from exc
+    state["guard"] = ns_exists and (TRANSITION in tables or not protected)
+    save()
+    raise Failed(error)
+
+
 def transition(target, commit, *, state, save):
     """Enforce target (and commit it to rc.conf). Holds policy.lock."""
-    nft = partial(locachy_sys.netns_argv, ("nft", "-f", "-"), NS, required=True)
     run = partial(subprocess.run, text=True, capture_output=True, timeout=30, check=True)
     # The phase as the last transition left it, before this one's.
     if commit or state["desired"] is None or state["phase"] != "failed":
@@ -404,7 +466,7 @@ def transition(target, commit, *, state, save):
     step = "the transition block"
     try:
         if Path("/run/netns", NS).exists():
-            run(nft(), input=GUARD)
+            nft("-f", "-", input=GUARD)
             state["guard"] = True
         if pending != target:
             # A failed set that never reached rc.conf: keep blocking rather
@@ -420,7 +482,7 @@ def transition(target, commit, *, state, save):
                 rules = _DROP_TOR + run(["bash", CLASH_CLIENT, "--rules"]).stdout
             else:
                 rules = _DROP_TOR + _DROP_CLASH
-            run(nft(), input=rules)
+            nft("-f", "-", input=rules)
         if commit:
             step = str(RC)
             changes = ({"service_tor": None} if target["tor"] == "off"
@@ -430,7 +492,7 @@ def transition(target, commit, *, state, save):
             locachy_config.update(RC, changes)
         if Path("/run/netns", NS).exists():
             step = "removing the transition block"
-            run(nft(), input=_DROP_TRANSITION)
+            nft("-f", "-", input=_DROP_TRANSITION)
             state.update(guard=False, applied=target,
                          applied_boot=locachy_sys.read_text_or("/proc/sys/kernel/random/boot_id"), phase="applied")
         else:
@@ -456,10 +518,14 @@ def daemon(args, state, save):
     if not claim and state["daemons"].get(args.layer, {}).get("token") != args.token:
         return 3
     # Reconcile the current configuration, not the one this generation started with.
+    target = None
     try:
-        transition(configured(), commit=False, state=state, save=save)
+        target = reconcile_target(state, save)
+        transition(target, commit=False, state=state, save=save)
     except Failed as error:
-        # The guard is holding traffic. An Unprotected error must still abort.
+        if target is None and claim:
+            raise
+        # An Unprotected error still aborts; only a validated release can clean up without a target.
         print(f"network policy: daemon {args.operation} {args.layer}: keeping block: {error}", file=sys.stderr)
     if claim:
         token = uuid.uuid4().hex
@@ -536,15 +602,14 @@ def main():
                     subprocess.run(["bash", TOR_ENFORCE, "lan-locked"],
                                    env=dict(os.environ, LOCACHY_TOR_NETNS=NS), timeout=30, check=True)
                 return 0
-            if args.command in ("set", "reconcile"):
+            if args.command == "set":
                 target = configured()
-                if args.command == "set":
-                    for layer in ("tor", "clash"):
-                        if getattr(args, layer) is not None:
-                            target[layer] = getattr(args, layer)
-                    if why := refused(target):
-                        print(f"network policy: refused: {why}", file=sys.stderr)
-                        return 2
+                for layer in ("tor", "clash"):
+                    if getattr(args, layer) is not None:
+                        target[layer] = getattr(args, layer)
+                if why := refused(target):
+                    print(f"network policy: refused: {why}", file=sys.stderr)
+                    return 2
             state_path = STATE / "status.json"
             try:
                 state = locachy_config.read_json(state_path, {})
@@ -557,10 +622,11 @@ def main():
             save = partial(locachy_config.write_json_atomic, state_path, state, indent=None)
             if args.command == "daemon":
                 return daemon(args, state, save)
-            transition(target, commit=args.command == "set", state=state, save=save)
+            commit = args.command == "set"
+            transition(target if commit else reconcile_target(state, save), commit=commit, state=state, save=save)
             return 0
     except Failed as error:
-        print(f"network policy: failed, the network is blocked: {error}", file=sys.stderr)
+        print(f"network policy: failed: {error}", file=sys.stderr)
         return 1
     except Unprotected as error:
         print(f"network policy: failed, and the block could not be loaded: {error}", file=sys.stderr)

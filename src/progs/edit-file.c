@@ -18,8 +18,8 @@
  *
  * KTextEditor writes into the file in place (TextBuffer::save). LOCachy's
  * plan wants Qt's QSaveFile instead, which is also what KTextEditor's root
- * helper does: a symbolic link is followed to its target, a new file
- * NAME.XXXXXX is written beside it, synced, given the old file's mode (and
+ * helper does: a symbolic link is followed to its target, a temporary file
+ * is written beside it, synced, given the old file's mode (and
  * its owner and group where the user may), and renamed over it. As writing
  * in place would, it refuses a file that the user may not write.
  */
@@ -41,6 +41,7 @@
 #include "base.h"
 #include "edit-file.h"
 #include "file-io.h"
+#include "save.h"
 
 int file_as_user(int on) { return geteuid() == 0 ? base_as_user(on) : 0; }
 
@@ -50,10 +51,10 @@ static int blob_digest(const void *data, size_t len, const char *path, uint8_t o
     int fd = -1, err = 0;
     struct stat st;
     if (path) {
-        if (file_as_user(1) < 0) return errno;
-        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
-        if (fd < 0) err = errno;
-        else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) err = EINVAL;
+        fd = base_user_open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0);
+        if (fd < 0 || fstat(fd, &st) < 0) err = errno;
+        else if (!S_ISREG(st.st_mode)) err = EINVAL;
+        else if (st.st_size < 0 || (uintmax_t)st.st_size > SIZE_MAX) err = EFBIG;
         else len = (size_t)st.st_size;
     }
     GChecksum *c = err ? NULL : g_checksum_new(G_CHECKSUM_SHA1);
@@ -80,8 +81,7 @@ static int blob_digest(const void *data, size_t len, const char *path, uint8_t o
             }
         }
     }
-    if (fd >= 0) close(fd);
-    if (path && file_as_user(0) < 0) err = errno;
+    base_close(fd);
     if (!err) { gsize size = DIGEST_SIZE; g_checksum_get_digest(c, out, &size); }
     else if (!path) memset(out, 0, DIGEST_SIZE);
     if (c) g_checksum_free(c);
@@ -135,31 +135,47 @@ static int convert(const char *to, const char *from, const char *s, size_t len, 
     return 0;
 }
 
+/* Use the same byte ranges for measuring and copying. The first pass also
+ * measures the original line lengths for the read-only warning. */
+static size_t wrap_lines(const char *text, size_t len, size_t limit, char *out, size_t *longest)
+{
+    size_t written = 0;
+    for (size_t start = 0; start < len;) {
+        const char *nl = memchr(text + start, '\n', len - start);
+        size_t end = nl ? (size_t)(nl - text) : len, at = start, chars = 0;
+        while (at < end) {
+            size_t k = at, count = 0, last_good = 0, split_chars = 0;
+            while (k < end && count < limit) {
+                unsigned char c = (unsigned char)text[k++];
+                while (k < end && ((unsigned char)text[k] & 0xC0) == 0x80) k++;
+                if (count >= limit - limit / 10 && c < 0x80 && (isspace(c) || ispunct(c))) {
+                    last_good = k; split_chars = count + 1;
+                }
+                count++;
+            }
+            if (k < end && last_good) { k = last_good; count = split_chars; }
+            chars += count;
+            if (out) memcpy(out + written, text + at, k - at);
+            written += k - at;
+            if (k < end) { if (out) out[written] = '\n'; written++; }
+            at = k;
+        }
+        if (chars > limit && longest && chars > *longest) *longest = chars;
+        if (nl) { if (out) out[written] = '\n'; written++; }
+        start = end + (nl != NULL);
+    }
+    return written;
+}
+
 int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out)
 {
     *out = (struct edit_file_image){0};
     file_blob_digest("", 0, out->digest);
     if (fstat(fd, &out->st) < 0) return errno;
     if (S_ISDIR(out->st.st_mode)) return EISDIR;
-    if (!S_ISREG(out->st.st_mode)) return EINVAL;
-    /* Read one byte past the stat size to notice growth (or pseudo-files
-     * reporting zero). Never allocate beyond the limit plus that probe. */
-    size_t bound = max_bytes < SSIZE_MAX ? max_bytes : (size_t)SSIZE_MAX - 1;
-    if (out->st.st_size < 0 || (uintmax_t)out->st.st_size > bound) return EFBIG;
-    size_t capacity = (size_t)out->st.st_size + 1, n = 0;
-    unsigned char *raw = NULL;
-    for (;;) {
-        unsigned char *more = realloc(raw, capacity);
-        if (!more) { free(raw); return ENOMEM; }
-        raw = more;
-        ssize_t got = base_read_bytes_fd(fd, raw + n, capacity - n);
-        if (got < 0) { int e = errno; free(raw); return e; }
-        n += (size_t)got;
-        if (n < capacity) break;
-        if (n > bound) { free(raw); return EFBIG; }
-        capacity = capacity <= (bound + 1) / 2 ? capacity * 2 : bound + 1;
-    }
-    raw[n] = '\0';
+    size_t bound = max_bytes < SSIZE_MAX ? max_bytes : (size_t)SSIZE_MAX - 1, n = 0;
+    unsigned char *raw = (unsigned char *)base_read_regular_alloc(fd, &out->st, bound, &n);
+    if (!raw) return errno;
     file_blob_digest(raw, n, out->digest);
     struct file_format *format = &out->format;
     if (encoding >= ENC_COUNT) { free(raw); return EINVAL; }
@@ -203,46 +219,13 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
     tl = file_normalize_lf(t, tl, 0, &format->eol);
     if (tl > max_bytes) { free(t); return EFBIG; }
     if (line_limit > 0) {
-        /* Lines longer than line_limit characters wrapped after the last space or
-         * punctuation in the limit's last tenth, else after line_limit characters. */
-        size_t chars = 0, extra = 0;
-        for (size_t i = 0; i <= tl; i++) {
-            if (i == tl || t[i] == '\n') {
-                if (chars > line_limit) {
-                    extra += chars / line_limit + 1;
-                    if (chars > out->longest) out->longest = chars;
-                }
-                chars = 0;
-            } else if (((unsigned char)t[i] & 0xC0) != 0x80) chars++;
-        }
-        char *w = out->longest ? malloc(tl + extra + 1) : NULL;
-        if (w) {
-            size_t wl = 0;
-            for (size_t start = 0; start <= tl;) {
-                const char *nl = memchr(t + start, '\n', tl - start);
-                size_t end = nl ? (size_t)(nl - t) : tl, at = start;
-                for (;;) {
-                    size_t count = 0, k = at, last_good = 0;
-                    while (k < end && count < line_limit) {
-                        size_t next = k + 1;
-                        while (next < end && ((unsigned char)t[next] & 0xC0) == 0x80) next++;
-                        unsigned char c = (unsigned char)t[k];
-                        if (count >= line_limit - line_limit / 10 && c < 0x80 && (isspace(c) || ispunct(c))) last_good = next;
-                        count++;
-                        k = next;
-                    }
-                    if (k >= end) break;
-                    size_t cut = last_good ? last_good : k;
-                    memcpy(w + wl, t + at, cut - at);
-                    wl += cut - at;
-                    w[wl++] = '\n';
-                    at = cut;
-                }
-                memcpy(w + wl, t + at, end - at);
-                wl += end - at;
-                if (end < tl) w[wl++] = '\n';
-                start = end + 1;
-            }
+        /* Each inserted newline follows at least one source byte. */
+        if (tl > (SIZE_MAX - 1) / 2) { free(t); return EFBIG; }
+        size_t wl = wrap_lines(t, tl, line_limit, NULL, &out->longest);
+        if (wl != tl) {
+            char *w = malloc(wl + 1);
+            if (!w) { free(t); return ENOMEM; }
+            wrap_lines(t, tl, line_limit, w, NULL);
             w[wl] = '\0';
             free(t); t = w; tl = wl; out->flags |= FILE_WRAPPED;
         }
@@ -255,15 +238,9 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
 int file_load(const char *path, int encoding, size_t line_limit, struct edit_file_image *out)
 {
     *out = (struct edit_file_image){0};
-    if (file_as_user(1) < 0) return errno;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    int fd = base_user_open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0);
     int err = fd < 0 ? errno : file_load_fd(fd, SIZE_MAX, encoding, line_limit, out);
-    if (fd >= 0) close(fd);
-    if (file_as_user(0) < 0) {
-        err = errno;
-        free(out->text); out->text = NULL;
-        return err;
-    }
+    base_close(fd);
     if (fd < 0) file_blob_digest("", 0, out->digest);
     if (err == ENOENT) {
         out->text = calloc(1, 1);
@@ -272,32 +249,44 @@ int file_load(const char *path, int encoding, size_t line_limit, struct edit_fil
     return err;
 }
 
-void file_resolve(const char *path, char *out, size_t size)
+int file_resolve(const char *path, char *out, size_t size)
 {
-    char cur[PATH_MAX], target[PATH_MAX], joined[PATH_MAX];
+    char cur[PATH_MAX], target[PATH_MAX];
+    if (strlen(path) >= sizeof cur) { errno = ENAMETOOLONG; return -1; }
     base_copy_z(cur, sizeof cur, path);
     for (int depth = 0; depth < 128; depth++) {
         struct stat st;
         ssize_t n;
-        if (lstat(cur, &st) < 0 || !S_ISLNK(st.st_mode) ||
-            (n = readlink(cur, target, sizeof target - 1)) <= 0) break;
+        int exists = lstat(cur, &st) == 0;
+        if (!exists && errno != ENOENT) return -1;
+        if (!exists || !S_ISLNK(st.st_mode)) {
+            if (strlen(cur) >= size) { errno = ENAMETOOLONG; return -1; }
+            base_copy_z(out, size, cur);
+            return 0;
+        }
+        n = readlink(cur, target, sizeof target);
+        if (n < 0) return -1;
+        if ((size_t)n == sizeof target) { errno = ENAMETOOLONG; return -1; }
         target[n] = '\0';
-        char *slash = target[0] == '/' ? NULL : strrchr(cur, '/');
-        if (!slash) base_copy_z(cur, sizeof cur, target);
-        else if (snprintf(joined, sizeof joined, "%.*s/%s", (int)(slash - cur), cur, target) < (int)sizeof joined)
-            base_copy_z(cur, sizeof cur, joined);
-        else break;
+        const char *slash = target[0] == '/' ? NULL : strrchr(cur, '/');
+        size_t prefix = slash ? (size_t)(slash - cur) + 1 : 0;
+        if ((size_t)n >= sizeof cur - prefix) { errno = ENAMETOOLONG; return -1; }
+        memcpy(cur + prefix, target, (size_t)n + 1);
     }
-    base_copy_z(out, size, cur);
+    errno = ELOOP;
+    return -1;
 }
 
-int file_save(const char *path, const char *text, size_t len, const struct file_format *format, struct stat *st,
-              char *final, size_t final_size, uint8_t digest[DIGEST_SIZE])
+int file_save(const char *path, const char *text, size_t len, const struct file_format *format, int must_be_new,
+              struct stat *st, char *final, size_t final_size, uint8_t digest[DIGEST_SIZE])
 {
     /* Encode line ends, optional BOM (UTF-8 / UTF-16), and target encoding. */
     size_t lines = 0;
-    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) lines++;
-    char *s = malloc(len + (format->eol == EOL_CRLF ? lines : 0) + 4), *p = s;
+    if (format->eol == EOL_CRLF) {
+        for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) lines++;
+    }
+    if (len > SIZE_MAX - 4 || lines > SIZE_MAX - 4 - len) return EFBIG;
+    char *s = malloc(len + lines + 4), *p = s;
     if (!s) return ENOMEM;
     if (format->bom && format->encoding <= ENC_UTF16BE) { memcpy(p, "\xEF\xBB\xBF", 3); p += 3; }
     for (size_t i = 0; i < len; i++) {
@@ -315,35 +304,23 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
         if (!bytes) return err;
     }
     file_blob_digest(bytes, n, digest);
-    char target[PATH_MAX], temp[PATH_MAX + 8];
-    if (file_as_user(1) < 0) { err = errno; free(bytes); return err; }
-    file_resolve(path, target, sizeof target);
-    base_copy_z(final, final_size, target);
-    struct stat old;
-    int exists = stat(target, &old) == 0, fd = -1;
-    if (exists && !S_ISREG(old.st_mode)) err = S_ISDIR(old.st_mode) ? EISDIR : EINVAL;
-    else if (exists && (fd = open(target, O_WRONLY | O_CLOEXEC | O_NOCTTY)) < 0) err = errno;
-    else if (snprintf(temp, sizeof temp, "%s.XXXXXX", target) >= (int)sizeof temp) err = ENAMETOOLONG;
-    if (fd >= 0) { close(fd); fd = -1; }
-    if (!err && (fd = mkostemp(temp, O_CLOEXEC)) < 0) err = errno;
-    if (!err) {
-        mode_t mode;
-        if (exists) mode = old.st_mode & 07777;
-        else { mode_t mask = umask(022); umask(mask); mode = 0666 & ~mask; }
-        if (base_write_all(fd, bytes, n, 0) < 0) err = errno;
-        if (!err && exists) {
-            /* Restore owner/group where the user may; fchmod after, as chown clears set-id bits. */
-            struct stat now;
-            if (fstat(fd, &now) == 0 && (now.st_uid != old.st_uid || now.st_gid != old.st_gid) &&
-                fchown(fd, old.st_uid, old.st_gid) < 0 && fchown(fd, (uid_t)-1, old.st_gid) < 0) {}
-        }
-        if (!err && (fchmod(fd, mode) < 0 || fsync(fd) < 0)) err = errno;
-        if (close(fd) < 0 && !err) err = errno;
-        if (!err && rename(temp, target) < 0) err = errno;
-        if (err) unlink(temp);
+    if (must_be_new) {
+        if (strlen(path) >= final_size) err = ENAMETOOLONG;
+        else base_copy_z(final, final_size, path);
+    } else if (file_as_user(1) < 0) err = errno;
+    else {
+        if (file_resolve(path, final, final_size) < 0) err = errno;
+        if (file_as_user(0) < 0) err = errno;
     }
-    if (!err && stat(target, st) < 0) err = errno;
-    if (file_as_user(0) < 0) err = errno;
+    struct base_save save;
+    if (!err && base_save_pin(&save, final) < 0) err = must_be_new && errno == ELOOP ? EEXIST : errno;
+    else if (!err) {
+        if (must_be_new && save.exists) err = EEXIST;
+        else if (base_save_open(&save, 0666) < 0 || base_write_all(save.fd, bytes, n, 0) < 0 ||
+                 base_save_commit(&save) < 0) err = errno;
+        else *st = save.old;
+        base_save_close(&save);
+    }
     free(bytes);
     return err;
 }

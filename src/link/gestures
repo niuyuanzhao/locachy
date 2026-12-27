@@ -13,13 +13,13 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+from locachy_sys import SignalWakeup
 from locachy_network import drain_fd  # noqa: E402 (the wakeup pipe's drain, shared with rclone-client)
 
 OVERVIEW = "/usr/local/bin/locachy-overview"
 CONTROL = "/usr/local/lib/locachy/labwc-control"
 CONFIG = "/etc/locachy/libinput-gestures.conf"
 CONFIG_TOOL = os.environ.get("LOCACHY_CONFIG_TOOL") or "/usr/local/lib/locachy/locachy-config"
-_wakeup_fd = None
 
 
 def lisgd_orientation(transform):
@@ -121,7 +121,7 @@ class Gestures:
 
 
 def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which,
-        reload_pending=None, read_panel=read_panel):
+        reload_pending=None, read_panel=read_panel, wakeup_fd=None):
     gestures = Gestures(popen, which, read_panel)
     monitor.filter_by(subsystem="input")
     monitor.start()  # Subscribe before taking the initial snapshot.
@@ -135,14 +135,14 @@ def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which,
                 monitor.poll(timeout=1)
                 continue
             wait_fds = [mon_fd]
-            if _wakeup_fd is not None:
-                wait_fds.append(_wakeup_fd)
+            if wakeup_fd is not None:
+                wait_fds.append(wakeup_fd)
             try:
                 ready, _, _ = select.select(wait_fds, [], [])
             except InterruptedError:
                 continue
-            if _wakeup_fd is not None and _wakeup_fd in ready:
-                drain_fd(_wakeup_fd)
+            if wakeup_fd is not None and wakeup_fd in ready:
+                drain_fd(wakeup_fd)
             if mon_fd in ready:
                 # Drain all queued udev events; only current state decides what runs.
                 while monitor.poll(timeout=0) is not None:
@@ -152,7 +152,6 @@ def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which,
 
 
 def main():
-    global _wakeup_fd
     import pyudev
     stopping = False
     reloading = False
@@ -171,22 +170,10 @@ def main():
         reloading = False
         return True
 
-    wakeup_r, wakeup_w = os.pipe()
-    for fd in (wakeup_r, wakeup_w):
-        os.set_blocking(fd, False)
-    prev_wakeup = signal.set_wakeup_fd(wakeup_w, warn_on_full_buffer=False)
-    _wakeup_fd = wakeup_r
-    try:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCHLD):
-            signal.signal(sig, notify)
+    with SignalWakeup(dict.fromkeys((signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCHLD), notify)) as wakeup_fd:
         context = pyudev.Context()
         run(context, pyudev.Monitor.from_netlink(context, source="udev"), lambda: stopping,
-            reload_pending=consume_reload)
-    finally:
-        _wakeup_fd = None
-        signal.set_wakeup_fd(prev_wakeup)
-        os.close(wakeup_r)
-        os.close(wakeup_w)
+            reload_pending=consume_reload, wakeup_fd=wakeup_fd)
 
 
 if __name__ == "__main__":

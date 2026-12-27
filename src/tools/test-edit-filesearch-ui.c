@@ -9,11 +9,11 @@
 static void filesearch_test_wait(void)
 {
     double deadline = ms() + 10000;
-    while (filesearch_active() && ms() < deadline) {
+    while ((filesearch_ui.search && !filesearch_ui.search->done) && ms() < deadline) {
         struct pollfd p = {filesearch_ui.search->fd, POLLIN, 0};
         (void)poll(&p, 1, 10); filesearch_tick();
     }
-    CHECK(!filesearch_active()); CHECK(filesearch_ui.search && !*filesearch_ui.search->error);
+    CHECK(!(filesearch_ui.search && !filesearch_ui.search->done)); CHECK(filesearch_ui.search && !*filesearch_ui.search->error);
 }
 /* Supply Escape only after the running picker repaints its final count. */
 static int leave_finished_results(void)
@@ -21,7 +21,7 @@ static int leave_finished_results(void)
     static double deadline;
     if (!deadline) deadline = ms() + 10000;
     CHECK(ms() < deadline);
-    return !filesearch_active() && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0 ? 27 : 0;
+    return !(filesearch_ui.search && !filesearch_ui.search->done) && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0 ? 27 : 0;
 }
 
 int main(int argc, char **argv)
@@ -47,13 +47,13 @@ int main(int argc, char **argv)
     filesearch_ui.search->matches[1].checked = 0;
     push('w', 0, NULL); push('o', 0, NULL); push('r', 0, NULL); push('d', 0, NULL); push('\n', 0, NULL); push('r', 0, NULL);
     filesearch_replace_checked(); CHECK(qhead == qtail);
-    CHECK(doc_len(t->doc) == strlen("word one\nneedle two\n") && !memcmp(buffer_text(&t->doc->buf), "word one\nneedle two\n", doc_len(t->doc))); CHECK(doc_modified(t->doc));
+    CHECK(buffer_length(&t->doc->buf) == strlen("word one\nneedle two\n") && !memcmp(buffer_text(&t->doc->buf), "word one\nneedle two\n", buffer_length(&t->doc->buf))); CHECK(doc_modified(t->doc));
     CHECK(!strcmp(file_bytes(at_dir("filesearch-open.txt")), "needle one\nneedle two\n"));
     size_t cursor, anchor; CHECK(doc_history_step(t->doc, DOC_UNDO, &cursor, &anchor));
-    CHECK(doc_len(t->doc) == strlen("needle one\nneedle two\n") && !memcmp(buffer_text(&t->doc->buf), "needle one\nneedle two\n", doc_len(t->doc)));
+    CHECK(buffer_length(&t->doc->buf) == strlen("needle one\nneedle two\n") && !memcmp(buffer_text(&t->doc->buf), "needle one\nneedle two\n", buffer_length(&t->doc->buf)));
     /* Folder and current-project scopes must search unsaved text, not the old
      * bytes still on disk. Their results must remain buffer replacements. */
-    doc_safe_point(t->doc); CHECK(doc_insert(t->doc, 0, "unsaved-project-only ", 21) == 0); doc_safe_point(t->doc);
+    doc_safe_point(t->doc); CHECK(doc_edit(t->doc, 0, "unsaved-project-only ", 21) == 0); doc_safe_point(t->doc);
     strcpy(filesearch_fields.pattern, "unsaved-project-only");
     filesearch_fields.scope = 0; base_copy_z(filesearch_fields.root, sizeof filesearch_fields.root, test_dir);
     CHECK(filesearch_start_ui(NULL)); filesearch_test_wait();
@@ -149,12 +149,12 @@ int main(int argc, char **argv)
     filesearch_results_ui();
     poll_test_key = NULL;
     CHECK(qhead == qtail && on_screen("Searching...") < 0 && on_screen("0 matches") >= 0);
-    CHECK(!filesearch_active() && filesearch_ui.search->count == 0);
+    CHECK(!(filesearch_ui.search && !filesearch_ui.search->done) && filesearch_ui.search->count == 0);
     /* Kate's startSearch: In Open Files without a document starts nothing. */
     kept = filesearch_ui.search; reset(); filesearch_fields.scope = 2;
     CHECK(!filesearch_start_ui(NULL) && qhead == qtail && filesearch_ui.search == kept);
     puts("PASS Find in Files without a document: In Open Files starts nothing (Kate's startSearch)");
-    filesearch_done(); CHECK(!filesearch_active());
+    filesearch_done(); CHECK(!(filesearch_ui.search && !filesearch_ui.search->done));
     puts("PASS Find in Files actual UI adapter: start/tick/open/checked buffer undo, disk CRLF, menus and cleanup");
     return 0;
 }

@@ -172,7 +172,8 @@ def push_case(label, origin, direction, vertical=False, decorated=True, action="
         py = round(100 * scale)
         if vertical:
             px = round(100 * scale)
-            py = round((snap.panel_height(scale) + int(height - snap.panel_height(scale)) // 2) * scale) if direction > 0 else round(snap.panel_height(scale) * scale)
+            panel = snap.panel_height(width, scale)
+            py = round((panel + int(height - panel) // 2 if direction > 0 else panel) * scale)
         image = preview[origin]
         at = (py * image[0] + px) * 3
         pixel = image[2][at:at + 3]

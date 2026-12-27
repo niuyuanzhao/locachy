@@ -22,7 +22,7 @@
 #      only a program whose .desktop file opens the type, and home is not asked
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
-out=/var/tmp/locachy-open-test # not /tmp: a container has a /tmp of its own
+out=/var/cache/locachy-open-test # not /tmp or /var/tmp: a container has its own
 [ "$(id -u)" = 0 ] || { echo "test-open.sh runs as root"; exit 1; }
 IFS=: read -r user _ uid gid _ uhome _ <<<"$(getent passwd 1000)"
 [ -n "${uid:-}" ] || { echo "no user with uid 1000"; exit 1; }

@@ -15,9 +15,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 config=$SCRIPT_DIR/locachy_config.py
 [ -f "$config" ] || config=/usr/local/lib/locachy/locachy_config.py
-
-rc_update() { python3 -IB "$config" change "$RC" "$@"; }
-rc_get() { python3 -IB "$config" get "$RC" "$1"; }
+. "${config%/*}/locachy_rc.sh"
 
 validate_ipv6_addr() {
     python3 -IB - "$1" <<'PY'
@@ -53,16 +51,14 @@ user_sudo() {
 }
 
 show_status() {
-    local svc link_state="off" root_status debug_dev debug_mac
-    svc=$(rc_get service_link)
-    [ -z "$svc" ] || link_state="on ($svc)"
+    local rc_service_link= rc_debug_link_interface= rc_debug_link_mac= link_state="off" root_status
+    locachy_rc_values --files "$config" "$RC" '' service_link debug_link_interface debug_link_mac
+    [ -z "$rc_service_link" ] || link_state="on ($rc_service_link)"
     root_status=$(passwd -S root 2>/dev/null | awk '{print $2}' || echo "?")
-    debug_dev=$(rc_get debug_link_interface)
-    debug_mac=$(rc_get debug_link_mac)
     echo "=== LOCachy System Setup Status ==="
     echo "  Host root password : $root_status (P=set, NP=empty, L=locked)"
     echo "  Debug cable link   : $link_state"
-    echo "  Debug interface    : ${debug_dev:--}${debug_mac:+ ($debug_mac)}"
+    echo "  Debug interface    : ${rc_debug_link_interface:--}${rc_debug_link_mac:+ ($rc_debug_link_mac)}"
     echo "  Containers dir     : /var/lib/locachy/containers"
 }
 
@@ -78,10 +74,12 @@ wired_interface() {
 }
 
 set_debug_link() {
-    local mode="$1" saved saved_addr saved_port
+    local mode="$1" saved saved_addr saved_port rc_debug_peer= rc_debug_port= rc_debug_link_interface=
+    locachy_rc_values --files "$config" "$RC" '' debug_peer debug_port debug_link_interface
+    # Before debug_peer/debug_port, service_link itself stored the last pair, even commented out.
     saved=$(sed -n 's/^[[:space:]]*#*[[:space:]]*service_link="[^ "]* \([^ "]*\) \([0-9]*\)".*/\1 \2/p' "$RC" 2>/dev/null | tail -n 1 || true)
-    saved_addr=$(rc_get debug_peer)
-    saved_port=$(rc_get debug_port)
+    saved_addr=$rc_debug_peer
+    saved_port=$rc_debug_port
     [ -n "$saved_addr" ] || [ -z "$saved" ] || saved_addr=${saved% *}
     [ -n "$saved_port" ] || [ -z "$saved" ] || saved_port=${saved#* }
     local addr="${2:-$saved_addr}" port="${3:-${saved_port:-2300}}" dev="${4:-}" mac
@@ -89,7 +87,7 @@ set_debug_link() {
         dev=$("$NETWORK" --debug-port 2>/dev/null ||
             { [ ! -e /run/netns/locachy-net ] || ip netns exec locachy-net "$NETWORK" --debug-port 2>/dev/null; }) || dev=
     fi
-    [ -n "$dev" ] || dev=$(rc_get debug_link_interface)
+    [ -n "$dev" ] || dev=$rc_debug_link_interface
     if [ "$mode" = on ]; then
         if [ -z "$addr" ]; then
             echo "locachy-setup: debug-link peer IPv6 address is required (no peer saved in $RC)" >&2
@@ -116,7 +114,7 @@ set_debug_link() {
             return 2
         }
         mac=${mac,,}
-        rc_update "debug_peer=$addr" "debug_port=$port" "debug_link_interface=$dev" \
+        python3 -IB "$config" change "$RC" "debug_peer=$addr" "debug_port=$port" "debug_link_interface=$dev" \
             "debug_link_mac=$mac" "service_link=/usr/local/lib/locachy/link-client $addr $port"
         if [ ! -e "/sys/class/net/$dev" ] && [ -e /run/netns/locachy-net ]; then
             nmcli device disconnect "$dev" >/dev/null 2>&1 || true
@@ -129,7 +127,7 @@ set_debug_link() {
         local updates=("service_link")
         if [ -n "$saved_addr" ] && validate_ipv6_addr "$saved_addr"; then updates+=("debug_peer=$saved_addr"); fi
         if [ -n "$saved_port" ] && valid_port "$saved_port"; then updates+=("debug_port=$saved_port"); fi
-        rc_update "${updates[@]}"
+        python3 -IB "$config" change "$RC" "${updates[@]}"
         echo "locachy-setup: returning the debug interface to NetworkManager (debug connection will close)"
         "$NETWORK" --interfaces ||
             echo "locachy-setup: an interface stays on the host, down (see the kernel log)" >&2
@@ -181,7 +179,9 @@ read -r -p "3. Password of '$cuser': [c]hange, or [k]eep current? [c/K]: " pmode
 read -r -p "4. Debug cable link (service_link): [k]eep current, [o]n, or [f]off? [K/o/f]: " lmode
 case "${lmode:-k}" in
 [Oo])
-    cur_peer=$(rc_get debug_peer)
+    rc_debug_peer=
+    locachy_rc_values --files "$config" "$RC" '' debug_peer
+    cur_peer=$rc_debug_peer
     read -r -p "   Debug peer IPv6 address${cur_peer:+ (default: $cur_peer)}: " dpeer
     set_debug_link on "${dpeer:-$cur_peer}"
     ;;

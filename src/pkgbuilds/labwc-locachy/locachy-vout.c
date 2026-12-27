@@ -59,9 +59,12 @@ static struct vout {
 	bool only;
 	int holder; /* the connection it lasts as long as; -1: until "remove" */
 	int clock_fd;
+	bool ticking; /* the clock is asking for a frame now */
+	int32_t refresh; /* the rate it counts, mHz */
 	int64_t next; /* when its next frame is due: CLOCK_MONOTONIC, ns */
+	int64_t rest; /* and the part of a nanosecond: in 1/refresh of one */
 	struct wl_event_source *held, *clock;
-	struct wl_listener destroy, commit;
+	struct wl_listener destroy, commit, present;
 } outputs[8];
 
 static struct vout_client {
@@ -424,27 +427,40 @@ locachy_vout_frame_due(const struct wlr_output *output)
 	return true;
 }
 
+static int32_t
+vout_refresh(const struct vout *vout)
+{
+	return vout->output->refresh > 0 ? vout->output->refresh : 60000;
+}
+
 /*
  * The headless backend counts whole milliseconds from each commit: 6 of them
  * for 144 Hz as for 165, and the time a frame took on top. This clock comes
  * first (the backend's timer starts again at every commit) and keeps the
- * output's rate; without a commit it does not run.
+ * output's rate exactly: a frame that is late does not move those after it.
+ * Without a commit it does not run, and the first one after a pause is shown
+ * at once: the count begins again with it.
  */
 static void
 on_vout_commit(struct wl_listener *commit, void *data)
 {
 	(void)data;
 	struct vout *vout = wl_container_of(commit, vout, commit);
-	int32_t refresh = vout->output->refresh;
-	if (refresh <= 0) {
-		refresh = 60000;
+	int32_t refresh = vout_refresh(vout);
+	int64_t period = 1000 * NS_PER_S / refresh, now = monotonic_ns();
+	if (refresh != vout->refresh
+			|| now > vout->next + (vout->ticking ? NS_PER_S : period)) {
+		vout->refresh = refresh;
+		vout->next = now;
+		vout->rest = 0;
 	}
-	int64_t period = (1000 * NS_PER_S + refresh - 1) / refresh; /* never above the rate */
-	int64_t now = monotonic_ns();
-	if (now >= vout->next + period || vout->next > now + period) {
-		vout->next = now + period;
-	} else if (now >= vout->next) {
+	while (vout->next <= now) {
 		vout->next += period;
+		vout->rest += 1000 * NS_PER_S % refresh;
+		if (vout->rest >= refresh) {
+			vout->rest -= refresh;
+			++vout->next;
+		}
 	}
 	struct itimerspec at = {
 		.it_value = { .tv_sec = vout->next / NS_PER_S, .tv_nsec = vout->next % NS_PER_S },
@@ -459,9 +475,25 @@ on_vout_clock(int fd, uint32_t mask, void *data)
 	struct vout *vout = data;
 	uint64_t ticks;
 	if (read(fd, &ticks, sizeof ticks) == sizeof ticks) {
+		vout->ticking = true;
 		wlr_output_send_frame(vout->output);
+		vout->ticking = false;
 	}
 	return 0;
+}
+
+/*
+ * The headless backend leaves the rate out of its presentation events, which
+ * says that it varies: a client that paces itself by them, as a compositor in
+ * a window does, would keep that of the output it was on before. The clients'
+ * own listeners come after this one.
+ */
+static void
+on_vout_present(struct wl_listener *present, void *data)
+{
+	struct vout *vout = wl_container_of(present, vout, present);
+	struct wlr_output_event_present *event = data;
+	event->refresh = 1000 * NS_PER_S / vout_refresh(vout);
 }
 
 static int
@@ -486,6 +518,7 @@ on_vout_destroy(struct wl_listener *destroy, void *data)
 	struct vout *vout = wl_container_of(destroy, vout, destroy);
 	wl_list_remove(&vout->destroy.link);
 	wl_list_remove(&vout->commit.link);
+	wl_list_remove(&vout->present.link);
 	if (vout->clock) {
 		wl_event_source_remove(vout->clock);
 	}
@@ -566,6 +599,8 @@ vout_request(char *request, int *holder, char reply[static LOCACHY_VOUT_NAME_MAX
 	wl_signal_add(&created->events.destroy, &slot->destroy);
 	slot->commit.notify = on_vout_commit;
 	wl_signal_add(&created->events.commit, &slot->commit);
+	slot->present.notify = on_vout_present;
+	wl_signal_add(&created->events.present, &slot->present);
 	slot->clock_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 	if (slot->clock_fd >= 0) {
 		slot->clock = wl_event_loop_add_fd(event_loop, slot->clock_fd,

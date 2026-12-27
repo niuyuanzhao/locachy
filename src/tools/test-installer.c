@@ -452,7 +452,6 @@ static void run(const char *what)
     described = 0;
     mode = M_START;
     job = 0;
-    pending_prov.count = 0;
     prov_sel = prov_prompted = 0;
     reset_wanted();
     if (stopped_installation) { json_object_put(stopped_installation); stopped_installation = NULL; }
@@ -597,9 +596,18 @@ static void test_session_handoff(void)
 
     /* Missing fields, wrong types, unknown names and overlong secrets must
      * preserve every prior choice, the action and the non-secret UI flags. */
-    for (int test = 0; test < 9; test++) {
+    for (int test = 0; test < 10; test++) {
         struct json_object *bad = json_tokener_parse(text);
         if (test == 8) json_object_object_add(bad, "kernel_name", json_object_new_string("linux-gone"));
+        if (test == 9) {
+            char name[sizeof kernels[0].name + 1];
+            const char *selected = jobj_str(state, "kernel_name", "");
+            size_t len = strlen(selected);
+            assert(len && len + 2 <= sizeof name);
+            memcpy(name, selected, len + 1);
+            name[len + 1] = 'x';
+            json_object_object_add(bad, "kernel_name", json_object_new_string_len(name, (int)len + 2));
+        }
         if (test == 0) json_object_object_del(bad, "disk_mode");
         if (test == 1) json_object_object_add(bad, "encrypt", json_object_new_string("2"));
         if (test == 2) json_object_array_add(jobj_get(bad, "modules"), json_object_new_string("removed-module"));
@@ -1306,7 +1314,7 @@ int main(int argc, char **argv)
     k(SNAP);
     k(KEY('c' & 0x1F, KEYS_CTRL));
     run("many source signing keys: wrapped command, no truncation, full Ctrl+C copy");
-    assert(mode == M_TRUST && nwanted == 20);
+    assert(mode == M_TRUST && pause_state.nkeys == 20);
     assert(snapped("Waiting for you: source signing keys to trust. None is trusted by itself."));
     assert(snapped(" \\"));
     assert(snapped("Ctrl+C copies the command; c then continues where the installation stopped."));

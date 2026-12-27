@@ -86,7 +86,7 @@ int keys_open(void) { return 0; }
 void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
 const char *keys_layout_name(const char *field) { (void)field; return "us"; }
-int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return 0; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
 int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
 int monitor_transform(const char *connector) { (void)connector; return 0; }
@@ -248,7 +248,7 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 
 static int fixture_rc_fields(struct conf_field *fields, size_t count)
 {
-    struct conf_fields ctx = { fields, count };
+    struct conf_fields ctx = { .fields = fields, .count = count };
     for (size_t i = 0; i < count; i++) fields[i].found = 0;
     return rc_read(take_field, &ctx);
 }
@@ -388,7 +388,7 @@ int main(void)
     puts("PASS without a front (Clash off; bridges without lyrebird) Tor stays off");
 
     /* Clash on: through Clash, one transition (the firewall and rc.conf there). */
-    fake_installed("clash", 0);
+    for (int k = 0; k < module_find("clash")->npackages; k++) fake_installed("clash", k);
     fake_clash_on = 1;
     snprintf(fake_mode, sizeof fake_mode, "tun");
     read_rc_policy(RC_NETWORK, RC_POLICY_LAYERED);

@@ -17,8 +17,9 @@ code=/usr/share/edk2/x64/OVMF_CODE.4m.fd
 vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd
 [[ ! -e "$out" && -r /dev/kvm && -w /dev/kvm && -r "$code" && -r "$vars" ]] ||
     { echo "Needs /dev/kvm, OVMF under /usr/share/edk2/x64 and a new output directory" >&2; exit 2; }
-[[ -x "$runtime/usr/bin/mdir" && -x "$runtime/usr/bin/mdel" ]] ||
-    { echo "Needs mtools (mdir and mdel) in the guest runtime" >&2; exit 2; }
+for tool in mdir mdel mkfs.fat unshare mkswap swapon swapoff; do
+    [[ -x "$runtime/usr/bin/$tool" ]] || { echo "Needs $tool in the guest runtime" >&2; exit 2; }
+done
 
 mkdir -p "$out/initroot/bin" "$out/initroot/modules" "$out/results"
 install -m755 /usr/bin/busybox "$out/initroot/bin/busybox"
@@ -33,8 +34,13 @@ for m in fs/netfs/netfs fs/9p/9p net/9p/9pnet net/9p/9pnet_virtio fs/overlayfs/o
     fi
 done
 
-truncate -s 256M "$out/disk.img"
-printf 'label: gpt\nstart=2048,size=258048,type=uefi,name="LOCACHY_EFI"\nstart=260096,size=258048,type=uefi,name="LOCACHY_WIN_ESP"\n' | sfdisk -q "$out/disk.img"
+truncate -s 320M "$out/disk.img"
+{
+    printf 'label: gpt\nstart=2048,size=258048,type=uefi,name="LOCACHY_EFI"\n'
+    printf 'start=260096,size=258048,type=uefi,name="LOCACHY_WIN_ESP"\n'
+    printf 'size=16M,type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE,name="LOCACHY_WIN_MSR"\n'
+    printf 'size=32M,type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7,name="LOCACHY_WIN_C"\n'
+} | sfdisk -q "$out/disk.img"
 mkfs.fat -F32 -s1 --offset 2048 "$out/disk.img" 129024 >"$out/mkfs.log" 2>&1
 mkfs.fat -F32 -s1 --offset 260096 "$out/disk.img" 129024 >>"$out/mkfs.log" 2>&1
 cp "$vars" "$out/vars.fd"
@@ -78,17 +84,17 @@ cp /efi/EFI/locachy/locachy.efi /efi/EFI/BOOT/BOOTX64.EFI
 
 mount /dev/vda2 /mnt
 mkdir -p /mnt/EFI/Microsoft/Boot /mnt/EFI/BOOT
-printf 'MZ win\n' >/mnt/EFI/Microsoft/Boot/bootmgfw.efi
 printf 'MZ rogue-fallback\n' >/mnt/EFI/BOOT/BOOTX64.EFI
 umount /mnt
 
 install -m755 /source/link/locachy-efi /usr/local/bin/locachy-efi
 install -m755 /source/link/locachy-winmaint /usr/local/bin/locachy-winmaint
 install -d -m755 /usr/local/lib/locachy
-install -m644 /source/link/locachy_config.py /source/link/locachy_sys.py /usr/local/lib/locachy/
+install -m644 /source/link/locachy_{config,sys,storage,vm}.py /usr/local/lib/locachy/
 
 python3 - <<'PY'
-import importlib.machinery, importlib.util, json, subprocess
+from pathlib import Path
+import importlib.machinery, importlib.util, json, subprocess, sys
 
 loader = importlib.machinery.SourceFileLoader("efi", "/usr/local/bin/locachy-efi")
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -100,6 +106,67 @@ def run(*args):
     if p.returncode:
         raise RuntimeError(f"{args} failed ({p.returncode}): {p.stdout}{p.stderr}")
     return p.stdout
+
+loader = importlib.machinery.SourceFileLoader("wm", "/usr/local/bin/locachy-winmaint")
+wm = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(wm)
+gpt = wm.parse_gpt_disk("/dev/vda")
+triplet = wm.find_winmaint_triplet(gpt)
+state = Path("/tmp/winmaint-adopt.json")
+
+def finalize():
+    with wm.winmaint_lock():
+        wm._finalize_triplet("/dev/vda", gpt, triplet, None, root_arg="/tmp/winmaint-target",
+                             state_path=state, check_existing_esp=True)
+
+def refuse_busy(device):
+    try:
+        finalize()
+    except wm.WinMaintError as exc:
+        assert device in str(exc) and "in use" in str(exc), str(exc)
+    else:
+        raise AssertionError(f"adoption accepted busy {device}")
+    assert not state.exists()
+
+# The mount is not visible in this namespace, and the source is a device-node alias.
+with subprocess.Popen(["unshare", "--mount", sys.executable, "-c", '''
+import os, stat, subprocess, sys
+os.mknod("/tmp/esp-alias", stat.S_IFBLK | 0o600, os.stat("/dev/vda2").st_rdev)
+subprocess.run(["mount", "/tmp/esp-alias", "/mnt"], check=True)
+print("ready", flush=True)
+sys.stdin.read()
+'''], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        assert not Path("/mnt/EFI").exists()
+        refuse_busy("/dev/vda2")
+    finally:
+        holder.stdin.close()
+    assert holder.wait() == 0
+
+run("mkswap", "/dev/vda3")
+run("swapon", "/dev/vda3")
+try:
+    refuse_busy("/dev/vda3")
+finally:
+    run("swapoff", "/dev/vda3")
+assert "bootx64.efi" in run("mdir", "-b", "-i", "/dev/vda2", "::/EFI/BOOT").lower()
+print("PASS OVMF adoption leaves the ESP intact with a private-namespace mount or active MSR swap", flush=True)
+
+finalize()
+assert state.exists()
+with open("/dev/vda3", "rb") as msr:
+    assert msr.read(4096) == bytes(4096)
+print("PASS OVMF idle triplet adoption formats the ESP and clears the MSR", flush=True)
+run("mount", "/dev/vda2", "/mnt")
+try:
+    for path, contents in (("EFI/Microsoft/Boot/bootmgfw.efi", "MZ win\n"),
+                           ("EFI/BOOT/BOOTX64.EFI", "MZ rogue-fallback\n")):
+        loader_path = Path("/mnt", path)
+        loader_path.parent.mkdir(parents=True, exist_ok=True)
+        loader_path.write_text(contents)
+finally:
+    run("umount", "/mnt")
 
 lsblk = json.loads(run(
     "lsblk", "--json", "--nodeps", "--paths", "--properties-by", "blkid",

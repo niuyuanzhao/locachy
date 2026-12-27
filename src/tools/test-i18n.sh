@@ -66,3 +66,27 @@ for lang in $(cat "$src/po/LINGUAS"); do
     msgfmt --check --statistics -o /dev/null "$src/po/$lang.po"
 done
 python3 -I "$src/tools/test-po-keys.py" "$src"/po/*.po
+# A Python function that assigns the name _ and also calls _() for a text fails when it has that text to say.
+python3 -I - "$src" <<'PY'
+import ast, pathlib, sys
+root, bad, seen = pathlib.Path(sys.argv[1]), [], 0
+for path in sorted(p for d in ("link", "installer", "progs") for p in (root / d).rglob("*") if p.is_file()):
+    head = path.read_bytes()[:64]
+    if path.suffix != ".py" and not (head.startswith(b"#!") and b"python3" in head.splitlines()[0]):
+        continue
+    seen += 1
+    for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        own, stack = [], list(ast.iter_child_nodes(fn))
+        while stack:  # a comprehension or an inner function has names of its own
+            node = stack.pop()
+            own.append(node)
+            if not isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                stack.extend(ast.iter_child_nodes(node))
+        if any(isinstance(n, ast.Name) and n.id == "_" and isinstance(n.ctx, ast.Store) for n in own) and any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_" for n in ast.walk(fn)):
+            bad.append(f"FAIL {path.relative_to(root)}:{fn.lineno}: {fn.name} assigns _ and calls _() for a translation")
+print("\n".join(bad) if bad else f"PASS no function of {seen} Python programs hides the translation call")
+sys.exit(bool(bad))
+PY

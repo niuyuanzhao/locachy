@@ -258,8 +258,8 @@ for spec in \
     "$lib/container-documents:progs/container-documents.c:" \
     "$lib/link-connect:link/link-connect.c:" \
     "$lib/archive-worker:progs/archive-worker.c:libarchive libcrypto" \
-    "$lib/locachy-jobs:progs/locachy-jobs.c:libcrypto" \
-    "$lib/locachy-docs:progs/locachy-docs.c:gio-unix-2.0 libcrypto" \
+    "$lib/locachy-jobs:progs/locachy-jobs.c:" \
+    "$lib/locachy-docs:progs/locachy-docs.c:gio-unix-2.0" \
     "$lib/keytable:progs/keytable.c:xkbcommon"; do
     _out=${spec%%:*}; _rest=${spec#*:}; _c=${_rest%%:*}; _pkgs=${_rest#*:}
     build $CC ${_pkgs:+$(pkg-config --cflags $_pkgs)} -o "$_out" "$src/$_c" $LIB ${_pkgs:+$(pkg-config --libs $_pkgs)}
@@ -321,7 +321,7 @@ case " $BASE_HAVE " in
 *) opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 is not installed" ;;
 esac
 
-# Extended display receiver and broker (tools/EXTDISPLAY.md); its decoder
+# Extended display receiver and broker (tools/EXTDISPLAY.md); the receiver's decoder
 # (VA_CFLAGS, VA_LIBS) is built above.
 if pkg-config --exists $EXTDISPLAY_PKGS; then
     build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -o "$lib/extdisplay-worker" "$src/progs/extdisplay-worker.c" \
@@ -340,13 +340,15 @@ if pkg-config --exists $EXTDISPLAY_PKGS openssl botan-3; then
     build $CC $(pkg-config --cflags openssl botan-3) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
         "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-discovery.c" \
         "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-protocol.c" $LIB $(pkg-config --libs openssl botan-3)
-    if [ -n "$BASE_WAYLAND" ]; then
-        build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS openssl botan-3 xkbcommon wayland-client) \
-            -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" \
-            "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" $LIB \
-            $(pkg-config --libs $EXTDISPLAY_PKGS openssl botan-3 xkbcommon wayland-client) $VA_LIBS
+    # Its encoder: VA-API's pictures go through FFmpeg's filters, NVENC's through
+    # EGL and OpenGL ES (libglvnd, which FFmpeg and Mesa need) and libcuda, loaded where it is.
+    SEND_PKGS="$EXTDISPLAY_PKGS libavfilter egl glesv2 openssl botan-3 xkbcommon wayland-client"
+    if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $SEND_PKGS; then
+        build $CC $(pkg-config --cflags $SEND_PKGS) \
+            -o "$bin/locachy-extdisplay-send" "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-audio.c" \
+            "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" $LIB $(pkg-config --libs $SEND_PKGS)
     else
-        opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: desktop module not installed"
+        opt_drop "$bin/locachy-extdisplay-send" "locachy-extdisplay-send not built: the desktop module, FFmpeg's libavfilter and libglvnd are not all installed"
     fi
 else
     opt_drop "$lib/extdisplay-broker $lib/extdisplay-advertise $bin/locachy-extdisplay-send" \
@@ -573,6 +575,7 @@ install_file 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-
 rm -rf /usr/local/share/locachy/locale
 host_locale() {
     local lang=$1
+    [[ "$lang" =~ ^[A-Za-z0-9_@.-]+$ ]] || { echo "make: invalid locale name: $lang" >&2; return 1; }
     if ! locale -a | grep -qix "$lang\.utf-\?8"; then
         sed -i "s/^#[[:space:]]*\($lang\.UTF-8 UTF-8\)/\1/" /etc/locale.gen
         grep -q "^$lang\.UTF-8 UTF-8" /etc/locale.gen || echo "$lang.UTF-8 UTF-8" >>/etc/locale.gen
@@ -587,26 +590,28 @@ for script in "$src"/link/*; do
         bash -n "$script" || { echo "make: $script: syntax error; nothing of link/ installed" >&2; exit 1; }
     fi
 done
+# The Python modules, and the package, input method and kernel module hooks with their scripts. Before the programs:
+# the new modules take the last release's calls, the old ones not this release's.
+sh "$src/link/install-pkg-tools" "$src"
 # Scripts installed into $lib (same basename) and /usr/local/bin (same basename).
-# (The package, input method and kernel module hooks' scripts and the hooks: install-pkg-tools.)
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss locachy-steam compute-client \
     locachy-pacman-guard gestures gaming-session; do
     install_file 755 "$src/link/$f" "$lib/$f"
 done
-for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
-    locachy-setup locachy-boot locachy-efi locachy-storage locachy-pair locachy-compute \
+# (The boot tools in this order: each calls the one before it.)
+for f in locachy-efi locachy-boot locachy-security locachy-tpm locachy-firmware locachy-app locachy-net \
+    locachy-setup locachy-storage locachy-pair locachy-compute \
     locachy-winmaint locachy-winiso locachy-gpu-unlock locachy-gpu-power \
-    locachy-gpu-graphics locachy-nvidia locachy-battery-model; do
+    locachy-gpu-graphics locachy-nvidia locachy-battery-model locachy-face-camera; do
     install_file 755 "$src/link/$f" "/usr/local/bin/$f"
 done
-install_file 755 "$src/link/locachy-face-camera" /usr/local/bin/locachy-face-camera
 install_file 644 "$src/link/modules.json" /usr/local/share/locachy/modules.json
-install_file 644 "$src/link/gpu-drivers.json" /usr/local/share/locachy/gpu-drivers.json
-install_file 644 "$src/link/labwc-xinitrc" /etc/locachy/labwc/xinitrc
 # Configs, hooks, udev/PAM/portal files, and renamed executables (mode:src_rel:dest).
 for spec in \
+    "644:gpu-drivers.json:/usr/local/share/locachy/gpu-drivers.json" \
+    "644:labwc-xinitrc:/etc/locachy/labwc/xinitrc" \
     "644:50-locachy-bluetooth.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-bluetooth.conf" \
     "644:50-locachy-access.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-access.conf" \
     "644:50-locachy-cameras.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-cameras.conf" \
@@ -649,7 +654,6 @@ done
 if [ -r /usr/local/lib/sysusers.d/locachy-gamepad.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
     systemd-sysusers /usr/local/lib/sysusers.d/locachy-gamepad.conf || true
 fi
-sh "$src/link/install-pkg-tools" "$src"
 bash "$src/link/locachy-setup" user-sudo || true # it says why
 install -d "$lib/host-bin"
 ln -sfn ../xdg-open "$lib/host-bin/xdg-open"

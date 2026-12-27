@@ -9,6 +9,7 @@
 #include "exec.h"
 #include "file-io.h"
 #include "internal.h"
+#include "peers.h"
 #include "session.h"
 #include "textsel.h"
 #include "ui-form.h"
@@ -93,8 +94,8 @@ static const struct way {
       .lan_waiting = N_("Waiting for a local network with IPv6 (Ethernet or Wi-Fi).") },
     { .option = "--send", .title = N_("Send screen"), .keys_title = N_("Send screen keys"), .reasons = 3, .sends = 1,
       .keys = { { "Enter", N_("Connect the selected link, or show this screen on the selected computer") },
-                { "Enter", N_("While it is shown there: the keyboard and mouse go to the desktop") },
-                { "Super+Esc", N_("On the desktop: back to this panel; here: home, and the sending goes on") } },
+                { "Enter", N_("While it is shown there: the keyboard and mouse go to what is shown") },
+                { "Super+Esc", N_("There: home, and from home back to this panel; here: home, and the sending goes on") } },
       .intro = { N_("Connect a paired computer by Thunderbolt/USB4 or network cable."),
                  N_("This screen goes to a paired computer as soon as one is there.") },
       .choose = N_("Choose a computer to show this screen on."),
@@ -112,7 +113,6 @@ static struct {
     int on;                /* the broker was told to take viewers */
     int rc;                /* inotify: rc.conf changed */
     int in_session;
-    int desktop;           /* the keyboard and mouse are to go to the desktop (turn_end) */
     double ask_at;         /* the engine's next stats are asked for */
 } sending = { .views = { .fd = -1 }, .rc = -1 };
 
@@ -135,10 +135,7 @@ static void on_rc_load(void)
     long delay = strtol(seconds, &end, 10);
     auto_state.choose_seconds = end != seconds && !*end && delay >= 0 && delay <= EXTDISPLAY_CHOOSE_SECONDS_MAX ?
                                 (int)delay : EXTDISPLAY_CHOOSE_SECONDS_DEFAULT;
-    size_t id_len = strspn(host, "0123456789abcdef");
-    auto_state.default_host[0] = '\0';
-    if (id_len >= EXTDISPLAY_PAIR_ID_MIN && id_len < sizeof auto_state.default_host && !host[id_len])
-        memcpy(auto_state.default_host, host, id_len + 1);
+    base_copy_z(auto_state.default_host, sizeof auto_state.default_host, base_peer_id_valid(host) ? host : "");
     if (!strcmp(mode, "auto") || !strcmp(mode, "hw") || !strcmp(mode, "sw"))
         snprintf(decode_mode, sizeof decode_mode, "%s", mode);
 }
@@ -154,12 +151,19 @@ static void ending(int sig)
 
 /* A session is a live link: process 1 does not freeze this program, and leaves
  * the keys to the host. For the views alone it only does not freeze it: they go
- * on in the background, and Home and the lock key work here. (The desktop's hold
- * of the keys, asked for in turn_end, ends with this too.) */
+ * on in the background, and Home and the lock key work here. */
 static void link_hold(int session)
 {
     sending.in_session = session;
     (void)base_session_hold(session ? BASE_HOLD_LINK : sending.on ? BASE_HOLD_BACKGROUND : BASE_HOLD_NONE);
+}
+
+/* This computer's keyboards: with this program, or in the view, where process 1
+ * brings them when it begins and at home here (session.h). */
+static int keys_here(void)
+{
+    int fd;
+    return keys_fds(&fd, 1) > 0;
 }
 
 /* What the broker does for the views: as the option says, or what this program was opened for. */
@@ -175,10 +179,14 @@ static void send_follow(void)
 
 enum { SEND_ENGINES, SEND_RC, SEND_FDS };
 
-static void send_pollfds(struct pollfd p[SEND_FDS])
+/* Insert the optional sender watchers after the caller's own descriptors. */
+static int poll_display(struct pollfd *p, int own, int timeout)
 {
-    p[SEND_ENGINES] = (struct pollfd){ sending.views.fd, POLLIN, 0 };
-    p[SEND_RC] = (struct pollfd){ sending.rc, POLLIN, 0 };
+    p[own + SEND_ENGINES] = (struct pollfd){ sending.views.fd, POLLIN, 0 };
+    p[own + SEND_RC] = (struct pollfd){ sending.rc, POLLIN, 0 };
+    int key = key_poll_many(p, own + SEND_FDS, timeout);
+    if (key) (void)poll(p, (nfds_t)(own + SEND_FDS), 0); /* queued input must not starve the channels */
+    return key;
 }
 
 /* 1 to draw the setup screen again. */
@@ -681,7 +689,7 @@ static int unpaired(int slot)
 }
 
 /* A view began or ended, in either way. After "send now" it is the chosen host's,
- * and the keyboard and mouse go to the desktop with it. quiet: a session has the screen. */
+ * and the keyboard and mouse go there with it. quiet: a session has the screen. */
 static void view_event(enum extdisplay_setup_event ev, int quiet)
 {
     const int failed = extdisplay_views_on_event(&sending.views, &setup, ev) < 0, runs = viewing() && !failed;
@@ -690,7 +698,6 @@ static void view_event(enum extdisplay_setup_event ev, int quiet)
     if (!way->sends) return;
     if (runs) notice = (struct session_notice){0};
     else link_hold(0);
-    sending.desktop = runs;
     sending.ask_at = 0;
     selected_host = setup.active_slot;
 }
@@ -786,8 +793,8 @@ static void session_run(int transport)
                    render_fd >= 0 ? " (render node passed to worker)" : "");
     }
     if (transport >= 0 && unavailable) notice = (struct session_notice){ N_("Unavailable"), unavailable, 1 };
-    if (render_fd >= 0) close(render_fd);
-    if (transport >= 0) close(transport);
+    base_close(render_fd);
+    base_close(transport);
     if (worker < 0) {
         if (notice.final) extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_REFUSAL);
         return;
@@ -803,9 +810,7 @@ static void session_run(int transport)
         if (drm_fd < 0 && service_flip(&s, FLIP_POLL) < 0) break;
         enum { OWN_FDS = 4, NP = OWN_FDS + SEND_FDS };
         struct pollfd p[NP] = { { s.ipc, POLLIN, 0 }, { owner, POLLIN, 0 }, { setup.fd, POLLIN, 0 }, { drm_fd, POLLIN, 0 } };
-        send_pollfds(p + OWN_FDS);
-        int key = key_poll_many(p, NP, 100), redraw = 0;
-        if (key) (void)poll(p, NP, 0); /* queued keys must not starve the broker or worker */
+        int key = poll_display(p, OWN_FDS, 100), redraw = 0;
         /* Poll even when queued input made key_poll_many return early. */
         if (drm_fd >= 0 && ((p[3].revents & POLLIN) || key != 0 || uptime() - s.flip.sent_at >= 0.5) &&
             service_flip(&s, FLIP_POLL) < 0) break;
@@ -958,7 +963,7 @@ static void session_run(int transport)
     if (inhibited) base_sleep_inhibit(0);
     if (s.ipc >= 0) { struct extdisplay_ipc end = { .op = EXTDISPLAY_IPC_STOP }; extdisplay_ipc_send(s.ipc, &end); }
     if (worker > 0) (void)base_child_wait(worker, 200, 0, NULL);
-    if (s.ipc >= 0) close(s.ipc);
+    base_close(s.ipc);
     if (s.frame) munmap(s.frame, s.frame_bytes);
     /* An ordinary stream failure doesn't stop either listener. */
     if (notice.final && !stop) extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_REFUSAL);
@@ -1026,8 +1031,9 @@ static int view_draw(int row, int cols)
         /* TRANSLATORS: pictures sent a second, and how many both computers agreed on at most. */
         if (e->pictures_s >= 0) snprintf(text[PICTURES], sizeof text[PICTURES], _("%.0f a second (at most %u)"), e->pictures_s, v->fps);
         else snprintf(text[PICTURES], sizeof text[PICTURES], _("not known yet (at most %u a second)"), v->fps);
-        snprintf(text[VIDEO], sizeof text[VIDEO], "%s, %s", _(base_label_lookup(words, sizeof words / sizeof words[0], v->codec, v->codec)),
-                 _(base_label_lookup(words, sizeof words / sizeof words[0], v->backend, v->backend)));
+        snprintf(text[VIDEO], sizeof text[VIDEO], "%s, %s%s", _(base_label_lookup(words, sizeof words / sizeof words[0], v->codec, v->codec)),
+                 _(base_label_lookup(words, sizeof words / sizeof words[0], v->backend, v->backend)),
+                 v->on_gpu || !strcmp(v->backend, "software") ? "" : _(" (copied by the CPU)"));
         if (e->kbytes_s >= 0) snprintf(text[DATA], sizeof text[DATA], _("%.1f Mb/s"), e->kbytes_s * 8 / 1000);
         /* Without new pictures the last one's time is an old one. */
         if (e->pictures_s > 0 && v->delay_ms >= 0) snprintf(text[DELAY], sizeof text[DELAY], _("%d ms"), v->delay_ms);
@@ -1207,17 +1213,15 @@ static void setup_draw(double now)
         } else if (lobby.count) {
             snprintf(text, sizeof text, "%s", setup.pending_slot >= 0 ? _("Connecting...") :
                      unpaired(selected_host) ? _("New host on the cable.  R: remember it to show this screen there") :
-                     !shown ? _(way->choose) : base_session_held() == BASE_HOLD_DESKTOP ?
-                     _("The keyboard and mouse work on the desktop.") : _("The keyboard and mouse work here."));
+                     !shown ? _(way->choose) : keys_here() ?
+                     _("The keyboard and mouse work here.") : _("The keyboard and mouse work there."));
         } else if (setup.host_count) {
             /* Before anyone arrives, show who may connect. */
             enum { NAMED = 4 };
             char names[200] = "";
-            size_t used = 0;
-            for (int i = 0; i < setup.host_count && i < NAMED && used < sizeof names; i++)
-                used += (size_t)snprintf(names + used, sizeof names - used, "%s%s", i ? ", " : "", setup.hosts[i]);
-            if (setup.host_count > NAMED && used < sizeof names)
-                snprintf(names + used, sizeof names - used, ", ...");
+            for (int i = 0; i < setup.host_count && i < NAMED; i++)
+                base_append(names, sizeof names, ", ", "%s", setup.hosts[i]);
+            if (setup.host_count > NAMED) base_append(names, sizeof names, ", ", "...");
             snprintf(text, sizeof text, setup.host_code && !way->sends ? _("Waiting for %s or a new host to connect automatically...") :
                      setup.host_count == 1 ? _("Waiting for %s to connect automatically...") :
                      _("Waiting for one of %s to connect automatically..."), names);
@@ -1288,8 +1292,8 @@ static void setup_draw(double now)
                 pairing ? _("Esc stop pairing   F1 help   Ctrl+Q quit") :
                 remembering && t->state == TRUST_CONFIRM ? _("Enter remember   Esc don't   F1 help   Ctrl+Q quit") :
                 remembering && t->state == TRUST_ASKING ? _("Esc don't   F1 help   Ctrl+Q quit") :
-                shown && base_session_held() == BASE_HOLD_DESKTOP ? _("Super+Esc back to this panel") :
-                shown && selected_host == setup.active_slot ? _("Enter to the desktop   P pair by code   F1 help   Ctrl+Q quit") :
+                shown && !keys_here() ? _("Super+Esc at home there: back to this panel") :
+                shown && selected_host == setup.active_slot ? _("Enter to that screen   P pair by code   F1 help   Ctrl+Q quit") :
                 shown ? _("Enter show it there   P pair by code   F1 help   Ctrl+Q quit") :
                 lobby.count ? _("Enter connect   D set or clear default   P pair by code   Esc cancel   F1 help   Ctrl+Q quit") :
                 _("Enter connect   P pair by code   Esc cancel   F2 details   F1 help   Ctrl+Q quit"), FG, PANEL);
@@ -1325,27 +1329,14 @@ static int quit_action(int act, int key, int plain)
     return ACT_NONE;
 }
 
-/* The end of a turn, its events taken in: the keys for the desktop, the next step
+/* The end of a turn, its events taken in: the next step
  * (with the screens as they are now, so that it sees them come back), the engine's
  * next stats. 1: something was done, which may have left more to do. */
 static int turn_end(double now)
 {
     const int visible = screen_output_count() > 0;
-    const struct extdisplay_engine *e = extdisplay_views_current(&sending.views);
-    int stepped = 0;
-    /* A question here is answered first, and the engine has to hold the display by
-     * now: when the one before it lets go last, process 1 takes the keys back.
-     * Whoever is not at this panel keeps them where they are. */
-    if (sending.desktop && !quit_viewer && setup.trust.state == TRUST_IDLE && e && (e->stats.known || e->control < 0)) {
-        sending.desktop = 0;
-        if (viewing() && visible && base_session_hold(BASE_HOLD_DESKTOP) < 0) {
-            say("extdisplay: the desktop cannot have the keyboard and mouse (%s)", strerror(errno));
-            notice = (struct session_notice){ N_("Unavailable"), N_("The keyboard and mouse cannot go to the desktop."), 0 };
-            stepped = 1;
-        }
-    }
     extdisplay_auto_shown(&auto_state, &setup, visible || way->sends, now);
-    stepped |= extdisplay_auto_step(&auto_state, &setup, now);
+    int stepped = extdisplay_auto_step(&auto_state, &setup, now);
     if (visible && viewing() && now >= sending.ask_at) {
         extdisplay_views_ask(&sending.views);
         sending.ask_at = now + 1;
@@ -1414,18 +1405,16 @@ int main(int argc, char **argv)
     if (extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0)
         extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_LAN_START, -1);
     int shown_seconds = -1, stepped = 1;
-    enum base_hold shown_hold = base_session_held();
+    int had_keys = keys_here();
     double now = uptime();
     setup_draw(now);
     while (!stop && setup.state != EXTDISPLAY_SETUP_RELEASED) {
         enum { OWN_FDS = 2, NP = OWN_FDS + SEND_FDS };
         struct pollfd p[NP] = { { setup.state == EXTDISPLAY_SETUP_BROKEN ? -1 : setup.fd, POLLIN, 0 }, { wake, POLLIN, 0 } };
-        send_pollfds(p + OWN_FDS);
         /* Kept running in the background (link_hold), it wakes only for events. */
         const int leaving = setup.state == EXTDISPLAY_SETUP_RELEASING;
-        int key = key_poll_many(p, NP, leaving || p[0].fd < 0 ? -1 : stepped ? 100 : idle_ms(now));
+        int key = poll_display(p, OWN_FDS, leaving || p[0].fd < 0 ? -1 : stepped ? 100 : idle_ms(now));
         int mods = keys_modifiers();
-        if (key) (void)poll(p, NP, 0); /* queued input must not starve the broker or engines */
         int pressed = raw_input(NULL);
         if (key && key != K_POINTER && key != K_RAW_KEY && key != K_SHOWN && key != K_REPAINT &&
             !key_action_is_system(key)) pressed = 1;
@@ -1447,8 +1436,8 @@ int main(int argc, char **argv)
             copied.text[0] = '\0';
             redraw = 1;
         }
-        redraw |= key == K_SHOWN || key == K_REPAINT || base_session_held() != shown_hold;
-        shown_hold = base_session_held();
+        redraw |= key == K_SHOWN || key == K_REPAINT || keys_here() != had_keys;
+        had_keys = keys_here();
         int broken = setup.state == EXTDISPLAY_SETUP_BROKEN;
         int act = broken || quit_viewer ? key_action(key, mods) : key_list_action(key, mods);
         int plain = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR));
@@ -1490,22 +1479,17 @@ int main(int argc, char **argv)
             handled = 0;
         } else if (act == ACT_RENAME) { /* F2 in the shared table: here, the details view */
             diagnostics = !diagnostics;
-        } else if (trust->kind == TRUST_CODE && trust->state != TRUST_IDLE) {
-            /* The pairing window answers only Enter (pair the host asking) and Esc
-             * (refuse it, or stop pairing). */
-            if (trust->state == TRUST_CONFIRM && (act == ACT_CANCEL || (plain && key == '\n')))
-                extdisplay_setup_request(&setup, act == ACT_CANCEL ? EXTDISPLAY_SETUP_PAIR_DECLINE :
-                                                 EXTDISPLAY_SETUP_PAIR_ACCEPT, -1);
+        } else if ((trust->kind == TRUST_CODE && trust->state != TRUST_IDLE) ||
+                   (remembering && ((plain && key == '\n') || (act == ACT_CANCEL && trust->state != TRUST_SAVING)))) {
+            /* Enter and Esc answer for the host asking. Esc before it named itself stops
+             * pairing, or shows the cable's guest without remembering it; while that is
+             * being saved, Esc still cancels waiting (below). */
+            const int cable = remembering;
+            if (trust->state == TRUST_CONFIRM && plain && key == '\n')
+                extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_ACCEPT : EXTDISPLAY_SETUP_PAIR_ACCEPT, -1);
             else if (act == ACT_CANCEL)
-                extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_PAIR_CANCEL, -1);
-        } else if (remembering && ((plain && key == '\n') || (act == ACT_CANCEL && trust->state != TRUST_SAVING))) {
-            /* Enter and Esc answer "Remember NAME?"; Esc while asking for the
-             * name also shows the host without remembering it. While saving,
-             * Esc still cancels waiting. */
-            if (act == ACT_CANCEL)
-                extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_REMEMBER_DECLINE, -1);
-            else if (trust->state == TRUST_CONFIRM)
-                extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_REMEMBER_ACCEPT, -1);
+                extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_DECLINE :
+                    trust->state == TRUST_CONFIRM ? EXTDISPLAY_SETUP_PAIR_DECLINE : EXTDISPLAY_SETUP_PAIR_CANCEL, -1);
         } else if (plain && (key == 's' || key == 'S') && trust->state == TRUST_IDLE && sending.installed && !way->sends) {
             if (rc_set("extdisplay_send", sending.option ? "0" : "1") < 0) {
                 say("extdisplay: cannot save the option (%s)", strerror(errno));
@@ -1529,7 +1513,8 @@ int main(int argc, char **argv)
                 selected_host = slots[list.selected];
             } else if (key == '\n') {
                 notice = (struct session_notice){0};
-                if (selected_host == setup.active_slot) sending.desktop = 1;
+                /* Home is in the view: the keyboard and the mouse go to what is there. */
+                if (selected_host == setup.active_slot) control_send_fields(control_fd(), (const char *const[]){ "home", NULL });
                 else if (unpaired(selected_host))
                     notice = (struct session_notice){ N_("Unavailable"),
                                                       N_("Only a paired computer can show this screen. R: remember this one."), 0 };
@@ -1584,7 +1569,7 @@ int main(int argc, char **argv)
         shown_seconds = seconds;
         if (redraw) setup_draw(now);
     }
-    if (setup.fd >= 0) close(setup.fd);
+    base_close(setup.fd);
     free(auto_state.excluded);
     extdisplay_setup_reap_broker(broker);
     extdisplay_views_close(&sending.views);

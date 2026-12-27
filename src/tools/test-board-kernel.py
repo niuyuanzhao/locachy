@@ -498,6 +498,24 @@ class Board(unittest.TestCase):
                                   if not entry.startswith((".PKGINFO", ".MTREE", "usr/")) or "evil" in entry])
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_convert_rejects_symlink_entries_inside_apk(self):
+        out = self.d / "out-sym"
+        out.mkdir()
+        secret = self.d / "host-secret"
+        secret.write_bytes(boot.efi_program())
+        for label, extra in (
+            ("symlinked-image", {**{k: v for k, v in kernel_files().items() if k != "boot/vmlinuz"},
+                                 "boot/vmlinuz": str(secret)}),
+            ("symlinked-dtb", {**kernel_files(), "boot/dtbs/evil.dtb": str(secret)}),
+            ("symlinked-modules", {**{k: v for k, v in kernel_files().items() if not k.startswith("usr/lib/modules/")},
+                                   "usr/lib/modules/7.3.7-acme": str(self.d)}),
+        ):
+            with self.subTest(label):
+                apk = self.apk("linux-acme", "7.3-r0", extra)
+                with self.assertRaisesRegex(board.BoardError, "symlink"):
+                    board.convert(apk, out, TABLET)
+        self.assertEqual(list(out.iterdir()), [])
+
     def test_the_network_is_used_only_where_it_is_and_by_nobody(self):
         self.ready()
         verbs = {next(word for word in argv if word in ("update", "fetch")) for argv in self.networked}

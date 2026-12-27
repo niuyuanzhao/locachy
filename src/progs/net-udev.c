@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "daemon-helpers.h"
 #include "file-io.h"
 
 enum {
@@ -41,20 +42,10 @@ static void on_stop_signal(int sig)
     relay_stop = 1;
 }
 
-static int open_raw_uevent(unsigned int groups, int rcvbuf, int cloexec)
+static int fail(const char *what)
 {
-    int type = SOCK_RAW | (cloexec ? SOCK_CLOEXEC : 0);
-    int fd = socket(AF_NETLINK, type, NETLINK_KOBJECT_UEVENT);
-    if (fd < 0) return -1;
-    int one = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0) goto fail;
-    if (rcvbuf > 0 && setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof rcvbuf) < 0)
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
-    const struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
-    if (bind(fd, (const struct sockaddr *)&sa, sizeof sa) == 0) return fd;
-fail:
-    base_close(fd);
-    return -1;
+    fprintf(stderr, "locachy-net-udev: %s: %s\n", what, strerror(errno));
+    return 1;
 }
 
 static int in_initial_userns(void)
@@ -111,11 +102,8 @@ static int attach_net_filter(int fd)
 
 static int exec_net_udevd(char **argv)
 {
-    int s = open_raw_uevent(UEVENT_GROUP_KERNEL, NET_UDEVD_RCVBUF, 0);
-    if (s < 0) {
-        fprintf(stderr, "locachy-net-udev: cannot open kernel uevent socket: %s\n", strerror(errno));
-        return 1;
-    }
+    int s = base_uevent_open(UEVENT_GROUP_KERNEL, SOCK_RAW | SOCK_CLOEXEC, NET_UDEVD_RCVBUF, 1);
+    if (s < 0) return fail("cannot open kernel uevent socket");
     if (attach_net_filter(s) < 0) {
         int err = errno;
         if (err == EPERM && !in_initial_userns()) {
@@ -133,18 +121,12 @@ static int exec_net_udevd(char **argv)
         close(s);
     }
     int flags = fcntl(UDEV_LISTEN_FD, F_GETFD);
-    if (flags < 0 || fcntl(UDEV_LISTEN_FD, F_SETFD, flags & ~FD_CLOEXEC) < 0) {
-        fprintf(stderr, "locachy-net-udev: cannot clear FD_CLOEXEC on listen fd: %s\n", strerror(errno));
-        return 1;
-    }
+    if (flags < 0 || fcntl(UDEV_LISTEN_FD, F_SETFD, flags & ~FD_CLOEXEC) < 0) return fail("cannot clear FD_CLOEXEC on listen fd");
     char pidbuf[32];
     snprintf(pidbuf, sizeof pidbuf, "%ld", (long)getpid());
     if (setenv("LISTEN_PID", pidbuf, 1) < 0 ||
         setenv("LISTEN_FDS", "1", 1) < 0 ||
-        setenv("LISTEN_FDNAMES", "systemd-udevd-kernel.socket", 1) < 0) {
-        fprintf(stderr, "locachy-net-udev: cannot set LISTEN_* environment: %s\n", strerror(errno));
-        return 1;
-    }
+        setenv("LISTEN_FDNAMES", "systemd-udevd-kernel.socket", 1) < 0) return fail("cannot set LISTEN_* environment");
     execv(argv[0], argv);
     fprintf(stderr, "locachy-net-udev: exec %s: %s\n", argv[0], strerror(errno));
     return 127;
@@ -177,22 +159,16 @@ static int relay_host_udev(int host_ns_fd)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    int ns_tx = open_raw_uevent(0u, 0, 1);
-    if (ns_tx < 0) {
-        fprintf(stderr, "locachy-net-udev: cannot open netns udev transmit socket: %s\n", strerror(errno));
-        return 1;
-    }
+    int ns_tx = base_uevent_open(0u, SOCK_RAW | SOCK_CLOEXEC, 0, 1);
+    if (ns_tx < 0) return fail("cannot open netns udev transmit socket");
     if (setns(host_ns_fd, CLONE_NEWNET) < 0) {
         fprintf(stderr, "locachy-net-udev: cannot enter host netns (fd %d): %s\n", host_ns_fd, strerror(errno));
         return 1;
     }
     close(host_ns_fd);
 
-    int host_rx = open_raw_uevent(UEVENT_GROUP_UDEV, RELAY_RCVBUF, 1);
-    if (host_rx < 0) {
-        fprintf(stderr, "locachy-net-udev: cannot open host udev monitor socket: %s\n", strerror(errno));
-        return 1;
-    }
+    int host_rx = base_uevent_open(UEVENT_GROUP_UDEV, SOCK_RAW | SOCK_CLOEXEC, RELAY_RCVBUF, 1);
+    if (host_rx < 0) return fail("cannot open host udev monitor socket");
 
     char buf[16384];
     union {
@@ -214,8 +190,7 @@ static int relay_host_udev(int host_ns_fd)
                 fprintf(stderr, "locachy-net-udev: host udev monitor buffer overflow\n");
                 continue;
             }
-            fprintf(stderr, "locachy-net-udev: recvmsg failed: %s\n", strerror(errno));
-            return 1;
+            return fail("recvmsg failed");
         }
         if ((size_t)n > sizeof buf || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
             src.nl_groups != UEVENT_GROUP_UDEV)

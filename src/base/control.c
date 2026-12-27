@@ -19,6 +19,7 @@
 #include "exec.h"
 #include "internal.h"
 #include "session.h"
+#include "view-screen.h"
 #include "wayland-backend.h"
 #include "tty-backend.h"
 
@@ -124,24 +125,15 @@ int base_sleep_inhibit(int enabled)
     return session_ask("inhibit", !!enabled) > 0 ? 0 : -1;
 }
 
-static enum base_hold session_held;
-
 int base_session_hold(enum base_hold hold)
 {
     int fd = base_session_fd();
     char text[16];
     int len = snprintf(text, sizeof text, "hold %d", (int)hold);
-    if (fd >= 0) {
-        if (hold == BASE_HOLD_DESKTOP) { errno = ENOTSUP; return -1; }
-        if (send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) != len) return -1;
-    } else if (control_fd() < 0 || control_send_fields(control_fd(), (const char *const[]){ "hold", text + 5, NULL }) < 0) {
-        return -1;
-    }
-    if (hold != BASE_HOLD_DESKTOP) session_held = hold;
+    if (fd >= 0) return send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) == len ? 0 : -1;
+    if (control_fd() < 0 || control_send_fields(control_fd(), (const char *const[]){ "hold", text + 5, NULL }) < 0) return -1;
     return 0;
 }
-
-enum base_hold base_session_held(void) { return session_held; }
 
 int base_session_caps(int desired)
 {
@@ -165,6 +157,18 @@ int base_session_caps(int desired)
 
 static int shown;    /* a "take" arrived that key_get has not reported */
 
+/* The screen came (ok: it is usable), with these keyboards and locks (-1: not
+ * said): what process 1 changes with it is read again. */
+static int taken(int ok, const int *keyboards, int n, int locks)
+{
+    keys_reload(); /* rc.conf's keys and the key table, as settings may have left them */
+    keys_take(keyboards, n);
+    if (locks >= 0) keys_set_locks(locks);
+    pointer_resume();
+    if (ok) shown = 1; /* else another take comes (screen_take) */
+    return 1;
+}
+
 int control_service(char *other, size_t size, int *len)
 {
     char msg[CONTROL_MAX];
@@ -174,26 +178,21 @@ int control_service(char *other, size_t size, int *len)
     if (got <= 0) {
         return 0;
     }
-    /* "take" and "keys" may carry the locks, process 1's, as a second field. */
+    /* "take", "take-view" and "keys" may carry the locks, process 1's, as their last field. */
     int locks = got > 5 && (strcmp(msg, "take") == 0 || strcmp(msg, "keys") == 0) ? atoi(msg + 5) : -1;
-    if (strcmp(msg, "take") == 0 && n >= 1) {
-        int taken = screen_take(fds[0]);
-        keys_reload(); /* rc.conf's keys and the key table, as settings may have left them */
-        keys_take(fds + 1, n - 1);
-        if (locks >= 0) keys_set_locks(locks);
-        pointer_resume();
-        if (taken) shown = 1; /* else another take comes (screen_take) */
-        return 1;
+    if (strcmp(msg, "take") == 0 && n >= 1) return taken(screen_take(fds[0]), fds + 1, n - 1, locks);
+    if (strcmp(msg, "take-view") == 0 && n >= 2) {
+        char *f[6];
+        int count = control_fields(msg, got, f, 6);
+        if (count >= 5)
+            return taken(screen_take_view(f[4], fds[0], fds[1], (uint32_t)strtoul(f[1], NULL, 10),
+                                          (uint32_t)strtoul(f[2], NULL, 10), atoi(f[3]) / 1000.0),
+                         fds + 2, n - 2, count > 5 ? atoi(f[5]) : -1);
     }
     if (strcmp(msg, "keys") == 0) {
         int held[CONTROL_MAX_FDS], had = keys_fds(held, CONTROL_MAX_FDS);
         keys_update(fds, n);
         if (locks >= 0 && had == 0 && n > 0) keys_set_locks(locks); /* a program's own presses stand */
-        return 1;
-    }
-    if (strcmp(msg, "hold") == 0 && n == 0 && got > 5) {
-        int hold = atoi(msg + 5);
-        if (hold >= BASE_HOLD_NONE && hold <= BASE_HOLD_DESKTOP) session_held = (enum base_hold)hold;
         return 1;
     }
     if (strcmp(msg, "pointer-retry") == 0 && n == 0) {

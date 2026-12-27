@@ -61,10 +61,10 @@
 #                 user's in it, as they come and go; never the face unlock or an
 #                 infrared one (locachy-face-camera ordinary); its sound (and so
 #                 the microphone) it has whatever this says
-#   gamepad       "1": gamepads (udev ID_INPUT_JOYSTICK=1 event*/js*/hidraw*) and
-#                 /dev/uinput via the dedicated gamepad group (host="1") or
-#                 private /dev nodes (isolated containers), never keyboard or
-#                 pointer input devices (group input)
+#   gamepad       "1": gamepads (udev ID_INPUT_JOYSTICK=1 event*/js*/hidraw*) via
+#                 the dedicated gamepad group (host="1") or private /dev nodes
+#                 (isolated containers). Only host apps can use /dev/uinput;
+#                 neither gets the input group.
 #   seat_stop     "1": process 1 stops this app cleanly before an exclusive seat
 #                 opens instead of freezing it in the background (for host apps
 #                 sharing a single-instance lock with an exclusive seat)
@@ -147,7 +147,7 @@ DOCS_VIEWS=$DOCS_DIR/views
 # must be absolute so the test namespace cannot be selected accidentally.
 for override_name in LOCACHY_CGROUP_BASE LOCACHY_CONT_BASE LOCACHY_CONT_CONF LOCACHY_APP_RUNTIME LOCACHY_APP_INIT \
     LOCACHY_CLIPBOARD_TOOL LOCACHY_TOR_ENFORCE LOCACHY_RC_CONF LOCACHY_MACHINES_DIR LOCACHY_WINMAINT_TOOL LOCACHY_COMPUTE_TOOL \
-    LOCACHY_VM_STATE LOCACHY_QEMU_BIN LOCACHY_VIRTIOFSD LOCACHY_SWTPM LOCACHY_WINISO_TOOL; do
+    LOCACHY_VM_STATE LOCACHY_QEMU_BIN LOCACHY_VIRTIOFSD LOCACHY_SWTPM LOCACHY_PASST LOCACHY_WINISO_TOOL; do
     if [ -n "${!override_name+x}" ]; then
         [ "$(id -u)" = 0 ] || die "${override_name} override requires root"
         override_value=${!override_name}
@@ -157,6 +157,9 @@ for override_name in LOCACHY_CGROUP_BASE LOCACHY_CONT_BASE LOCACHY_CONT_CONF LOC
         esac
     fi
 done
+if [ -n "${LOCACHY_VIRTIOFSD_SANDBOX+x}" ]; then
+    [ "$(id -u)" = 0 ] || die 'LOCACHY_VIRTIOFSD_SANDBOX override requires root'
+fi
 case "$RUNTIME_DIR" in
 /*) ;;
 *) die 'XDG_RUNTIME_DIR must be an absolute path' ;;
@@ -204,18 +207,7 @@ app_python() { # MODULE ARGS...
 }
 
 VM_STATE="${LOCACHY_VM_STATE:-/var/lib/locachy/vms}"
-vm_drop=() vm_helpers=() vm_detach_cmd=()
-
-# Use the same locked configuration snapshot as the rest of this launch.
-vm_command() { # NAME QMP_SOCK WANT_NET STATE_DIR [COMMAND...]
-    local name=$1 qmp=$2 net=$3 state_dir=$4 record=() key
-    shift 4
-    read_nul_stream record 1 app_python vm prepare-vm "$name" "$CONT_CONF/$name.conf" \
-        "$qmp" "$net" "$state_dir" "$APP_UID" "$PULSE_SOCKETS/native" "${#vm_drop[@]}" -- \
-        "${vm_drop[@]}" "$@" < <(for key in "${!APP_CONF[@]}"; do printf '%s\0%s\0' "$key" "${APP_CONF[$key]}"; done) || exit 1
-    [ "${#record[@]}" -ge 4 ] || die "$name: incomplete VM launch record"
-    vm_need_tpm=${record[0]} vm_need_vfs=${record[1]} vm_vfs_dir=${record[2]} vm_cmd=("${record[@]:3}")
-}
+vm_drop=() vm_detach_cmd=()
 
 # The user the apps run as: user, uid, gid and uhome.
 app_user() {
@@ -265,30 +257,13 @@ vm_hook() { # NAME KEY
     vm_hook_cmd=("$real" "$sub")
 }
 
-# After either a launch failure or VM exit, stop helpers and detach once.
-cleanup_vm() { # NAME [--helpers-only]
-    local p cmd=("${vm_detach_cmd[@]}")
-    if [ "${#vm_helpers[@]}" -gt 0 ]; then
-        app_python vm helpers-stop --grace 2 "${vm_helpers[@]}" 2>/dev/null || true
-        for p in "${vm_helpers[@]}"; do wait "$p" 2>/dev/null || true; done
-        vm_helpers=()
-    fi
-    [ "${2:-}" != --helpers-only ] || return 0
+# After launch failure or VM exit, detach the disk once; the session reaps helpers.
+cleanup_vm() { # NAME
+    local cmd=("${vm_detach_cmd[@]}")
     vm_detach_cmd=()
     { [ "${#cmd[@]}" -eq 0 ] || "${cmd[@]}" </dev/null; } && return 0
     printf 'locachy-app: %s: %s failed: the VM disk stays attached\n' "$1" "${cmd[*]}" >&2
     return 1
-}
-
-vm_start_helper() { # NAME SOCK ERR_MSG ARGV_SUBCMD...
-    local name="$1" sock="$2" err_msg="$3" helper_argv=() err
-    shift 3
-    read_nul_stream helper_argv 1 app_python vm "$@" || die "$name: $err_msg"
-    ${vm_drop[@]+"${vm_drop[@]}"} "${helper_argv[@]}" \
-        </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 {APP_LOCK_FD}>&- 8>&- &
-    vm_helpers+=("$!")
-    err=$(app_python vm wait-socket "$sock" --pid "$!" --timeout 5 --label "a helper" 2>&1) ||
-        die "$name: ${err#locachy_vm: }"
 }
 
 # The value of KEY in NAME's configuration, "" if it has none.
@@ -433,22 +408,23 @@ stop_reclaim() {
 vm_pause() { # NAME stop|cont
     local qmp="$VM_STATE/$1/qmp.sock" marker="$APP_RUNTIME/$1/vm-paused"
     [ "$2" != cont ] || [ -e "$marker" ] || return 0
-    [ -S "$qmp" ] && app_python vm qmp "$qmp" "$2" 3 || return 1
+    vm_set_drop
+    [ -S "$qmp" ] && "${vm_drop[@]}" python3 -I "$LIB/locachy_vm.py" qmp "$qmp" "$2" 3 || return 1
     case $2 in stop) : >"$marker" ;; cont) rm -f "$marker" ;; esac
 }
 
+thaw_app() { # NAME CGROUP
+    # A frozen reaper and QEMU must run before either can process a stop.
+    stop_reclaim "$1"
+    printf '0\n' >"$2/cgroup.freeze" && wait_event "$2" frozen 0
+}
+
 do_resume() {
-    local name="$1" cg
-    cg=$(cg_path "$name")
+    local name=$1
     is_running "$name" || die "$name is not running"
-    stop_reclaim "$name"
-    printf '0\n' >"$cg/cgroup.freeze"
-    wait_event "$cg" frozen 0 || die "timed out resuming $name"
+    thaw_app "$name" "$(cg_path "$name")" || die "timed out resuming $name"
     is_running "$name" || die "$name exited while resuming"
-    if app_flag "$name" vm; then
-        vm_pause "$name" cont ||
-            die "$name: QMP cont failed while resuming"
-    fi
+    ! app_flag "$name" vm || vm_pause "$name" cont || die "$name: QMP cont failed while resuming"
 }
 
 do_freeze() {
@@ -506,16 +482,13 @@ find_reaper() { # NAME
     [ "${fields[19]:-}" = "$ticks" ]
 }
 
-request_term() { # NAME
-    if find_reaper "$1"; then
-        kill -TERM "$reaper" 2>/dev/null || true
-    fi
-}
-
 # The records of a launch of NAME: gone before one, and once it is over.
 cleanup_runtime_files() { # NAME
-    rm -f "$APP_RUNTIME/$1/"{reaper.pid,tor-mode,vm-paused} "$APP_RUNTIME/$1.ready" \
-        "$VM_STATE/$1/"{qmp,swtpm,vfs-home}.sock
+    rm -f "$APP_RUNTIME/$1/"{reaper.pid,tor-mode,vm-paused} "$APP_RUNTIME/$1.ready"
+    if [ -d "$VM_STATE/$1" ] && [ ! -L "$VM_STATE/$1" ]; then
+        vm_set_drop
+        "${vm_drop[@]}" rm -f -- "$VM_STATE/$1/"{qmp,swtpm,vfs-home}.sock
+    fi
 }
 
 do_stop() {
@@ -523,22 +496,23 @@ do_stop() {
     cg=$(cg_path "$name")
     if is_running "$name"; then
         [ -w "$cg/cgroup.kill" ] || die "cgroup.kill is required to stop $name safely"
-        # A frozen PID 1 must run before it can process TERM.
-        stop_reclaim "$name"
-        printf '0\n' >"$cg/cgroup.freeze"
+        if ! thaw_app "$name" "$cg"; then
+            printf 'locachy-app: %s: cgroup did not thaw before shutdown\n' "$name" >&2
+        fi
         if [ -x "$CLIPBOARD" ]; then
             "$CLIPBOARD" sync >/dev/null ||
                 printf 'locachy-app: %s: clipboard was not saved before stopping\n' "$name" >&2
         fi
         if app_flag "$name" vm; then
             vm=1
-            wait_event "$cg" frozen 0 || true
             vm_pause "$name" cont ||
                 printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
             # Up to 25 seconds for the guest to flush disks and shut down, then
             # QMP quit so a VM stuck in firmware (ignoring ACPI) exits cleanly.
             if [ -S "$qmp_sock" ]; then
-                app_python vm qmp-shutdown "$qmp_sock" --wait 25 --timeout 5 --quit-after 2>/dev/null || true
+                vm_set_drop
+                "${vm_drop[@]}" python3 -I "$LIB/locachy_vm.py" qmp-shutdown "$qmp_sock" --wait 25 --timeout 5 --quit-after ||
+                    printf 'locachy-app: %s: QMP shutdown failed; stopping its process tree\n' "$name" >&2
                 wait_event "$cg" populated 0 20 || true
             fi
         elif [ -x /usr/local/lib/locachy/labwc-control ] && [ -S "$RUNTIME_DIR/locachy-control.sock" ] &&
@@ -546,7 +520,9 @@ do_stop() {
             wait_event "$cg" populated 0 || true
         fi
         if is_running "$name"; then
-            request_term "$name"
+            if find_reaper "$name"; then
+                kill -TERM "$reaper" 2>/dev/null || true
+            fi
             ! app_flag "$name" seat_stop || polls=100
             wait_event "$cg" populated 0 "$polls" || true
             # Apps always reap the whole subtree; let a VM that shut down
@@ -565,6 +541,7 @@ do_stop() {
         stop_reclaim "$name"
     fi
     cleanup_runtime_files "$name"
+    rm -f -- "$APP_RUNTIME/$name/cancel-start"
     tor_firewall_cleanup "$name" 1
     # No host mounts to unmount: the private mount namespace dies with the
     # subtree. Leave upper, work and data untouched.
@@ -582,9 +559,6 @@ tor_firewall_cleanup() { # NAME [strict]
     fi
 }
 
-# The cgroup this command is in, from the root of the cgroup file system.
-own_cg() { sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true; }
-
 prepare_launch_cg() { # NAME
     cg=$(cg_path "$1")
     mkdir -p "$cg"
@@ -598,11 +572,13 @@ setup_launch_net() { # NAME ALLOW_CLASH_PROXY(0|1)
     elif [ "$(conf_value "$1" network)" = 1 ]; then
         want_net=1
     fi
-    net_prefix=() net_args=(--net)
+    local net_prefix=() net_args=(--net)
     if [ "$want_net" = 1 ] && [ -e "/run/netns/$LOCACHY_NETNS_DEFAULT" ]; then
         net_prefix=(nsenter "--net=/run/netns/$LOCACHY_NETNS_DEFAULT")
         net_args=()
     fi
+    launch_ns=("${net_prefix[@]}" unshare --mount --pid --ipc --uts --fork --kill-child
+        --propagation slave "${net_args[@]}" bash -euc)
     if [ "$want_net" = 1 ] && [ "$2" = 1 ] && service_on service_clash && [ "${RC_CONF_MAP[clash_mode]:-}" = proxy ]; then
         export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
             all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
@@ -681,7 +657,7 @@ do_open_running() { # NAME TARGET COMMAND...
     (
         exec {APP_LOCK_FD}>&- # the program may outlive this command: not the lock
         printf '%s\n' "$BASHPID" >"$(cg_path "$name")/cgroup.procs"
-        exec nsenter --target "$reaper" --mount --pid --net --root --wd -- \
+        exec nsenter --target "$reaper" --mount --pid --ipc --uts --net --root --wd -- \
             setpriv --reuid="$uid" --regid="$gid" "$grp_opt" $nnp -- \
             env -i -C "$home" "${env[@]}" "$@" ${target:+"$target"}
     ) </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 &
@@ -844,14 +820,14 @@ do_remove() {
     local name="$1" cbase="$CONT_BASE/$1" was_vm=0 kept="; its home is kept in $CONT_BASE/$1/data"
     app_flag "$name" vm && was_vm=1
     tor_firewall_cleanup "$name" 1
+    # Remove only managed VM state before forgetting that the preset is a VM.
+    [ "$was_vm" = 0 ] || app_python vm remove-state "$VM_STATE/$name" ||
+        die "$name: VM state still present at $VM_STATE/$name; inspect its permissions and retry remove"
     [ ! -e "$CONT_CONF/$name.conf" ] && [ ! -L "$CONT_CONF/$name.conf" ] ||
         app_python config remove "$CONT_CONF/$name.conf" ||
-        die "$name: $CONT_CONF/$name.conf is not a regular file: nothing removed; remove it by hand"
+        die "$name: cannot remove $CONT_CONF/$name.conf; inspect it and retry remove"
     if [ "$was_vm" = 1 ]; then
-        # Remove the VM's managed state (overlay, OVMF vars, TPM state) and
-        # runtime bookkeeping; never touch user-supplied vm_base/vm_disk images
-        # or Maintenance Windows partitions.
-        rm -rf "$APP_RUNTIME/$name" "$APP_RUNTIME/$name.ready" "$APP_RUNTIME/$name.log" "$VM_STATE/$name"
+        rm -rf "$APP_RUNTIME/$name" "$APP_RUNTIME/$name.ready" "$APP_RUNTIME/$name.log"
         kept=" (user disk images and Maintenance Windows partitions are kept)"
     elif [ "${2:-}" = --data ]; then
         rm -rf "$cbase"
@@ -894,16 +870,26 @@ do_list() {
     done < <(printf '%s\n' "${names[@]}" | sort -u)
 }
 
-# Wait up to six seconds for the launcher's complete line on fd 8. Bash
-# preserves partial input across timeouts; after exit, read the tail once.
+# Read the launcher's complete line on fd 8. The custom VM session waits for
+# its helpers and QEMU; other launchers keep their six-second exec handshake.
+# A short read timeout checks whether the launcher exited (our FIFO is open).
 # The control lock stays held until ready or failed launch cleanup is done.
 finish_launch() { # PID
     local launcher=$1 status=0 ready=0 ended=0 line= part attempt err_line= why=
-    for ((attempt = 0; attempt < 120 || ended; ++attempt)); do
+    for ((attempt = 0; attempt < 120 || ended || ${vm_ready_by_session:-0}; ++attempt)); do
+        if [ -e "$APP_RUNTIME/$name/cancel-start" ]; then
+            why='start cancelled by stop'
+            status=143
+            break
+        fi
         part=
         if IFS= read -r -t 0.05 -u 8 part; then
-            if [ "$line$part" = ready ]; then
+            line+=$part
+            if [ "$line" = ready ]; then
                 touch "$APP_RUNTIME/$name.ready" && ready=1 || why='could not record readiness'
+            elif [[ ${vm_ready_by_session:-0} = 1 && "$line" =~ ^error\ ([1-9][0-9]{0,2})\ (.+)$ ]] &&
+                 [ "${BASH_REMATCH[1]}" -le 255 ]; then
+                status=${BASH_REMATCH[1]} err_line=${BASH_REMATCH[2]}
             else
                 why='wrote a malformed readiness line'
             fi
@@ -912,6 +898,7 @@ finish_launch() { # PID
         if [ "$ended" = 1 ]; then
             wait "$launcher" || status=$?
             why="ended before it was ready (status $status)"
+            [ "${vm_ready_by_session:-0}" = 1 ] || status=125
             break
         fi
         line+=$part
@@ -921,7 +908,7 @@ finish_launch() { # PID
     if [ "$ready" = 1 ]; then
         # Screen sharing for containers that may capture.
         if [ "$_is_vm" = 0 ] &&
-           { [ "$host" = 1 ] || [ "$(conf_value "$name" screencast)" = 1 ] || [ "$(conf_value "$name" camera)" = 1 ]; } &&
+           { [ "$host" = 1 ] || [ "$(conf_value "$name" screencast)" = 1 ]; } &&
            [ -x /usr/lib/xdg-desktop-portal-wlr ] && [ -S "$APP_RUNTIME/$name/bus/bus" ] &&
            [ -S "$RUNTIME_DIR/wayland-0" ] && [ -S "$RUNTIME_DIR/pipewire-0" ]; then
             (
@@ -937,27 +924,38 @@ finish_launch() { # PID
             err_line=$(sed -n 's/\r$//; /./h; ${x;p;}' "$APP_RUNTIME/$name.log" 2>/dev/null || true)
         fi
     else
-        printf 'locachy-app: %s %s\n' "$name" "${why:-failed to initialize within six seconds}" >&2
-        [ "$_is_vm" = 0 ] || cleanup_vm "$name" --helpers-only
-        [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
+        [ -n "$err_line" ] || printf 'locachy-app: %s %s\n' "$name" "${why:-failed to initialize within six seconds}" >&2
+        # Normally process 1 starts us outside app_NAME. If the caller
+        # was already in it or moving back fails, kill would also reap us.
+        if ! { [ "$caller_cg" != "$cg" ] && printf '%s\n' "$$" >"$caller_cg/cgroup.procs"; } 2>/dev/null &&
+            [ -n "$err_line" ]; then
+            printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2
+        fi
+        if [ "$status" = 143 ] && find_reaper "$name"; then
+            kill -TERM "$reaper" 2>/dev/null || true
+            wait_event "$cg" populated 0 || true
+        fi
         printf '1\n' >"$cg/cgroup.kill"
         wait_event "$cg" populated 0 || true
         if [ "$ended" = 0 ] && ! kill -0 "$launcher" 2>/dev/null; then wait "$launcher" 2>/dev/null || true; fi
-        status=125
+        [ "$status" != 0 ] || status=125
     fi
     if [ "$_is_vm" = 1 ]; then
         cleanup_vm "$name" || { [ "$status" != 0 ] || status=1; }
         trap - EXIT
-        case "$err_line" in
-        ''|locachy-app:\ *) ;;
-        *) printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2 ;;
-        esac
     fi
     cleanup_runtime_files "$name"
     [ "$ready" != 1 ] || [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
     [ "$_is_vm" = 1 ] || [ "$want_tor" != 1 ] || is_running "$name" || tor_firewall_cleanup "$name"
+    case "$err_line" in
+    ''|locachy-app:\ *) ;;
+    *) printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2 ;;
+    esac
     exit "$status"
 }
+
+# The cgroup this command is in, from the root of the cgroup file system.
+own_cg() { sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true; }
 
 enter_launch_cg() {
     locachy_idle_fd "$APP_RUNTIME/$name/.start" 8 || die "$name: cannot open readiness FIFO"
@@ -991,12 +989,11 @@ camera_nodes() {
     done <<<"$out"
 }
 
-# The gamepads a container with gamepad="1" has: /dev/uinput and joystick
-# event*/js*/hidraw* nodes (udev ID_INPUT_JOYSTICK=1), never keyboards or
-# pointers. Lines "REL_PATH MAJOR MINOR" under /dev.
+# The gamepads a container with gamepad="1" has: physical joystick
+# event*/js*/hidraw* nodes (udev ID_INPUT_JOYSTICK=1), never raw /dev/uinput,
+# keyboards, or pointers. Lines "REL_PATH MAJOR MINOR" under /dev.
 gamepad_nodes() {
     local node props
-    char_node /dev/uinput || true
     command -v udevadm >/dev/null 2>&1 || return 0
     for node in /dev/input/event* /dev/input/js* /dev/hidraw*; do
         [ -c "$node" ] && [ ! -L "$node" ] || continue
@@ -1116,27 +1113,6 @@ bind_app_resolver() { # WANT_NET [ROOT_PREFIX]
     fi
 }
 
-# The restricted sockets' directories in RUN, a runtime directory of the user's:
-# under locachy-sound, linked at the standard client paths.
-bind_app_audio() { # RUN UID GID PIPEWIRE_DIR PULSE_DIR
-    local run=$1 owner=$2:$3 own=(-o "$2" -g "$3" -m 0700)
-    [ -d "$4" ] || [ -d "$5" ] || return 0
-    install -d "${own[@]}" "$run/locachy-sound"
-    if [ -d "$4" ]; then
-        install -d -m 0755 "$run/locachy-sound/pipewire"
-        mount --bind -o ro "$4" "$run/locachy-sound/pipewire"
-        ln -s locachy-sound/pipewire/pipewire-0 "$run/pipewire-0"
-        chown -h "$owner" "$run/pipewire-0"
-    fi
-    if [ -d "$5" ]; then
-        install -d -m 0755 "$run/locachy-sound/pulse"
-        mount --bind -o ro "$5" "$run/locachy-sound/pulse"
-        install -d "${own[@]}" "$run/pulse"
-        ln -s ../locachy-sound/pulse/native "$run/pulse/native"
-        chown -h "$owner" "$run/pulse/native"
-    fi
-}
-
 operation=start
 # rc.conf's user_dirs: plain names directly in the home, space-separated (the
 # XDG five when unset, empty or not valid; open.c reads the same key).
@@ -1215,6 +1191,11 @@ build|rollback|remove)
     [ "$_job_rc" = 100 ] || exit "$_job_rc"
     ;;
 esac
+# Publish cancellation before waiting on a start that still owns control.lock.
+if [[ "$operation" == stop || "$operation" == kill ]]; then
+    mkdir -p -m 0700 "$APP_RUNTIME/$name"
+    : >"$APP_RUNTIME/$name/cancel-start"
+fi
 lock_app "$name"
 load_config_snapshot "$name"
 # Explicit consent applies only to the supported bundled browser, including
@@ -1312,13 +1293,17 @@ if [ "$_is_vm" = 1 ]; then
         die "$name: vm_attach needs vm_detach (its disk would stay attached); not started"
     vm_sdir="$VM_STATE/$name"
     qmp_sock="$vm_sdir/qmp.sock"
-    vm_command "$name" "$qmp_sock" "$want_net" "$vm_sdir" "$@"
-    set -- "${vm_cmd[@]}"
+    # Use the same locked configuration snapshot as the rest of this launch.
+    read_nul_stream vm_cmd 1 app_python vm plan-vm "$name" "$CONT_CONF/$name.conf" \
+        "$qmp_sock" "$want_net" "$vm_sdir" "$APP_UID" "$PULSE_SOCKETS/native" "${#vm_drop[@]}" -- \
+        "${vm_drop[@]}" "$@" < <(for key in "${!APP_CONF[@]}"; do printf '%s\0%s\0' "$key" "${APP_CONF[$key]}"; done) || exit 1
+    [ "${#vm_cmd[@]}" -ge 2 ] || die "$name: incomplete VM launch record"
+    vm_ready_by_session=${vm_cmd[0]}
+    set -- "${vm_cmd[@]:1}"
     prepare_launch_cg "$name"
     if [ "$vm_kind" = compute ] && [ "$vm_run_as_user" = 1 ]; then
-        compute_vname=$(conf_value "$name" vm_name); [ -n "$compute_vname" ] || compute_vname=$name
-        install -d -m 0711 /run/locachy/compute
-        install -d -o "$uid" -g "$gid" -m 0700 "/run/locachy/compute/vm-$compute_vname"
+        compute_vname=$(conf_value "$name" vm_name)
+        "${LOCACHY_COMPUTE_TOOL:-/usr/local/bin/locachy-compute}" vm prepare-run "${compute_vname:-$name}"
     fi
     vm_audio_pw= vm_audio_pulse=
     if [ -S "$PULSE_SOCKETS/native" ]; then vm_audio_pulse="unix:$PULSE_SOCKETS/native"
@@ -1333,22 +1318,12 @@ if [ "$_is_vm" = 1 ]; then
             die "$name: ${vm_attach_cmd[*]} failed; not started"
         vm_detach_cmd=("${vm_detach_want[@]}")
     fi
-    if [ "$vm_need_tpm" = 1 ]; then
-        tpm_state="$vm_sdir/swtpm"
-        if [ "$vm_run_as_user" = 1 ]; then install -d -o "$uid" -g "$gid" -m 0700 "$tpm_state"; else mkdir -p -m 0700 "$tpm_state"; fi
-        vm_start_helper "$name" "$vm_sdir/swtpm.sock" "cannot build the swtpm command" \
-            swtpm-argv --state-dir "$tpm_state" --sock "$vm_sdir/swtpm.sock"
-    fi
-    if [ "$vm_need_vfs" = 1 ]; then
-        vm_start_helper "$name" "$vm_sdir/vfs-home.sock" "virtiofsd is not installed" \
-            virtiofsd-argv --host-dir "$vm_vfs_dir" --sock "$vm_sdir/vfs-home.sock"
-    fi
-    "${net_prefix[@]}" unshare --mount --pid --fork --kill-child --propagation slave "${net_args[@]}" bash -euc '
+    "${launch_ns[@]}" '
         display=$1; init=$2; ready_fd=$3; host_runtime=$4; state_dir=$5; qmp_sock=$6
         pulse_srv=$7; pw_sock=$8; cg_procs=$9; want_net=${10}
         run_user=${11}; uid=${12}; gid=${13}; uhome=${14}; vm_sdir=${15}
         pw_sockets=${16}; pulse_sockets=${17}; sys_lang=${18}; helper_fns=${19}; LOCACHY_NETNS_DEFAULT=${20}; user=${21}
-        shift 21
+        ready_by_session=${22}; shift 22
         eval "$helper_fns"
         record_reaper_id "$state_dir" "$cg_procs"
         mount --make-private /proc 2>/dev/null || true
@@ -1361,12 +1336,24 @@ if [ "$_is_vm" = 1 ]; then
         ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in VM namespace\n" >&2
         bind_app_resolver "$want_net" || { printf "locachy-app: the container has no resolv.conf of the network; not started\n" >&2; exit 125; }
         if [ "$run_user" = 1 ]; then
-            vm_run="$vm_sdir/run"
-            install -d -o "$uid" -g "$gid" -m 0700 "$vm_run"
-            mount -t tmpfs -o "mode=0700,uid=$uid,gid=$gid,nosuid,nodev" vmrun "$vm_run"
-            chmod 0666 "$host_runtime/$display" || { printf "locachy-app: the display socket is not readable by the VM user; not started\n" >&2; exit 125; }
+            [ ! -L "$vm_sdir" ] || { printf "locachy-app: VM state directory is a link; not started\n" >&2; exit 125; }
+            # Use a mount point with root-owned ancestors; APP_RUNTIME is not
+            # searchable by the VM user. Keep the tmpfs root-owned until populated.
+            vm_run=/run/locachy/vm-runtime
+            [ ! -L "$vm_run" ] || { printf "locachy-app: VM runtime directory is a link; not started\n" >&2; exit 125; }
+            mkdir -p -m 0755 "$vm_run"
+            mount -t tmpfs -o mode=0700,nosuid,nodev vmrun "$vm_run"
+            if command -v setfacl >/dev/null 2>&1 && setfacl -m "u:$uid:rw" "$host_runtime/$display" 2>/dev/null; then
+                :
+            elif chgrp "$gid" "$host_runtime/$display" 2>/dev/null && chmod 0660 "$host_runtime/$display" 2>/dev/null; then
+                :
+            else
+                printf "locachy-app: cannot grant the VM user access to the display socket; not started\n" >&2
+                exit 125
+            fi
             locachy_bind_file "$host_runtime/$display" "$vm_run/$display"
-            bind_app_audio "$vm_run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
+            locachy_bind_sound "$vm_run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
+            chown "$uid:$gid" "$vm_run"
             [ ! -d "$pulse_sockets" ] || pulse_srv="unix:$vm_run/pulse/native"
             [ ! -d "$pw_sockets" ] || pw_sock="$vm_run/pipewire-0"
             export XDG_RUNTIME_DIR="$vm_run" USER="$user" LOGNAME="$user" HOME="$uhome" GSETTINGS_BACKEND="keyfile" \
@@ -1380,12 +1367,18 @@ if [ "$_is_vm" = 1 ]; then
         [ -z "$pulse_srv" ] || export PULSE_SERVER="$pulse_srv"
         [ -z "$pw_sock" ] || export PIPEWIRE_REMOTE="$pw_sock"
         [ -z "$sys_lang" ] || export LANG="$sys_lang" LANGUAGE="${sys_lang%%.*}:en_US"
+        if [ "$ready_by_session" = 1 ]; then
+            # The session inherits the FIFO; app-init must not announce exec
+            # of the supervisor as if QEMU and its helpers were already ready.
+            export LOCACHY_VM_READY_FD="$LOCACHY_APP_READY_FD"
+            unset LOCACHY_APP_READY_FD
+        fi
         exec "$init" "$@"
     ' bash "$shared_wayland" "$APP_INIT" 8 "$RUNTIME_DIR" "$APP_RUNTIME/$name" "$qmp_sock" \
         "$vm_audio_pulse" "$vm_audio_pw" "$([ "$CGROUP_BASE" != /sys/fs/cgroup ] && printf '%s/cgroup.procs' "$cg" || true)" \
         "$want_net" "$vm_run_as_user" "$uid" "$gid" "$uhome" "$vm_sdir" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" \
-        "${RC_CONF_MAP[language]:-}" "$(declare -f record_reaper_id bind_app_resolver bind_app_audio locachy_bind_file)" \
-        "$LOCACHY_NETNS_DEFAULT" "$user" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
+        "${RC_CONF_MAP[language]:-}" "$(declare -f record_reaper_id bind_app_resolver locachy_bind_sound locachy_bind_file)" \
+        "$LOCACHY_NETNS_DEFAULT" "$user" "$vm_ready_by_session" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
     finish_launch "$!"
 fi
 # The shared Xwayland display (x11="1"): never inherited or guessed as :0.
@@ -1430,9 +1423,12 @@ prepare_launch_cg "$name"
 
 app_user
 case "$uhome" in /home/?*) ;; *) die "the home of $user is $uhome, not under /home: fix it (usermod -d /home/$user -m $user)" ;; esac
-_udirs=("$uhome")
-for d in $USER_DIRS; do _udirs+=("$uhome/$d"); done
-ensure_owned_dirs "$uid" "$gid" 700 "${_udirs[@]}"
+[ ! -L "$uhome" ] || die "$name: the user home is a symbolic link"
+ensure_owned_dirs "$uid" "$gid" 700 "$uhome"
+# Only the app user creates entries beneath its home; never chown user paths as root.
+for d in $USER_DIRS; do
+    [ -d "$uhome/$d" ] || setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- mkdir -p "$uhome/$d"
+done
 if [ "$host" = 1 ]; then
     install -d -o "$uid" -g "$gid" -m 0700 "/run/user/$uid"
     [ -d /run/locachy-bus ] || mkdir -p /run/locachy-bus
@@ -1494,6 +1490,7 @@ docs_select "$name"
 
 enter_launch_cg
 if [ "$want_tor" = 1 ]; then
+    # The firewall receives the cgroup path relative to the cgroup filesystem.
     "$TOR_ENFORCE" app-load "$name" "$(own_cg)" || die "$name: cannot load its Tor-only firewall; not started"
     : >"$APP_RUNTIME/$name/tor-firewall"
 else
@@ -1505,11 +1502,11 @@ if [ -n "$tor_mode" ]; then
         printf '<5>locachy-app: %s: starting with its own user-space Tor (full-system Tor is off)\n' "$name" >/dev/kmsg 2>/dev/null || true
     fi
 fi
-"${net_prefix[@]}" unshare --mount --pid --fork --kill-child --propagation slave "${net_args[@]}" bash -euc '
+"${launch_ns[@]}" '
     cbase=$1; want_net=$2; display=$3; init=$4; ready_fd=$5; host_runtime=$6; state_dir=$7
     user=$8; uid=$9; gid=${10}; uhome=${11}; USER_DIRS=${12}; directories=${13}; host=${14}; extra_devs=${15}; x11_display=${16}
     pw_sockets=${17}; pulse_sockets=${18}; docs_name=${19}; docs_dir=${20}; helper_fns=${21}; sys_lang=${22}
-    LOCACHY_NETNS_DEFAULT=${23}; extra_gids=${24}; shift 24
+    LOCACHY_NETNS_DEFAULT=${23}; extra_gids=${24}; LIB=${25}; shift 25
     eval "$helper_fns"
     record_reaper_id "$state_dir"
     ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in container namespace\n" >&2
@@ -1526,7 +1523,7 @@ fi
         export XDG_DATA_DIRS="/usr/local/share/locachy/container-data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
         locachy_bind_file "$host_runtime/$display" "$run/$display"
         unset DBUS_SESSION_BUS_ADDRESS
-        bind_app_audio "$run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
+        locachy_bind_sound "$run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
         [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         if [ -n "$docs_name" ]; then
             DOCS_DIR=$docs_dir DOCS_VIEWS=$docs_dir/views
@@ -1536,6 +1533,7 @@ fi
         install -d -o "$uid" -g "$gid" -m 0700 "$bus_dir"
         mkdir -p "$pfx/run/locachy-bus"
         mount --bind "$bus_dir" "$pfx/run/locachy-bus"
+        mount --make-private "$pfx/run/locachy-bus"
         tray_bar=0
         [ ! -S "$host_runtime/locachy-bar.sock" ] || tray_bar=1
     }
@@ -1582,35 +1580,42 @@ fi
         setup_runtime_common "$cbase/merged" "$run"
         chown -h "$uid:$gid" "$run/$display"
 
+        [ ! -L "$cbase/data" ] || { printf "locachy-app: %s/data is a link\n" "$cbase" >&2; exit 125; }
         mkdir -p "$cbase/merged$uhome"
         mount --bind "$cbase/data" "$cbase/merged$uhome"
-        _cd=()
-        for d in $USER_DIRS; do _cd+=("$cbase/data/$d"); done
-        ensure_owned_dirs "$uid" "$gid" "" "${_cd[@]}"
-        for d in $USER_DIRS; do mount --bind "$uhome/$d" "$cbase/merged$uhome/$d"; done
-        if mountpoint -q "$uhome/Drives"; then
-            install -d -o "$uid" -g "$gid" "$cbase/data/Drives"
-            mount --rbind "$uhome/Drives" "$cbase/merged$uhome/Drives"
-            mount --make-rslave "$cbase/merged$uhome/Drives"
-        fi
-        IFS=: read -r -a dirs <<<"$directories" || true
-        for d in "${dirs[@]}"; do
-            [ -n "$d" ] || continue
-            d=${d%/}
-            IFS=/ read -r -a parts <<<"${d#"$uhome"/}"
-            p=$cbase/data
+        shared=()
+        share_home_dir() { # HOST_DIR HOW (locachy_vm.py bind-home)
+            local source=$1 p=$cbase/data part parts
+            IFS=/ read -r -a parts <<<"${source#"$uhome"/}"
             for part in "${parts[@]}"; do
                 p=$p/$part
                 if [ -L "$p" ]; then
-                    printf "locachy-app: %s is a link in its home: %s not given\n" "${p#"$cbase"/data/}" "$d" >&2
-                    continue 2
+                    printf "locachy-app: %s is a link in its home: %s not given\n" "${p#"$cbase"/data/}" "$source" >&2
+                    return 0
                 fi
-                [ -d "$p" ] || install -d -o "$uid" -g "$gid" "$p"
+                # As the user, from inside its home: only root can reach that from above.
+                [ -d "$p" ] || (cd "$cbase/data" && setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- \
+                    mkdir -p -- "${p#"$cbase"/data/}")
             done
-            mount --bind "$d" "$cbase/merged$d"
+            shared+=("$2" "$source" "$cbase/merged$source")
+        }
+        for d in $USER_DIRS; do share_home_dir "$uhome/$d" bind; done
+        if mountpoint -q "$uhome/Drives"; then share_home_dir "$uhome/Drives" recursive; fi
+        IFS=: read -r -a dirs <<<"$directories" || true
+        for d in "${dirs[@]}"; do
+            [ -z "$d" ] || share_home_dir "${d%/}" canonical
         done
+        python3 -I "$LIB/locachy_vm.py" bind-home "$uid" "${shared[@]}"
         mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$cbase/merged/var/lib/locachy"
         [ ! -d "$cbase/merged/var/log/locachy" ] || mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$cbase/merged/var/log/locachy"
+        for mask_dir in /etc/locachy /srv /root; do
+            [ ! -d "$cbase/merged$mask_dir" ] || mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=4k hidden "$cbase/merged$mask_dir"
+        done
+        # Its own, kept on the disk as /var/tmp is: large files do not take memory.
+        if [ -d "$cbase/merged/var/tmp" ]; then
+            install -d -m 1777 "$cbase/var-tmp"
+            mount --bind -o nosuid,nodev "$cbase/var-tmp" "$cbase/merged/var/tmp"
+        fi
         for ro_dir in /usr/share/fonts /var/cache/fontconfig; do
             [ -d "$ro_dir" ] || continue
             mkdir -p "$cbase/merged$ro_dir"
@@ -1680,6 +1685,14 @@ fi
     if command -v dbus-daemon >/dev/null && [ -r /usr/local/share/locachy/container-bus.conf ] &&
         setpriv --reuid="$uid" --regid="$gid" --clear-groups ${nnp:-} -- dbus-daemon \
             --config-file=/usr/local/share/locachy/container-bus.conf --fork --nopidfile >/dev/null; then
+        if [ ! -S /run/locachy-bus/bus ] || [ -L /run/locachy-bus/bus ]; then
+            printf "locachy-app: container session bus socket is missing or a symbolic link\n" >&2
+            exit 125
+        fi
+        chmod 0660 /run/locachy-bus/bus
+        chown 0:"$gid" /run/locachy-bus
+        chmod 0750 /run/locachy-bus
+        mount -o remount,ro,bind /run/locachy-bus
         export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/locachy-bus/bus"
         documents=/run/locachy-container-documents
         [ "$host" != 1 ] || documents=/usr/local/lib/locachy/container-documents
@@ -1701,7 +1714,7 @@ fi
 ' bash "$cbase" "$want_net" "$shared_wayland" "$APP_INIT" 8 "$RUNTIME_DIR" "$APP_RUNTIME/$name" \
     "$user" "$uid" "$gid" "$uhome" "$USER_DIRS" "$(conf_value "$name" directories)" "$host" \
     "$extra_devs" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
-    "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver bind_app_audio \
+    "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver locachy_bind_sound \
         locachy_bind_file locachy_bind_devices locachy_mount_api_fs locachy_wait_dbus_name)" \
-    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$@" {APP_LOCK_FD}>&- &
+    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$LIB" "$@" {APP_LOCK_FD}>&- &
 finish_launch "$!"

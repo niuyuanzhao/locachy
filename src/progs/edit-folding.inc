@@ -1,6 +1,6 @@
 /* Per-view folding, included after struct tab (which owns `folding`).
  * Geometry stays in edit.c: move_rows/draw_text consume fold_step,
- * jumps call fold_reveal, and a gutter click calls fold_action. This is
+ * jumps and gutter clicks use fold_action. This is
  * deliberately not document-global: split views can fold independently.
  * No backend node pointer survives a syntax edit; snapshots own their data. */
 struct fold_hidden {
@@ -173,7 +173,7 @@ static inline int fold_marker(const struct tab *t, size_t line)
     return i == SIZE_MAX ? 0 : f->closed[i] ? '+' : '-';
 }
 
-enum fold_target { FOLD_HEADER, FOLD_CARET, FOLD_TOP };
+enum fold_target { FOLD_HEADER, FOLD_CARET, FOLD_TOP, FOLD_REVEAL };
 enum fold_change { FOLD_TOGGLE = -1, FOLD_OPEN, FOLD_CLOSE };
 
 static inline int fold_action(struct tab *t, enum fold_target target, size_t line,
@@ -181,36 +181,21 @@ static inline int fold_action(struct tab *t, enum fold_target target, size_t lin
 {
     struct edit_folding *f = fold_sync(t);
     if (!f || !f->live) return 0;
-    int all = target == FOLD_TOP;
-    size_t index = all ? 0 : target == FOLD_HEADER ? fold_find(f, line, 1) :
-                   syntax_fold_at(f->ranges, f->count, buffer_line_of(&t->doc->buf, t->cursor));
-    if (!all && index >= f->count) return 0;
+    int reveal = target == FOLD_REVEAL;
+    size_t index = target == FOLD_HEADER ? fold_find(f, line, 1) : target == FOLD_CARET ?
+        syntax_fold_at(f->ranges, f->count, buffer_line_of(&t->doc->buf, t->cursor)) : 0;
+    if (target != FOLD_TOP && !reveal && index >= f->count) return 0;
     if (collapse < 0) collapse = !f->closed[index];
     int changed = 0;
-    for (size_t i = all ? 0 : index; i < f->count; i++) {
-        if (all) {
-            if (!recursive && f->ranges[i].parent != SIZE_MAX) continue;
-        } else if (i != index && (!recursive || f->ranges[i].depth <= f->ranges[index].depth)) break;
+    for (size_t i = index; i < f->count; i++) {
+        const struct syntax_fold *range = &f->ranges[i];
+        if (reveal) { if (range->start_line >= line || line > range->end_line) continue; }
+        else if (target == FOLD_TOP) { if (!recursive && range->parent != SIZE_MAX) continue; }
+        else if (i != index && (!recursive || range->depth <= f->ranges[index].depth)) break;
         changed |= f->closed[i] != !!collapse;
         f->closed[i] = !!collapse;
     }
-    fold_hidden_rebuild(f, t);
-    return changed;
-}
-
-/* Search/goto/direct cursor positioning reveals exactly the ancestors
- * hiding the target, leaving unrelated and visible-header child folds alone. */
-static inline int fold_reveal(struct tab *t, size_t line)
-{
-    struct edit_folding *f = fold_sync(t);
-    if (!f || !f->live) return 0;
-    int changed = 0;
-    for (size_t i = 0; i < f->count; i++) {
-        if (f->closed[i] && f->ranges[i].start_line < line && line <= f->ranges[i].end_line) {
-            f->closed[i] = 0;
-            changed = 1;
-        }
-    }
-    if (changed) fold_hidden_rebuild(f, NULL);
+    /* Reveal only the ancestors hiding the target; never snap the view. */
+    if (!reveal || changed) fold_hidden_rebuild(f, reveal ? NULL : t);
     return changed;
 }

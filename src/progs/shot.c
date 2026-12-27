@@ -663,11 +663,9 @@ static void draw(struct wl_layer_output *lo, void *arg)
         bg = &o->scaled;
 
     struct wl_shm_frame frame;
-    const struct wl_shm_frame_spec spec = { .shm = g.shm, .surface = lo->surf, .viewport = lo->viewport,
-        .logical_w = (int)lo->w, .logical_h = (int)lo->h, .w = W, .h = H,
-        .format = WL_SHM_FORMAT_XRGB8888, .label = "locachy-shot" };
-    int acquired = wl_shm_frame_begin(&frame, &spec, NULL);
-    if (acquired < 0) say("%s: no %dx%d overlay buffer: %s", spec.label, W, H, strerror(errno));
+    int acquired = wl_layer_frame_begin(&frame, lo, NULL, 0, W, H,
+                                        WL_SHM_FORMAT_XRGB8888, 0, "locachy-shot");
+    if (acquired < 0) say("locachy-shot: no %dx%d overlay buffer: %s", W, H, strerror(errno));
     if (acquired) return;
     uint32_t *px = frame.px;
     o->touch_handles = ptr.touch;

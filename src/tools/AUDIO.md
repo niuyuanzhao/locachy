@@ -65,8 +65,10 @@ WirePlumber finds closed is taken for unusable. So the order is fixed:
 
 ### Host vs. container audio boundary
 
-`/run/pipewire` and `/run/pulse` are `0700` owned by `pipewire:pipewire`, so
-only the audio daemons and root can traverse them. Application containers never
+`/run/pipewire` is `2710` owned by `pipewire:root` and `/run/pulse` is `0700`
+owned by `pipewire:pipewire`, so only the audio daemons and root can traverse
+them; the first also lets in a root program that gave up its capabilities, as
+the one that sends this computer's screen and sound does. Application containers never
 see the raw ALSA devices or the host/manager sockets: `locachy-app` bind-mounts
 only the `restricted/` socket directories into each container (binding the
 directory rather than the socket file ensures restarted audio daemons remain

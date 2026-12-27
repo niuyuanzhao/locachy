@@ -53,6 +53,10 @@ CLI = str(SRC / "link" / "locachy-storage")
 spec = importlib.util.spec_from_file_location("locachy_storage", SRC / "link" / "locachy_storage.py")
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
+# Do not use real boot markers or holder IDs when the test supplies fake devices.
+st.ARCHISO_DIR = OUT / "no-archiso"
+st.MEDIUM_DISK = st.ARCHISO_DIR / "medium-disk"
+st.SYS_DEV_BLOCK = OUT / "no-sys-dev-block"
 
 fails = 0
 
@@ -364,12 +368,13 @@ expect_error("install-spec: rejects unknown key",
 expect_error("install-spec: rejects raid10 with only 2 devices",
              lambda: st.parse_volume_spec("name=x,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid10"), "at least 4")
 
-volume_spec = st.parse_volume_spec("name=data,mode=format,dev=/dev/vdb,compute_storage=1,auto_mount=no,"
-                                   "mount_options=noatime,reserve_tail_mib=1024", encrypt_root=True)
+volume_spec = st.parse_volume_spec("name=data,mode=format,dev=/dev/vdb,compute_storage=1", encrypt_root=True)
+for option in ("auto_mount=no", "mount_options=noatime", "reserve_tail_mib=1024"):
+    expect_error(f"spec: {option.partition('=')[0]} is locachy-storage's alone, never silently dropped",
+                 lambda option=option: st.parse_volume_spec("name=x,mode=format,dev=/dev/vdb," + option), "unknown key")
 check("volume spec resolves root encryption and retains installer and storage fields",
       volume_spec["encrypt"] == "auto" and volume_spec["effective_encrypt"] == "luks"
-      and volume_spec["compute_storage"] and not volume_spec["auto_mount"]
-      and volume_spec["mount_options"] == "noatime" and volume_spec["reserve_tail_mib"] == 1024)
+      and volume_spec["compute_storage"])
 expect_error("volume spec rejects duplicate array devices",
              lambda: st.parse_volume_spec("name=a,mode=array,devs=/dev/vdb+/dev/vdb"), "duplicate device")
 expect_error("volume spec prevents filesystem changes on attach",
@@ -388,6 +393,7 @@ def partition(disk, label, *_plan):
     return disk + "1", "cccccccc-0000-0000-0000-00000000000" + ("1" if disk == first["path"] else "2")
 
 with patch.object(st, "_ensure_safe_target_disks") as safe, \
+     patch.object(st.shutil, "which", side_effect=lambda tool: "/usr/bin/" + tool) as which, \
      patch.object(st, "_partition_single_gpt", side_effect=partition) as gpt, \
      patch.object(st, "_run") as cmd, patch.object(st, "_format_luks_member", return_value="") as luks, \
      patch.object(st, "_probe_output", return_value=fs_id + "\n") as probe, patch.object(st, "_chown_fresh_filesystem") as chown, \
@@ -428,6 +434,49 @@ with patch.object(st, "_ensure_safe_target_disks") as safe, \
         name="busy-mapper", mode="format", devs=[first["path"]], encrypt="luks", **opts), "is registered")
     check("post-publish failure preserves the registered volume",
           st.get_volume("busy-mapper", root=fixture_root) is not None and save.call_count == 4)
+    close.side_effect = None
+    gpt.reset_mock()
+    which.side_effect = lambda tool: None if tool == "mkfs.btrfs" else "/usr/bin/" + tool
+    expect_error("a missing filesystem tool is found before the disk is touched", lambda: st.create_volume(
+        name="no-tool", mode="format", devs=[first["path"]], fs="btrfs", encrypt="luks", **opts), "not found: mkfs.btrfs")
+    check("nothing was partitioned without the filesystem tool", not gpt.called)
+    which.side_effect = lambda tool: "/usr/bin/" + tool
+    # Attaching with a passphrase: the new key is published only once it opens the volume.
+    safe.return_value = ([{**first, "fstype": "crypto_LUKS"}], [])
+    secret = OUT / "passphrase"
+    secret.write_text("x")
+    attach_keys = fixture_root / "etc/locachy/keys"
+    st._write_keyfile(attach_keys / "vol-again-0.key", b"the only key")
+    cmd.side_effect = st.StorageError("No key available with this passphrase.")
+    again = lambda: st.create_volume(name="again", mode="attach", devs=[first["path"]], passphrase_file=str(secret), **opts)
+    expect_error("attach with a wrong passphrase is refused", again, "No key available")
+    check("a wrong passphrase leaves the kept key and no other file",
+          {p.name: p.read_bytes() for p in attach_keys.glob("vol-again*")} == {"vol-again-0.key": b"the only key"},
+          str(sorted(p.name for p in attach_keys.glob("vol-again*"))))
+    cmd.side_effect = None
+    probe.side_effect = ["ext4\n", fs_id + "\n"]
+    with patch.object(st, "_unlock_luks_member", return_value="/dev/mapper/locachy-vol-again-0") as unlock:
+        again()
+    new_key = (attach_keys / "vol-again-0.key").read_bytes()
+    check("attach with the right passphrase publishes the new key and keeps the earlier one",
+          len(new_key) == 64 and (attach_keys / "vol-again-0.key.1").read_bytes() == b"the only key"
+          and unlock.call_args.args[2] == str(attach_keys / "vol-again-0.key")
+          and sorted(p.name for p in attach_keys.glob("vol-again*")) == ["vol-again-0.key", "vol-again-0.key.1"])
+    # Attaching with a keyfile: tried first too, before anything is renamed.
+    held = {p.name: p.read_bytes() for p in attach_keys.iterdir()}
+    st.remove_volume("again", root=fixture_root)
+    cmd.reset_mock()
+    cmd.side_effect = st.StorageError("No key available with this passphrase.")
+    other = lambda: st.create_volume(name="again", mode="attach", devs=[first["path"]], keyfile=str(secret), **opts)
+    expect_error("attach with a keyfile that does not fit is refused", other, "No key available")
+    check("a keyfile that does not fit is only tried, and leaves every kept key under its name",
+          "--test-passphrase" in cmd.call_args.args[0] and {p.name: p.read_bytes() for p in attach_keys.iterdir()} == held)
+    cmd.side_effect = None
+    probe.side_effect = ["ext4\n", fs_id + "\n"]
+    with patch.object(st, "_unlock_luks_member", return_value="/dev/mapper/locachy-vol-again-0"):
+        other()
+    check("attach with a keyfile that fits publishes it and keeps the earlier key",
+          (attach_keys / "vol-again-0.key").read_bytes() == b"x" and (attach_keys / "vol-again-0.key.2").read_bytes() == new_key)
 
 # 4. --root target creation + keyfile permissions (0700 dir / 0600 keyfile) + CLI status/list-disks/set-role/set-compute-storage/remove
 fixture_file = OUT / "lsblk.json"
@@ -478,6 +527,14 @@ check("keys: key directory is 0700 and keyfile is 0600",
       stat.S_IMODE(kdir.stat().st_mode) == 0o700
       and stat.S_IMODE(kf_path.stat().st_mode) == 0o600
       and len(kf_path.read_bytes()) == 64)
+# "remove" keeps a key: a new volume of the same name must not destroy it.
+kept_dir = OUT / "kept-keys"
+for text in (b"first", b"first", b"second", b"third"):
+    st._write_keyfile(kept_dir / "vol-pool-0.key", text)
+check("keys: a different key of the same name is kept beside the new one, never overwritten",
+      {p.name: p.read_bytes() for p in kept_dir.iterdir()} ==
+      {"vol-pool-0.key": b"third", "vol-pool-0.key.1": b"first", "vol-pool-0.key.2": b"second"},
+      str(sorted(p.name for p in kept_dir.iterdir())))
 
 # Register an encrypted volume entry referencing that keyfile to test remove preservation
 cfg = st.load_config(root=target_root)
@@ -597,10 +654,18 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAG
     for name in ("off", "None"):
         expect_error(f"live: {name!r} is not an alias for the root store",
                      lambda: st.set_compute_storage(name))
-    check("live: selects the mounted volume from an empty root store",
-          st.set_compute_storage("pool") == {"compute_storage": "pool", "changed": True}
-          and 'compute_storage="pool"' in rc_path.read_text(encoding="utf-8").splitlines()
-          and not setter_run.exists() and not root_compute.exists())
+    with patch.object(st, "prepare_podman_store", side_effect=st.StorageError("non-POSIX filesystem")), \
+         patch.object(st, "project_to_drives"):
+        expect_error("live: refuses a volume that cannot hold the Podman store", lambda: st.set_compute_storage("pool"), "non-POSIX")
+        check("live: that refusal leaves the setting", st.read_rc_value("compute_storage") == "")
+    with patch.object(st, "prepare_podman_store") as prepare, patch.object(st, "project_to_drives") as project:
+        check("live: selects the mounted volume from an empty root store",
+              st.set_compute_storage("pool") == {"compute_storage": "pool", "changed": True}
+              and 'compute_storage="pool"' in rc_path.read_text(encoding="utf-8").splitlines()
+              and not setter_run.exists() and not root_compute.exists())
+        check("live: the selected store is ready, and hidden in ~/Drives, before anyone fills it",
+              prepare.call_args_list == [call(volume_compute, st._primary_user_uid_gid())]
+              and project.call_args_list == ([call("pool", mountpoint)] if st.get_volume("pool")["role"] == "shared" else []))
 
     with patch.object(st, "umount_volume", side_effect=AssertionError("reached unmount")):
         expect_error("live: refuses to remove the active compute volume",
@@ -623,6 +688,26 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAG
         check(f"live: refusal preserves rc.conf and {kind}/ data",
               rc_path.read_bytes() == original_rc and data.read_text(encoding="utf-8") == "compute data")
         data.unlink()
+
+    # What Podman leaves when its last container and image are gone.
+    podman_store = volume_compute / "podman"
+    for path, text in {"db.sql": "sqlite", "vfs-containers/containers.json": "[]", "vfs-images/images.json": "[]\n",
+                       "vfs-layers/layers.json": "[]", "secrets/secrets.lock": "", "networks/netavark.lock": ""}.items():
+        (podman_store / path).parent.mkdir(parents=True, exist_ok=True)
+        (podman_store / path).write_text(text, encoding="utf-8")
+    for kept in ("vfs/dir", "volumes"):
+        (podman_store / kept).mkdir(parents=True)
+    check("live: Podman's own files of an emptied store are not data", not st._holds_compute_data(volume_compute))
+    for kind in ("containers", "images", "layers"):
+        index = podman_store / f"vfs-{kind}/{kind}.json"
+        for text in ('[{"id": "0"}]', "not json"):
+            index.write_text(text, encoding="utf-8")
+            check(f"live: a store whose {kind} index is {text!r} holds data", st._holds_compute_data(volume_compute))
+        index.write_text("[]", encoding="utf-8")
+    for kept in ("vfs/dir/0123", "volumes/results"):
+        (podman_store / kept).mkdir()
+        check(f"live: a store with {kept} holds data", st._holds_compute_data(volume_compute))
+        (podman_store / kept).rmdir()
 
     setter_env = setter_cgroups / "env-setter"
     setter_env.mkdir(parents=True)
@@ -666,6 +751,30 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAG
               and setter_lock.stat().st_ino == original_inode
               and shared_lock_available(setter_lock)
               and not root_compute.exists())
+    real_save = st.save_config
+    with patch.object(st, "project_to_drives") as project, patch.object(st, "unproject_from_drives") as unproject:
+        def publish_then_fail(cfg, *, root):
+            real_save(cfg, root=root)
+            raise st.StorageError("directory sync failed after rename")
+
+        with patch.object(st, "save_config", side_effect=publish_then_fail):
+            expect_error("role: directory sync failure does not undo a published compute role",
+                         lambda: st.set_role("pool", "compute"), "directory sync failed")
+        check("role: post-rename recovery follows the role actually on disk",
+              st.get_volume("pool")["role"] == "compute" and unproject.call_count == 2 and not project.called)
+        st.set_role("pool", "shared")
+    for guest in (setter_env, setter_cgroups / "vm-setter"):
+        guest.mkdir(exist_ok=True)
+        (guest / "cgroup.events").write_text("populated 1\n", encoding="utf-8")
+    with patch.object(st, "project_to_drives") as projection:
+        expect_error("role: a non-default shared volume cannot drop guest access while guests run",
+                     lambda: st.set_role("pool", "data"), "env-setter, vm-setter")
+        check("role: refused change leaves the volume role and projection untouched",
+              st.get_volume("pool")["role"] == "shared" and not projection.called)
+        for guest in (setter_env, setter_cgroups / "vm-setter"):
+            (guest / "cgroup.events").write_text("populated 0\n", encoding="utf-8")
+        check("role: permits the change after the guests stop", st.set_role("pool", "data")["role"] == "data")
+        st.set_role("pool", "shared")
     root_data = root_compute / "envs" / "fixture" / "rootfs" / "data"
     root_data.parent.mkdir(parents=True)
     root_data.touch()
@@ -754,9 +863,6 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     podman_mi.write_text(storage_mi(podman_volume, "rw", super_opts="rw,nosuid"), encoding="utf-8")
     expect_error("Podman mount: refuses superblock nosuid",
                  lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "superblock level")
-    podman_mi.write_text(storage_mi(podman_root.parent, volume_opts, tags="shared:17"), encoding="utf-8")
-    expect_error("Podman mount: refuses a shared parent outside the storage root",
-                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "suid submount that would propagate")
     check("Podman mount: a store directory that is not a mountpoint is not taken for one", not st.is_mountpoint(podman_dir))
 
     podman_mi.write_text(podman_parent_mi + podman_bind_mi, encoding="utf-8")
@@ -815,10 +921,9 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
         tags = "master:2 shared:17" if shared else "master:2"
         podman_mi.write_text(storage_mi(podman_volume, volume_opts, tags=tags), encoding="utf-8")
         mount_syscall.reset_mock()
-        expected = ([call(None, str(podman_volume), None, st.MS_PRIVATE, None)] if shared else []) + podman_mount_calls
-        check(f"Podman mount: private suid/nodev bind preserves noatime (shared parent: {shared})",
+        check(f"Podman mount: private suid/nodev bind preserves noatime and leaves its parent as it is (shared: {shared})",
               st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid) is True
-              and mount_syscall.call_args_list == expected and not umount_syscall.called
+              and mount_syscall.call_args_list == podman_mount_calls and not umount_syscall.called
               and st.path_has_nosuid(podman_volume) and not st.path_has_nosuid(podman_dir))
 
     hardened = storage_mi(podman_dir, volume_opts + ",nosymfollow", mount_id=202, parent_id=201, root=podman_root_field)
@@ -850,12 +955,52 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
               mount_syscall.call_args_list == podman_mount_calls
               and umount_syscall.call_args_list == [call(str(podman_dir), st.UMOUNT_NOFOLLOW)])
 
+# A projection belongs to a volume only if its superblock source and filesystem root both match.
+projection_top = OUT.resolve() / "projection-drives"
+projection_leaf = projection_top / "pool"
+projection_leaf.mkdir(parents=True)
+source_alias = OUT.resolve() / "projection-device"
+source_alias.symlink_to("/dev/fixture")
+source_mi = storage_mi(podman_volume, volume_opts, root="/@storage")
+with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_DRIVES_DIR=str(projection_top),
+                LOCACHY_STORAGE_MOUNTINFO=str(podman_mi)), patch.object(st, "ensure_drives_top", return_value=projection_top), \
+     patch.object(st, "_bind_apart") as mounts, patch.object(st, "_syscall_umount2") as unmounts:
+    for conflict in (storage_mi(projection_leaf, volume_opts, root="/@storage").replace("/dev/fixture", "/dev/usb"),
+                     storage_mi(projection_leaf, volume_opts, root="/@another-subvolume")):
+        podman_mi.write_text(source_mi + conflict, encoding="utf-8")
+        expect_error("projection: a foreign same-name mount is not adopted",
+                     lambda: st.project_to_drives("pool", podman_volume), "mount conflict")
+        expect_error("projection: a foreign same-name mount is not unmounted",
+                     lambda: st.unproject_from_drives("pool"), "mount conflict")
+        check("projection: a conflict causes no mount or unmount", not mounts.called and not unmounts.called)
+    projected_mi = storage_mi(projection_leaf, volume_opts, mount_id=222, root="/@storage").replace(
+        "/dev/fixture", str(source_alias).replace(" ", "\\040"))
+    podman_mi.write_text(source_mi + projected_mi, encoding="utf-8")
+    check("projection: lexical mount normalization still recognizes the same bind",
+          st._drives_projection(str(projection_leaf) + "/../pool", str(podman_volume) + "/.") is not None)
+    check("projection: the same mount root and resolved source are already projected",
+          st.project_to_drives("pool", podman_volume) == projection_leaf and not mounts.called)
+    st.unproject_from_drives("pool")
+    check("projection: the matching bind is unmounted", unmounts.call_args_list == [call(str(projection_leaf), st.UMOUNT_NOFOLLOW)])
+    podman_mi.write_text(source_mi, encoding="utf-8")
+
+    mounts.side_effect = lambda *args: podman_mi.write_text(source_mi + projected_mi, encoding="utf-8")
+    unmounts.side_effect = lambda *args: podman_mi.write_text(source_mi, encoding="utf-8")
+    with patch.object(st.os, "geteuid", return_value=0), patch.object(st, "_mask_projected_compute_dir") as mask:
+        mask.side_effect = st.StorageError("mask failed")
+        expect_error("projection: mask failure rolls back the new bind",
+                     lambda: st.project_to_drives("pool", podman_volume), "mask failed")
+        check("projection: no view remains after the failed mask", not st.is_mountpoint(projection_leaf))
+        mask.side_effect = None
+        check("projection: the same volume can be projected on retry", st.project_to_drives("pool", podman_volume) == projection_leaf
+              and st.is_mountpoint(projection_leaf))
+
 # Exercise the volume lifecycle against the same mount table with real locks and mocked mount operations.
 volume_ops = Mock()
-volume_cmd = ["mount", "-t", "ext4", "-o", "noatime,nosuid,nodev", "/dev/fixture", str(podman_volume)]
-volume_private = call.mount(None, str(podman_volume), None, st.MS_PRIVATE, None)
+volume_cmd = ["mount", "-t", "ext4", "-o", "noatime,nosuid,nodev", "--", "/dev/fixture", str(podman_volume)]
+volume_top = call.top(top=podman_root)
 volume_projection = call.project("pool", podman_volume)
-volume_ensure = call.ensure(podman_dir, owner_uid=podman_uid)
+volume_prepare = call.prepare(podman_dir.parent, (podman_uid, 0))
 compute_run = OUT / "unmount-compute-run"
 compute_run.mkdir()
 compute_cgroups = OUT / "unmount-compute-cgroups"
@@ -870,26 +1015,31 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
      patch.object(st, "resolve_volume_members", return_value=[{"present": True, "device_path": "/dev/fixture"}]), \
      patch.object(st, "_primary_user_uid_gid", return_value=(podman_uid, 0)), \
      patch.object(st, "read_rc_value", return_value="pool") as compute_setting, \
-     patch.object(st, "_run", volume_ops.run), patch.object(st, "_syscall_mount", volume_ops.mount), \
-     patch.object(st, "project_to_drives", volume_ops.project), patch.object(st, "ensure_podman_suid_mount", volume_ops.ensure), \
+     patch.object(st, "_run", volume_ops.run), patch.object(st, "ensure_drives_top", volume_ops.top), \
+     patch.object(st, "project_to_drives", volume_ops.project), patch.object(st, "prepare_podman_store", volume_ops.prepare), \
      patch.object(st, "_syscall_umount2", volume_ops.umount), patch.object(st, "unproject_from_drives", volume_ops.unproject):
     volume_ops.project.return_value = podman_volume
-    with patch.object(st.os, "geteuid", return_value=0):  # Simulate root only for mount, not for lock ownership checks.
+    with patch.object(st.os, "geteuid", return_value=0), \
+         patch.object(st, "_lock_volumes", side_effect=contextlib.nullcontext):  # root for the mount, not for lock ownership
         podman_mi.write_text("", encoding="utf-8")
         fresh = st.mount_volume("pool")
-        check("Volume mount: makes a fresh mount private before projection and Podman setup",
+        check("Volume mount: the first one shares the volumes' directory; the store is ready before it is projected",
               fresh["already_mounted"] is False
-              and volume_ops.mock_calls == [call.run(volume_cmd, check=True, timeout=60),
-                                            volume_private, volume_projection, volume_ensure]
+              and volume_ops.mock_calls == [volume_top, call.run(volume_cmd, check=True, timeout=60),
+                                            volume_prepare, volume_projection]
               and compute_setting.call_args_list == [call("compute_storage")])
+        podman_mi.write_text(storage_mi(podman_root / "beside", volume_opts), encoding="utf-8")
+        volume_ops.reset_mock()
+        st.mount_volume("pool")
+        check("Volume mount: nothing is stacked over a volume that is mounted already", not volume_ops.top.called)
 
         podman_mi.write_text(podman_parent_mi, encoding="utf-8")
         volume_ops.reset_mock()
-        volume_ops.ensure.side_effect = st.StorageError("cannot clear nosuid")
+        volume_ops.prepare.side_effect = st.StorageError("cannot clear nosuid")
         with contextlib.redirect_stderr(io.StringIO()) as log:
             existing = st.mount_volume("pool")
         check("Volume mount: already mounted still prepares Podman and reports failure as a warning",
-              existing["already_mounted"] is True and volume_ops.mock_calls == [volume_projection, volume_ensure]
+              existing["already_mounted"] is True and volume_ops.mock_calls == [volume_prepare, volume_projection]
               and "warning:" in log.getvalue() and "cannot clear nosuid" in log.getvalue())
 
         volume_ops.reset_mock()
@@ -908,6 +1058,14 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
     def get_locked_volume(_name):
         require_volume_lock()
         return volume
+
+    with patch.dict(os.environ, LOCACHY_DRIVES_DIR=str(projection_top)):
+        conflict = storage_mi(projection_leaf, volume_opts).replace("/dev/fixture", "/dev/foreign")
+        podman_mi.write_text(podman_parent_mi + podman_suid_mi + conflict, encoding="utf-8")
+        volume_ops.reset_mock()
+        expect_error("unmount: rejects foreign projection before touching the Podman mount",
+                     lambda: st.umount_volume("pool"), "mount conflict")
+        check("unmount: conflict performs no mount changes", not volume_ops.mock_calls)
 
     get_volume.side_effect = get_locked_volume
     podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
@@ -963,6 +1121,7 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
     with patch.object(st, "load_config", return_value={"volumes": [{"name": "pool"}]}):
         check("Volume unmount: shutdown skips the interactive workload check",
               st.umount_all() == {"unmounted": ["pool"], "errors": {}}
+              and os.environ.pop("DM_DISABLE_UDEV", "") == "1"  # udevd has ended: nothing waits for it
               and volume_ops.mock_calls == unmount_calls and shared_lock_available(volume_lock))
     populated.unlink()
     volume_ops.reset_mock()
@@ -997,6 +1156,16 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
     check("Volume unmount: a busy Podman mount leaves the volume and projection alone, and releases both locks",
           volume_ops.mock_calls == [podman_unmount]
           and shared_lock_available(volume_lock) and shared_lock_available(migration_lock))
+
+real_open = os.open
+with patch.object(st.lsys, "is_host_init_root", return_value=True), patch.object(st.os, "setns") as setns, \
+     patch.object(st.os, "open", side_effect=lambda path, *a, **k: real_open(str(path).replace("/proc/1/", "/proc/self/"), *a, **k)), \
+     patch.object(st.os, "chdir") as chdir, patch.object(st.os, "readlink", side_effect=["mnt:[2]", "mnt:[1]", "mnt:[1]", "mnt:[1]"]):
+    for _shell in range(2):
+        with st._lock_volumes(target_root):
+            pass
+    check("a change made in a terminal, with mounts of its own, is made in the host's, once",
+          setns.call_args_list == [call(ANY, os.CLONE_NEWNS)] and chdir.call_args_list == [call(os.getcwd())])
 
 # 5. Real mkfs.ext4 and mkfs.btrfs -d raid1 -m raid1 on sparse image files
 if shutil.which("mkfs.ext4"):
@@ -1057,11 +1226,6 @@ expect_error("reserve-tail: rejects negative --reserve-tail-mib",
              lambda: st.format_plan(200 * 1024**3, 512, -1), "0 or more")
 expect_error("reserve-tail: rejects reservation leaving < 1 GiB for volume",
              lambda: st.format_plan(2 * 1024**3, 512, 1500), "less than 1 GiB")
-expect_error("reserve-tail: install spec refuses reserve_tail_mib on attach",
-             lambda: st.parse_volume_spec("name=a,mode=attach,dev=/dev/nvme1n1p1,reserve_tail_mib=1024"), "mode=format")
-s_rt = st.parse_volume_spec("name=d,mode=format,dev=/dev/nvme1n1,fs=ext4,role=shared,reserve_tail_mib=51200")
-check("reserve-tail: parse_volume_spec reads reserve_tail_mib",
-      s_rt["reserve_tail_mib"] == 51200)
 
 # CLI refuses --reserve-tail-mib on --mode attach before touching any disk
 r_rt_bad = run_cli("create", "--name", "badrt", "--mode", "attach", "--role", "shared",
@@ -1105,23 +1269,52 @@ check("free-tail: blank disk reports usable bytes; missing START reports None",
       (st.free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": []}) or 0) > 9 * 1024**3
       and st.free_tail_bytes({"size": 10 * 1024**3, "log-sec": 512, "children": [{"type": "part", "size": 1024**3}]}) is None)
 
-# The live-medium probe must protect all physical ancestors, not only one PKNAME.
-def live_probe(argv, **kwargs):
-    raw = "/dev/mapper/live\n" if argv[0] == "findmnt" else (
-        "/dev/mapper/live crypt\n/dev/sda1 part\n/dev/sda disk\n/dev/sdb1 part\n/dev/sdb disk\n")
-    return subprocess.CompletedProcess(argv, 0, raw, "")
+# The live-medium probe must protect every physical ancestor, even when copied to RAM.
+archiso = OUT / "archiso-fixture"
+marker = archiso / "medium-disk"
+archiso.mkdir()
+mounted = lambda source: {"filesystems": [{"target": str(archiso / "bootmnt"), "source": source}]}
+with patch.object(st, "ARCHISO_DIR", archiso), patch.object(st, "MEDIUM_DISK", marker):
+    sources = {"/dev/mapper/live": "/dev/mapper/live crypt\n/dev/sda1 part\n/dev/sda disk\n/dev/sdb1 part\n/dev/sdb disk\n",
+               "/dev/sr0": "/dev/sr0 rom\n", "/dev/loop7": "/dev/loop7 loop\n",
+               "/dev/nvme3n1": "/dev/nvme3n1 disk\n"}
+    check("live medium: protect every underlying disk", st.live_medium_disks(mounted("/dev/mapper/live"),
+          output=lambda argv: sources[argv[-1]]) == {"/dev/sda", "/dev/sdb"})
+    check("live medium: an optical disc is its own whole device", st.live_medium_disks(mounted("/dev/sr0[/medium]"),
+          output=lambda argv: sources[argv[-1]]) == {"/dev/sr0"})
+    loop = OUT / "live-medium-sysfs/loop10073/loop"
+    loop.mkdir(parents=True)
+    backing = archiso / "img_dev" / "medium.iso"
+    (loop / "backing_file").write_text(str(backing) + "\n")
+    old_live = mounted("/dev/loop10073")
+    with patch.object(st, "SYS_BLOCK_DIR", loop.parents[1]):
+        expect_error("live medium: a boot loop without a reachable backing device is refused", lambda: st.live_medium_disks(
+            old_live, output=lambda argv: sources[argv[-1]]), "physical device")
+        old_live["filesystems"].append({"target": str(backing.parent), "source": "/dev/nvme3n1"})
+        check("live medium: follows a mounted image on older media to its disk", st.live_medium_disks(
+            old_live, output=lambda argv: sources[argv[-1]]) == {"/dev/nvme3n1"})
+    old_live = {"filesystems": [{"target": str(archiso / "airootfs"), "source": "/dev/loop10073"},
+                                {"target": str(archiso / "cowspace"), "source": "tmpfs"}]}
+    check("live medium: old copy-to-RAM boot with no marker or medium mount is allowed",
+          st.live_medium_disks(old_live, output=lambda argv: sources[argv[-1]]) == set())
+    def boot_probe(argv):
+        if argv[0] == "findmnt":
+            return json.dumps({"filesystems": [{"target": "/", "source": "airootfs"}]})
+        if "PTUUID" in ",".join(argv):
+            return json.dumps({"blockdevices": [{"path": "/dev/nvme3n1", "type": "disk", "ptuuid": "ca11-ab1e"}]})
+        return sources[argv[-1]]
 
-with patch.object(st.lsys, "capture_command", side_effect=live_probe):
-    check("live medium: protect every underlying disk", st.live_medium_disks() == {"/dev/sda", "/dev/sdb"})
+    def format_target():
+        return st._ensure_safe_target_disks(["/dev/nvme3n1"], mode="format", cfg={"volumes": []},
+                                            blockdevices=fixture_a["blockdevices"])
 
-# archiso started from an optical drive keeps /dev/srN mounted: lsblk names a rom, no disk. Mounted from a
-# directory, its SOURCE is DEVICE[/SUBDIRECTORY] unless findmnt is asked for the device alone.
-def live_rom(argv, **kwargs):
-    device = "/dev/sr0\n" if "--nofsroot" in argv or argv[0] == "lsblk" and argv[-1] == "/dev/sr0" else "/dev/sr0[/medium]\n"
-    return subprocess.CompletedProcess(argv, 0, device if argv[0] == "findmnt" else device.strip() + " rom\n", "")
-
-with patch.object(st.lsys, "capture_command", side_effect=live_rom):
-    check("live medium: an optical disc is its own whole device", st.live_medium_disks() == {"/dev/sr0"})
+    with patch.object(st, "_probe_output", side_effect=lambda argv, **_: boot_probe(argv)):
+        marker.write_text("CA11-AB1E\n", encoding="utf-8")
+        expect_error("live medium: format refuses its unmounted disk after copy to RAM", format_target, "live medium's disk")
+        marker.write_text("", encoding="utf-8")
+        expect_error("live medium: no destructive target when the medium has no recorded IDs", format_target, "is empty")
+        marker.write_text("taken-out\n", encoding="utf-8")
+        check("live medium: none is left once the recorded one was taken out", st.live_medium_disks() == set())
 
 # 5.6 Maintenance Windows partitions (locachy-winmaint): never formatted, never attached.
 def wm_part(path, uid, label, fstype, size, start, uuid=None):
@@ -1213,6 +1406,23 @@ expect_error("in use: attach refuses a mounted partition",
 nodes, _ = st._ensure_safe_target_disks(["/dev/sde1"], mode="attach", cfg={"schema": 1, "volumes": []},
                                         blockdevices=busy_tree)
 check("in use: an idle partition can still be attached", [n["path"] for n in nodes] == ["/dev/sde1"])
+# Device-mapper may hold an otherwise attachable filesystem before it appears in lsblk.
+claim_tree = [wm_disk("/dev/sdf", 64 * 1024**3, [busy_part("/dev/sdf1", 4, "ext4", **{"maj:min": "8:81"})])]
+holders = OUT / "sys-dev-block/8:81/holders"
+holders.mkdir(parents=True)
+(holders / "dm-7").symlink_to("../../../dm-7")  # Kernel-reported holder: its presence is enough.
+with patch.object(st, "SYS_DEV_BLOCK", OUT / "sys-dev-block"):
+    expect_error("attach refuses a kernel holder absent from lsblk", lambda: st.create_volume(
+        name="held", mode="attach", role="data", devs=["/dev/sdf1"], root=OUT / "held-target",
+        no_mount=True, blockdevices=claim_tree), "held by dm-7")
+    (OUT / "dm-7/dm").mkdir(parents=True)
+    (OUT / "dm-7/dm/name").write_text("backup-disk\n")
+    (holders / "dm-7").unlink()
+    (holders / "dm-7").symlink_to(OUT / "dm-7")
+    check("a device-mapper holder is named by its mapping",
+          st.busy_reason(*st.busy_nodes(claim_tree[0]["children"][0])[0]) == "held by dm-7 (backup-disk) /dev/sdf1")
+    check("kernel holder makes the partition unattachable in inventory", not st.list_disks(
+        root=OUT / "held-target", blockdevices=claim_tree)[0]["partitions"][0]["attachable"])
 # A mounted Btrfs on /dev/sdb1 and /dev/sde1: lsblk shows its mount point at the first alone, the kernel lists both.
 for member in ("sdb1", "sde1"):
     (OUT / "sys-btrfs/e6637f8e-8e41-40ef-b658-3b5acb94f808/devices" / member).mkdir(parents=True)
@@ -1304,6 +1514,18 @@ check("winmaint: CLI create --mode attach refuses Windows C: with the reason",
       and "winc" not in (wm_root / "etc/locachy/volumes.json").read_text(encoding="utf-8"),
       r_wm_att.stdout + r_wm_att.stderr)
 
+readonly_disk = wm_disk("/dev/sdf", 64 << 30, [dict(busy_part("/dev/sdf1", 4, "ext4"), ro=True, uuid="abcd-1234")])
+readonly_create = partial(st.create_volume, mode="attach", role="data", devs=["/dev/sdf1"], blockdevices=[readonly_disk])
+check("attach: accepts plain registration of a read-only partition",
+      readonly_create(name="readonly-offline", root=OUT / "readonly-target", no_mount=True)["fs_uuid"] == "abcd-1234")
+with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(OUT / "readonly-live.json")), \
+     patch.object(st, "mount_volume") as mount_readonly:
+    expect_error("attach: refuses to initiate a read-write mount of a read-only partition",
+                 lambda: readonly_create(name="readonly-rw"), "read-only")
+    check("attach: accepts a read-only mount of a read-only partition",
+          readonly_create(name="readonly-ro", mount_options="ro")["mount_options"] == "ro"
+          and mount_readonly.call_args_list == [call("readonly-ro")])
+
 # 5.7 Pre-udev boot auto-mount: null lsblk metadata enriched by blkid/sfdisk,
 #     sysfs dm lookup for missing /dev/mapper/<name>, and bounded missing-member retry.
 preudev_tree = [
@@ -1352,6 +1574,31 @@ with patch.object(st.lsys, "probe_blkid", side_effect=lambda p, **_kw: (
           and res_pre[0]["present"] is True
           and res_pre[0]["device_path"] == "/dev/nvme1n1p1",
           f"pnode={pnode} res={res_pre}")
+
+# The real probe must request PARTTYPE and still recognize an ESP when its GPT name is arbitrary.
+parttype = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+esp_item = busy_part("/dev/sdf1", 4, "vfat", partlabel="unusual", uuid="ABCD-1234")
+
+def lsblk_with_esp(columns, **kwargs):
+    if "PARTTYPE" not in columns.split(","):
+        raise AssertionError("the real lsblk probe must request PARTTYPE")
+    return [wm_disk("/dev/sdf", 64 * 1024**3, [dict(esp_item, parttype=parttype)])]
+
+with patch.object(st.lsys, "lsblk_devices", side_effect=lsblk_with_esp), \
+     patch.object(st, "live_medium_disks", return_value=set()), patch.object(st, "_partition_single_gpt", side_effect=no_disk_writes):
+    expect_error("format recognizes an unmounted ESP by its GPT type instead of its name", lambda: st.create_volume(
+        name="efi", mode="format", role="data", devs=["/dev/sdf"], root=OUT / "esp-target", no_mount=True),
+        "EFI System Partition")
+for fstype in ("crypto_LUKS", "LVM2_member", "linux_raid_member"):
+    closed = [wm_disk("/dev/sdf", 64 * 1024**3, [busy_part("/dev/sdf1", 4, fstype)])]
+    shown = {d["path"]: d for d in st.list_disks(root=OUT / "busy-root", blockdevices=closed)}["/dev/sdf"]
+    check(f"a disk with a closed {fstype} partition is listed as not available, with the reason",
+          not shown["available_for_format"] and not shown["in_use"] and shown["in_use_reason"] == f"/dev/sdf1 holds {fstype}",
+          json.dumps(shown)[:400])
+    expect_error(f"format refuses a disk with a closed {fstype} partition and says how to clear it",
+                 lambda closed=closed: st._ensure_safe_target_disks(
+                     ["/dev/sdf"], mode="format", cfg={"schema": 1, "volumes": []}, blockdevices=closed),
+                 f"/dev/sdf1 holds {fstype}. If nothing on it is needed any more, clear it first: sudo wipefs -a /dev/sdf")
 
 # Sysfs dm/name discovery for pre-udev mapper nodes
 fake_sys_block = OUT / "fake-sys-block"
@@ -1520,6 +1767,14 @@ try:
           and v_err["btrfs_stats"] == io_err_stats
           and "failed to probe btrfs device stats" not in err_buf.getvalue(),
           f"vol={v_err} stderr={err_buf.getvalue()!r}")
+
+    btrfs_mi.write_text("", encoding="utf-8")
+    left_open = dict(st.resolve_volume_members(st.load_config()["volumes"][0], blockdevices=fixture_a["blockdevices"])[0],
+                     mapper="locachy-vol-pool-0", mapper_open=True)
+    with patch.object(st, "resolve_volume_members", return_value=[left_open]):
+        v_open = st.status_report(blockdevices=fixture_a["blockdevices"])["volumes"][0]
+    check("status: an unmounted volume whose LUKS mapping is open says so",
+          not v_open["mounted"] and v_open["health"] == "still open" and "locachy-vol-pool-0" in v_open["error"], str(v_open))
 finally:
     st._btrfs_device_stats = orig_btrfs_stats
     for k in (
@@ -1622,6 +1877,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+from unittest.mock import patch
 
 OUT = Path(sys.argv[1])
 SRC = Path(sys.argv[2])
@@ -1663,6 +1920,8 @@ env = dict(os.environ,
            LOCACHY_STORAGE_ROOT=str(sroot),
            LOCACHY_DRIVES_DIR=str(drives),
            LOCACHY_STORAGE_RC=str(rcfile),
+           LOCACHY_COMPUTE_RUN=str(OUT / "ns-compute-run"),
+           LOCACHY_COMPUTE_CGROUP=str(OUT / "ns-compute-cgroup"),
            LOCACHY_STORAGE_LSBLK_JSON=str(fixture))
 
 fails = 0
@@ -1675,9 +1934,27 @@ def check(name, ok, detail=""):
 def run(*args):
     return subprocess.run(["python3", CLI, *args], env=env, capture_output=True, text=True, timeout=30)
 
+# Set up the shared root before the competing volume arrives, like the drives daemon.
+sys.path.insert(0, str(SRC / "link"))
+from locachy_storage import ensure_drives_top
+ensure_drives_top(top=drives)
+
+# A foreign volume pre-empting the same leaf is not mounted over or unmounted.
+leaf = drives / "scratch"
+leaf.mkdir()
+subprocess.run(["mount", "-t", "tmpfs", "foreign", str(leaf)], check=True)
+(leaf / "foreign.txt").touch()
+for argv in (("set-role", "scratch", "shared"), ("umount", "scratch")):
+    conflict = run(*argv)
+    check(f"projection: {argv[0]} reports foreign mount, leaves both volumes and role intact",
+          conflict.returncode != 0 and "mount conflict" in conflict.stderr and (leaf / "foreign.txt").is_file()
+          and (mp / "hello.txt").is_file() and json.loads(vfile.read_text())["volumes"][0]["role"] == "compute",
+          conflict.stdout + conflict.stderr)
+subprocess.run(["umount", str(leaf)], check=True)
+
 # Toggle compute -> shared: projects into ~/Drives/scratch with nosuid,nodev
 r1 = run("set-role", "scratch", "shared")
-proj_file = drives / "scratch" / "hello.txt"
+proj_file = leaf / "hello.txt"
 mi_lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
 proj_opts = ""
 for ln in mi_lines:
@@ -1702,6 +1979,46 @@ r3 = run("set-role", "scratch", "compute")
 check("projection: set-role data->compute removes ~/Drives/<name> projection cleanly",
       r3.returncode == 0 and not (drives / "scratch").exists() and (mp / "hello.txt").is_file(),
       r3.stdout + r3.stderr)
+
+# A volume with the Podman store in it, mounted before two services start: the unmount reaches the slave.
+import locachy_storage as st
+os.environ.update(env, LOCACHY_STORAGE_ROOT=str(OUT / "ns-shared"))
+vol, device = OUT / "ns-shared/keep", "/dev/mapper/locachy-vol-ns-keep"
+store = vol / "locachy-compute/podman"
+vol.mkdir(parents=True)
+ensure_drives_top(top=vol.parent)
+subprocess.run(["mount", "-t", "tmpfs", "-o", "nosuid,nodev,mode=755", device, str(vol)], check=True)
+st.prepare_podman_store(store.parent, (0, 0))
+(store / "layer").touch()
+shown = st.project_to_drives("keep", vol)
+check("store: set-ID works in it alone, and ~/Drives shows neither it nor its mount",
+      not st.path_has_nosuid(store) and st.path_has_nosuid(vol) and st.path_has_nosuid(shown)
+      and (store / "layer").is_file() and not any((shown / "locachy-compute").iterdir()))
+services = {}
+for how in ("slave", "private"):
+    services[how] = subprocess.Popen(["unshare", "--mount", "--propagation", how, "sleep", "60"])
+    while Path(f"/proc/{services[how].pid}/comm").read_text() != "sleep\n":
+        time.sleep(0.01)
+both = st._mount_holders(device)
+st._syscall_umount2(str(store))
+st.unproject_from_drives("keep")
+subprocess.run(["umount", str(vol)], check=True)
+left = st._mount_holders(device)
+check("unmount: a namespace that follows the host's lets go of the volume, its store and its projection",
+      len(both) == 3 and not any(f"pid {services['slave'].pid}," in name for name in left), f"{both} {left}")
+check("unmount: what still holds the volume is named", len(left) == 1
+      and left[0].startswith(f"sleep (pid {services['private'].pid}, "), str(left))
+with patch.object(st, "_find_dm_for_mapper", return_value=("dm-9", 253, 9)), \
+     patch.object(st, "_run", side_effect=st.StorageError("Device or resource busy")):
+    try:
+        st._close_luks_member("locachy-vol-ns-keep")
+        message = ""
+    except st.StorageError as exc:
+        message = str(exc)
+check("unmount: a mapping that cannot be closed says who holds it", "still open" in message and left[0] in message, message)
+for service in services.values():
+    service.kill()
+    service.wait()
 
 sys.exit(0 if fails == 0 else 1)
 PYEOF

@@ -272,39 +272,6 @@ static void keyboard_unfocus(void)
     if (w.compose) xkb_compose_state_reset(w.compose);
 }
 
-static void key_changed(uint32_t code, int down)
-{
-    if (base_raw_emit && w.xkb.st) {
-        xkb_keysym_t sym = xkb_state_key_get_one_sym(w.xkb.st, code + 8);
-        int local = 0;
-        if (down && !(base_raw_exclusive && base_raw_exclusive())) {
-            /* Modifiers arrive after the key; include the pressed key's
-             * modifier role for local modifier-only bindings. */
-            int held = w.mods | keys_sym_modifier(sym);
-            int action = keys_action_for(-1, (int)code, held);
-            local = key_action_is_system(action);
-        }
-        raw_key(code, sym, (uint32_t)down, local);
-        w.events++;
-    }
-    if (!down) {
-        if (code == w.repeat_code) stop_repeat();
-        klen = keys_purge_repeats(keyq, sizeof keyq[0], KEYS, khead, klen, code);
-        return;
-    }
-    key_pressed(code, 0);
-    if (w.xkb.map && w.repeat_rate > 0 && xkb_keymap_key_repeats(w.xkb.map, code + 8) && w.repeat_fd >= 0) {
-        long interval = 1000000000L / w.repeat_rate;
-        struct itimerspec t = {
-            .it_value = { w.repeat_delay / 1000, (long)(w.repeat_delay % 1000) * 1000000L },
-            .it_interval = { interval / 1000000000L, interval % 1000000000L },
-        };
-        if (t.it_value.tv_sec == 0 && t.it_value.tv_nsec == 0) t.it_value.tv_nsec = 1;
-        w.repeat_code = code;
-        timerfd_settime(w.repeat_fd, 0, &t, NULL);
-    }
-}
-
 /* wl_keyboard events in wayland.xml. */
 static int keyboard_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
                           union wl_argument *a)
@@ -324,10 +291,41 @@ static int keyboard_event(const void *impl, void *target, uint32_t opcode, const
         w.keyboard_serial = a[0].u; w.keyboard_focused = 1; w.keyboard_focus_generation++;
         break;
     case 2: keyboard_unfocus(); break; /* leave */
-    case 3: /* key */
+    case 3: { /* key */
         w.keyboard_serial = a[0].u;
-        key_changed(a[2].u, a[3].u == WL_KEYBOARD_KEY_STATE_PRESSED);
+        uint32_t code = a[2].u;
+        int down = a[3].u == WL_KEYBOARD_KEY_STATE_PRESSED;
+        if (base_raw_emit && w.xkb.st) {
+            xkb_keysym_t sym = xkb_state_key_get_one_sym(w.xkb.st, code + 8);
+            int local = 0;
+            if (down && !(base_raw_exclusive && base_raw_exclusive())) {
+                /* Modifiers arrive after the key; include the pressed key's
+                 * modifier role for local modifier-only bindings. */
+                int held = w.mods | keys_sym_modifier(sym);
+                int action = keys_action_for(-1, (int)code, held);
+                local = key_action_is_system(action);
+            }
+            raw_key(code, sym, (uint32_t)down, local);
+            w.events++;
+        }
+        if (!down) {
+            if (code == w.repeat_code) stop_repeat();
+            klen = keys_purge_repeats(keyq, sizeof keyq[0], KEYS, khead, klen, code);
+            break;
+        }
+        key_pressed(code, 0);
+        if (w.xkb.map && w.repeat_rate > 0 && xkb_keymap_key_repeats(w.xkb.map, code + 8) && w.repeat_fd >= 0) {
+            long interval = 1000000000L / w.repeat_rate;
+            struct itimerspec t = {
+                .it_value = { w.repeat_delay / 1000, (long)(w.repeat_delay % 1000) * 1000000L },
+                .it_interval = { interval / 1000000000L, interval % 1000000000L },
+            };
+            if (t.it_value.tv_sec == 0 && t.it_value.tv_nsec == 0) t.it_value.tv_nsec = 1;
+            w.repeat_code = code;
+            timerfd_settime(w.repeat_fd, 0, &t, NULL);
+        }
         break;
+    }
     case 4: /* modifiers */
         if (klen == 0) wl_backend_live_modifiers();
         if (w.keyboard_focused) w.keyboard_serial = a[0].u;
@@ -344,17 +342,13 @@ static int keyboard_event(const void *impl, void *target, uint32_t opcode, const
 
 /* ---- the pointer ---- */
 
-static int picture_coord(wl_fixed_t v, int logical, int pixel)
+static int picture_coord(wl_fixed_t v, int y)
 {
+    int layer = y && w.content.layer;
+    int logical = layer ? w.layer_h : y ? w.logical_h : w.logical_w;
+    int pixel = layer ? w.layer_px_h : y ? w.pixel_h : w.pixel_w;
     double p = wl_fixed_to_double(v);
-    return (int)floor(logical > 0 ? p * pixel / logical : p);
-}
-
-static int picture_x(wl_fixed_t x) { return picture_coord(x, w.logical_w, w.pixel_w); }
-static int picture_y(wl_fixed_t y)
-{
-    if (!w.content.layer) return picture_coord(y, w.logical_h, w.pixel_h);
-    return picture_coord(y, w.layer_h, w.layer_px_h) - w.card_y;
+    return (int)floor(logical > 0 ? p * pixel / logical : p) - (layer ? w.card_y : 0);
 }
 
 /* The cursor the base asked for, at the window's scale (in whole pixels:
@@ -385,38 +379,6 @@ static void pointer_unfocus(void)
     w.events++;
 }
 
-static void button_changed(uint32_t serial, uint32_t button, int pressed)
-{
-    w.button_serial = serial;
-    if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) return;
-    if (pressed && !w.touch_press_active) {
-        w.press_serial = serial;
-        wl_data_pointer_pressed();
-    }
-    pointer_window_button((int)button, pressed);
-    w.events++;
-}
-
-/* One frame's scrolling: a wheel's in its own steps (high resolution ones
- * as parts), a touchpad's or TrackPoint's in SCROLL_PIXELS a step. */
-static void scroll_frame(void)
-{
-    if (w.axis.axes) {
-        int source = w.axis.source ? w.axis.source : SCROLL_WHEEL;
-        double d[2] = { w.axis.v[0] / SCROLL_PIXELS, w.axis.v[1] / SCROLL_PIXELS };
-        for (int i = 0; source == SCROLL_WHEEL && i < 2; i++) {
-            if (w.axis.value120_axes & (1 << i)) d[i] = w.axis.v120[i] / 120.0;
-            else if (w.axis.disc[i]) d[i] = w.axis.disc[i];
-        }
-        if (source != w.last_axis_source) w.active_axes = 0;
-        w.active_axes = (w.active_axes & ~w.axis.axes) | (d[0] != 0 ? 1 : 0) | (d[1] != 0 ? 2 : 0);
-        w.last_axis_source = w.active_axes ? source : SCROLL_NONE;
-        pointer_window_scroll(source, d[0], d[1], w.axis.axes);
-        w.events++;
-    }
-    memset(&w.axis, 0, sizeof w.axis);
-}
-
 /* wl_pointer events in wayland.xml; an axis is 0 vertical or 1 horizontal. */
 static int pointer_wire_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
                               union wl_argument *a)
@@ -425,23 +387,48 @@ static int pointer_wire_event(const void *impl, void *target, uint32_t opcode, c
     int axis = opcode >= 8 ? a[0].u != WL_POINTER_AXIS_VERTICAL_SCROLL : 0; /* axis_discrete, axis_value120 */
     switch (opcode) {
     case 0: /* enter */
-        w.enter_serial = a[0].u;
-        show_cursor();
-        pointer_window_motion(picture_x(a[2].f), picture_y(a[3].f));
+    case 2: { /* motion */
+        int at = opcode == 0 ? 2 : 1;
+        if (opcode == 0) { w.enter_serial = a[0].u; show_cursor(); }
+        pointer_window_motion(picture_coord(a[at].f, 0), picture_coord(a[at + 1].f, 1));
         w.events++;
         break;
+    }
     case 1: pointer_unfocus(); break; /* leave */
-    case 2: /* motion */
-        pointer_window_motion(picture_x(a[1].f), picture_y(a[2].f));
+    case 3: { /* button */
+        uint32_t serial = a[0].u, button = a[2].u;
+        int pressed = a[3].u == WL_POINTER_BUTTON_STATE_PRESSED;
+        w.button_serial = serial;
+        if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) break;
+        if (pressed && !w.touch_press_active) {
+            w.press_serial = serial;
+            wl_data_pointer_pressed();
+        }
+        pointer_window_button((int)button, pressed);
         w.events++;
         break;
-    case 3: button_changed(a[0].u, a[2].u, a[3].u == WL_POINTER_BUTTON_STATE_PRESSED); break;
+    }
     case 4: /* axis */
         if (a[1].u > WL_POINTER_AXIS_HORIZONTAL_SCROLL) break;
         w.axis.v[a[1].u] += wl_fixed_to_double(a[2].f);
         w.axis.axes |= 1 << a[1].u;
         break;
-    case 5: scroll_frame(); break;
+    case 5: /* scroll frame: wheel steps or fractions; smooth units in SCROLL_PIXELS */
+        if (w.axis.axes) {
+            int source = w.axis.source ? w.axis.source : SCROLL_WHEEL;
+            double d[2] = { w.axis.v[0] / SCROLL_PIXELS, w.axis.v[1] / SCROLL_PIXELS };
+            for (int i = 0; source == SCROLL_WHEEL && i < 2; i++) {
+                if (w.axis.value120_axes & (1 << i)) d[i] = w.axis.v120[i] / 120.0;
+                else if (w.axis.disc[i]) d[i] = w.axis.disc[i];
+            }
+            if (source != w.last_axis_source) w.active_axes = 0;
+            w.active_axes = (w.active_axes & ~w.axis.axes) | (d[0] != 0 ? 1 : 0) | (d[1] != 0 ? 2 : 0);
+            w.last_axis_source = w.active_axes ? source : SCROLL_NONE;
+            pointer_window_scroll(source, d[0], d[1], w.axis.axes);
+            w.events++;
+        }
+        memset(&w.axis, 0, sizeof w.axis);
+        break;
     case 6: /* axis_source */
         w.axis.source = a[0].u == WL_POINTER_AXIS_SOURCE_FINGER ? SCROLL_FINGER :
                         a[0].u == WL_POINTER_AXIS_SOURCE_CONTINUOUS ? SCROLL_CONTINUOUS : SCROLL_WHEEL;
@@ -451,13 +438,10 @@ static int pointer_wire_event(const void *impl, void *target, uint32_t opcode, c
         if (!w.axis.source) w.axis.source = w.last_axis_source;
         break;
     case 8: /* axis_discrete */
-        w.axis.axes |= 1 << axis;
-        w.axis.disc[axis] += a[1].i;
-        break;
     case 9: /* axis_value120 */
-        w.axis.value120_axes |= 1 << axis;
         w.axis.axes |= 1 << axis;
-        w.axis.v120[axis] += a[1].i;
+        if (opcode == 8) w.axis.disc[axis] += a[1].i;
+        else { w.axis.value120_axes |= 1 << axis; w.axis.v120[axis] += a[1].i; }
         break;
     }
     return 0;
@@ -487,7 +471,7 @@ static int touch_event(const void *impl, void *target, uint32_t opcode, const st
             w.press_serial = a[0].u;
             wl_data_pointer_pressed();
         }
-        pointer_window_touch(POINTER_TOUCH_DOWN, a[3].i, picture_x(a[4].f), picture_y(a[5].f));
+        pointer_window_touch(POINTER_TOUCH_DOWN, a[3].i, picture_coord(a[4].f, 0), picture_coord(a[5].f, 1));
         w.events++;
         break;
     case 1: /* up */
@@ -501,7 +485,7 @@ static int touch_event(const void *impl, void *target, uint32_t opcode, const st
         w.events++;
         break;
     case 2: /* motion */
-        pointer_window_touch(POINTER_TOUCH_MOVE, a[1].i, picture_x(a[2].f), picture_y(a[3].f));
+        pointer_window_touch(POINTER_TOUCH_MOVE, a[1].i, picture_coord(a[2].f, 0), picture_coord(a[3].f, 1));
         w.events++;
         break;
     case 4: touch_unfocus(); break; /* cancel */
@@ -606,33 +590,36 @@ static void apply_size(void)
     w.events++;
 }
 
+/* Decoration and xdg-surface both have one event; dispatch with the proxy role. */
+static int shell_configure(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                           union wl_argument *a)
+{
+    (void)msg;
+    if (opcode != 0) return 0;
+    if (impl) w.decoration_mode = a[0].u == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE ? 2 : 1;
+    else { xdg_surface_ack_configure(target, a[0].u); w.configured = 1; apply_size(); }
+    return 0;
+}
+
 /* The close button or the compositor's close binding: K_CLOSE for the
  * program's own quit, once while it waits to be read. Asked again within
  * CLOSE_AGAIN_S of the program reading it, with no key_close_kept() since,
  * the program does not know K_CLOSE (or is stuck): it ends, as before. */
-static void toplevel_close(void)
-{
-    if (w.close_state == CLOSE_QUEUED) return;
-    if (w.close_state == CLOSE_READ && base_monotonic() - w.close_read_at < CLOSE_AGAIN_S) {
-        w.closed = 1; w.events++;
-        return;
-    }
-    w.close_state = CLOSE_QUEUED;
-    put_key(K_CLOSE, "", XKB_KEY_NoSymbol, 0, 0);
-}
-
-static void decoration_configure(void *data, struct zxdg_toplevel_decoration_v1 *decoration, uint32_t mode)
-{ (void)data; (void)decoration; w.decoration_mode = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE ? 2 : 1; }
-
-static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = { .configure = decoration_configure };
-
 static int toplevel_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
                           union wl_argument *a)
 {
     (void)impl; (void)target; (void)msg;
     switch (opcode) {
     case 0: w.pending_w = a[0].i; w.pending_h = a[1].i; break; /* configure */
-    case 1: toplevel_close(); break;
+    case 1: /* close */
+        if (w.close_state == CLOSE_QUEUED) break;
+        if (w.close_state == CLOSE_READ && base_monotonic() - w.close_read_at < CLOSE_AGAIN_S) {
+            w.closed = 1; w.events++;
+            break;
+        }
+        w.close_state = CLOSE_QUEUED;
+        put_key(K_CLOSE, "", XKB_KEY_NoSymbol, 0, 0);
+        break;
     case 2: /* configure_bounds */
         w.bounds_w = a[0].i > 0 ? a[0].i : 0;
         w.bounds_h = a[1].i > 0 ? a[1].i : 0;
@@ -640,11 +627,6 @@ static int toplevel_event(const void *impl, void *target, uint32_t opcode, const
     }
     return 0;
 }
-
-static void surface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
-{ (void)data; xdg_surface_ack_configure(surface, serial); w.configured = 1; apply_size(); }
-
-static const struct xdg_surface_listener surface_listener = { .configure = surface_configure };
 
 static void layer_configured(struct wl_layer_output *o, int resized, void *arg)
 {
@@ -706,23 +688,21 @@ static int registry_event(const void *impl, void *target, uint32_t opcode, const
     struct wl_registry *registry = target;
     uint32_t name = a[0].u, version = a[2].u;
     const char *interface = a[1].s;
-    static const struct { const struct wl_interface *type; uint32_t max; void *slot; const void *listener; } globals[] = {
-        { &wl_compositor_interface, 6, &w.compositor, NULL },
-        { &wl_shm_interface, 1, &w.shm, NULL },
-        { &xdg_wm_base_interface, 5, &w.wm_base, &wm_listener },
-        { &zwlr_layer_shell_v1_interface, 4, &w.layer_shell, NULL },
-        { &wp_fractional_scale_manager_v1_interface, 1, &w.fractional, NULL },
-        { &zxdg_decoration_manager_v1_interface, 1, &w.decorations, NULL },
-        { &wp_viewporter_interface, 1, &w.viewporter, NULL },
-        { &wl_seat_interface, 8, &w.seat, NULL },
-        { &zwp_text_input_manager_v3_interface, 1, &w.text_input_manager, NULL },
+    static const struct wl_binding globals[] = {
+        { .type = &wl_compositor_interface, .max = 6, .slot = &w.compositor, .min = 4 },
+        { .type = &wl_shm_interface, .max = 1, .slot = &w.shm, .listener = NULL },
+        { .type = &xdg_wm_base_interface, .max = 5, .slot = &w.wm_base, .listener = &wm_listener },
+        { .type = &zwlr_layer_shell_v1_interface, .max = 4, .slot = &w.layer_shell, .listener = NULL },
+        { .type = &wp_fractional_scale_manager_v1_interface, .max = 1, .slot = &w.fractional, .listener = NULL },
+        { .type = &zxdg_decoration_manager_v1_interface, .max = 1, .slot = &w.decorations, .listener = NULL },
+        { .type = &wp_viewporter_interface, .max = 1, .slot = &w.viewporter, .listener = NULL },
+        { .type = &wl_seat_interface, .max = 8, .slot = &w.seat, .bit = 1 },
+        { .type = &zwp_text_input_manager_v3_interface, .max = 1, .slot = &w.text_input_manager, .listener = NULL },
     };
-    for (size_t i = 0; i < sizeof globals / sizeof *globals; i++) {
-        const struct wl_interface *type = globals[i].type;
-        if (type == &wl_compositor_interface && (w.compositor || version < 4)) continue;
-        if (type == &wl_seat_interface && w.seat) continue;
-        if (!wl_bind_once(registry, name, interface, version, type, globals[i].max,
-                          globals[i].slot, globals[i].listener, NULL)) continue;
+    const struct wl_binding *bound = wl_bind_table(registry, name, interface, version, globals,
+        sizeof globals / sizeof *globals, w.seat ? 0 : 1);
+    if (bound) {
+        const struct wl_interface *type = bound->type;
         if (type == &wl_compositor_interface) w.cursor.compositor = w.compositor;
         else if (type == &wl_seat_interface && w.seat) {
             w.seat_name = name;
@@ -733,7 +713,6 @@ static int registry_event(const void *impl, void *target, uint32_t opcode, const
             if (!w.text_input_manager_name) w.text_input_manager_name = name;
             text_input_open();
         } else if (type == &wp_viewporter_interface) w.cursor.viewporter = w.viewporter;
-        break;
     }
     wl_data_global(registry, name, interface, version);
     return 0;
@@ -913,7 +892,8 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
                 "an ordinary window with the compositor's frame instead of an overlay");
         }
         w.xdg_surface = xdg_wm_base_get_xdg_surface(w.wm_base, w.content.surf);
-        xdg_surface_add_listener(w.xdg_surface, &surface_listener, NULL);
+        if (!w.xdg_surface || wl_proxy_add_dispatcher((struct wl_proxy *)w.xdg_surface, shell_configure, NULL, NULL) < 0)
+            goto fail;
         w.toplevel = xdg_surface_get_toplevel(w.xdg_surface);
         if (!w.toplevel || wl_proxy_add_dispatcher((struct wl_proxy *)w.toplevel, toplevel_event, NULL, NULL) < 0)
             goto fail;
@@ -922,7 +902,9 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
          * first commit, so the first configure already has it. */
         if (w.decorations) {
             w.decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(w.decorations, w.toplevel);
-            zxdg_toplevel_decoration_v1_add_listener(w.decoration, &decoration_listener, NULL);
+            static const int decoration_role;
+            if (!w.decoration || wl_proxy_add_dispatcher((struct wl_proxy *)w.decoration, shell_configure,
+                                                        &decoration_role, NULL) < 0) goto fail;
             zxdg_toplevel_decoration_v1_set_mode(w.decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         }
         xdg_toplevel_set_title(w.toplevel, title && *title ? title : "LOCachy");

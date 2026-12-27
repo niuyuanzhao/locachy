@@ -113,8 +113,12 @@ def drag_case(layout, name, output, edge, target, client_decorated, bar):
         min_y = min(value[1] for value in outputs.values())
         max_x = max(value[0] + value[2] for value in outputs.values())
         max_y = max(value[1] + value[3] for value in outputs.values())
+        # Across a held inner edge by the target output's middle, which every
+        # neighbor reaches along the edge that they share.
+        ox, oy, ow, oh, scale = outputs[output]
         call(OUT / "drag", round(start_x - min_x), round(start_y - min_y),
-             round(target[0] - min_x), round(target[1] - min_y), round(max_x - min_x), round(max_y - min_y))
+             round(target[0] - min_x), round(target[1] - min_y), round(max_x - min_x), round(max_y - min_y),
+             round(ox + ow / 2 - min_x), round(oy + oh / 2 - min_y))
         time.sleep(.15)
         images = capture(label + "-after")
         actual = {n: box(image) for n, image in images.items()}
@@ -123,7 +127,6 @@ def drag_case(layout, name, output, edge, target, client_decorated, bar):
         cw, ch = int(cw), int(ch)
         state_lines = [line for line in log.read_text().splitlines() if line.startswith("states")]
         states = set(map(int, state_lines[-1].split()[1:]))
-        ox, oy, ow, oh, scale = outputs[output]
         # Actual bar uses nearest Terminus height, then rounds logical reservation up.
         panel = bar
         uw, uh = int(ow), int(oh) - panel
@@ -156,11 +159,12 @@ def drag_case(layout, name, output, edge, target, client_decorated, bar):
         stop(process)
 
 
-def panel_height(scale):
+def panel_height(width, scale):
     sizes = (12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56, 64)
     want = int(18 * scale + .5)
     best = min(sizes, key=lambda n: (abs(n - want), -n))
-    return math.ceil((best * 3 // 2) / scale)
+    # The bar takes two rows on a screen narrower than 900 (BAR_TWO_ROW_NARROW_W).
+    return math.ceil((best * 3 // 2) / scale) * (2 if width < 900 else 1)
 
 
 # Coordinates are the shared monitor model's logical coordinates, not physical.
@@ -205,7 +209,7 @@ try:
         for decorated in (False, True):
             for n in sorted(outputs):
                 x, y, width, height, scale = outputs[n]
-                panel = panel_height(scale)
+                panel = panel_height(width, scale)
                 cases = [
                     ("left", (x + 1, y + height / 2)),
                     ("right", (x + width - 2, y + height / 2)),

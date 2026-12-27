@@ -24,7 +24,7 @@ for mode in plain sanitize; do
     # shellcheck disable=SC2086
     gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" \
         -DCONFIG_GIO -DCLOUD_LIST='"/run/bin/files-cloud-list"' "$src/tools/test-files.c" \
-        -Wl,--wrap=renameat2 -Wl,--wrap=close $BASE_TEST_LINK -o "$out/test-files-$mode"
+        -Wl,--wrap=renameat2 -Wl,--wrap=close -Wl,--wrap=readdir -Wl,--wrap=fsync -Wl,--wrap=read -Wl,--wrap=write -Wl,--wrap=unlink -Wl,--wrap=unlinkat $BASE_TEST_LINK -o "$out/test-files-$mode"
     # The test user cannot enter the builder's home: the binaries are copied in.
     run_rc=0
     unshare --map-auto --map-root-user --mount sh -c '

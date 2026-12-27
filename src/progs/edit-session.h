@@ -64,9 +64,8 @@ struct edit_session_state {
  * use. Missing sessions return ENOENT and never create directories. Failed
  * loads/writes retain the old checkpoint. Saving over malformed existing
  * state is refused; explicit remove is required to discard it. */
-int edit_session_save(const char *name, const struct edit_session_state *state, int clean);
-/* As save, but refuse any existing name atomically (EEXIST). */
-int edit_session_create(const char *name, const struct edit_session_state *state, int clean);
+/* With create set, refuse to replace an existing session. */
+int edit_session_save(const char *name, const struct edit_session_state *state, int clean, int create);
 int edit_session_load(const char *name, struct edit_session_state *state);
 void edit_session_free(struct edit_session_state *state);
 int edit_session_remove(const char *name);

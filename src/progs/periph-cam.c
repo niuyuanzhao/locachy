@@ -1,6 +1,7 @@
 /* Local V4L2 capture and remote PipeWire camera sources. */
 #include "base.h"
 #include "exec.h"
+#include "file-io.h"
 #include "periph-internal.h"
 
 #include <dirent.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/videodev2.h>
@@ -51,8 +53,6 @@ static int camera_ioctl(int fd, unsigned long request, void *arg)
     do r = ioctl(fd, request, arg); while (r < 0 && errno == EINTR);
     return r;
 }
-
-static int video_entry(const struct dirent *entry) { return periph_node_named(entry, "video"); }
 
 static void add_mode(int fd, struct periph_cam_dev *dev, uint8_t wire, uint32_t w, uint32_t h, int discrete)
 {
@@ -94,9 +94,9 @@ int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, 
     }
     if (!rc_get("face_camera", face, sizeof face)) face[0] = 0;
     const char *face_real = face[0] ? realpath(face, reserved) : NULL;
-    struct dirent **entries;
-    int count = scandir(root, &entries, video_entry, periph_node_order);
-    if (count < 0) return errno == ENOENT ? 0 : -1;
+    struct dirent **entries = NULL;
+    int count = periph_scan_nodes(root, "video", &entries);
+    if (count < 0) return -1;
     int n = 0;
     for (int i = 0; i < count; i++) {
         struct dirent *entry = entries[i];
@@ -178,13 +178,17 @@ struct periph_cam_export {
     void *send_ctx;
 };
 
+static int mode_valid(const struct periph_cam_mode *m)
+{
+    return m && m->fmt >= PERIPH_CAM_FMT_MJPEG && m->fmt <= PERIPH_CAM_FMT_HEVC && m->width && m->height && m->fps;
+}
+
 struct periph_cam_export *periph_cam_export_open(const struct periph_cam_dev *dev,
                                                  const struct periph_cam_mode *mode,
                                                  uint16_t slot,
                                                  int *poll_fd, periph_send_fn send_cb, void *send_ctx)
 {
-    if (!dev || !mode || mode->fmt < PERIPH_CAM_FMT_MJPEG || mode->fmt > PERIPH_CAM_FMT_HEVC ||
-        !mode->width || !mode->height || !mode->fps || !poll_fd || !send_cb) {
+    if (!dev || !mode_valid(mode) || !poll_fd || !send_cb) {
         errno = EINVAL;
         return NULL;
     }
@@ -386,8 +390,7 @@ struct periph_cam_import *periph_cam_import_open(const char *peer_name,
                                                  uint16_t slot,
                                                  const char *meta_dir)
 {
-    if (!mode || mode->fmt < PERIPH_CAM_FMT_MJPEG || mode->fmt > PERIPH_CAM_FMT_HEVC ||
-        !mode->width || !mode->height || !mode->fps) {
+    if (!mode_valid(mode)) {
         errno = EINVAL;
         return NULL;
     }
@@ -465,6 +468,27 @@ pw_fail:
     return im;
 }
 
+/* Atomic metadata write without fsync overhead (per-frame sidecar on tmpfs /
+ * test directory). Never follows symlinks and cleans up its temporary file. */
+static int meta_write_atomic(const char *path, const char *data, size_t len)
+{
+    char dir[PATH_MAX], tmp[sizeof ".periph-cam.tmp." + 16];
+    if (base_path_parent(path, dir, sizeof dir) < 0) return -1;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dfd < 0) return -1;
+    int tfd = base_temp_open(dfd, ".periph-cam.tmp.", tmp, sizeof tmp, O_WRONLY, 0644);
+    int error = tfd < 0 ? errno : 0;
+    if (tfd >= 0) {
+        if (fchmod(tfd, 0644) < 0 || base_write_all(tfd, data, len, 0) < 0) error = errno;
+        if (close(tfd) < 0 && !error) error = errno;
+        if (!error && renameat(dfd, tmp, dfd, base_path_name(path)) < 0) error = errno;
+        if (error) unlinkat(dfd, tmp, 0);
+    }
+    close(dfd);
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+
 int periph_cam_import_on_frame(struct periph_cam_import *im,
                                const uint8_t *payload, uint32_t len)
 {
@@ -482,7 +506,7 @@ int periph_cam_import_on_frame(struct periph_cam_import *im,
                      im->peer, im->camera, h.seq, h.capture_ns_utc, h.clock_unc_us,
                      (unsigned)h.width, (unsigned)h.height, cam_formats[h.fmt].name, (unsigned)h.flags);
     if (n < 0 || (size_t)n >= sizeof meta) { errno = EOVERFLOW; return -1; }
-    if (conf_write_atomic(im->meta_path, meta, (size_t)n, 0644) < 0) return -1;
+    if (meta_write_atomic(im->meta_path, meta, (size_t)n) < 0) return -1;
 #ifdef CONFIG_PERIPH_PIPEWIRE
     if (!im->stream) return 0;
     const uint8_t *data = payload + PERIPH_CAM_FRAME_HDR_LEN;
@@ -495,11 +519,18 @@ int periph_cam_import_on_frame(struct periph_cam_import *im,
         int active = pw_stream_get_state(im->stream, NULL) == PW_STREAM_STATE_STREAMING;
         pw_thread_loop_unlock(im->loop);
         if (!active) return 0;
+        /* Strict JPEG framing check: SOI (0xFF 0xD8) and EOI (0xFF 0xD9), bounded size. */
+        if (dlen < 4 || dlen > CAM_DATA_MAX || data[0] != 0xff || data[1] != 0xd8 ||
+            data[dlen - 2] != 0xff || data[dlen - 1] != 0xd9) return 0;
         if (!im->decoder) {
             const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
             AVCodecContext *ctx = codec ? avcodec_alloc_context3(codec) : NULL;
             if (!ctx) return 0;
             ctx->thread_count = 1;
+#ifdef AV_CODEC_FLAG_TRUNCATED
+            ctx->flags &= ~AV_CODEC_FLAG_TRUNCATED;
+#endif
+            ctx->err_recognition = AV_EF_CAREFUL;
             ctx->max_pixels = ((im->mode.width + 63) & ~INT64_C(63)) * ((im->mode.height + 63) & ~INT64_C(63));
             if (avcodec_open2(ctx, codec, NULL) < 0) { avcodec_free_context(&ctx); return 0; }
             im->decoder = ctx;
@@ -560,5 +591,8 @@ void periph_cam_import_close(struct periph_cam_import *im)
 #endif
     if (unlink(im->meta_path) < 0 && errno != ENOENT)
         say("periph-cam: cannot remove %s: %s", im->meta_path, strerror(errno));
+    char lock_path[PATH_MAX + sizeof ".lock"];
+    if (snprintf(lock_path, sizeof lock_path, "%s.lock", im->meta_path) < (int)sizeof lock_path)
+        (void)unlink(lock_path);
     free(im);
 }

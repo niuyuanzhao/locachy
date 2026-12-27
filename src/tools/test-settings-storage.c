@@ -32,6 +32,7 @@ static int fake_settings_run_io(char *const argv[], const void *input, size_t in
 #include "../base/fontmatch.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+#include "settings-rows-fixture.h"
 
 static void fixture_category(int cat)
 {
@@ -102,7 +103,7 @@ void keys_name_any(int on) { (void)on; }
 int keys_open(void) { return 0; }
 void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
-int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return 0; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
 int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
 int monitor_transform(const char *connector) { (void)connector; return 0; }
@@ -443,7 +444,7 @@ int main(void)
     load_compute_status();
     setting_render(selected, line, sizeof line);
     assert(strstr(line, "Podman store nosuid") && strstr(line, "500.0 GiB free") && strstr(line, "m: unmount"));
-    row_hint_text(selected, hint, sizeof hint);
+    row_hint_text(setting_row_at(selected), hint, sizeof hint);
     assert(!strcmp(hint, "Left/Right: choose compute storage volume   m: mount or unmount selected volume."));
     row_hint();
     assert(strstr(notice, "Enter: edit") && strstr(notice, hint));
@@ -563,7 +564,7 @@ int main(void)
 
     /* 8. Unmanaged disks row launches terminal with sudo locachy-storage status,
      * and row hints describe all volume keys clearly. */
-    row_hint_text(SR_STORAGE_DISKS, hint, sizeof hint);
+    row_hint_text(setting_row_at(SR_STORAGE_DISKS), hint, sizeof hint);
     assert(strstr(hint, "attach, format, or create btrfs array"));
     selected = fixture_row(SR_STORAGE_VOLS, 0);
     row_hint();
@@ -623,7 +624,7 @@ int main(void)
     selected = SR_WIN_STATUS;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 48 --disk /dev/nvme1n1"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);
@@ -632,7 +633,7 @@ int main(void)
     winmaint_disk_cfg[0] = '\0';
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 48"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);

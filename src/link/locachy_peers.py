@@ -19,7 +19,7 @@ Peers stay trusted until explicitly removed via ``revoke`` / ``remove``.
 """
 from __future__ import annotations
 
-import base64, binascii, hashlib, json, os, re, secrets, sys, tempfile
+import base64, binascii, hashlib, hmac, json, os, re, secrets, sys, tempfile
 from functools import partial
 from pathlib import Path
 from typing import Any, Iterable
@@ -69,7 +69,7 @@ def cert_fingerprint_sha256(cert_pem: str | bytes) -> str:
 
 
 def _generate_cert(common_name: str, days: int = 7300) -> tuple[str, str, str]:
-    if not re.match(r"^[A-Za-z0-9._-]{1,64}$", common_name):
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", common_name):
         raise PeerStoreError(f"invalid certificate CN: {common_name!r}")
     with tempfile.TemporaryDirectory(prefix="locachy-cert-") as tmp:
         os.chmod(tmp, 0o700)
@@ -112,10 +112,13 @@ def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | No
 
 def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = None) -> list[dict[str, Any]]:
     """Return all valid paired peer records, optionally filtered by scope."""
-    pdir = _store_path(base) / "peers"
-    if not pdir.is_dir():
+    root = _store_path(base)
+    pdir = root / "peers"
+    if not os.path.lexists(pdir):
         return []
-    policy = locachy_config.RecordPolicy(1 << 20, forbidden_mode=0o077)
+    locachy_config.ensure_private_dir(root, forbidden_mode=0o077, err_cls=PeerStoreError)
+    locachy_config.ensure_private_dir(pdir, forbidden_mode=0o077, err_cls=PeerStoreError)
+    policy = locachy_config.RecordPolicy(1 << 20, owners=frozenset({os.geteuid()}), forbidden_mode=0o077)
     out: list[dict[str, Any]] = []
     for entry in sorted(pdir.iterdir()):
         if not entry.name.endswith(".json") or entry.name.startswith("."):
@@ -129,10 +132,10 @@ def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = N
             peer_id, name, psk, ident, cert = (str(rec.get(k, "")) for k in
                 ("peer_id", "name", "extdisplay_psk_hex", "extdisplay_identity", "client_cert_sha256"))
             scopes = rec.get("scopes")
-            if (PEER_ID_RE.match(peer_id) and SAFE_NAME_RE.match(name)
+            if (PEER_ID_RE.fullmatch(peer_id) and SAFE_NAME_RE.fullmatch(name)
                     and isinstance(scopes, list) and scopes and all(s in VALID_SCOPES for s in scopes)
-                    and (not psk or HEX32_RE.match(psk)) and (not ident or ident == f"locachy-peer-{peer_id}")
-                    and (not cert or HEX64_RE.match(cert))):
+                    and (not psk or HEX32_RE.fullmatch(psk)) and (not ident or ident == f"locachy-peer-{peer_id}")
+                    and (not cert or HEX64_RE.fullmatch(cert))):
                 if not scope or scope in scopes:
                     out.append(rec)
                 continue
@@ -167,14 +170,14 @@ def add_peer(name: str, scopes: Iterable[str] = DEFAULT_SCOPES, *, peer_id: str 
              generate_client_cert: bool = True, base: str | os.PathLike[str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create and persist a paired peer record, returning (stored_record, export_bundle)."""
     clean_name = name.strip()
-    if not clean_name or not SAFE_NAME_RE.match(clean_name):
+    if not clean_name or not SAFE_NAME_RE.fullmatch(clean_name):
         raise PeerStoreError("peer name must be 1..64 printable ASCII characters")
     clean_scopes = normalize_scopes(scopes)
-    if peer_id is not None and not PEER_ID_RE.match(peer_id):
+    if peer_id is not None and not PEER_ID_RE.fullmatch(peer_id):
         raise PeerStoreError("peer_id must be 16..32 lowercase hex characters")
     pid = peer_id if peer_id is not None else secrets.token_hex(8)
     psk_hex = extdisplay_psk_hex.lower() if extdisplay_psk_hex is not None else secrets.token_hex(16)
-    if not HEX32_RE.match(psk_hex):
+    if not HEX32_RE.fullmatch(psk_hex):
         raise PeerStoreError("extdisplay_psk_hex must be 32 hex characters (16 bytes)")
 
     client_key_pem: str | None = None
@@ -285,12 +288,24 @@ def decode_bundle_token(token: str) -> dict[str, Any]:
         raise PeerStoreError("unsupported pairing token version")
     if missing := [key for key in BUNDLE_KEYS if key not in parsed]:
         raise PeerStoreError(f"pairing token lacks {', '.join(missing)}")
-    if not PEER_ID_RE.match(str(parsed["peer_id"])):  # it names the client directory
-        raise PeerStoreError("pairing token has an invalid peer ID")
+    # The peer ID names the client directory.
+    for key, pattern, label in (("peer_id", PEER_ID_RE, "peer ID"), ("host_id", PEER_ID_RE, "host ID"),
+                                ("name", SAFE_NAME_RE, "peer name"), ("host_cert_sha256", HEX64_RE, "host_cert_sha256"),
+                                ("extdisplay_psk_hex", HEX32_RE, "extdisplay_psk_hex")):
+        if not pattern.fullmatch(str(parsed[key])):
+            raise PeerStoreError(f"pairing token has an invalid {label}")
+    scopes = parsed["scopes"]
+    if not isinstance(scopes, list) or not scopes or not all(isinstance(s, str) and s in VALID_SCOPES for s in scopes):
+        raise PeerStoreError("pairing token has invalid scopes")
     return parsed
 
 
 def verify_compute_peer_cert(cert_der: bytes, base: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
-    """Return the matching paired peer record if ``cert_der`` is authorized for compute."""
-    fp = hashlib.sha256(cert_der).hexdigest() if cert_der else ""
-    return next((p for p in list_peers(base, scope="compute") if p.get("client_cert_sha256") == fp), None) if fp else None
+    """Return the unique matching paired peer record if ``cert_der`` is authorized for compute."""
+    if not cert_der:
+        return None
+    fp = hashlib.sha256(cert_der).hexdigest()
+    matches = [p for p in list_peers(base, scope="compute")
+               if isinstance(p.get("client_cert_sha256"), str)
+               and hmac.compare_digest(p["client_cert_sha256"], fp)]
+    return matches[0] if len(matches) == 1 else None

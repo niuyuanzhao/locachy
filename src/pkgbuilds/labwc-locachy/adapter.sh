@@ -19,31 +19,14 @@ else
 fi
 conflicts+=(labwc)
 
-# Upstream functions still see their own package identity: many use
-# $pkgname as their source directory or install-file prefix. The subshell
-# confines function-side metadata changes to their normal build invocation.
-_locachy_call_upstream() (
-    pkgname=labwc
-    pkgbase=labwc
-    epoch=$_locachy_upstream_epoch
-    pkgver=$_locachy_upstream_pkgver
-    pkgrel=$_locachy_upstream_pkgrel
-    if declare -F "_locachy_upstream_$1" >/dev/null; then
-        "_locachy_upstream_$1"
-    fi
-)
+_locachy_upstream_pkgname=labwc
+_locachy_restore_upstream_version=1
 
 prepare() {
     _locachy_call_upstream prepare || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/clipboard-guard.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/inner-edge-hold.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/corner-edge-hold.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/drop-gate.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/touch-interactive.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/keyboard-locks.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/floating-usable-area.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/backend-lifetime.patch" || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/labwc" -Np1 -i "$srcdir/virtual-output-ipc.patch" || return
+    _locachy_apply_patches "$srcdir/labwc" clipboard-guard.patch inner-edge-hold.patch \
+        corner-edge-hold.patch drop-gate.patch touch-interactive.patch keyboard-locks.patch \
+        floating-usable-area.patch backend-lifetime.patch virtual-output-ipc.patch || return
     cp -- "$srcdir/locachy-clipboard.c" "$srcdir/labwc/src/locachy-clipboard.c" || return
     cp -- "$srcdir/locachy-clipboard.h" "$srcdir/labwc/include/locachy-clipboard.h" || return
     cp -- "$srcdir/locachy-drop.c" "$srcdir/labwc/src/locachy-drop.c" || return

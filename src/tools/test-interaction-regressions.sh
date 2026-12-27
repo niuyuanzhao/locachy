@@ -282,11 +282,12 @@ run_steps "$jobs" 0 1
 [[ ${verdicts[0]} != PASS && -z ${passed_alone[0]-} ]] || export LOCACHY_BASE_LIB=$lib
 [[ ${verdicts[1]} != PASS && -z ${passed_alone[1]-} ]] || export LOCACHY_BASE_MUSL_LIB=$out/base-musl
 read -ra base_libs <<<"$BASE_LIBS"
+read -ra ime_libs <<<"$IME_LIBS"
 # The library's CONFIG_*, for tests that include a base file it also has.
 read -ra base_cflags <<<"$BASE_CFLAGS"
 cc=(gcc -O2 -g -flto=auto -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
     -I"$src/base/include" -I"$src/base" -I"$lib/proto")
-link=(-Wl,--gc-sections -Wl,--as-needed "$lib/liblocachy.a" "${base_libs[@]}")
+link=(-Wl,--gc-sections -Wl,--as-needed "$lib/liblocachy.a" "${ime_libs[@]}" "${base_libs[@]}")
 mapfile -t json_cflags < <(pkg --cflags json-c)
 mapfile -t json_libs < <(pkg --libs json-c)
 mapfile -t gio_cflags < <(pkg --cflags gio-2.0)
@@ -396,7 +397,7 @@ if pkg-config --exists libnm; then
     mapfile -t nm_cflags < <(pkg --cflags libnm)
     mapfile -t nm_libs < <(pkg --libs libnm)
     build status-events -DCONFIG_NETWORKMANAGER -DRC_CONF="\"$out/status-events-rc.conf\"" \
-        -DBLUETOOTHD="\"$out/status-events-bluetoothd\"" "${nm_cflags[@]}" "$src/tools/test-status-events.c" "${nm_libs[@]}"
+        -DBLUETOOTHD="\"$out/status-events-bluetoothd\"" -DSTATUS_TEST_RUN="\"$out/status-events-run\"" "${nm_cflags[@]}" "$src/tools/test-status-events.c" "${nm_libs[@]}"
     run status-events timeout 60 unshare --map-root-user --net dbus-run-session -- "$out/status-events" \
         "$out/status-events-fixtures"
 else
@@ -586,12 +587,35 @@ for test in pacman-guard update-transaction updater-repair; do
 done
 mapfile -t archive_cflags < <(pkg --cflags libarchive libcrypto)
 mapfile -t archive_libs < <(pkg --libs libarchive libcrypto)
-build archive-worker "${archive_cflags[@]}" "$src/progs/archive-worker.c" "${archive_libs[@]}"
+# ARCHIVE_WORKER_TEST_HOME: their home is the scratch directory's, not the user's.
+build archive-worker -DARCHIVE_WORKER_TEST_HOME "${archive_cflags[@]}" "$src/progs/archive-worker.c" "${archive_libs[@]}"
 # A second worker whose 7-Zip is a stub (the password on its command line, its exit statuses).
-build archive-worker-7z-stub -DARCHIVE_7Z_TEST_PATH="\"$out/archive-7z-stub\"" "${archive_cflags[@]}" \
+build archive-worker-7z-stub -DARCHIVE_WORKER_TEST_HOME -DARCHIVE_7Z_TEST_PATH="\"$out/archive-worker-run/archive-7z-stub\"" "${archive_cflags[@]}" \
     "$src/progs/archive-worker.c" "${archive_libs[@]}"
-run archive-worker python3 -B "$src/tools/test-archive-worker.py" "$out/archive-worker" "$out" \
-    --stub-7z "$out/archive-worker-7z-stub" "$out/archive-7z-stub"
+if [[ "$(id -u)" = 0 ]]; then
+    # archive-worker refuses root by design: assert refusal as root, then run the
+    # full worker test suite under nobody in a nobody-owned scratch directory.
+    run archive-worker bash -euo pipefail -c '
+        out=$1 src=$2
+        if "$out/archive-worker" list /dev/null >/dev/null 2>&1; then
+            echo "FAIL archive-worker ran as root"; exit 1
+        fi
+        echo "PASS archive-worker refuses root (uid/euid 0)"
+        mkdir -p "$out/archive-worker-run"
+        chmod a+rx "$out" "$out/archive-worker" "$out/archive-worker-7z-stub"
+        chown 65534:65534 "$out/archive-worker-run"
+        exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- \
+            python3 -B "$src/tools/test-archive-worker.py" "$out/archive-worker" "$out/archive-worker-run" \
+            --stub-7z "$out/archive-worker-7z-stub" "$out/archive-worker-run/archive-7z-stub"
+    ' _ "$out" "$src"
+else
+    run archive-worker bash -euo pipefail -c '
+        mkdir -p "$1/archive-worker-run"
+        exec setpriv --no-new-privs -- \
+            python3 -B "$2/tools/test-archive-worker.py" "$1/archive-worker" "$1/archive-worker-run" \
+            --stub-7z "$1/archive-worker-7z-stub" "$1/archive-worker-run/archive-7z-stub"
+    ' _ "$out" "$src"
+fi
 # The archive manager by its keys, over that worker (as the user, not root): the screen, the keys and the file chooser are doubles.
 build archive -DARCHIVE_WORKER_TEST_PATH="\"$out/archive-worker\"" "$src/tools/test-archive.c"
 # It refuses root by design (its own check: geteuid() != 0), so the root pass prints a SKIP line.
@@ -600,6 +624,8 @@ if [[ "$(id -u)" = 0 ]]; then
 else
     run archive "$out/archive" "$out/archive-fixtures"
 fi
+# Gaming mode as a window of the shared display: the real gamescope and labwc, a stand-in for Steam (root and a GPU).
+check gaming-window bash "$src/tools/test-gaming-window.sh" "$out/gaming-window"
 # The extended display's receiver and pairing client (FFmpeg, IPC, a stub broker) and the direct screen's power.
 check extdisplay sh "$src/tools/test-extdisplay.sh"
 # The broker: the pairing code, the cable TLS profile, and the lease in user and network namespaces.
@@ -608,43 +634,42 @@ SERIAL='TLS cases on loopback TCP ports 30000+PID%20000 and up, in the shared ne
 check extdisplay-discovery sh "$src/tools/test-extdisplay-discovery.sh" "$out/extdisplay-discovery"
 # Its touch and tablet input: capability negotiation, the JSON formatters, the droppable rules, the raw direct queue.
 check extdisplay-input sh "$src/tools/test-extdisplay-input.sh"
-if pkg-config --exists libavcodec libavutil libswscale json-c; then
-    mapfile -t enc_cflags < <(pkg --cflags libavcodec libavutil libswscale)
-    mapfile -t enc_libs < <(pkg --libs libavcodec libavutil libswscale)
-    build extdisplay-encode -I"$src/progs" "${enc_cflags[@]}" "${json_cflags[@]}" \
-        "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-encode.c" \
-        "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
+# The sound of a view: its messages; and, on a PipeWire and WirePlumber of its own, both ways and after kill -9.
+build extdisplay-audio "${base_cflags[@]}" "$src/tools/test-extdisplay-audio.c"
+run extdisplay-audio timeout 180 "$out/extdisplay-audio"
+if pkg-config --exists libavcodec libavfilter libavutil libswscale egl glesv2 json-c; then
+    mapfile -t enc_cflags < <(pkg --cflags libavcodec libavfilter libavutil libswscale egl glesv2)
+    mapfile -t enc_libs < <(pkg --libs libavcodec libavfilter libavutil libswscale egl glesv2)
+    build extdisplay-encode -I"$src/progs" -I"$src/tools" "${base_cflags[@]}" "${enc_cflags[@]}" "${json_cflags[@]}" \
+        "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
         "${enc_libs[@]}" "${json_libs[@]}"
-    run extdisplay-encode timeout 60 "$out/extdisplay-encode"
-    if pkg-config --exists libva libva-drm; then
-        mapfile -t va_cflags < <(pkg --cflags libva libva-drm)
-        mapfile -t va_libs < <(pkg --libs libva libva-drm)
-        build extdisplay-encode-vaapi -DCONFIG_VAAPI -I"$src/progs" "${enc_cflags[@]}" "${va_cflags[@]}" "${json_cflags[@]}" \
-            "$src/tools/test-extdisplay-encode.c" "$src/progs/extdisplay-encode.c" \
-            "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
-            "${enc_libs[@]}" "${va_libs[@]}" "${json_libs[@]}"
-        run extdisplay-encode-vaapi timeout 60 "$out/extdisplay-encode-vaapi"
-    fi
+    run extdisplay-encode timeout 180 "$out/extdisplay-encode"
     # The sender pairs by code (Botan 3's SPAKE2+) and finds a pairing offer by DNS-SD (Avahi-core).
     if pkg-config --exists openssl botan-3 avahi-core xkbcommon wayland-client; then
         mapfile -t snd_ssl_cflags < <(pkg --cflags openssl botan-3)
         mapfile -t snd_ssl_libs < <(pkg --libs openssl botan-3)
         mapfile -t snd_wl_cflags < <(pkg --cflags avahi-core xkbcommon wayland-client)
         mapfile -t snd_wl_libs < <(pkg --libs avahi-core xkbcommon wayland-client)
-        build extdisplay-sender-bin -I"$src/progs" "${enc_cflags[@]}" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" "${snd_wl_cflags[@]}" \
+        build extdisplay-sender-bin -I"$src/progs" "${base_cflags[@]}" "${enc_cflags[@]}" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" "${snd_wl_cflags[@]}" \
             "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
-            "$src/progs/extdisplay-pair.c" "${enc_libs[@]}" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
+            "$src/progs/extdisplay-audio.c" "$src/progs/extdisplay-pair.c" "${enc_libs[@]}" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
         build extdisplay-sender -pthread -I"$src/progs" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" \
             "$src/tools/test-extdisplay-sender.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
             "$src/progs/extdisplay-pair.c" "${json_libs[@]}" "${snd_ssl_libs[@]}"
-        run extdisplay-sender timeout 120 "$out/extdisplay-sender" "$out/extdisplay-sender-bin"
+        # The same sender with the encoder and the sound of the test file, which say what they were given.
+        build extdisplay-sender-doubles -DEXTDISPLAY_SENDER_DOUBLES -I"$src/progs" "${base_cflags[@]}" "${json_cflags[@]}" "${snd_ssl_cflags[@]}" "${snd_wl_cflags[@]}" \
+            "$src/progs/extdisplay-sender.c" "$src/tools/test-extdisplay-sender.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-protocol.c" \
+            "$src/progs/extdisplay-pair.c" "${json_libs[@]}" "${snd_ssl_libs[@]}" "${snd_wl_libs[@]}"
+        run extdisplay-sender timeout 180 "$out/extdisplay-sender" "$out/extdisplay-sender-bin" "$out/extdisplay-sender-doubles"
     else
         skip extdisplay-sender 'openssl, botan-3, avahi-core, xkbcommon and wayland-client are not all installed'
     fi
 else
-    skip extdisplay-encode 'FFmpeg (libavcodec, libavutil, libswscale) and json-c are not all installed'
-    skip extdisplay-sender 'FFmpeg (libavcodec, libavutil, libswscale) and json-c are not all installed'
+    skip extdisplay-encode 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libglvnd and json-c are not all installed'
+    skip extdisplay-sender 'FFmpeg (libavcodec, libavfilter, libavutil, libswscale), libglvnd and json-c are not all installed'
 fi
+# The compositor's pictures as the overlays and the sender take them: from memory and from the GPU (labwc, headless).
+check wl-capture bash "$src/tools/test-wl-capture.sh" "$out/wl-capture"
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; compute uses it too)' \
     check peers bash "$src/tools/test-peers.sh" "$out/peers"
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; peers uses it too)' \
@@ -682,7 +707,7 @@ mapfile -t libinput_cflags < <(pkg --cflags libinput)
 build input-libinput-hotplug "${libinput_cflags[@]}" "$src/tools/test-input-libinput-hotplug.c"
 run input-libinput-hotplug "$out/input-libinput-hotplug"
 # The base library's shared helpers (text, names, Unicode, transactions, events, line editor).
-build base-helpers "${base_cflags[@]}" "$src/tools/test-base-helpers.c"
+build base-helpers "${base_cflags[@]}" -Wl,--wrap=renameat2 -Wl,--wrap=linkat "$src/tools/test-base-helpers.c"
 run base-helpers "$out/base-helpers" "$out/base-helpers-fixtures"
 # The clipboard service's socket protocol, and the window data device (its live part only where labwc,
 # foot and user namespaces are; SKIP lines say what is missing).
@@ -698,6 +723,38 @@ check tty-backend bash "$src/tools/test-tty-backend.sh" ${LOCACHY_CANDIDATES:+"$
 check i18n sh "$src/tools/test-i18n.sh" "$out/i18n"
 # The text editor as make.sh builds it, its LSP client and its UI (where tree-sitter, pcre2, json-glib and clangd are).
 check edit sh "$src/tools/test-edit.sh" "$out/edit"
+# The viewer over its real renderer, the renderer's formats and the PDF editing, plain and sanitized. Parts of
+# each run as uid 1000 beside root (what root alone may read, whose file is saved): the root pass runs them.
+if [[ "$(id -u)" = 0 ]] && getent passwd 1000 >/dev/null; then
+    check view sh "$src/tools/test-view.sh" "$src"
+    check view-pdf sh "$src/tools/test-view-pdf.sh"
+    SERIAL='/tmp/view-test, /tmp/view-test-out and other fixed names (test-view-render.c)' \
+        check view-render sh "$src/tools/test-view-render.sh"
+else
+    skip view 'needs root and a user of uid 1000; the root pass runs view, view-pdf and view-render'
+fi
+# locachy-app: a container started from nothing and what a program in it sees, with build-check.sh's candidates.
+if [[ "$(id -u)" = 0 && -n ${LOCACHY_CANDIDATES:-} ]] && getent passwd 1000 >/dev/null && command -v labwc >/dev/null; then
+    check isolation bash "$src/tools/test-isolation.sh" "$LOCACHY_CANDIDATES"
+else
+    skip isolation 'needs root, a user of uid 1000, labwc and LOCACHY_CANDIDATES'
+fi
+# locachy-app: a frozen or stopped container's clipboard, and vm="1" applications (fake QEMU and QMP, real qemu-img).
+check clipboard-freeze bash "$src/tools/test-clipboard-freeze.sh"
+check app-vm bash "$src/tools/test-app-vm.sh" "$out/app-vm"
+# Windows' download page and ISO from a local HTTPS server; the installer VM's own helpers.
+check winiso python3 -B "$src/tools/test-winiso.py"
+check installer-vm-unit python3 -B "$src/tools/test-installer-vm-unit.py" "$out"
+# GNU make's and Ninja's side of the build pool's jobserver; a real pacman transaction in a throwaway root.
+mkdir -p "$out/build-jobserver"
+check build-jobserver python3 -B "$src/tools/test-build-jobserver.py" "$out/build-jobserver"
+if [[ "$(id -u)" = 0 ]]; then
+    check update-pacman bash "$src/tools/test-update-pacman.sh"
+    check bus bash "$src/tools/test-bus.sh" # the host's session and system buses, in private namespaces
+    check bluetooth-client bash "$src/tools/test-bluetooth-client.sh" # BlueZ's service, no controller
+else
+    skip update-pacman 'pacman --root and the bus and BlueZ services need root; the root pass runs update-pacman, bus and bluetooth-client'
+fi
 # The tailnet SSH client as process 1 of a KVM guest (tools/test-tailnet-ssh.py). It makes the guest's root
 # with pacman (its package databases are synced from the network) and boots 2 vCPUs and 2 GB: minutes, and
 # a large disk under its per-step TMPDIR (${TMPDIR:-/tmp}, set by this runner: raise TMPDIR before the run

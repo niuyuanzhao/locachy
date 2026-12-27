@@ -13,6 +13,7 @@ import contextlib
 import ctypes
 from dataclasses import dataclass
 import errno
+from functools import partial
 import gettext
 import hashlib
 import json
@@ -82,10 +83,9 @@ def file_lock(path: Union[str, os.PathLike[str]], *, nonblocking: bool = False):
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, mode=0o755, exist_ok=True)
     from locachy_sys import LockSpec, flock_at
-    with flock_at(None, raw, LockSpec(owners=frozenset({os.geteuid()})),
+    # Keep compatibility with base/rc.c, which normalizes an owned lock.
+    with flock_at(None, raw, LockSpec(owners=frozenset({os.geteuid()})), mode=0o600,
                   deadline=time.monotonic() if nonblocking else None) as lock:
-        # Keep compatibility with base/rc.c, which normalizes an owned lock.
-        os.fchmod(lock.fd, 0o600)
         try:
             yield lock.fd
         finally:
@@ -160,53 +160,53 @@ def transaction(path: Union[str, os.PathLike[str]],
         result = bytes(result)
         if b"\0" in result:
             raise ValueError("configuration contains NUL bytes")
-        dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-        try:
+        from locachy_sys import owned_fd
+        with owned_fd(os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)) as dirfd:
             atomic_write_bytes_at(dirfd, os.path.basename(target), result,
                                   old_mode if preserve_mode and old_mode is not None else mode,
                                   owner=(before.st_uid, before.st_gid) if before is not None else None,
                                   _expected=before, _validate_staged=validate_staged)
-        finally:
-            os.close(dirfd)
         return True
 
 
 def atomic_write_bytes(path: Union[str, os.PathLike[str]], data: Union[bytes, bytearray, memoryview],
                        mode: int = 0o644, *, dir_fsync: bool = True, exclusive: bool = False,
                        owner: Optional[tuple[int, int]] = None, parent_nofollow: bool = False,
-                       dir_sync_ignore=(), parent_mode=0o755) -> None:
+                       dir_sync_ignore=(), parent_mode=0o755, times_ns=None, file_fsync=True) -> None:
     """Replace path with data atomically: atomic_write_bytes_at in its parent
     directory, which is made when missing. Not locked: for files that have a
     single writer under a domain lock, or use transaction() for shared state.
     Symlinks and non-regular targets are refused. exclusive: refuse to replace
     an existing target (FileExistsError). parent_nofollow refuses a symlinked
-    final parent as well (not suitable for a pinned /proc/self/fd path)."""
+    final parent as well (not suitable for a pinned /proc/self/fd path).
+    times_ns optionally preserves source timestamps on the staged inode.
+    """
     raw = os.fspath(path)
     if not os.path.isabs(raw):
         raw = os.path.abspath(raw)
     parent, name = os.path.split(raw)
     os.makedirs(parent, mode=parent_mode, exist_ok=True)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    dirfd = os.open(parent, flags | (os.O_NOFOLLOW if parent_nofollow else 0))
-    try:
+    from locachy_sys import owned_fd
+    with owned_fd(os.open(parent, flags | (os.O_NOFOLLOW if parent_nofollow else 0))) as dirfd:
         atomic_write_bytes_at(dirfd, name, data, mode, dir_fsync=dir_fsync, exclusive=exclusive, owner=owner,
-                              dir_sync_ignore=dir_sync_ignore)
-    finally:
-        os.close(dirfd)
+                              dir_sync_ignore=dir_sync_ignore, times_ns=times_ns, file_fsync=file_fsync)
 
 
 def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, memoryview],
                           mode: int = 0o644, *, dir_fsync: bool = True, exclusive: bool = False,
                           owner: Optional[tuple[int, int]] = None, _expected: object = ANY,
-                          _validate_staged=None, dir_sync_ignore=()) -> None:
+                          _validate_staged=None, dir_sync_ignore=(), times_ns=None, file_fsync=True) -> None:
     """Replace name in the open directory dir_fd with data atomically: a unique
     temporary made beside it (O_EXCL, no-follow), written and fsynced with owner
-    (when root) and mode set, renamed over name, then dir_fd fsynced (dir_fsync).
+    (or the write fails) and mode set, renamed over name, then dir_fd fsynced (dir_fsync).
     Every step is relative to dir_fd, so no path above name is resolved again and
     whoever owns the directory cannot redirect the write. name is one path
     component. Not locked (as atomic_write_bytes). Symlinks and non-regular
     targets are refused. exclusive: refuse to replace an existing target
-    (FileExistsError)."""
+    (FileExistsError). When neither no-replace rename nor hard links work,
+    exclusive creation still avoids overwriting, but is visible while writing.
+    """
     if not name or name in (".", "..") or "/" in name:
         raise ValueError(_("not a file name: {name!r}").format(name=name))
     def current():
@@ -219,12 +219,15 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
             raise ConflictError(name)
         return info
 
+    from locachy_sys import owned_fd, sync_directory, write_all
+
+    data = bytes(data)
     before = current()
     if before is not None and not stat.S_ISREG(before.st_mode):
         raise OSError(errno.EINVAL, "configuration target is not a regular file", name)
     if exclusive and before is not None:
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
-    for _ in range(100):
+    for _attempt in range(100):
         temporary = f".{name}.tmp.{os.urandom(6).hex()}"
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -234,20 +237,51 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
             continue
     else:
         raise FileExistsError(errno.EEXIST, "no free temporary name", name)
-    try:
-        from locachy_sys import sync_directory, write_all
-        write_all(fd, bytes(data), err_msg="incomplete write", filename=name)
-        if owner is not None and (_expected is not ANY or os.geteuid() == 0):
+
+    def write(fd):
+        write_all(fd, data, err_msg="incomplete write", filename=name)
+        if owner is not None:
             os.fchown(fd, *owner)
         os.fchmod(fd, mode)
-        os.fsync(fd)
+        if times_ns is not None:
+            os.utime(fd, ns=times_ns)
+        if file_fsync:
+            os.fsync(fd)
+
+    try:
+        write(fd)
         if _validate_staged is not None:
             validate_staged(dir_fd, temporary, _validate_staged, expected=os.fstat(fd))
         os.close(fd)
         fd = -1
         if exclusive:
-            os.link(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
-            os.unlink(temporary, dir_fd=dir_fd)
+            unsupported = (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS)
+            try:
+                _renameat2(temporary, name, 1, dir_fd)  # RENAME_NOREPLACE
+            except OSError as exc:
+                if exc.errno not in unsupported:
+                    raise
+                try:
+                    os.link(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno not in (*unsupported, errno.EPERM):
+                        raise
+                    out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  0o600, dir_fd=dir_fd)
+                    complete = False
+                    try:
+                        with owned_fd(out):
+                            try:
+                                write(out)
+                                complete = True
+                            finally:
+                                if not complete:
+                                    os.unlink(name, dir_fd=dir_fd)  # Do not upload a partial file on close.
+                    except OSError:
+                        if complete:  # The write finished, but close failed.
+                            os.unlink(name, dir_fd=dir_fd)
+                        raise
+                os.unlink(temporary, dir_fd=dir_fd)
         else:
             if _expected is not ANY:
                 current()
@@ -344,11 +378,8 @@ def update_package_manifest(path: Union[str, os.PathLike[str]] = PACKAGE_MANIFES
 
 def sha256_file(path: Union[str, os.PathLike[str]]) -> str:
     """Streaming SHA-256 hex digest of a file."""
-    h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def valid_app_name(name: str) -> bool:
@@ -500,29 +531,28 @@ def parse_conf_text(text: str) -> dict[str, str]:
     return values
 
 
-def read_conf_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
+def read_conf_file(path: Union[str, os.PathLike[str]], *, missing_ok=True) -> dict[str, str]:
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             return parse_conf_text(f.read())
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {}
+
+
+def parse_kv_text(text: str) -> dict[str, str]:
+    """Parse plain KEY=VALUE lines matching base/rc.c conf_kv_read semantics."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    keys = (line.partition("=") for line in lines if not line.startswith("#"))
+    return {key: value for key, sep, value in keys if key and sep}
 
 
 def read_kv_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
-    """Read plain KEY=VALUE lines matching base/rc.c conf_kv_read semantics."""
-    values: dict[str, str] = {}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                line = raw.rstrip("\r\n")
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                if key:
-                    values[key] = value
+        return parse_kv_text(Path(path).read_text(encoding="utf-8", errors="replace"))
     except FileNotFoundError:
         return {}
-    return values
 
 
 PROFILE_ONLY = ("description", "brand", "arch", "board", "machine")  # about the profile itself; base/rc.c has the same
@@ -532,15 +562,17 @@ def read_rc(
     path: Union[str, os.PathLike[str]] = RC_CONF,
     *,
     machine_dir: Optional[Union[str, os.PathLike[str]]] = MACHINES_DIR,
+    missing_ok=True,
 ) -> dict[str, str]:
     """Read NAME="VALUE" config entries layered over the machine profile.
 
     When the config selects a valid machine= profile, entries from
     <machine_dir>/<machine>.conf (excluding PROFILE_ONLY) come first and
     every entry in path overrides them, an explicit key="" included: the same
-    replay order as base/rc.c rc_read. machine_dir=None reads path alone.
+    replay order as base/rc.c rc_read. machine_dir=None reads path alone;
+    missing_ok=False requires the primary config, not the optional profile.
     """
-    rc_values = read_conf_file(path)
+    rc_values = read_conf_file(path, missing_ok=missing_ok)
     if machine_dir is None:
         return rc_values
     mach = rc_values.get("machine", "")
@@ -555,49 +587,49 @@ def read_rc(
     return merged
 
 
-def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700, *,
-                       forbidden_mode=None, err_cls=None) -> Path:
-    """Create a private directory or verify its owner and permissions.
-
-    With forbidden_mode, reject existing forbidden bits rather than repairing
-    permissions; otherwise normalize existing directories to mode.
-    """
-    p = Path(os.fspath(path))
+def ensure_private_dir(path, mode=0o700, *, forbidden_mode=None, err_cls=None) -> Path:
+    """Compatibility for the previous release's private directory policy."""
+    from locachy_sys import open_checked_dir, owned_fd, sync_directory
+    path = Path(path)
+    owner = os.geteuid()
     try:
-        if os.path.lexists(p):
-            st = os.lstat(p)
-            if not stat.S_ISDIR(st.st_mode):
-                raise OSError(errno.ENOTDIR, "not a directory", str(p))
-            if st.st_uid != os.geteuid():
-                raise PermissionError(errno.EPERM, f"directory not owned by uid {os.geteuid()}", str(p))
-            if forbidden_mode is not None and st.st_mode & forbidden_mode:
-                raise PermissionError(errno.EPERM, "directory is writable by others", str(p))
-            if forbidden_mode is None and stat.S_IMODE(st.st_mode) != mode:
-                os.chmod(p, mode)
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with owned_fd(open_checked_dir(path.parent, owner=None, forbidden_mode=0)) as parent:
             try:
-                os.mkdir(p, mode)
-            except FileExistsError:  # made just now by another caller: checked as any existing one
-                return ensure_private_dir(p, mode, forbidden_mode=forbidden_mode, err_cls=err_cls)
-            os.chmod(p, mode)
-            from locachy_sys import sync_directory
-            sync_directory(str(p.parent), nofollow=True)
+                fd = open_checked_dir(path.name, dir_fd=parent, owner=owner, forbidden_mode=0, create_mode=mode, new=True)
+                created = True
+            except FileExistsError:
+                fd = open_checked_dir(path.name, dir_fd=parent, owner=owner, forbidden_mode=forbidden_mode or 0)
+                created = False
+            with owned_fd(fd):
+                if (created or forbidden_mode is None) and stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+                    os.fchmod(fd, mode)
+                if created:
+                    sync_directory(parent)
     except OSError as exc:
         if err_cls is None:
             raise
         raise err_cls(str(exc)) from exc
-    return p
+    return path
+
+
+def _renameat2(left, right, flags, dir_fd=-100):  # AT_FDCWD
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    if rename(dir_fd, os.fsencode(left), dir_fd, os.fsencode(right), flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), left, None, right)
 
 
 def exchange_paths(left, right) -> None:
     """Swap two existing paths atomically; the caller owns locking and fsync."""
-    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-    if renameat2 is None:
-        raise RuntimeError("atomic path exchange requires renameat2")
-    if renameat2(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), left, None, right)
+    try:
+        _renameat2(left, right, 2)  # RENAME_EXCHANGE
+    except OSError as exc:
+        if exc.errno == errno.ENOSYS and exc.filename is None:
+            raise RuntimeError("atomic path exchange requires renameat2") from exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -630,26 +662,36 @@ def _open_record_at(dirfd, name, policy):
 DEFAULT_RECORD_POLICY = RecordPolicy(1 << 20)
 
 
+def read_record_bytes(path, *, policy=DEFAULT_RECORD_POLICY, default=RAISE_IF_MISSING, dir_fd=None, expected=None):
+    """Read bounded record bytes without following the leaf. Only absence uses default."""
+    with contextlib.ExitStack() as stack:
+        try:
+            fd, before = stack.enter_context(_open_record_at(dir_fd, path, policy))
+        except FileNotFoundError:
+            if expected is not None:
+                raise ConflictError(path) from None
+            if default is RAISE_IF_MISSING:
+                raise
+            return default
+        if expected is not None and not _same(before, expected):
+            raise ConflictError(path)
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read(policy.max_bytes + 1)
+    if len(data) > policy.max_bytes:
+        raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=path))
+    return data
+
+
 def read_json_record(path, *, policy=DEFAULT_RECORD_POLICY, err_cls=None,
                      default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None, expected=None, expect_dict=False):
     """Read a bounded no-follow JSON record, optionally matching a prior stat. Only absence uses default."""
+    absent = object()
     try:
-        with contextlib.ExitStack() as stack:
-            try:
-                fd, before = stack.enter_context(_open_record_at(dir_fd, path, policy))
-            except FileNotFoundError:
-                if expected is not None:
-                    raise ConflictError(path) from None
-                if default is RAISE_IF_MISSING:
-                    raise
-                return default
-            if expected is not None and not _same(before, expected):
-                raise ConflictError(path)
-            with open(fd, "rb", closefd=False) as stream:
-                data = stream.read(policy.max_bytes + 1)
-        if len(data) > policy.max_bytes:
-            raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=path))
-        obj = json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
+        data = read_record_bytes(path, policy=policy, dir_fd=dir_fd, expected=expected,
+                                 default=RAISE_IF_MISSING if default is RAISE_IF_MISSING else absent)
+        if data is absent:
+            return default
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=object_pairs_hook)
         if expect_dict and not isinstance(obj, dict):
             raise ValueError(_("not a JSON object: {path}").format(path=path))
         return obj
@@ -675,8 +717,8 @@ def validate_staged(dirfd, name, validator, *, expected=None, policy=None):
         return result
 
 
-def read_json(path: Union[str, os.PathLike[str]], default: Any = None) -> Any:
-    """Read UTF-8 JSON; return default when absent unless it is RAISE_IF_MISSING."""
+def _read_json_file(path, default=None):
+    """Ordinary JSON files may be symlinks; use read_json_record for trusted state."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
@@ -686,29 +728,18 @@ def read_json(path: Union[str, os.PathLike[str]], default: Any = None) -> Any:
         return default
 
 
+read_json = _read_json_file
+
+
 def json_bytes(obj, *, indent=2, sort_keys=True, compact=False, newline=True):
     """Encode JSON consistently for atomic records and their fingerprints."""
     return (json.dumps(obj, indent=indent, sort_keys=sort_keys, separators=(",", ":") if compact else None)
             + ("\n" if newline else "")).encode("utf-8")
 
 
-def write_json_atomic(
-    path: Union[str, os.PathLike[str]],
-    obj: Any,
-    mode: int = 0o644,
-    *,
-    locked: bool = True,
-    indent: Optional[int] = 2,
-    sort_keys: bool = True,
-    compact: bool = False,
-    exclusive: bool = False,
-    parent_nofollow: bool = False,
-    dir_fd: Optional[int] = None,
-    owner: Optional[tuple[int, int]] = None,
-    dir_sync_ignore=(),
-    expected=ANY,
-    parent_mode=0o755,
-) -> bool:
+def _write_json(path, obj, mode=0o644, *, locked=True, indent=2, sort_keys=True, compact=False,
+                exclusive=False, parent_nofollow=False, dir_fd=None, owner=None, dir_sync_ignore=(),
+                expected=ANY, parent_mode=0o755, err_cls=None) -> bool:
     """Serialize obj as UTF-8 JSON and publish it atomically.
 
     With locked=True (default), writes through transaction() under TARGET.lock
@@ -719,38 +750,35 @@ def write_json_atomic(
     With a dir_fd and non-exclusive write, expected may be the prior stat
     (or None for absence), checked before preparing and publishing the replacement.
     """
-    if expected is not ANY and (dir_fd is None or exclusive):
-        raise ValueError("expected requires a non-exclusive dir_fd write")
-    if locked and (dir_fd is not None or owner is not None):
-        raise ValueError("dir_fd and owner apply to unlocked writes: pass locked=False")
-    if parent_nofollow and (dir_fd is not None or (locked and not exclusive)):
-        raise ValueError("parent_nofollow applies to unlocked writes by path")
-    if locked and not exclusive and dir_sync_ignore:
-        raise ValueError(_("ignoring directory sync errors requires an unlocked write"))
-    payload = json_bytes(obj, indent=indent, sort_keys=sort_keys, compact=compact)
-    if dir_fd is not None:
-        atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner,
-                              _expected=expected, dir_sync_ignore=dir_sync_ignore)
-        return True
-    raw = os.path.abspath(os.fspath(path))
-    if not locked or exclusive:
-        atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner,
-                           parent_nofollow=parent_nofollow, dir_sync_ignore=dir_sync_ignore, parent_mode=parent_mode)
-        return True
-    parent = os.path.dirname(raw)
-    if parent:
-        os.makedirs(parent, mode=parent_mode, exist_ok=True)
-    return transaction(raw, lambda _old: payload, mode=mode)
-
-
-def write_json_record(path, obj, *, mode=0o600, err_cls=None, **options):
-    """Publish a private JSON record; options are those of write_json_atomic."""
     try:
-        return write_json_atomic(path, obj, mode=mode, **options)
+        if expected is not ANY and (dir_fd is None or exclusive):
+            raise ValueError("expected requires a non-exclusive dir_fd write")
+        if locked and (dir_fd is not None or owner is not None):
+            raise ValueError("dir_fd and owner apply to unlocked writes: pass locked=False")
+        if parent_nofollow and (dir_fd is not None or (locked and not exclusive)):
+            raise ValueError("parent_nofollow applies to unlocked writes by path")
+        if locked and not exclusive and dir_sync_ignore:
+            raise ValueError(_("ignoring directory sync errors requires an unlocked write"))
+        payload = json_bytes(obj, indent=indent, sort_keys=sort_keys, compact=compact)
+        if dir_fd is not None:
+            atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner,
+                                  _expected=expected, dir_sync_ignore=dir_sync_ignore)
+        else:
+            raw = os.path.abspath(os.fspath(path))
+            if locked and not exclusive:
+                os.makedirs(os.path.dirname(raw), mode=parent_mode, exist_ok=True)
+                return transaction(raw, lambda _old: payload, mode=mode)
+            atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner,
+                               parent_nofollow=parent_nofollow, dir_sync_ignore=dir_sync_ignore, parent_mode=parent_mode)
+        return True
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         if err_cls is None:
             raise
         raise err_cls(_("cannot write {path}: {error}").format(path=path, error=exc)) from exc
+
+
+write_json_atomic = _write_json
+write_json_record = partial(_write_json, mode=0o600)
 
 
 def _cli(argv: Optional[list[str]] = None) -> int:

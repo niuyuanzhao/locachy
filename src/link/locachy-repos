@@ -65,17 +65,10 @@ read_conf = locachy_config.read_rc
 in_net = lsys.in_net
 
 
-def _level_arch(level):
-    """The architecture level belongs to (arch_info); ValueError when it is none's."""
-    if level not in LEVELS:
-        raise ValueError(f"level {level!r} is not one of {', '.join(LEVELS)}")
-    return lsys.arch_info(level=level)
-
-
 def mirror_list_names(level=None):
     """Every mirror list a stack (stack()) includes, for any level and CPU of
     level's architecture (this machine's when not given)."""
-    levels = (_level_arch(level) if level else lsys.arch_info())["levels"]
+    levels = lsys.arch_info(level=level)["levels"]
     return sorted({f for lv in levels for cpu in (lv,) + ZEN4 for _, f in stack(lv, cpu, SECTIONS)})
 
 
@@ -103,13 +96,13 @@ def fix_modes(mirrors=MIRRORS):
 
 def sections(rc, level=None):
     """The sections rc has on, of level's architecture (this machine's when not given)."""
-    known = _level_arch(level)["repo_sections"] if level else SECTIONS
+    known = lsys.arch_info(level=level)["repo_sections"] if level else SECTIONS
     return [s for s in known if rc.get("repo_" + s, "1") != "0"]
 
 
 def stack(level, cpu, secs):
     """The repositories in pacman's order: (name, mirror list file)."""
-    info = _level_arch(level)
+    info = lsys.arch_info(level=level)
     if not (info["has_cachyos"] or info["has_alhp"]):
         return [(s, "mirrorlist") for s in secs]
     levels = info["levels"]
@@ -126,7 +119,7 @@ def stack(level, cpu, secs):
 
 
 def architectures(level):
-    info = _level_arch(level)
+    info = lsys.arch_info(level=level)
     if info["arch"] != "x86_64":
         return info["arch"]
     n = info["levels"].index(level)
@@ -148,7 +141,6 @@ def board_section(root="/"):
 
 
 def without_board(text):
-    """A pacman.conf without its [board] section."""
     return locachy_stack.rewrite_pacman_conf_sections(text, drop=[os.path.basename(lsys.BOARD_LAYER)]).rstrip("\n") + "\n"
 
 
@@ -161,7 +153,7 @@ def update_board_section():
 
 
 def config(level, cpu, mirrors, rc, root="/"):
-    optional = " and ".join("repo_" + s for s in _level_arch(level)["repo_sections"][1:])
+    optional = " and ".join("repo_" + s for s in lsys.arch_info(level=level)["repo_sections"][1:])
     lines = [
         "# Written by locachy-repos (settings: Software Sources); rc.conf's",
         f"# {optional} choose the sections. Not to be edited here.",
@@ -211,7 +203,7 @@ def cmd_apply(args):
     level, cpu = system()
     if level not in LEVELS:
         raise RuntimeError(f"no CPU level recorded in {LIB}/level")
-    known = _level_arch(level)["repo_sections"]
+    known = lsys.arch_info(level=level)["repo_sections"]
     rc = read_conf(RC_CONF)
     changes = {}
     for item in args.set:
@@ -232,8 +224,7 @@ def cmd_apply(args):
             print("locachy-repos: not changed: these declared packages need what would be turned off "
                   "(remove them first): " + " ".join(lost), file=sys.stderr)
             return 1
-        shutil.copyfile(PACMAN_CONF, PACMAN_CONF + ".locachy-old")
-        os.chmod(PACMAN_CONF + ".locachy-old", 0o644)
+        locachy_config.atomic_write_bytes(PACMAN_CONF + ".locachy-old", old.encode("utf-8"), mode=0o644)
         locachy_config.write_dropin(PACMAN_CONF, new)
     if changes:  # as base/rc.c's conf_set, 0644 whatever the umask
         locachy_config.update(RC_CONF, changes, preserve_mode=False)
@@ -255,8 +246,8 @@ def read_record(directory, name=RANK_RECORD) -> dict | None:
 def servers(text, *, allow_http=False):
     """The Server lines of a mirror list: https ones, http ones too with allow_http
     (Arch Linux ARM's list, whose mirrors are mostly http only)."""
-    return [line for line in text.splitlines()
-            if re.match(r"\s*Server\s*=\s*http" + ("s?" if allow_http else "s") + "://", line)]
+    schemes = ("https", "http") if allow_http else ("https",)
+    return [f"Server = {url}" for url in lsys.filter_pacman_mirrorlist(text, schemes=schemes)]
 
 
 def mirror_bases(text, *, allow_http=False):
@@ -267,27 +258,36 @@ def mirror_bases(text, *, allow_http=False):
 
 def install_list(path, text, what, *, allow_http=False):
     """Replace mirrorlist at path if ranked mirrors are valid and >= half prior count; backup to .locachy-old."""
-    count = len(servers(text, allow_http=allow_http))
-    if not count:
+    kept = set(servers(text, allow_http=allow_http))
+    if not kept:
         print(f"locachy-repos: {what}: no mirror ranked; {path} left as it is", file=sys.stderr)
         return False
+    count = len(kept)
     old = lsys.read_text_or(path)
     had = len(servers(old, allow_http=allow_http))
     if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < had:
         print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
               f"{path} left as it is", file=sys.stderr)
         return "kept"
-    if os.path.exists(path):
-        shutil.copyfile(path, path + ".locachy-old")
-        os.chmod(path + ".locachy-old", 0o644)
-    locachy_config.write_dropin(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
+    if os.path.isfile(path) and not os.path.islink(path):
+        locachy_stack.place_file(path, path + ".locachy-old", preserve_times=False)
+    # Keep timing comments, but never copy other pacman directives from the tool.
+    out = []
+    for line in text.split("\n"):
+        if line.lstrip(" \t").startswith("#"):
+            out.append(line)
+        elif (matches := servers(line, allow_http=allow_http)) and matches[0] in kept:
+            out.append(matches[0])
+            kept.remove(matches[0])
+    locachy_config.write_dropin(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n"
+                                + "".join(line + "\n" for line in out))
     print(f"locachy-repos: {what}: {count} mirrors in {path}")
     return True
 
 
 def run_tool(cmd, env=None, timeout=600, stdin=None):
     try:
-        p = subprocess.run(in_net(cmd), input=stdin, capture_output=True, text=True, env=env, cwd="/", timeout=timeout)
+        p = lsys.capture_command(in_net(cmd), input_data=stdin, text=True, env=env, cwd="/", timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"locachy-repos: {cmd[0]}: {e}", file=sys.stderr)
         return ""
@@ -317,13 +317,17 @@ def cachyos_candidates():
     for source in CACHYOS_API:
         try:
             items = json.loads(fetch_text(source, 2 << 20, 30) or "{}")["mirrors"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             continue
-        found = {url if url.endswith("/") else url + "/": delay
-                 for m in (items if isinstance(items, list) else [])
-                 if isinstance(url := m.get("url"), str) and url.startswith("https://")
-                 and isinstance(delay := m.get("delay_seconds"), int) and not isinstance(delay, bool)
-                 and 0 <= delay <= CACHYOS_MAX_DELAY}
+        found = {}
+        for item in items if isinstance(items, list) else ():
+            if not isinstance(item, dict) or type(delay := item.get("delay_seconds")) is not int or not 0 <= delay <= CACHYOS_MAX_DELAY:
+                continue
+            try:
+                url = lsys.valid_mirror_url(item.get("url"))
+            except ValueError:
+                continue
+            found[url if url.endswith("/") else url + "/"] = delay
         if found:
             return found
     return {}
@@ -449,15 +453,15 @@ def alhp_upstream():
         from locachy_aur import rpc_info
         package, = rpc_info([ALHP_AUR_PACKAGE], strict=True, get=lambda url: fetch_text(url, 1 << 20, 20) or "{}")
         tag = package["Version"].rsplit("-", 1)[0].split(":")[-1]
-        url = package["URL"].rstrip("/")
+        url = lsys.valid_mirror_url(package["URL"]).rstrip("/")
     except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"the AUR did not say where {ALHP_AUR_PACKAGE} is ({e})") from e
-    if not url.startswith("https://") or not re.fullmatch(r"[0-9A-Za-z._+-]+", tag):
-        raise RuntimeError(f"the AUR's {ALHP_AUR_PACKAGE} names no https repository or tag")
-    text = fetch_text(f"{url}/raw/tag/{tag}/mirrorlist", 1 << 20, 30)
-    if not servers(text):
-        raise RuntimeError(f"{url} tag {tag} gave no mirror list")
-    return text
+    if not re.fullmatch(r"[0-9A-Za-z._+-]+", tag):
+        raise RuntimeError(f"the AUR's {ALHP_AUR_PACKAGE} names no valid tag")
+    lines = servers(fetch_text(f"{url}/raw/tag/{tag}/mirrorlist", 1 << 20, 30))
+    if not lines:
+        raise RuntimeError(f"{url} tag {tag} gave no valid HTTPS mirrors")
+    return "\n".join(lines) + "\n"
 
 
 def alhp_candidates(d):

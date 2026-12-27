@@ -34,6 +34,8 @@ int base_input_event_each(int (*fn)(const char *path, void *arg), void *arg);
 /* Log a line to the console (the serial port in QEMU): printf format, no
  * newline needed. */
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Redirect stderr only when it was sent to /dev/null. */
+void base_kmsg_redirect(void);
 
 /* Seconds since the kernel started. */
 double uptime(void);
@@ -127,6 +129,12 @@ int base_valid_app_name(const char *name, int allow_window_prefix);
 int natural_cmp(const char *a, const char *b, int case_sens);
 void text_human_size(long long n, char *out, size_t size);
 int base_split_tsv(char *line, char **out, int max);
+enum base_text_encoding { BASE_TEXT_UTF8, BASE_TEXT_UTF16LE, BASE_TEXT_UTF16BE, BASE_TEXT_GB18030 };
+/* Detect UTF-8/UTF-16 BOMs or valid UTF-8, then try GB18030. On success
+ * *out is malloc-owned, NUL-terminated UTF-8 with length *out_len (may
+ * include embedded NUL). Returns -1 with errno for invalid input or failure. */
+int base_decode_text(const uint8_t *raw, size_t len, char **out, size_t *out_len,
+                     int *encoding_out, int *had_bom_out);
 /* Split the next writable LF-delimited row in place; 0 at EOF. */
 int base_tsv_next(char **cursor, char **fields, int cap);
 /* Copy at most size-1 bytes, NUL-terminate if size > 0, and return bytes copied.
@@ -328,6 +336,8 @@ int screen_rows(void);
 void screen_describe(void); /* one log line: resolution, scale, font, cells */
 void screen_pixels(int *width, int *height);
 void screen_cell_at(int x, int y, int *col, int *row);
+/* Whole cells, and with them what is less than one: beside the last column
+ * always, below the last row for a page (more rows than one, all columns). */
 void screen_fill(int col, int row, int cols, int rows, uint32_t rgb);
 /* Text from (col, row), clipped at the end of the line. */
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg);
@@ -560,17 +570,34 @@ struct panel_hit {
 /* Process 1's socket for other root programs: power requests (power-dbus),
  * update scans, display holds, input at another computer (labwc-control). */
 #define LOCACHY_POWER_SOCK "/run/locachy/power.sock"
-/* Keep the shared display and its programs running, whatever has the screens
- * (home, a direct program, the lock), and start it if it is not. It is for as
- * long as the returned connection stays open; -1 with errno: not to be had
- * (EPROTO: this process 1 has no holds, until the update has replaced it).
- * Process 1 writes lines to it, one per packet, no newline: `ready` once
- * programs can connect to the display, then `locked` or `unlocked` as it is,
- * and again at each change. Its last one, before it closes the connection,
- * says why: `gaming` (an exclusive session has the computer), `stopped` (the
- * display ended or cannot start). A holder that does not read is dropped once
- * its socket is full. */
+/* This computer shown on another one. Keep the shared display and its programs
+ * running, whatever has the screens (home, a direct program, the lock), and
+ * start it if it is not. It is for as long as the returned connection stays
+ * open; -1 with errno: not to be had (EPROTO: this process 1 has no holds,
+ * until the update has replaced it). Lines go both ways, one per packet, no
+ * newline. Process 1 writes `ready` once programs can connect to the display,
+ * then `locked` or `unlocked` as it is, and again at each change. Its last one,
+ * before it closes the connection, says why: `stopped` (the display ended or
+ * cannot start). A holder that does not read is dropped once its socket is full.
+ *
+ * After `ready` the holder may write `view-screen W H SCALE_MILLI`, with two
+ * descriptors (SCM_RIGHTS): a screen's memory (view-screen.h) and an eventfd.
+ * It is one more screen until `view-screen off` or the end of the connection:
+ * the session goes there, with this computer's keyboard and mouse, and nothing
+ * is on it while locked. The shared display is then there alone; with ` extend`
+ * at the end of the line it keeps this computer's own screens beside it, unless
+ * they show another computer. The same line again gives it another size. Process 1
+ * answers it, and says each change of what is in front there, with
+ *   front host      home or a direct program: its picture is in the memory
+ *   front desktop   the shared display: on an output the holder made there
+ *   front gaming    that too, with a gaming session's window
+ * or with `error view-screen: REASON`, and nothing has changed. */
 int base_display_hold(void);
+/* What the holder's uinput devices for the person at the other computer are
+ * (UI_DEV_SETUP's id). They work in the view, with `front host`, wherever this
+ * computer's own keyboard and mouse are; no compositor opens them, as the
+ * holder has its protocols for what is in front there. */
+#define BASE_VIEW_INPUT_ID { .bustype = 0x06 /* BUS_VIRTUAL */, .vendor = 0x4C43, .product = 0x5649, .version = 1 }
 
 /* Generic Linux evdev gamepad navigation (base/gamepad.c, glibc and musl).
  * Matches standard BTN_SOUTH/BTN_GAMEPAD controllers (never keyboards), maps
@@ -932,14 +959,7 @@ size_t ui_cut(const char *s, int cells, size_t max_bytes);
  * quits as it does, asking first. Every negative value cancels the menu. */
 #define UI_MENU_QUIT (-2)
 int ui_menu(int col, int row, const char *const *items);
-/* A line of text being typed (text, size bytes, the cursor at byte *pos;
- * *all: Ctrl+A selected all of it, and what is typed, pasted, Backspace or
- * Delete replaces it). The keys: Left/Right by character, Home/End (^E),
- * Backspace, Delete (^D), ^U, ^K, Ctrl+W (the word before the cursor; it
- * comes as the table's close-tab), Ctrl+V/Shift+Insert (the clipboard), the
- * middle button (the primary selection), Ctrl+C/Ctrl+X (copy or cut all of it
- * when selected, through copy, or the clipboard when copy is NULL), and what
- * keys type. 1 when the key was the line's, 0 otherwise. */
+/* A prompt's line (struct ui_prompt's line_flags), beside UI_EDIT_NO_QUOTE. */
 #define UI_LINE_HIDDEN     1u /* a password: Ctrl+C and Ctrl+X never copy it */
 #define UI_LINE_SLASH_WORD 4u /* Ctrl+W also stops after a '/' (a path) */
 enum ui_edit_flags {
@@ -950,10 +970,6 @@ enum ui_edit_flags {
     UI_EDIT_IME = 1u << 9, UI_EDIT_PATH_BYTES = 1u << 10,
     UI_EDIT_SECRET_LINE = 1u << 11, /* atomic typing, Ctrl+A selects, raw Ctrl+U clears */
 };
-int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
-                     void (*copy)(const char *text, int cut));
-/* The clipboard's text (primary: the primary selection) at *pos: one line,
- * control characters and those in forbid (may be NULL) dropped, up to size. */
 /* *scroll so that entry k of n shows in rows rows, with up to two title rows
  * just above it (heading(i, arg): entry i is one); clamped to 0..n-rows.
  * k < 0: only clamped. */
@@ -984,8 +1000,6 @@ int base_audio_set_default(const char *name);
 /* The volume feedback sound on the default output (rc.conf volume_feedback;
  * base_audio_key and base_audio_set_default play it themselves). */
 void base_audio_feedback(void);
-int base_audio_fd(void);
-int base_audio_poll_step(void);
 void base_audio_set_persistent(int on);
 
 struct base_bt_device {

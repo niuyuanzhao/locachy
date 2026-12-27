@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -114,10 +115,12 @@ int open_shared(const char *path, char *why, size_t size)
 int open_normalize(const char *target, char *out, size_t size)
 {
     int r = -1;
-    if (!strncmp(target, "file://", 7)) {
-        const char *s = target + 7;
-        if (!strncmp(s, "localhost/", 10)) s += 9;
-        if (*s == '/') r = base_percent_path_decode(s, out, size);
+    if (!strncasecmp(target, "file:", 5)) {
+        if (!strncmp(target + 5, "//", 2)) {
+            const char *s = target + 7;
+            if (!strncasecmp(s, "localhost/", 10)) s += 9;
+            if (*s == '/') r = base_percent_path_decode(s, out, size);
+        }
     } else if (target[0] == '/' || isalpha((unsigned char)target[0])) {
         base_copy_z(out, size, target);
         r = 0;
@@ -125,32 +128,12 @@ int open_normalize(const char *target, char *out, size_t size)
     return r == 0 && !strpbrk(out, "\r\n") ? 0 : -1;
 }
 
-struct dir_stamp {
-    int exists;
-    dev_t dev;
-    ino_t ino;
-    struct timespec mtime, ctime;
-};
-
-static struct dir_stamp make_stamp(const struct stat *st)
-{
-    return (struct dir_stamp){ 1, st->st_dev, st->st_ino, st->st_mtim, st->st_ctim };
-}
-
-static int stamp_same(const struct dir_stamp *a, const struct dir_stamp *b)
-{
-    return a->exists == b->exists && (!a->exists ||
-           (a->dev == b->dev && a->ino == b->ino &&
-            a->mtime.tv_sec == b->mtime.tv_sec && a->mtime.tv_nsec == b->mtime.tv_nsec &&
-            a->ctime.tv_sec == b->ctime.tv_sec && a->ctime.tv_nsec == b->ctime.tv_nsec));
-}
-
 /* A stamp taken within the last two seconds cannot show a later change made in
  * the same clock tick (file times move in jiffies), so it keeps no answer. */
-static int stamp_racy(const struct dir_stamp *s)
+static int stamp_racy(const struct stat *s)
 {
     time_t now = time(NULL);
-    return s->exists && (s->mtime.tv_sec >= now - 2 || s->ctime.tv_sec >= now - 2);
+    return s->st_mode && (s->st_mtim.tv_sec >= now - 2 || s->st_ctim.tv_sec >= now - 2);
 }
 
 /* Cached mount table for slow-mount detection, refreshed at most every 5 s or
@@ -158,8 +141,8 @@ static int stamp_racy(const struct dir_stamp *s)
 static struct {
     struct base_mounts *mounts;
     double loaded_at;
-    int loaded, watch_fd;
-} mount_cache = { .watch_fd = -1 };
+    int watch_fd;
+} mount_cache = { .loaded_at = -1, .watch_fd = -1 };
 
 static int mount_entry_slow(const char *path)
 {
@@ -175,7 +158,13 @@ static int mount_entry_slow(const char *path)
 int open_type(const char *target, char *type, size_t size)
 {
     if (url_has_scheme(target)) {
-        snprintf(type, size, "x-scheme-handler/%.*s", (int)strcspn(target, ":"), target);
+        static const char *const blocked[] = { "file", "javascript", "data", "vbscript" };
+        size_t slen = strcspn(target, ":");
+        for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++) {
+            if (slen == strlen(blocked[i]) && !strncasecmp(target, blocked[i], slen)) return -1;
+        }
+        int n = snprintf(type, size, "x-scheme-handler/%.*s", (int)slen, target);
+        if (n < 0 || (size_t)n >= size) return -1;
         for (char *p = type; *p; p++) *p = (char)tolower((unsigned char)*p);
         return 0;
     }
@@ -196,14 +185,13 @@ int open_type(const char *target, char *type, size_t size)
         double now = base_monotonic();
         struct pollfd p = { .fd = mount_cache.watch_fd, .events = POLLPRI | POLLERR };
         int changed = mount_cache.watch_fd >= 0 && poll(&p, 1, 0) > 0 && (p.revents & (POLLPRI | POLLERR));
-        if (!mount_cache.loaded || now - mount_cache.loaded_at >= 5.0 || changed) {
+        if (mount_cache.loaded_at < 0 || now - mount_cache.loaded_at >= 5.0 || changed) {
             /* Linux /proc/self/mounts POLLPRI|POLLERR stays latched until rewound/reopened. */
             if (mount_cache.watch_fd >= 0) close(mount_cache.watch_fd);
             mount_cache.watch_fd = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
             base_mount_free(mount_cache.mounts);
             mount_cache.mounts = base_mount_load(NULL);
             if (!mount_cache.mounts) say("open: cannot read mount table; not sniffing files: %s", strerror(errno));
-            mount_cache.loaded = 1;
             mount_cache.loaded_at = now;
         }
         char resolved[PATH_MAX];
@@ -322,7 +310,7 @@ struct base_desktop_entry { char *name, *startup_wm_class; char **mime_types; };
 /* A bounded cache keyed by the opened file, shared by MIME and window lookups.
  * Read from that same descriptor: a concurrent rename cannot associate metadata
  * from one file with the stamp of another. */
-static struct desktop_slot { struct dir_stamp stamp; struct base_desktop_entry entry; } desktops[64];
+static struct desktop_slot { struct stat stamp; struct base_desktop_entry entry; } desktops[64];
 static size_t desktop_next;
 
 static void base_desktop_clear(struct base_desktop_entry *e)
@@ -343,26 +331,21 @@ static int base_desktop_load(const char *path, struct base_desktop_entry *out)
     int error = fstat(fd, &st) < 0 ? errno : !S_ISREG(st.st_mode) ? EINVAL :
                 (st.st_size < 0 || st.st_size > 1024 * 1024) ? EFBIG : 0;
     if (error) goto fail;
-    struct dir_stamp stamp = make_stamp(&st);
-    int cacheable = !stamp_racy(&stamp);
+    int cacheable = !stamp_racy(&st);
+    const struct base_desktop_entry *cached = NULL;
     for (size_t i = 0; cacheable && i < sizeof desktops / sizeof desktops[0]; i++) {
-        if (!stamp_same(&stamp, &desktops[i].stamp)) continue;
-        *out = (struct base_desktop_entry){
-            g_strdup(desktops[i].entry.name), g_strdup(desktops[i].entry.startup_wm_class),
-            g_strdupv(desktops[i].entry.mime_types)
-        };
-        close(fd);
-        return 0;
+        if (!desktops[i].stamp.st_mode ||
+            !base_stat_matches(&st, &desktops[i].stamp, BASE_STAT_MTIME | BASE_STAT_CTIME)) continue;
+        cached = &desktops[i].entry;
+        goto copy_cached;
     }
-    size_t cap = (size_t)st.st_size + 1;
-    char *text = malloc(cap);
+    size_t len;
+    char *text = base_read_regular_alloc(fd, &st, (size_t)st.st_size, &len);
     if (!text) { error = errno; goto fail; }
-    ssize_t len = base_read_regular_fd(fd, text, cap);
-    if (len < 0) { error = errno; free(text); goto fail; }
     GKeyFile *key = g_key_file_new();
     const char *group = G_KEY_FILE_DESKTOP_GROUP;
-    if (!memchr(text, '\0', (size_t)len) &&
-        g_key_file_load_from_data(key, text, (size_t)len, G_KEY_FILE_NONE, NULL) &&
+    if (!memchr(text, '\0', len) &&
+        g_key_file_load_from_data(key, text, len, G_KEY_FILE_NONE, NULL) &&
         g_key_file_has_group(key, group)) {
         out->name = g_key_file_get_string(key, group, G_KEY_FILE_DESKTOP_KEY_NAME, NULL);
         out->mime_types = g_key_file_get_string_list(key, group, G_KEY_FILE_DESKTOP_KEY_MIME_TYPE, NULL, NULL);
@@ -370,17 +353,18 @@ static int base_desktop_load(const char *path, struct base_desktop_entry *out)
     } else error = EINVAL;
     g_key_file_unref(key);
     free(text);
-    if (!error && cacheable && fstat(fd, &after) == 0) {
-        struct dir_stamp end = make_stamp(&after);
-        if (stamp_same(&end, &stamp)) {
-            struct desktop_slot *slot = &desktops[desktop_next++ % (sizeof desktops / sizeof desktops[0])];
-            base_desktop_clear(&slot->entry);
-            slot->stamp = stamp;
-            slot->entry = (struct base_desktop_entry){
-                g_strdup(out->name), g_strdup(out->startup_wm_class), g_strdupv(out->mime_types)
-            };
-        }
+    if (!error && cacheable && fstat(fd, &after) == 0 &&
+        base_stat_matches(&st, &after, BASE_STAT_MTIME | BASE_STAT_CTIME)) {
+        struct desktop_slot *slot = &desktops[desktop_next++ % (sizeof desktops / sizeof desktops[0])];
+        base_desktop_clear(&slot->entry);
+        slot->stamp = st;
+        slot->entry = *out;
+        cached = &slot->entry;
     }
+copy_cached:
+    if (cached) *out = (struct base_desktop_entry){
+        g_strdup(cached->name), g_strdup(cached->startup_wm_class), g_strdupv(cached->mime_types),
+    };
 fail:
     close(fd);
     if (error) { errno = error; return -1; }
@@ -389,19 +373,20 @@ fail:
 
 static struct {
     double valid_since;
-    int valid, ncontainers, containers_valid;
-    struct dir_stamp stamps[3];
+    int ncontainers, containers_valid;
+    struct stat stamps[3];
     char (*containers)[OPEN_NAME];
-} open_cache;
+} open_cache = { .valid_since = -1 };
 
 void base_window_owner_invalidate(void)
 {
     for (size_t i = 0; i < sizeof desktops / sizeof desktops[0]; i++) {
         base_desktop_clear(&desktops[i].entry);
-        desktops[i].stamp.exists = 0;
+        desktops[i].stamp.st_mode = 0;
     }
     desktop_next = 0;
-    open_cache.valid = open_cache.containers_valid = 0;
+    open_cache.valid_since = -1;
+    open_cache.containers_valid = 0;
 }
 
 static int cache_container(const char *name, const char *path, void *arg)
@@ -416,19 +401,18 @@ static void refresh_container_list(void)
 {
     static const char *const watched[3] = { CONTAINERS_CONF, "/usr/share/applications", OPEN_PROGRAM_DESKTOP };
     double now = base_monotonic();
-    struct dir_stamp cur[3];
-    int changed = !open_cache.valid || now - open_cache.valid_since >= 5.0, racy = 0;
+    int changed = open_cache.valid_since < 0 || now - open_cache.valid_since >= 5.0, racy = 0;
     for (int i = 0; i < 3; i++) {
-        struct stat st;
-        cur[i] = stat(watched[i], &st) == 0 ? make_stamp(&st) : (struct dir_stamp){ 0 };
-        changed |= !stamp_same(&cur[i], &open_cache.stamps[i]);
-        racy |= stamp_racy(&cur[i]);
+        struct stat st = { 0 }, *old = &open_cache.stamps[i];
+        if (stat(watched[i], &st) < 0) st.st_mode = 0;
+        if (!st.st_mode ? old->st_mode != 0 :
+            !old->st_mode || !base_stat_matches(&st, old, BASE_STAT_MTIME | BASE_STAT_CTIME)) changed = 1;
+        racy |= stamp_racy(&st);
+        *old = st;
     }
     if (changed) {
         open_cache.containers_valid = 0;
-        memcpy(open_cache.stamps, cur, sizeof cur);
-        open_cache.valid_since = now;
-        open_cache.valid = !racy;
+        open_cache.valid_since = racy ? -1 : now;
     }
     if (open_cache.containers_valid) return;
     free(open_cache.containers);
@@ -508,7 +492,7 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
     for (int i = 0; i < files && n < max; i++) {
         struct base_desktop_entry e;
         if (base_desktop_load(paths[i], &e) < 0) continue;
-        const char *slash = strrchr(paths[i], '/'), *base = slash ? slash + 1 : paths[i];
+        const char *base = base_path_name(paths[i]);
         snprintf(ids[n++], OPEN_WINDOW_ID, "%.*s", (int)(strlen(base) - 8), base);
         if (n < max && e.startup_wm_class && *e.startup_wm_class)
             snprintf(ids[n++], OPEN_WINDOW_ID, "%.127s", e.startup_wm_class);
@@ -518,7 +502,7 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
      * program sets none (g_get_prgname, QCoreApplication::applicationName:
      * argv[0]'s base name), as its dialogs have. */
     struct base_container_conf c;
-    if (!program_name(name) && n < max) {
+    if (n < max) {
         program_conf(name, &c);
         const char *slash = strrchr(c.command, '/');
         if (slash && slash[1]) {
@@ -569,7 +553,7 @@ int open_window_matches(const char *name, const char *app_id, const char *title)
             ok = ok && snprintf(tag, sizeof tag, "locachy-compute[%s]", vname) < (int)sizeof tag;
         }
         size_t tlen = ok ? strlen(tag) : 0;
-        if (!ok || strncmp(title, "QEMU (", 6) || strncmp(title + 6, tag, tlen)) return 0;
+        if (!ok || strncmp(title + 6, tag, tlen)) return 0;
         const char *rest = title + 6 + tlen;
         if (*rest == '-') {
             if (!isdigit((unsigned char)*++rest)) return 0;

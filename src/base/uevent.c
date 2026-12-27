@@ -5,12 +5,16 @@
 #endif
 #include <errno.h>
 #include <linux/netlink.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "daemon-helpers.h"
+#include "exec.h"
 #include "internal.h"
 #include "file-io.h"
 
@@ -32,19 +36,24 @@ int base_inotify_open(const struct base_watch_spec *spec, size_t n, int *wds)
     return fd;
 }
 
+int base_uevent_open(unsigned groups, int type, int rcvbuf, int receive_credentials)
+{
+    int fd = socket(AF_NETLINK, type, NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) return -1;
+    int one = 1;
+    const struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
+    if (receive_credentials && setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) < 0) goto fail;
+    if (rcvbuf > 0 && setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof rcvbuf) < 0)
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    if (bind(fd, (const struct sockaddr *)&sa, sizeof sa) == 0) return fd;
+fail:
+    base_close(fd);
+    return -1;
+}
+
 int open_uevent_socket_groups(unsigned int groups)
 {
-    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
-    if (fd < 0) return -1;
-    int rcv = 256 * 1024;
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcv, sizeof rcv);
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
-    const struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
-    if (bind(fd, (const struct sockaddr *)&sa, sizeof sa) != 0) {
-        base_close(fd);
-        return -1;
-    }
-    return fd;
+    return base_uevent_open(groups, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 256 * 1024, 0);
 }
 
 int open_uevent_socket(void)
@@ -163,4 +172,49 @@ int base_inotify_names_changed(int fd, const char *const *names, size_t count)
 int base_inotify_name_changed(int fd, const char *name)
 {
     return base_inotify_names_changed(fd, &name, 1);
+}
+
+int base_udev_wait_and_trigger(const struct base_child_spec *trigger, int timeout_ms, int settle_ms)
+{
+    if (!trigger || !trigger->argv || !trigger->argv[0] || timeout_ms <= 0 || settle_ms < 0) { errno = EINVAL; return -1; }
+    if (access(trigger->argv[0], X_OK) < 0) return -1;
+    /* Subscribe to the parent too: udev-client may not have made its directory
+     * yet. Re-evaluate on changes to the service configuration or socket. */
+    const unsigned entries = IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM;
+    char confdir[4096];
+    if (base_path_parent(RC_CONF, confdir, sizeof confdir) < 0) return -1;
+    struct pollfd changes = { .events = POLLIN };
+    for (;;) {
+        const struct base_watch_spec run = { "/run", entries };
+        changes.fd = base_inotify_open(&run, 1, NULL);
+        if (changes.fd < 0) return -1;
+        int conf = inotify_add_watch(changes.fd, confdir, entries | IN_CLOSE_WRITE);
+        int conf_error = conf < 0 ? errno : 0;
+        int wd = inotify_add_watch(changes.fd, "/run/udev", entries | IN_DELETE_SELF | IN_MOVE_SELF);
+        int error = wd < 0 ? errno : 0;
+        int ready = access("/run/udev/control", F_OK) == 0;
+        if (!ready && !rc_has("service_udev")) error = ENODEV;
+        else if (!ready && conf_error) error = conf_error;
+        else if (!ready && (!error || error == ENOENT)) {
+            /* If the directory appeared between add_watch and the probe, arm
+             * its own watch now. Otherwise the parent watch will wake us. */
+            if (wd >= 0 || access("/run/udev", F_OK) != 0) {
+                int result = poll(&changes, 1, -1);
+                error = result < 0 ? errno : (changes.revents & POLLIN) ? 0 : EIO;
+            } else error = 0;
+        }
+        base_close(changes.fd);
+        if (ready) break;
+        if (error && error != EINTR) { errno = error; return -1; }
+    }
+    char *const settle[] = { "/usr/bin/udevadm", "settle", NULL };
+    struct base_child_spec command = *trigger;
+    if (settle_ms && access("/run/udev/locachy-settled", F_OK) == 0) {
+        command.argv = settle;
+        timeout_ms = settle_ms;
+    }
+    /* Bound the udevadm command itself, not the order of startup. */
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
+    command.deadline = &deadline;
+    return base_child_run(&command);
 }

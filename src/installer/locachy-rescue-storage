@@ -85,8 +85,7 @@ def inventory():
     return devices
 
 
-def probe(path):
-    return lsys.probe_blkid(path, output=command)
+probe = partial(lsys.probe_blkid, output=command)
 
 
 def find_mounts(argv, *, allowed=(0,)):
@@ -553,9 +552,11 @@ def main(argv=None):
     try:
         parser = Parser(description=__doc__)
         lsys.add_subcommands(parser.add_subparsers(dest="action", required=True), {
-            **{name: {} for name in ("status", "scan", "close", "disable-repair", "target-terminal")},
-            "unlock-readonly": dict(args=(("device", dict(nargs="?")),)),
-            "enable-repair": dict(args=(("--confirm", dict(action="store_true")),)),
+            **{name: {} for name in ("status", "scan", "target-terminal")},
+            **{name: {"func": lambda _args: storage.close()} for name in ("close", "disable-repair")},
+            "unlock-readonly": {"args": (("device", {"nargs": "?"}),),
+                                "func": lambda args: storage.unlock(args.device, read_key())},
+            "enable-repair": {"args": (("--confirm", {"action": "store_true"}),)},
         })
         args = parser.parse_args(argv)
         if os.geteuid() != 0:
@@ -567,15 +568,13 @@ def main(argv=None):
                 devices = [public_device(n) for n in root_candidates(inventory())]
                 if args.action == "status":
                     storage.verify_mode()
-            elif args.action == "unlock-readonly":
-                storage.unlock(args.device, read_key())
+            elif hasattr(args, "func"):
+                args.func(args)
             elif args.action == "enable-repair":
                 if not args.confirm:
                     raise RescueError("Write repair requires the explicit --confirm argument.")
                 storage.enable_repair(read_key(), args.confirm)
-            elif args.action in ("close", "disable-repair"):
-                storage.close()
-            elif args.action == "target-terminal":
+            else:  # target-terminal
                 if not storage.data or storage.data["mode"] != "readwrite":
                     raise RescueError("Target terminal requires explicitly confirmed write repair.")
                 storage.verify_mode()

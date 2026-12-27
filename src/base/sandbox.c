@@ -143,7 +143,10 @@ static int base_landlock_deny_all(void)
     return r;
 }
 
-int base_seccomp_install(const struct sock_filter *body, unsigned short n)
+/* The architecture check (any other architecture, and on x86-64 the x32 ABI,
+ * kills the process) with the syscall number loaded, then body (n
+ * instructions, jumps relative within it). */
+static int seccomp_install(const struct sock_filter *body, unsigned short n)
 {
     static const struct sock_filter head[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -178,6 +181,26 @@ int base_seccomp_install(const struct sock_filter *body, unsigned short n)
     return r;
 }
 
+int base_seccomp_deny_syscalls(const int *syscalls, size_t count, int err_no)
+{
+    if ((count && !syscalls) || count > (BPF_MAXINSNS - 1) / 2 || err_no < 1 || err_no > 4095) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct sock_filter *body = malloc((2 * count + 1) * sizeof *body);
+    if (!body) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (syscalls[i] < 0) { free(body); errno = EINVAL; return -1; }
+        body[2 * i] = (struct sock_filter){ .code = BPF_JMP | BPF_JEQ | BPF_K, .jf = 1, .k = (unsigned)syscalls[i] };
+        body[2 * i + 1] = (struct sock_filter){ .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ERRNO | (unsigned)err_no };
+    }
+    body[2 * count] = (struct sock_filter){ .code = BPF_RET | BPF_K, .k = SECCOMP_RET_ALLOW };
+    int rc = seccomp_install(body, (unsigned short)(2 * count + 1)), error = errno;
+    free(body);
+    errno = error;
+    return rc;
+}
+
 int base_sandbox_harden(const struct base_sandbox_limits *lim, const struct sock_filter *bpf, unsigned short nbpf)
 {
     if (!lim || !bpf || !nbpf) { errno = EINVAL; return -1; }
@@ -192,5 +215,5 @@ int base_sandbox_harden(const struct base_sandbox_limits *lim, const struct sock
         rlim_t n = limits[i].ceiling;
         if (n != RLIM_INFINITY && setrlimit(limits[i].resource, &(struct rlimit){ n, n }) < 0) return -1;
     }
-    return base_landlock_deny_all() < 0 ? -1 : base_seccomp_install(bpf, nbpf);
+    return base_landlock_deny_all() < 0 ? -1 : seccomp_install(bpf, nbpf);
 }

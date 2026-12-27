@@ -270,9 +270,10 @@ static void compact_parent_path(const char *full_path, const char *home_dir,
 
 /* Ctrl+A selects all in search rather than following readline's Home binding.
  * Distinguish edits that need a new daemon query from cursor-only changes. */
-static int query_edit_key(struct ui_edit *q, int key, int mods, int act)
+static int query_edit_key(struct ui_edit *q, struct ui_input input)
 {
-    struct ui_input input = ui_input_decode(act == ACT_SELECT_ALL ? K_ACT_SELECT_ALL : key, mods, 0);
+    input.action = key_action(input.key, input.mods);
+    if (input.action == ACT_SELECT_ALL) input.key = K_ACT_SELECT_ALL;
     char before[SEARCH_QUERY_BUF];
     base_copy_z(before, sizeof before, q->text);
     if (!ui_edit_step(q, &input)) return 0;
@@ -281,13 +282,20 @@ static int query_edit_key(struct ui_edit *q, int key, int mods, int act)
 
 /* --- Search protocol framing & parsing --- */
 
+/* Borrow the nonblank span; callers own its storage and any NUL terminator. */
+static size_t query_span(const char **query)
+{
+    *query += strspn(*query, " \t");
+    size_t n = strlen(*query);
+    while (n && ((*query)[n - 1] == ' ' || (*query)[n - 1] == '\t')) n--;
+    return n;
+}
+
 /* Format a query line for locachy-searchd: "Q <scope> <query>\n".
  * Returns formatted byte length (> 0) or -1 if query is empty or too long. */
 static int search_format_query(enum search_tab tab, const char *query, char *out, size_t out_size)
 {
-    query += strspn(query, " \t");
-    size_t qlen = strlen(query);
-    while (qlen && (query[qlen - 1] == ' ' || query[qlen - 1] == '\t')) qlen--;
+    size_t qlen = query_span(&query);
     const char *scope = search_tabs[(unsigned)tab < TAB_COUNT ? tab : TAB_ALL].scope;
     if (!qlen || qlen > SEARCH_REQ_MAX - 3 - strlen(scope)) return -1;
     for (size_t i = 0; i < qlen; i++)
@@ -423,8 +431,7 @@ static int add_container(const char *name, const char *path, void *arg)
     char package[128] = "", command[128] = "";
     struct conf_field fields[] = { { "package", package, sizeof package, 0 }, { "command", command, sizeof command, 0 } };
     conf_read_fields(path, fields, sizeof fields / sizeof fields[0]);
-    const char *cmd_base = strrchr(command, '/');
-    snprintf(e.keywords, sizeof e.keywords, "%.62s %.62s", package, cmd_base ? cmd_base + 1 : command);
+    snprintf(e.keywords, sizeof e.keywords, "%.62s %.62s", package, base_path_name(command));
     add_app_entry(st, &e);
     return 0;
 }
@@ -464,9 +471,8 @@ static int daemon_hits_add(struct search_state *st, const struct search_result *
 static void rebuild_view(struct search_state *st)
 {
     char norm[SEARCH_QUERY_BUF];
-    const char *query = st->q.text + strspn(st->q.text, " \t");
-    size_t len = strlen(query);
-    while (len && (query[len - 1] == ' ' || query[len - 1] == '\t')) len--;
+    const char *query = st->q.text;
+    size_t len = query_span(&query);
     if (len >= sizeof norm) len = sizeof norm - 1;
     memcpy(norm, query, len);
     norm[len] = '\0';
@@ -876,13 +882,13 @@ static void open_result(struct search_state *st, int parent_only)
     char *seat_mode = NULL;
     const char *program = NULL, *target = NULL, *opener = NULL, *label = res->name, *error;
     char parent[SEARCH_PATH_MAX], with[OPEN_NAME + 16];
+    if (res->source == RES_APP && parent_only) {
+        base_copy_z(st->msg, sizeof st->msg, _("Applications do not have a parent folder."));
+        st->msg_error = 0;
+        st->dirty = 1;
+        return;
+    }
     if (res->source == RES_APP) {
-        if (parent_only) {
-            base_copy_z(st->msg, sizeof st->msg, _("Applications do not have a parent folder."));
-            st->msg_error = 0;
-            st->dirty = 1;
-            return;
-        }
         if (res->app_idx < 0 || (size_t)res->app_idx >= st->napp_entries) return;
         const struct app_entry *app = &st->apps[res->app_idx];
         const struct base_native_program *native = base_native_find(program = app->id);
@@ -939,7 +945,7 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
         int hit = in->pointer.hit;
         if (!e) goto done;
         if (hit == HIT_INPUT || st->q.dragging) {
-            int edited = query_edit_key(&st->q, key, mods, ACT_NONE);
+            int edited = query_edit_key(&st->q, *in);
             if (edited == 2) schedule_query(st, QUERY_EDIT);
             else if (edited) st->dirty = 1;
             if (edited) goto done;
@@ -1003,7 +1009,7 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
         goto done;
     }
     if (key == '\n' && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) { open_result(st, 0); goto done; }
-    int edited = query_edit_key(&st->q, key, mods, act);
+    int edited = query_edit_key(&st->q, *in);
     if (edited == 2) schedule_query(st, QUERY_EDIT);
     else if (edited) st->dirty = 1;
 done:

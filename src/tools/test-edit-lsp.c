@@ -16,9 +16,9 @@ static gboolean before(int64_t d) { return g_get_monotonic_time() / 1000 < d; }
 static void drain(EdLsp *c) { EdLspEvent *e; while ((e = ed_lsp_next_event(c))) ed_lsp_event_free(e); }
 static void wait_state(EdLsp *c, EdLspState target) {
     int64_t end = deadline(8000);
-    while (before(end) && ed_lsp_state(c) != target && ed_lsp_state(c) != ED_LSP_FAILED) { ed_lsp_step(c, 10); drain(c); }
-    if (ed_lsp_state(c) != target) g_printerr("Server state %d, wanted %d; stderr: %s\n", ed_lsp_state(c), target, ed_lsp_stderr(c));
-    g_assert_cmpint(ed_lsp_state(c), ==, target);
+    while (before(end) && ed_lsp_status(c).state != target && ed_lsp_status(c).state != ED_LSP_FAILED) { ed_lsp_step(c, 10); drain(c); }
+    if (ed_lsp_status(c).state != target) g_printerr("Server state %d, wanted %d; stderr: %s\n", ed_lsp_status(c).state, target, ed_lsp_status(c).stderr_text);
+    g_assert_cmpint(ed_lsp_status(c).state, ==, target);
 }
 static EdLspEvent *wait_id(EdLsp *c, uint64_t id, EdLspStatus status) {
     int64_t end = deadline(8000); EdLspEvent *e;
@@ -26,14 +26,14 @@ static EdLspEvent *wait_id(EdLsp *c, uint64_t id, EdLspStatus status) {
         ed_lsp_step(c, 10);
         while ((e = ed_lsp_next_event(c))) {
             if (e->kind == ED_LSP_EVENT_RESULT && e->id == id) {
-                if (e->status != status) g_printerr("Request %" G_GUINT64_FORMAT ": %d wanted %d: %s; stderr: %s\n", id, e->status, status, e->message, ed_lsp_stderr(c));
+                if (e->status != status) g_printerr("Request %" G_GUINT64_FORMAT ": %d wanted %d: %s; stderr: %s\n", id, e->status, status, e->message, ed_lsp_status(c).stderr_text);
                 g_assert_cmpint(e->status, ==, status); return e;
             }
             ed_lsp_event_free(e);
         }
-        g_assert_cmpint(ed_lsp_state(c), !=, ED_LSP_FAILED);
+        g_assert_cmpint(ed_lsp_status(c).state, !=, ED_LSP_FAILED);
     }
-    g_error("Timed out waiting for request %" G_GUINT64_FORMAT "; stderr: %s", id, ed_lsp_stderr(c)); return NULL;
+    g_error("Timed out waiting for request %" G_GUINT64_FORMAT "; stderr: %s", id, ed_lsp_status(c).stderr_text); return NULL;
 }
 static EdLsp *fake(const char *mode, unsigned timeout) {
     const char *argv[] = {"python3", server_script, mode, NULL};
@@ -45,19 +45,19 @@ static void test_positions(void) {
     const char *s = "a😀中\r\nβ\rX\n"; const size_t offsets[] = {0, 1, 5, 8, 10, 12, 13, 14, 15};
     const EdLspPosition expected[] = {{0, 0}, {0, 1}, {0, 3}, {0, 4}, {1, 0}, {1, 1}, {2, 0}, {2, 1}, {3, 0}};
     for (guint i = 0; i < G_N_ELEMENTS(offsets); i++) for (guint j = i; j < G_N_ELEMENTS(offsets); j++) {
-        EdLspRange r; size_t a, b;
-        g_assert_true(ed_lsp_offsets_to_range(s, offsets[i], offsets[j], &r));
+        EdLspRange r; size_t a = offsets[i], b = offsets[j];
+        g_assert_true(ed_lsp_convert_range(s, &r, &a, &b, TRUE));
         g_assert_cmpuint(r.start.line, ==, expected[i].line); g_assert_cmpuint(r.start.character, ==, expected[i].character);
         g_assert_cmpuint(r.end.line, ==, expected[j].line); g_assert_cmpuint(r.end.character, ==, expected[j].character);
-        g_assert_true(ed_lsp_range_to_offsets(s, r, &a, &b)); g_assert_cmpuint(a, ==, offsets[i]); g_assert_cmpuint(b, ==, offsets[j]);
+        g_assert_true(ed_lsp_convert_range(s, &r, &a, &b, FALSE)); g_assert_cmpuint(a, ==, offsets[i]); g_assert_cmpuint(b, ==, offsets[j]);
     }
     EdLspRange r = {{9, 9}, {9, 9}}; size_t a = 99, b = 99;
     const size_t bad_offsets[][2] = {{2, 5}, {1, 9}, {0, 100}, {5, 1}};
-    for (guint i = 0; i < G_N_ELEMENTS(bad_offsets); i++) g_assert_false(ed_lsp_offsets_to_range(s, bad_offsets[i][0], bad_offsets[i][1], &r));
-    g_assert_false(ed_lsp_offsets_to_range("\xff", 0, 0, &r));
+    for (guint i = 0; i < G_N_ELEMENTS(bad_offsets); i++) g_assert_false(ed_lsp_convert_range(s, &r, &(size_t){bad_offsets[i][0]}, &(size_t){bad_offsets[i][1]}, TRUE));
+    g_assert_false(ed_lsp_convert_range("\xff", &r, &(size_t){0}, &(size_t){0}, TRUE));
     g_assert_cmpuint(r.start.line, ==, 9); g_assert_cmpuint(r.end.line, ==, 9);
-    const EdLspRange bad_ranges[] = {{{0, 2}, {0, 3}}, {{0, 1}, {0, 99}}, {{0, 0}, {4, 0}}, {{1, 0}, {0, 1}}};
-    for (guint i = 0; i < G_N_ELEMENTS(bad_ranges); i++) g_assert_false(ed_lsp_range_to_offsets(s, bad_ranges[i], &a, &b));
+    EdLspRange bad_ranges[] = {{{0, 2}, {0, 3}}, {{0, 1}, {0, 99}}, {{0, 0}, {4, 0}}, {{1, 0}, {0, 1}}};
+    for (guint i = 0; i < G_N_ELEMENTS(bad_ranges); i++) g_assert_false(ed_lsp_convert_range(s, &bad_ranges[i], &a, &b, FALSE));
     g_assert_cmpuint(a, ==, 99); g_assert_cmpuint(b, ==, 99);
 }
 static void test_uri_path(void) {
@@ -90,7 +90,7 @@ static void test_lifecycle(void) {
     g_assert_true(ed_lsp_change(c, uri_a, 1, 5, "🦀", 2, &error));
     g_assert_true(ed_lsp_open(c, uri_b, "c", "beta", 7, &error)); g_assert_no_error(error);
     wait_state(c, ED_LSP_READY);
-    const EdLspCapabilities *caps = ed_lsp_capabilities(c);
+    const EdLspCapabilities *caps = ed_lsp_status(c).capabilities;
     g_assert_true(caps->completion); g_assert_true(caps->prepare_rename); g_assert_cmpstr(caps->completion_triggers, ==, ".:"); g_assert_cmpint(caps->sync_kind, ==, 2);
     g_assert_true(ed_lsp_change(c, uri_a, 1, 5, "😀", 3, &error));
     g_assert_true(ed_lsp_document_notify(c, uri_a, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
@@ -106,7 +106,7 @@ static void test_lifecycle(void) {
             ed_lsp_event_free(e);
         }
     }
-    g_assert_true(saw_diag); g_assert_true(saw_save); g_assert_cmpuint(strlen(ed_lsp_stderr(c)), <=, 16384); g_assert_cmpuint(strlen(ed_lsp_stderr(c)), >, 10000);
+    g_assert_true(saw_diag); g_assert_true(saw_save); g_assert_cmpuint(strlen(ed_lsp_status(c).stderr_text), <=, 16384); g_assert_cmpuint(strlen(ed_lsp_status(c).stderr_text), >, 10000);
     g_assert_false(ed_lsp_change(c, uri_a, 2, 3, "x", 4, &error)); g_clear_error(&error);
     g_assert_false(ed_lsp_change(c, uri_a, 0, 0, "x", 3, &error)); g_clear_error(&error);
     int64_t version = -1; g_assert_cmpstr(ed_lsp_document(c, uri_a, &version), ==, "a😀中\r\nβ"); g_assert_cmpint(version, ==, 3);
@@ -177,6 +177,26 @@ static void wait_message(EdLsp *c, const char *message) {
     }
     g_assert_true(seen);
 }
+static void test_large_apply(void) {
+    EdLsp *c = fake("normal", 10000); GError *error = NULL;
+    g_assert_true(ed_lsp_open(c, uri_a, "c", "alpha", 1, &error)); wait_state(c, ED_LSP_READY);
+    EdLspRequest r = {.method = ED_LSP_EXECUTE_COMMAND, .command = "apply-large"};
+    g_assert_cmpuint(ed_lsp_request(c, &r, &error), >, 0); g_assert_no_error(error);
+    EdLspEvent *apply = NULL; int64_t end = deadline(8000);
+    while (before(end) && !apply && ed_lsp_status(c).state != ED_LSP_FAILED) {
+        ed_lsp_step(c, 10); EdLspEvent *e;
+        while ((e = ed_lsp_next_event(c))) {
+            if (e->kind == ED_LSP_EVENT_APPLY_EDIT && !apply) apply = e;
+            else ed_lsp_event_free(e);
+        }
+    }
+    g_assert_nonnull(apply);
+    EdLspDocumentEdit *d = g_ptr_array_index(apply->edit->documents, 0);
+    EdLspTextEdit *change = g_ptr_array_index(d->edits, 0);
+    g_assert_cmpuint(strlen(change->new_text), ==, 16 * 1024 * 1024 - 1024);
+    g_assert_true(ed_lsp_reply_apply_edit(c, apply->id, FALSE, "fixture", &error)); g_assert_no_error(error);
+    ed_lsp_event_free(apply); wait_message(c, "large edit acknowledged"); stop(c);
+}
 static void check_resource(EdLspDocumentEdit *d, EdLspEditKind kind, const char *uri, const char *old_uri, gboolean overwrite, gboolean ignore_if_exists, gboolean recursive, gboolean ignore_if_not_exists) {
     g_assert_cmpint(d->kind, ==, kind); g_assert_cmpstr(d->uri, ==, uri); if (old_uri) g_assert_cmpstr(d->old_uri, ==, old_uri);
     g_assert_cmpint(d->overwrite, ==, overwrite); g_assert_cmpint(d->ignore_if_exists, ==, ignore_if_exists);
@@ -242,8 +262,8 @@ static void test_failures(void) {
 static void test_limits_and_apply_timeout(void) {
     EdLsp *c = fake("flood", 2000); int64_t end = deadline(4000);
     /* Deliberately do not drain events: the client must fail closed, not grow. */
-    while (before(end) && ed_lsp_state(c) != ED_LSP_FAILED) ed_lsp_step(c, 1);
-    g_assert_cmpint(ed_lsp_state(c), ==, ED_LSP_FAILED); ed_lsp_free(c);
+    while (before(end) && ed_lsp_status(c).state != ED_LSP_FAILED) ed_lsp_step(c, 1);
+    g_assert_cmpint(ed_lsp_status(c).state, ==, ED_LSP_FAILED); ed_lsp_free(c);
     c = fake("normal", 200); GError *error = NULL; g_assert_true(ed_lsp_open(c, uri_a, "c", "alpha", 1, &error)); wait_state(c, ED_LSP_READY);
     EdLspRequest r = {.method = ED_LSP_EXECUTE_COMMAND, .command = "apply-timeout"};
     g_assert_cmpuint(ed_lsp_request(c, &r, &error), >, 0); g_assert_no_error(error);
@@ -304,7 +324,7 @@ static void test_clangd(void) {
     g_assert_true(ed_lsp_change(c, uri, 0, strlen(code), broken, 2, &error)); g_assert_true(ed_lsp_document_notify(c, uri, ED_LSP_DOCUMENT_SAVE, &error)); g_assert_no_error(error);
     EdLspEvent *diags = NULL; int64_t end = deadline(8000);
     while (before(end) && !diags) { ed_lsp_step(c, 10); while ((e = ed_lsp_next_event(c))) { if (e->kind == ED_LSP_EVENT_DIAGNOSTICS && e->diagnostics->len && e->version == 2) { diags = e; break; } ed_lsp_event_free(e); } }
-    g_assert_nonnull(diags); EdLspDiagnostic *diag = g_ptr_array_index(diags->diagnostics, 0); size_t a, b; g_assert_true(ed_lsp_range_to_offsets(broken, diag->range, &a, &b));
+    g_assert_nonnull(diags); EdLspDiagnostic *diag = g_ptr_array_index(diags->diagnostics, 0); size_t a, b; g_assert_true(ed_lsp_convert_range(broken, &diag->range, &a, &b, FALSE));
     e = clang_request(c, ED_LSP_CODE_ACTION, uri, a, b, NULL, diags->diagnostics); g_assert_cmpuint(e->result->items->len, >, 0);
     gboolean found_fix = FALSE;
     for (guint i = 0; i < e->result->items->len; i++) { EdLspCodeAction *action = g_ptr_array_index(e->result->items, i); if (action->edit && action->edit->documents->len) { d = g_ptr_array_index(action->edit->documents, 0); char *fixed = ed_lsp_apply_text_edits(broken, 2, d, &error); g_assert_no_error(error); g_assert_nonnull(fixed); found_fix |= strstr(fixed, "1;") != NULL; g_free(fixed); } }
@@ -312,15 +332,110 @@ static void test_clangd(void) {
     g_assert_true(ed_lsp_document_notify(c, uri, ED_LSP_DOCUMENT_CLOSE, &error)); g_assert_no_error(error); stop(c);
     unlink(file); rmdir(dir); g_free(file); g_free(uri); g_free(root); g_free(dir);
 }
+static void test_completion_budget(void) {
+    const char *argv[] = {"python3", server_script, "completion-defaults", NULL};
+    EdLspConfig config = {.argv = argv, .max_message_bytes = 256 * 1024, .request_timeout_ms = 2000,
+                          .settings_json = "{\"test\":{\"flag\":true}}"};
+    GError *error = NULL; EdLsp *c = ed_lsp_start(&config, &error);
+    g_assert_no_error(error); g_assert_nonnull(c);
+    g_assert_true(ed_lsp_open(c, uri_a, "c", "a", 1, &error)); wait_state(c, ED_LSP_READY);
+    EdLspRequest r = {.method = ED_LSP_COMPLETION, .uri = uri_a};
+    uint64_t id = ed_lsp_request(c, &r, &error); g_assert_no_error(error);
+    EdLspEvent *e = wait_id(c, id, ED_LSP_OK);
+    g_assert_cmpuint(e->result->items->len, ==, 257);
+    EdLspCompletion *first = g_ptr_array_index(e->result->items, 0);
+    g_assert_nonnull(first->resolve_default_data);
+    for (guint i = 0; i < 256; i++) {
+        EdLspCompletion *item = g_ptr_array_index(e->result->items, i);
+        g_assert_true(item->resolve_default_data == first->resolve_default_data);
+        g_assert_cmpuint(strlen(item->payload_json), <, 64);
+    }
+    for (guint i = 255; i < 257; i++) {
+        EdLspRequest resolve = {.method = ED_LSP_COMPLETION_RESOLVE, .uri = uri_a,
+                                .completion = g_ptr_array_index(e->result->items, i)};
+        id = ed_lsp_request(c, &resolve, &error); g_assert_no_error(error);
+        EdLspEvent *resolved = wait_id(c, id, ED_LSP_OK);
+        EdLspCompletion *item = g_ptr_array_index(resolved->result->items, 0);
+        g_assert_cmpstr(item->documentation, ==, "Resolved **help**"); ed_lsp_event_free(resolved);
+    }
+    ed_lsp_event_free(e); stop(c);
+
+    argv[2] = "completion-shape-limit"; config.max_message_bytes = 2 * 1024 * 1024;
+    c = ed_lsp_start(&config, &error); g_assert_no_error(error); g_assert_nonnull(c);
+    g_assert_true(ed_lsp_open(c, uri_a, "c", "a", 1, &error)); wait_state(c, ED_LSP_READY);
+    g_assert_cmpuint(ed_lsp_request(c, &r, &error), >, 0); g_assert_no_error(error);
+    wait_state(c, ED_LSP_FAILED); ed_lsp_free(c);
+
+    argv[2] = "queue-bytes"; config.max_message_bytes = 256 * 1024;
+    c = ed_lsp_start(&config, &error); g_assert_no_error(error); g_assert_nonnull(c);
+    int64_t end = deadline(4000);
+    while (before(end) && ed_lsp_status(c).state != ED_LSP_FAILED) ed_lsp_step(c, 1);
+    g_assert_cmpint(ed_lsp_status(c).state, ==, ED_LSP_FAILED);
+    ed_lsp_free(c);
+}
+static void test_non_object_completion_item(void) {
+    /* A misbehaving LSP server returning a non-object completion item alongside
+     * itemDefaults.data must not crash json_node_get_object(). */
+    char *script_path = NULL;
+    GError *error = NULL;
+    int fd = g_file_open_tmp("edit-lsp-nonobj-XXXXXX.py", &script_path, &error);
+    g_assert_no_error(error); g_assert_cmpint(fd, >=, 0); close(fd);
+    const char *py =
+        "import json, os, sys\n"
+        "def send(m):\n"
+        "    b = json.dumps({'jsonrpc':'2.0', **m}).encode()\n"
+        "    os.write(1, f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n"
+        "def read():\n"
+        "    sz = None\n"
+        "    while True:\n"
+        "        l = sys.stdin.buffer.readline()\n"
+        "        if not l: raise EOFError\n"
+        "        if l == b'\\r\\n': break\n"
+        "        k, v = l.split(b':', 1)\n"
+        "        if k.lower() == b'content-length': sz = int(v)\n"
+        "    return json.loads(sys.stdin.buffer.read(sz))\n"
+        "try:\n"
+        "    while True:\n"
+        "        r = read()\n"
+        "        m = r.get('method')\n"
+        "        if m == 'initialize':\n"
+        "            send({'id': r['id'], 'result': {'capabilities': {'positionEncoding': 'utf-16', 'textDocumentSync': 1, 'completionProvider': {}}}})\n"
+        "        elif m == 'textDocument/completion':\n"
+        "            send({'id': r['id'], 'result': {'isIncomplete': False, 'itemDefaults': {'data': {'k': 1}}, 'items': [123, 'str', None, {'label': 'ok'}]}})\n"
+        "        elif m == 'shutdown':\n"
+        "            send({'id': r['id'], 'result': None})\n"
+        "        elif m == 'exit':\n"
+        "            break\n"
+        "except EOFError:\n"
+        "    pass\n";
+    g_assert_true(g_file_set_contents(script_path, py, -1, &error)); g_assert_no_error(error);
+    const char *argv[] = {"python3", script_path, NULL};
+    EdLspConfig cfg = {.argv = argv, .request_timeout_ms = 2000, .shutdown_timeout_ms = 200};
+    EdLsp *c = ed_lsp_start(&cfg, &error); g_assert_no_error(error); g_assert_nonnull(c);
+    g_assert_true(ed_lsp_open(c, uri_a, "c", "alpha", 1, &error)); wait_state(c, ED_LSP_READY);
+    EdLspRequest req = {.method = ED_LSP_COMPLETION, .uri = uri_a, .offset = 1};
+    uint64_t id = ed_lsp_request(c, &req, &error); g_assert_no_error(error); g_assert_cmpuint(id, >, 0);
+    EdLspEvent *e = wait_id(c, id, ED_LSP_OK);
+    g_assert_nonnull(e->result); g_assert_nonnull(e->result->items); g_assert_cmpuint(e->result->items->len, ==, 4);
+    EdLspCompletion *ok_item = g_ptr_array_index(e->result->items, 3);
+    g_assert_cmpstr(ok_item->label, ==, "ok");
+    ed_lsp_event_free(e);
+    stop(c);
+    unlink(script_path);
+    g_free(script_path);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL); server_script = g_getenv("EDIT_LSP_TEST_SERVER"); g_assert_nonnull(server_script);
     g_test_add_func("/edit-lsp/utf16", test_positions); g_test_add_func("/edit-lsp/file-uri", test_uri_path);
     g_test_add_func("/edit-lsp/workspace-edits", test_apply);
     g_test_add_func("/edit-lsp/lifecycle-fragments-multidoc", test_lifecycle); g_test_add_func("/edit-lsp/operations", test_operations);
     g_test_add_func("/edit-lsp/resource-operations", test_resource_operations);
+    g_test_add_func("/edit-lsp/large-apply", test_large_apply);
     g_test_add_func("/edit-lsp/cancel-stale-timeout", test_cancel_stale_timeout); g_test_add_func("/edit-lsp/process-failures", test_failures);
     g_test_add_func("/edit-lsp/limits-apply-timeout", test_limits_and_apply_timeout);
     g_test_add_func("/edit-lsp/slow-fragments", test_slow_fragments);
-    g_test_add_func("/edit-lsp/full-sync", test_full_sync); g_test_add_func("/edit-lsp/real-clangd", test_clangd);
+    g_test_add_func("/edit-lsp/full-sync", test_full_sync); g_test_add_func("/edit-lsp/non-object-completion", test_non_object_completion_item);
+    g_test_add_func("/edit-lsp/completion-budget", test_completion_budget);
+    g_test_add_func("/edit-lsp/real-clangd", test_clangd);
     return g_test_run();
 }

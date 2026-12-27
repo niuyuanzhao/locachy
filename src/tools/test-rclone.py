@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -27,7 +28,7 @@ class CloudTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="rclone-test-")
         self.root = Path(self.tmp.name)
         self.user = types.SimpleNamespace(pw_name="tester", pw_dir=str(self.root), pw_uid=1000, pw_gid=1000)
-        with patch.object(cloud, "identity", return_value=(self.user, self.root / "Drives")):
+        with patch.object(cloud.locachy_sys, "primary_user", return_value=self.user):
             self.service = cloud.Service()
         self.service.write_status = Mock()
         self.service.notify = Mock()
@@ -43,7 +44,7 @@ class CloudTests(unittest.TestCase):
     def test_safe_names_and_paths(self):
         for name in ("disk space", "日本語", "Google.Drive-1"):
             self.assertTrue(cloud.safe_name(name))
-        for name in ("", ".", "..", "../other", "a:b", "a\\b", "line\nnext", "x\t"):
+        for name in ("", ".", "..", "../other", "a:b", "a\\b", "line\nnext", "x\t", "-flag", "--option"):
             self.assertFalse(cloud.safe_name(name))
         for path in ("relative", str(self.root / "Drives/disk space") + "/../other", "/other", "/line\nnext"):
             with self.assertRaises(cloud.CloudError):
@@ -103,7 +104,7 @@ class CloudTests(unittest.TestCase):
 
     def test_stop_never_unmounts_foreign_mount(self):
         self.remote.mounted_once = True
-        with patch.object(cloud, "mounts", return_value={str(self.remote.point): ("fuse.sshfs", "elsewhere")}), \
+        with patch.object(cloud.locachy_sys, "mountinfo_for", return_value={"fstype": "fuse.sshfs", "source": "elsewhere"}), \
                 patch.object(cloud, "run") as run:
             with self.assertRaises(cloud.CloudError):
                 self.service.stop(self.remote)
@@ -131,7 +132,7 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(self.remote.reason, "")
 
     def test_control_peers_and_busy_reply(self):
-        server = cloud.socket.socket(cloud.socket.AF_UNIX, cloud.socket.SOCK_SEQPACKET)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         path = self.root / "control.sock"
         server.bind(str(path))
         server.listen(1)
@@ -151,6 +152,27 @@ class CloudTests(unittest.TestCase):
         self.assertNotEqual(self.remote.state, "failed")
         self.service.notify.assert_not_called()
 
+    def test_malformed_control_requests_close_only_the_offending_client(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+            path = str(self.root / "control.sock")
+            server.bind(path)
+            server.listen(1)
+            self.service.server = server
+            self.service.stop = Mock()
+            valid = {"op": "unmount", "path": str(self.remote.point)}
+            bad = (b"[" * 5000 + b"]" * 5000, cloud.packet({**valid, "op": []}),
+                   cloud.packet({**valid, "path": {}}))
+            with patch.object(cloud.locachy_sys, "unix_peer", return_value=(0, 0, 0)):
+                for payload in (*bad, cloud.packet(valid)):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                        client.settimeout(1)
+                        client.connect(path)
+                        client.sendall(payload)
+                        self.service.request()
+                        self.assertEqual(json.loads(client.recv(cloud.LIMIT))["ok"], payload not in bad)
+                        self.assertEqual(client.recv(1), b"")
+            self.service.stop.assert_called_once_with(self.remote)
+
     def test_config_change_restarts_only_idle_authentication_failures(self):
         self.service.discover = Mock(return_value=[self.remote.name])
         self.service.start = Mock()
@@ -165,7 +187,7 @@ class CloudTests(unittest.TestCase):
         self.service.stop = Mock(side_effect=lambda r: stopped.append(r.name))
         self.remote.process.poll.return_value = other.process.poll.return_value = None
         self.service.discover = Mock(return_value=[self.remote.name, "other"])
-        with patch.object(cloud, "mounts", return_value={}):
+        with patch.object(cloud.locachy_sys, "mountinfo_for", return_value=None):
             self.service.tick()
         self.assertEqual(stopped, [self.remote.name])
 
@@ -190,13 +212,20 @@ class CloudTests(unittest.TestCase):
             command = cloud.mount_command(self.user, self.remote.name, self.remote.point,
                                           self.remote.rc_socket, self.service.config)
         self.assertIn("--rc", command)
-        self.assertIn("--rc-no-auth", command)
+        self.assertNotIn("--rc-no-auth", command)
+        self.assertNotIn("--rc-user", command)
+        self.assertNotIn("--rc-pass", command)
         self.assertIn(str(self.remote.rc_socket), command)
         self.assertIn("writes", command)
         self.assertEqual(command[command.index("--devname") + 1], "disk space:")
+        self.assertEqual(command[-3:], ["--", "disk space:", str(self.remote.point)])
         for flag in ("--allow-non-empty", "--daemon", "--rc-web-gui"):
             self.assertNotIn(flag, command)
-        self.assertIn("-i", command)
+        self.assertIn("--clear-groups", command)
+        self.assertFalse(any("RCLONE_RC_" in part for part in command))
+        with self.assertRaises(cloud.CloudError):
+            cloud.mount_command(self.user, "-evil", self.remote.point,
+                                self.remote.rc_socket, self.service.config)
 
     def test_status_appends_only_safe_reason(self):
         self.remote.state, self.remote.reason = "failed", "authentication"

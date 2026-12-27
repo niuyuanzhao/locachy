@@ -43,26 +43,21 @@ int extdisplay_parser_feed(struct extdisplay_parser *p, const void *buffer, size
     const unsigned char *s = buffer;
     if (p->failed || (!buffer && n) || !receive) return -1;
     while (n) {
-        if (p->header_used < 4) {
-            p->header[p->header_used++] = *s++;
-            n--;
-            if (p->header_used < 4) continue;
-            p->size = (uint32_t)p->header[0] << 24 | (uint32_t)p->header[1] << 16 |
-                      (uint32_t)p->header[2] << 8 | p->header[3];
-            if (!p->size || p->size > EXTDISPLAY_WIRE_MAX || !(p->payload = malloc(p->size))) goto fail;
-        }
-        size_t take = p->size - p->used;
+        struct base_be_framer *f = &p->frame;
+        size_t take = base_be_frame_want(f);
         if (take > n) take = n;
-        memcpy(p->payload + p->used, s, take);
-        p->used += take;
+        memcpy(f->size ? p->payload + (f->used - sizeof p->header) : p->header + f->used, s, take);
+        int header = !f->size;
+        int done = base_be_frame_take(f, p->header, take, 1, EXTDISPLAY_WIRE_MAX);
+        if (done < 0) goto fail;
         s += take;
         n -= take;
-        if (p->used == p->size) {
-            int r = receive(opaque, p->payload, p->size);
+        if (header && f->size && !(p->payload = malloc(f->size - sizeof p->header))) goto fail;
+        if (done) {
+            int r = receive(opaque, p->payload, f->size - sizeof p->header);
             free(p->payload);
             p->payload = NULL;
-            p->size = 0;
-            p->used = p->header_used = 0;
+            *f = (struct base_be_framer){0};
             if (r < 0) goto fail;
             if (r > 0) return r;
         }
@@ -77,7 +72,7 @@ fail:
 
 int extdisplay_parser_eof(const struct extdisplay_parser *p)
 {
-    return !p->failed && !p->header_used && !p->used ? 0 : -1;
+    return !p->failed && !p->frame.used ? 0 : -1;
 }
 
 /* Required capabilities come first; the others carry negotiated bits. */
@@ -90,7 +85,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_MOTION_NAME, EXTDISPLAY_INPUT_MOTION },
 };
 
-static int input_capabilities(struct json_object *o, uint32_t *caps_out)
+int extdisplay_input_caps(struct json_object *o, uint32_t *caps_out)
 {
     struct json_object *v = jobj_arr(o, "input");
     if (!v || json_object_array_length(v) > 16) return -1;
@@ -118,7 +113,7 @@ int extdisplay_hello_input_caps(const char *s, size_t n, uint32_t *caps)
     struct json_object *o = jobj_parse_strict(s, n, 16, 1);
     if (!o) return -1;
     const char *type = jobj_str_strict(o, "type");
-    int r = type && strcmp(type, "hello") == 0 ? input_capabilities(o, caps) : -1;
+    int r = type && strcmp(type, "hello") == 0 ? extdisplay_input_caps(o, caps) : -1;
     json_object_put(o);
     return r;
 }
@@ -180,7 +175,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         v = jobj_get(o, "extended");
         if (jobj_int_range(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, NULL) < 0 ||
             !json_object_is_type(v, json_type_boolean) || !json_object_get_boolean(v) ||
-            input_capabilities(o, &out->input_caps) < 0) goto done;
+            extdisplay_input_caps(o, &out->input_caps) < 0) goto done;
         break;
     }
     case EXTDISPLAY_MSG_CONFIG: {

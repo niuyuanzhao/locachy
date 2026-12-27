@@ -99,7 +99,7 @@ static struct fw_table mdevs = {
     N_("No peripheral device firmware is declared for this machine profile."), ""
 };
 static char mdev_var[MAX_DEVICES][64];
-static int fwupd_missing, in_releases, rel_dev_idx, flashrom_missing, spi_probe_err;
+static int fwupd_missing, rel_dev_idx, flashrom_missing;
 
 struct spi_prog { char spec[96], label[96]; int detected; };
 static struct spi_prog progs[MAX_PROGS];
@@ -113,11 +113,11 @@ static struct spi_region_opt region_opts[MAX_REGION_OPTIONS];
 static int nregion_opts, cur_region_opt;
 
 static int page, sel[NPAGES + 1], top_row[NPAGES + 1], show_log = 1, quit_asked;
-static struct jobs_watch job_watch;
-static char job_label[128], job_kind[24], job_log[512], pane_hdr[256], empty_text[320];
+static struct jobs_tracker job_tracker;
+static char job_label[128], job_log[512], pane_hdr[256], empty_text[320];
 static struct ui_notice notice;
 static struct ui_log output_log;
-static struct ui_pane log_pane = { .hit = -1, .put = textsel_put };
+static struct ui_pane log_pane = { .hit = -1 };
 static struct ui_app fw_app;
 
 static const struct ui_help_line firmware_keys[] = {
@@ -137,15 +137,11 @@ static const struct ui_help_line firmware_keys[] = {
     { NULL, NULL },
 };
 
-/* Each list's table by its list_index(); the SPI page's rows are fixed. */
+/* Each list's table by its page; the SPI page's rows are fixed. */
 static struct fw_table *const list_tables[NPAGES + 1] = {
     [PAGE_FWUPD] = &devs, [PAGE_BIOS] = &battrs, [PAGE_SPI] = NULL,
     [PAGE_MACHINE] = &mdevs, [LIST_RELEASES] = &rels,
 };
-
-/* The list on the screen: a page's, or the releases' of a device; its slot in
- * sel[], top_row[] and list_tables[]. */
-static int list_index(void) { return page == PAGE_FWUPD && in_releases ? LIST_RELEASES : page; }
 
 static int split_trimmed(const char *src, const char *delim, char *copy, size_t csize, char **toks, int max)
 {
@@ -186,12 +182,9 @@ static void rebuild_region_opts(int reset_chip)
     int ntoks = split_trimmed(detected_ifd, ",", copy, sizeof copy, toks, MAX_REGION_OPTIONS);
     if (ntoks > 1) {
         char all_spec[64] = "", joined[64] = "";
-        size_t slen = 0, jlen = 0;
         for (int i = 0; i < ntoks; i++) {
-            slen += (size_t)snprintf(all_spec + slen, sizeof all_spec - slen, "%s%s", i ? "," : "", toks[i]);
-            jlen += (size_t)snprintf(joined + jlen, sizeof joined - jlen, "%s%s", i ? " + " : "", toks[i]);
-            if (slen >= sizeof all_spec) slen = sizeof all_spec - 1;
-            if (jlen >= sizeof joined) jlen = sizeof joined - 1;
+            base_append(all_spec, sizeof all_spec, ",", "%s", toks[i]);
+            base_append(joined, sizeof joined, " + ", "%s", toks[i]);
         }
         snprintf(lbl, sizeof lbl, _("IFD: %.60s (all readable)"), joined);
         add_region_opt(all_spec, lbl);
@@ -243,8 +236,6 @@ static int load_table(struct fw_table *t, char *const argv[])
     return rc;
 }
 
-static void load_bios(void) { load_table(&battrs, (char *const[]){ FW_HELPER, "bios-list", NULL }); }
-
 static void load_mdevs(void)
 {
     char prev_pkg[MAX_DEVICES][256], prev_var[MAX_DEVICES][64];
@@ -263,18 +254,27 @@ static void load_mdevs(void)
     }
 }
 
+static void load_releases(void)
+{
+    sel[LIST_RELEASES] = top_row[LIST_RELEASES] = rels.n = 0;
+    rels.error[0] = '\0';
+    if (rel_dev_idx < devs.n)
+        load_table(&rels, (char *const[]){ FW_HELPER, "fwupd-releases", devs.rows[rel_dev_idx][DEV_ID],
+                                          "--current-version", devs.rows[rel_dev_idx][DEV_VERSION], NULL });
+}
+
 static void load_all(void)
 {
     devs.n = 0;
     fwupd_missing = access(FWUPD_PATH, X_OK) != 0 ||
                     load_table(&devs, (char *const[]){ FW_HELPER, "fwupd-devices", NULL }) == 10;
     if (fwupd_missing) devs.error[0] = '\0';
-    load_bios();
+    load_table(&battrs, (char *const[]){ FW_HELPER, "bios-list", NULL });
     load_mdevs();
 
     struct spi_prog custom = { "", "", 0 };
     if (cur_prog >= 0 && cur_prog < nprogs && strcmp(progs[cur_prog].label, "custom") == 0) custom = progs[cur_prog];
-    nprogs = spi_probe_err = 0;
+    nprogs = 0;
     flashrom_missing = access(FLASHROM_PATH, X_OK) != 0;
     static char buf[16384];
     char err[256], *cur = buf, *f[3];
@@ -291,7 +291,6 @@ static void load_all(void)
         for (cur_prog = 0; cur_prog < nprogs && strcmp(progs[cur_prog].spec, custom.spec) != 0; cur_prog++) {}
         if (cur_prog == nprogs) progs[nprogs++] = custom;
     }
-    spi_probe_err = rc != 0 || nprogs == 0;
     if (nprogs == 0) { cur_prog = 0; ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed)); }
     else if (rc == 0 && notice.role == THEME_ERROR && strcmp(notice.text, _(probe_failed)) == 0) notice.text[0] = '\0';
     if (cur_prog >= nprogs) cur_prog = 0;
@@ -305,15 +304,12 @@ static void load_all(void)
 
 static void start_job(const char *label, const char *kind, const char *const args[])
 {
-    int id = 0, position = 0;
     char why[256] = "";
-    if (job_watch.id > 0) { ui_notice_set(&notice, THEME_ERROR, _("Wait: %s is still running."), job_label); return; }
-    if (jobs_submit(kind, args, &id, &position, why, sizeof why) < 0) { ui_notice_set(&notice, THEME_ERROR, _("Cannot start %s: %s"), label, why); return; }
-    job_watch.id = id;
-    job_watch.next = 0;
-    snprintf(job_kind, sizeof job_kind, "%s", kind);
+    if (job_tracker.watch.id > 0) { ui_notice_set(&notice, THEME_ERROR, _("Wait: %s is still running."), job_label); return; }
+    if (jobs_tracker_submit(&job_tracker, kind, args, why, sizeof why) < 0) { ui_notice_set(&notice, THEME_ERROR, _("Cannot start %s: %s"), label, why); return; }
     snprintf(job_label, sizeof job_label, "%s", label);
-    jobs_log_path(id, job_log, sizeof job_log);
+    jobs_log_path(job_tracker.row.id, job_log, sizeof job_log);
+    int position = job_tracker.row.position;
     ui_log_reset(&output_log);
     log_pane.top = INT_MAX;
     show_log = 1;
@@ -326,17 +322,16 @@ static int fw_on_tick(struct ui_app *app, void *arg)
 {
     (void)app; (void)arg;
     struct jobs_watch_event ev;
-    job_watch.interval = job_watch.id > 0 ? 0.0 : 1.0;
-    if (jobs_watch_step(&job_watch, base_monotonic(), JOBS_WATCH_NEWEST, &ev) <= 0) return UI_APP_CONT;
+    job_tracker.watch.interval = job_tracker.watch.id > 0 ? 0.0 : 1.0;
+    if (jobs_tracker_step(&job_tracker, base_monotonic(), JOBS_WATCH_NEWEST, &ev) <= 0) return UI_APP_CONT;
     if (ev.kind == JOBS_WATCH_ATTACH) {
-        snprintf(job_kind, sizeof job_kind, "%s", ev.row.kind);
         snprintf(job_label, sizeof job_label, "%.23s %.100s", ev.row.kind, ev.row.args);
         jobs_log_path(ev.row.id, job_log, sizeof job_log);
         ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s: %s; its output is below."), job_label, jobs_state_label(ev.row.state));
         return UI_APP_REDRAW;
     }
     if (ev.kind == JOBS_WATCH_END) {
-        FILE *f = strcmp(job_kind, "spi-probe") == 0 ? fopen(job_log, "re") : NULL;
+        FILE *f = strcmp(ev.row.kind, "spi-probe") == 0 ? fopen(job_log, "re") : NULL;
         if (f) {
             char line[512], first[96] = "", *cols[4];
             int nchips = 0;
@@ -356,13 +351,7 @@ static int fw_on_tick(struct ui_app *app, void *arg)
             }
         }
         load_all(); /* with the regions the probe found */
-        if (in_releases) {
-            sel[LIST_RELEASES] = top_row[LIST_RELEASES] = rels.n = 0;
-            rels.error[0] = '\0';
-            if (rel_dev_idx < devs.n)
-                load_table(&rels, (char *const[]){ FW_HELPER, "fwupd-releases", devs.rows[rel_dev_idx][DEV_ID],
-                                                   "--current-version", devs.rows[rel_dev_idx][DEV_VERSION], NULL });
-        }
+        if (page == LIST_RELEASES) load_releases();
         unsigned fl = jobs_state_flags(ev.row.state);
         if (fl & JOBS_STATE_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s completed."), job_label);
         else if (fl & JOBS_STATE_CANCELLED) ui_notice_set(&notice, THEME_ERROR, _("%s was stopped from home; check the output pane below."), job_label);
@@ -373,14 +362,7 @@ static int fw_on_tick(struct ui_app *app, void *arg)
 }
 
 /* Route modal F1 through the app's help; a quit from help also closes the modal. */
-static int modal_wait(void *arg)
-{
-    int key = arg ? key_poll_timeout(-1, 300) : key_get(), mods = keys_modifiers();
-    if (key_action(key, mods) != ACT_HELP) return key;
-    return ui_app_step(&fw_app, key, mods) == UI_APP_QUIT ? K_CLOSE : 0;
-}
-
-static const struct ui_prompt firmware_prompt = { .modal = { .wait = modal_wait }, .quit_flag = &quit_asked };
+static const struct ui_prompt firmware_prompt = { .modal = { .parent = &fw_app, .quit_flag = &quit_asked } };
 
 static int confirm_yes(const char *question)
 {
@@ -388,7 +370,7 @@ static int confirm_yes(const char *question)
         .title = _("Confirm firmware write"), .text = question,
         .yes_label = _("Y: confirm"), .no_label = _("N: cancel"),
         .footer = _("Flashing firmware is irreversible; press y to confirm, n or Esc to cancel."),
-        .arg = job_watch.id > 0 ? &job_watch : NULL, .modal = { .wait = modal_wait }, .quit_flag = &quit_asked,
+        .modal = { .parent = &fw_app, .quit_flag = &quit_asked },
     });
     if (r == 0) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Cancelled; nothing written."));
     return r == 1;
@@ -437,9 +419,8 @@ static const char *const tab_labels[NPAGES] = {
 static void draw_header_cb(struct ui_rect area, void *arg)
 {
     (void)arg;
-    if (show_log) textsel_frame();
     char line[512];
-    struct fw_table *t = list_tables[list_index()];
+    struct fw_table *t = list_tables[page];
     if (!t)
         base_copy_z(line, sizeof line, _(" SPI Flash Programmer (flashrom) — always take a 3x verified backup before writing "));
     else if (t == &rels)
@@ -459,7 +440,7 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
 {
     (void)focused; (void)arg;
     char line[1024], fit[1024], val[256] = "", c1[128] = "";
-    struct fw_table *t = list_tables[list_index()];
+    struct fw_table *t = list_tables[page];
     int hit_x = area.col, hit_w = 0, hit_base = HIT_ARROW + 2 * i;
     if (t) {
         const char *fields[NFIELDS];
@@ -482,8 +463,7 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
             snprintf(val, sizeof val, "< %s — %s%s >", p->spec, p->label,
                      p->detected && strcmp(p->spec, "internal") != 0 ? _(" [USB connected]") : "");
         else if (i == SPI_ROW_PROG)
-            snprintf(val, sizeof val, "%s", spi_probe_err ? _("Failed to probe SPI programmers (press c for custom -p)") :
-                     _("none detected (press c for custom -p)"));
+            snprintf(val, sizeof val, "%s", _("Failed to probe SPI programmers (press c for custom -p)"));
         else if (i == SPI_ROW_CHIP) snprintf(val, sizeof val, "%s", spi_chip[0] ? spi_chip : _("auto-detect (Enter to specify)"));
         else if (i == SPI_ROW_REGIONS) snprintf(val, sizeof val, nregion_opts > 1 ? "< %s >" : "%s", cur_region()->label);
         else if (i == SPI_ROW_DETECTED && detected_chip[0])
@@ -513,16 +493,16 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
 static void sync_app(struct ui_app *app, void *arg)
 {
     (void)arg;
-    int li = list_index();
+    int li = page;
     struct fw_table *t = list_tables[li];
     int missing = t == &devs && fwupd_missing;
     int n = t ? (missing ? 0 : t->n) : NSPI_ROWS;
-    app->tab_sel = page;
+    app->tab_sel = page == LIST_RELEASES ? PAGE_FWUPD : page;
     app->list_count = n;
     app->list_sel = sel[li] = base_clamp(sel[li], 0, n > 0 ? n - 1 : 0);
     app->list_top = top_row[li];
     app->pane_visible = show_log;
-    app->timeout_ms = job_watch.id > 0 ? 300 : -1;
+    app->timeout_ms = job_tracker.watch.id > 0 ? 300 : -1;
     app->empty_msg = NULL;
     app->empty_role = THEME_DIM;
     if (missing) app->empty_msg = _("fwupd is not installed. Press P to install fwupd with locachy-pkg.");
@@ -534,10 +514,10 @@ static void sync_app(struct ui_app *app, void *arg)
 
     if (show_log) {
         log_pane.arg = NULL;
-        if (!job_watch.id && li == LIST_RELEASES && sel[li] < rels.n && rels.rows[sel[li]][REL_NOTES][0]) {
+        if (!job_tracker.watch.id && li == LIST_RELEASES && sel[li] < rels.n && rels.rows[sel[li]][REL_NOTES][0]) {
             snprintf(pane_hdr, sizeof pane_hdr, _("Release %s notes"), rels.rows[sel[li]][REL_VERSION]);
             log_pane.arg = rels.rows[sel[li]][REL_NOTES];
-        } else if (!job_watch.id && li == PAGE_MACHINE && sel[li] < mdevs.n && mdevs.rows[sel[li]][MDEV_NOTE][0]) {
+        } else if (!job_tracker.watch.id && li == PAGE_MACHINE && sel[li] < mdevs.n && mdevs.rows[sel[li]][MDEV_NOTE][0]) {
             snprintf(pane_hdr, sizeof pane_hdr, _("Notes: %.200s"), mdevs.rows[sel[li]][MDEV_PKG]);
             log_pane.arg = mdevs.rows[sel[li]][MDEV_NOTE];
         }
@@ -546,7 +526,7 @@ static void sync_app(struct ui_app *app, void *arg)
             log_pane.nlines = 1;
             log_pane.top = 0;
         } else {
-            if (job_watch.id > 0) snprintf(pane_hdr, sizeof pane_hdr, _("Output: %.120s (running...)"), job_label);
+            if (job_tracker.watch.id > 0) snprintf(pane_hdr, sizeof pane_hdr, _("Output: %.120s (running...)"), job_label);
             else snprintf(pane_hdr, sizeof pane_hdr, _("Output (%.200s)"), job_log[0] ? job_log : _("no job yet"));
             ui_app_sync_log_pane(app, &output_log, job_log, pane_hdr);
         }
@@ -586,23 +566,23 @@ static void start_spi_job(const char *label, const char *op, const char *arg, in
 
 static int dispatch_key(struct ui_app *app, int key, int mods)
 {
-    int act = key_list_action(key, mods), li = list_index();
+    int act = key_list_action(key, mods), li = page;
     if (act == ACT_NEXT_TAB || act == ACT_PREV_TAB) {
-        in_releases = 0;
-        page = (page + (act == ACT_PREV_TAB ? NPAGES - 1 : 1)) % NPAGES;
+        int tab = page == LIST_RELEASES ? PAGE_FWUPD : page;
+        page = (tab + (act == ACT_PREV_TAB ? NPAGES - 1 : 1)) % NPAGES;
         app->focus = UI_FOCUS_LIST;
         return UI_APP_REDRAW;
     }
     if (act == ACT_CANCEL || act == ACT_UP || act == ACT_BACK || key == '\b') {
-        if (!in_releases) return UI_APP_CONT;
-        in_releases = 0;
+        if (page != LIST_RELEASES) return UI_APP_CONT;
+        page = PAGE_FWUPD;
         return UI_APP_REDRAW;
     }
     if (mods & (KEYS_ALT | KEYS_META)) return UI_APP_CONT;
     if (key == 'l') { show_log = !show_log; return UI_APP_REDRAW; }
     if (key == 'r' && (li == PAGE_BIOS || li == PAGE_MACHINE)) {
         const struct fw_table *t = list_tables[li];
-        if (li == PAGE_BIOS) load_bios(); else load_mdevs();
+        if (li == PAGE_BIOS) load_table(&battrs, (char *const[]){ FW_HELPER, "bios-list", NULL }); else load_mdevs();
         if (t->error[0]) ui_notice_set(&notice, THEME_ERROR, _(t->err_fmt), t->error);
         else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s",
                            li == PAGE_BIOS ? _("BIOS settings reloaded.") : _("Machine firmware list reloaded."));
@@ -619,7 +599,7 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
             return UI_APP_CONT;
         } else if (key == 'r') {
             start_job(_("Refresh LVFS metadata"), "fw-refresh", (const char *const[]){ NULL });
-        } else if (in_releases && key == '\n' && rels.n > 0) {
+        } else if (li == LIST_RELEASES && key == '\n' && rels.n > 0) {
             const char *kind = rels.rows[cur][REL_KIND], *ver = rels.rows[cur][REL_VERSION];
             const char *uri = rels.rows[cur][REL_URI][0] ? rels.rows[cur][REL_URI] : kind;
             snprintf(q, sizeof q, _("Y/N: %s %.60s to version %s?"), kind, devs.rows[rel_dev_idx][DEV_NAME], ver);
@@ -627,7 +607,7 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
                 snprintf(label, sizeof label, "fwupd %s %s", kind, ver);
                 start_job(label, "fw-install-release", (const char *const[]){ devs.rows[rel_dev_idx][DEV_ID], uri, NULL });
             }
-        } else if (in_releases) {
+        } else if (li == LIST_RELEASES) {
             return UI_APP_CONT;
         } else if (key == 'u') {
             if (confirm_yes(_("Y/N: Apply all pending LVFS firmware updates?")))
@@ -646,10 +626,8 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
             if (confirm_yes(q)) start_job(_("fwupd unlock"), "fw-unlock", (const char *const[]){ devs.rows[cur][DEV_ID], NULL });
         } else if (key == '\n') {
             rel_dev_idx = cur;
-            sel[LIST_RELEASES] = top_row[LIST_RELEASES] = 0;
-            load_table(&rels, (char *const[]){ FW_HELPER, "fwupd-releases", devs.rows[cur][DEV_ID],
-                                               "--current-version", devs.rows[cur][DEV_VERSION], NULL });
-            in_releases = 1;
+            load_releases();
+            page = LIST_RELEASES;
         } else {
             return UI_APP_CONT;
         }
@@ -680,7 +658,7 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
         if (ok) {
             int rc = run_capture((char *const[]){ FW_HELPER, "bios-set", name, value, NULL }, out, sizeof out, err, sizeof err);
             out[strcspn(out, "\r\n")] = '\0';
-            load_bios();
+            load_table(&battrs, (char *const[]){ FW_HELPER, "bios-list", NULL });
             if (rc == 0) ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", out[0] ? out : _("BIOS setting updated."));
             else ui_notice_set(&notice, THEME_ERROR, _("Could not change %s: %s"), name, err);
         }
@@ -799,37 +777,19 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
     return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW;
 }
 
-static int fw_input(struct ui_app *app, const struct ui_input *in, void *arg)
-{
-    (void)arg;
-    const struct pointer_event *e = in->pointer.event;
-    if (app->layout.pane.rows > 0 && e && !e->wheel &&
-        textsel_pointer_copy(e, in->pointer.hit == UI_APP_HIT_PANE && e->row >= log_pane.area.row,
-                             NULL, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
-    if (app->layout.pane.rows > 0 && in->action == ACT_COPY && textsel_active()) {
-        char *text = textsel_get();
-        textsel_copy_to_notice(0, text, &notice);
-        free(text);
-        return UI_APP_REDRAW;
-    }
-    return UI_APP_PASS;
-}
-
 static void fw_post_paint(struct ui_app *app, void *arg)
 {
     (void)arg;
-    top_row[list_index()] = app->list_top;
-    if (app->layout.pane.rows > 0) textsel_draw(ON_ACCENT, ACCENT);
-    else textsel_clear();
+    top_row[page] = app->list_top;
 }
 
 static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                        const struct ui_pointer *ptr, void *arg)
 {
     (void)arg;
-    sel[list_index()] = app->list_sel;
+    sel[page] = app->list_sel;
     if (ev == UI_APP_EV_SHOWN) { load_all(); return UI_APP_REDRAW; }
-    if (ev == UI_APP_EV_TAB) { page = index; in_releases = 0; return UI_APP_REDRAW; }
+    if (ev == UI_APP_EV_TAB) { page = index; return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_ACTIVATE) return dispatch_key(app, '\n', 0);
     if (ev == UI_APP_EV_BUTTON) return dispatch_key(app, index, 0);
     if (ev == UI_APP_EV_CANCEL || ev == UI_APP_EV_KEY) return dispatch_key(app, key, mods);
@@ -856,20 +816,21 @@ int main(int argc, char **argv)
     keys_open();
     if (!notice.text[0])
         ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", _("Ctrl+Tab switches between Devices, BIOS Settings, SPI Flash and Machine Firmware."));
-    job_watch.next = 0;
+    job_tracker.watch.next = 0;
     log_pane.line = pane_line_cb;
     fw_app = (struct ui_app){
         .bar_title = _("firmware"),
         .tab_count = NPAGES, .tab_labels = tab_labels, .translate_buttons = 1, .auto_help_btn = 1,
         .header_rows = 1, .draw_header = draw_header_cb,
         .draw_row = draw_row_cb, .wheel_moves_sel = 1,
-        .pane = &log_pane, .pane_min_rows = 4, .pane_pct = 35,
+        .pane = &log_pane, .pane_textsel = 1, .pane_quiet_pointer_copy = 1, .pane_min_rows = 4, .pane_pct = 35,
         .focus = UI_FOCUS_LIST, .timeout_ms = -1, .retain_frame = 1,
         .help = { _("Firmware keys"), firmware_keys }, .notice_buf = &notice,
-        .on_tick = fw_on_tick, .on_event = fw_on_event, .on_input = fw_input,
+        .on_tick = fw_on_tick, .on_event = fw_on_event,
         .on_sync = sync_app, .post_paint = fw_post_paint,
     };
     ui_app_run(&fw_app);
+    ui_app_clear_pane_selection(&fw_app);
     ui_log_dispose(&output_log);
     return 0;
 }

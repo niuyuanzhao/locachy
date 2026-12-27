@@ -7,6 +7,7 @@
 #include "periph-internal.h"
 #include "file-io.h"
 #include "internal.h"
+#include "uinput.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -19,7 +20,6 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -89,16 +89,25 @@ static int read_part(int fd, struct periph_pad_part *p, int *eligible, struct in
     return 0;
 }
 
-int periph_node_named(const struct dirent *entry, const char *prefix)
+static int node_order(const struct dirent **a, const struct dirent **b)
 {
-    size_t n = strlen(prefix);
-    const char *number = entry->d_name + n;
-    return !strncmp(entry->d_name, prefix, n) && *number && !number[strspn(number, digits)];
+    return natural_cmp((*a)->d_name, (*b)->d_name, 1);
 }
 
-int periph_node_order(const struct dirent **a, const struct dirent **b) { return natural_cmp((*a)->d_name, (*b)->d_name, 1); }
-
-static int event_entry(const struct dirent *entry) { return periph_node_named(entry, "event"); }
+int periph_scan_nodes(const char *root, const char *prefix, struct dirent ***out)
+{
+    int n = scandir(root, out, NULL, node_order);
+    if (n < 0) return errno == ENOENT ? 0 : -1;
+    size_t len = strlen(prefix);
+    int keep = 0;
+    for (int i = 0; i < n; i++) {
+        struct dirent *entry = (*out)[i];
+        if (!strncmp(entry->d_name, prefix, len) && entry->d_name[len] &&
+            !entry->d_name[len + strspn(entry->d_name + len, digits)]) (*out)[keep++] = entry;
+        else free(entry);
+    }
+    return keep;
+}
 
 static int same_node(int fd, const struct periph_pad_part *p)
 {
@@ -126,9 +135,9 @@ int periph_hid_scan(const char *sysfs_input, const char *dev_root,
     if (!out) { errno = EINVAL; return -1; }
     if (!sysfs_input) sysfs_input = "/sys/class/input";
     if (!dev_root) dev_root = "/dev/input";
-    struct dirent **entries;
-    int count = scandir(sysfs_input, &entries, event_entry, periph_node_order);
-    if (count < 0) return errno == ENOENT ? 0 : -1;
+    struct dirent **entries = NULL;
+    int count = periph_scan_nodes(sysfs_input, "event", &entries);
+    if (count < 0) return -1;
     struct scan_node *nodes = calloc(count ? (size_t)count : 1, sizeof *nodes);
     int found = 0, n = 0;
     for (int i = 0; i < count; i++) {
@@ -177,40 +186,6 @@ next:
     return nodes || !count ? n : -1;
 }
 
-/* A part's endpoint: an evdev or uinput node, or, in the loopback test, a
- * Unix packet socket that carries the same event records. */
-struct pad_link {
-    int fd, mock;
-};
-
-static int link_open(struct pad_link *link, const char *path, int allow_mock)
-{
-    struct stat st;
-    link->mock = allow_mock && stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
-    link->fd = link->mock ? base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL) :
-                            open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    return link->fd < 0 ? -1 : 0;
-}
-
-static int link_write(const struct pad_link *link, const void *buf, size_t len)
-{
-    if (link->mock) return base_packet_send(link->fd, buf, len, NULL, 0, MSG_DONTWAIT);
-    ssize_t n;
-    do n = write(link->fd, buf, len); while (n < 0 && errno == EINTR);
-    if (n < 0) return -1;
-    if ((size_t)n != len) { errno = EIO; return -1; }
-    return 0;
-}
-
-static ssize_t link_read(const struct pad_link *link, void *buf, size_t len)
-{
-    ssize_t n;
-    if (link->mock) n = base_packet_recv(link->fd, buf, len, NULL, 0, NULL, MSG_DONTWAIT);
-    else do n = read(link->fd, buf, len); while (n < 0 && errno == EINTR);
-    if (!n) { errno = ENODEV; return -1; }
-    return n;
-}
-
 static void put_event(uint8_t *frame, unsigned *n, unsigned type, unsigned code, int32_t value)
 {
     uint8_t *e = frame + PERIPH_PAD_EVENTS_HDR_LEN + *n * PERIPH_PAD_EVENT_LEN;
@@ -239,7 +214,7 @@ struct hid_session {
     void *ctx;
     unsigned nparts;
     struct hid_part {
-        struct pad_link link;
+        struct base_input_link link;
         struct periph_pad_part caps;
     } part[PERIPH_PAD_PARTS];
     struct export_part {
@@ -286,15 +261,12 @@ static int resync(struct hid_session *hid, unsigned index)
 void periph_hid_close(struct hid_session *hid)
 {
     if (!hid) return;
-    /* Closing evdev ends the grab and erases rumble effects. Unregistering
-     * uinput (also done by close) releases held buttons. See input_flush_device
-     * and input_disconnect_device in drivers/input/input.c. */
+    /* Closing evdev ends the grab and erases rumble effects (input_flush_device
+     * in drivers/input/input.c). */
     for (unsigned i = 0; i < hid->nparts; i++) {
-        const struct pad_link *link = &hid->part[i].link;
-        if (hid->direction == PERIPH_HID_IMPORT && !link->mock &&
-            ioctl(link->fd, UI_DEV_DESTROY) < 0 && errno != EINVAL)
-            say("periph-hid: removing the shared controller: %s", strerror(errno));
-        close(link->fd);
+        struct base_input_link *link = &hid->part[i].link;
+        if (hid->direction == PERIPH_HID_IMPORT) base_uinput_close(link);
+        else close(link->fd);
     }
     if (hid->ep >= 0) close(hid->ep);
     free(hid);
@@ -334,7 +306,7 @@ static int play_rumble(struct hid_session *hid, const uint8_t *payload)
         /* The test endpoint sees each request as it arrived. */
         uint8_t copy[1 + PERIPH_PAD_RUMBLE_LEN] = { 0xfe };
         memcpy(copy + 1, payload, PERIPH_PAD_RUMBLE_LEN);
-        return link_write(&p->link, copy, sizeof copy);
+        return base_input_link_write(&p->link, copy, sizeof copy);
     }
     switch (payload[4]) {
     case PERIPH_RUMBLE_SET: {
@@ -352,7 +324,7 @@ static int play_rumble(struct hid_session *hid, const uint8_t *payload)
         if (*local >= 0) {
             const struct input_event ev = { .type = EV_FF, .code = (uint16_t)*local,
                                             .value = (int32_t)(uint32_t)periph_get_be(payload + 13, 4) };
-            rc = link_write(&p->link, &ev, sizeof ev);
+            rc = base_input_link_write(&p->link, &ev, sizeof ev);
         }
         break;
     default:
@@ -365,35 +337,22 @@ static int play_rumble(struct hid_session *hid, const uint8_t *payload)
     return 0;
 }
 
-/* Set up one uinput device for a part (Documentation/input/uinput.rst);
- * the test endpoint receives the part itself instead. */
+/* Set up one uinput device for a part; the test endpoint receives the part
+ * itself instead. */
 static int uinput_create(const struct hid_part *p, const struct periph_hid_dev *dev)
 {
     const struct periph_pad_part *c = &p->caps;
-    if (p->link.mock) return link_write(&p->link, c, sizeof *c);
-    int fd = p->link.fd, keys = 0, axes = 0;
-    for (unsigned code = 0; code < KEY_CNT; code++) {
-        if (!base_input_bit(c->keys, code)) continue;
-        keys = 1;
-        if (ioctl(fd, UI_SET_KEYBIT, code) < 0) return -1;
-    }
-    for (unsigned code = 0; code < ABS_CNT; code++) {
-        if (!base_input_bit(c->abs, code)) continue;
-        const struct uinput_abs_setup abs = { .code = (uint16_t)code, .absinfo = c->absinfo[code] };
-        axes = 1;
-        if (ioctl(fd, UI_SET_ABSBIT, code) < 0 || ioctl(fd, UI_ABS_SETUP, &abs) < 0) return -1;
-    }
-    struct uinput_setup setup = {
+    if (p->link.mock) return base_input_link_write(&p->link, c, sizeof *c);
+    static const unsigned long timestamp[] = { 1ul << MSC_TIMESTAMP };
+    unsigned long rumble[FF_CNT / PERIPH_LONG_BITS] = {0};
+    rumble[FF_RUMBLE / PERIPH_LONG_BITS] = 1ul << (FF_RUMBLE % PERIPH_LONG_BITS);
+    return base_uinput_create(&p->link, &(struct base_uinput_spec){
+        .name = c->name,
         .id = { .bustype = dev->bustype, .vendor = dev->vid, .product = dev->pid, .version = dev->version },
-        .ff_effects_max = c->effects,
-    };
-    base_copy_z(setup.name, sizeof setup.name, c->name);
-    if ((keys && ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0) || (axes && ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) ||
-        (c->timestamp && (ioctl(fd, UI_SET_EVBIT, EV_MSC) < 0 || ioctl(fd, UI_SET_MSCBIT, MSC_TIMESTAMP) < 0)) ||
-        (c->accel && ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_ACCELEROMETER) < 0) ||
-        (c->effects && (ioctl(fd, UI_SET_EVBIT, EV_FF) < 0 || ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) < 0)))
-        return -1;
-    return ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0 ? -1 : 0;
+        .bits = { [EV_KEY] = c->keys, [EV_ABS] = c->abs, [EV_MSC] = c->timestamp ? timestamp : NULL,
+                  [EV_FF] = c->effects ? rumble : NULL },
+        .absinfo = c->absinfo, .props = c->accel ? 1ul << INPUT_PROP_ACCELEROMETER : 0, .effects = c->effects,
+    });
 }
 
 struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum periph_hid_direction direction,
@@ -409,15 +368,12 @@ struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum perip
     hid->slot = slot;
     hid->send = send;
     hid->ctx = ctx;
-    const char *uinput = importing ? getenv("LOCACHY_PERIPH_UINPUT_PATH") : NULL;
-    int override = uinput && *uinput;
     for (unsigned i = 0; i < dev->nparts; i++) {
         struct hid_part *p = &hid->part[i];
         const struct periph_pad_part *want = &dev->part[i];
         p->caps = *want;
         if (!importing && !memchr(want->path, '\0', sizeof want->path)) { errno = EINVAL; goto fail; }
-        const char *path = importing ? (override ? uinput : "/dev/uinput") : want->path;
-        if (link_open(&p->link, path, importing ? override : !want->rdev_major) < 0) goto fail;
+        if ((importing ? base_uinput_open(&p->link) : base_input_link_open(&p->link, want->path, !want->rdev_major)) < 0) goto fail;
         hid->nparts++;
         if (importing) {
             if (uinput_create(p, dev) < 0) goto fail;
@@ -484,7 +440,7 @@ static int ff_request(const struct hid_session *hid, unsigned index, unsigned co
     memset(&rq, 0, sizeof rq);
     if (p->link.mock) {
         struct pollfd next = { p->link.fd, POLLIN, 0 };
-        if (poll(&next, 1, 1000) != 1 || link_read(&p->link, &rq, size) != (ssize_t)size) { errno = EPROTO; return -1; }
+        if (poll(&next, 1, 1000) != 1 || base_input_link_read(&p->link, &rq, size) != (ssize_t)size) { errno = EPROTO; return -1; }
     } else {
         if (upload) rq.up.request_id = request;
         else rq.er.request_id = request;
@@ -498,7 +454,7 @@ static int ff_request(const struct hid_session *hid, unsigned index, unsigned co
                          upload ? &rq.up.effect : NULL, 0) == 0;
     if (upload) rq.up.retval = ok ? 0 : -EINVAL;
     else rq.er.retval = ok ? 0 : -EINVAL;
-    if (p->link.mock) return link_write(&p->link, &rq, size);
+    if (p->link.mock) return base_input_link_write(&p->link, &rq, size);
     return ioctl(p->link.fd, upload ? UI_END_FF_UPLOAD : UI_END_FF_ERASE, &rq) < 0 ? -1 : 0;
 }
 
@@ -518,7 +474,7 @@ int periph_hid_poll(struct hid_session *hid)
         for (unsigned round = 0; round < 16; round++) {
             struct input_event evs[64];
             /* Import reads one record: a mock request's structure follows its event. */
-            ssize_t got = link_read(&hid->part[i].link, evs, importing ? sizeof *evs : sizeof evs);
+            ssize_t got = base_input_link_read(&hid->part[i].link, evs, importing ? sizeof *evs : sizeof evs);
             if (got < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 return -1;
@@ -561,7 +517,7 @@ int periph_hid_on_msg(struct hid_session *hid, uint8_t type, const uint8_t *payl
         if (!part_event(&p->caps, evs[i].type, evs[i].code, evs[i].value)) goto malformed;
     }
     evs[n] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
-    return link_write(&p->link, evs, (n + 1) * sizeof *evs);
+    return base_input_link_write(&p->link, evs, (n + 1) * sizeof *evs);
 malformed:
     errno = EPROTO;
     return -1;

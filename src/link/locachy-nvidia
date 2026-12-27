@@ -17,7 +17,7 @@ sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/l
 import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
-from locachy_stack import local_db_records, published_mismatch  # noqa: E402
+from locachy_stack import local_db_records, published_mismatch, repo_info, sync_versions  # noqa: E402
 import locachy_jobs  # noqa: E402
 from locachy_transaction import inherited_domain_fds, route_domain  # noqa: E402
 from locachy_upstream import UpstreamError, stable_source_version  # noqa: E402
@@ -43,12 +43,7 @@ root_path = partial(lsys.env_path, "LOCACHY_NVIDIA_ROOT", "/")
 def driver_packages(packages=None):
     """Find complete NVIDIA DKMS/userspace pairs; default to the enabled sync databases."""
     if packages is None:
-        packages = {}
-        result = lsys.capture_tool(["pacman", "-Sl"], timeout=10)
-        for line in result.stdout.decode(errors="replace").splitlines():
-            fields = line.split()
-            if len(fields) >= 3 and fields[1].startswith("nvidia-"):
-                packages.setdefault(fields[1], fields[2])
+        packages = sync_versions(timeout=10)
     branches = {}
     for name, kernel_version in packages.items():
         match = DRIVER_PKG.fullmatch(name)
@@ -332,12 +327,8 @@ def write_dropin(branch):
 
 
 def package_needs_multilib(pkg_name):
-    res = lsys.capture_tool(["pacman", "-Si", "--", pkg_name], timeout=10)
-    return any(
-        any(d.startswith("lib32-") for d in line.split(" : ", 1)[1].split())
-        for line in res.stdout.decode(errors="replace").splitlines()
-        if line.startswith("Depends On") and " : " in line
-    )
+    info = repo_info(pkg_name, check=True, timeout=10)
+    return any(dep.startswith("lib32-") for dep in info.get("Depends On", "").split())
 
 
 def mutate(args):

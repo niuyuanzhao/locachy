@@ -125,6 +125,13 @@ struct jobs_watch_event { enum jobs_watch_kind kind; struct jobs_row row; };
 /* Return 0 if skipped/no job, 1 with an event, -1 on query failure (keeps id).
  * A terminal job detaches automatically; use LAST_ENDED only at startup. */
 int jobs_watch_step(struct jobs_watch *watch, double now, unsigned attach_policy, struct jobs_watch_event *event);
+struct jobs_tracker {
+    struct jobs_watch watch;
+    struct jobs_row row;
+};
+/* Submit a job and follow it (base/jobs-tracker.c). */
+int jobs_tracker_submit(struct jobs_tracker *tracker, const char *kind, const char *const args[], char *why, size_t size);
+int jobs_tracker_step(struct jobs_tracker *tracker, double now, unsigned attach_policy, struct jobs_watch_event *event);
 const char *jobs_state_label(const char *state); /* translated */
 
 #endif

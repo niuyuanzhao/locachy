@@ -361,7 +361,7 @@ int locachy_client_cgroup(struct wl_client *client)
     return -1;
 }
 
-bool locachy_clipboard_allowed(bool primary)
+static bool check_clipboard_allowed(bool primary)
 {
     if (!sender || !request_interface || !request_name) return true;
     const char *interface = primary ? "zwp_primary_selection_device_v1" : "wl_data_device";
@@ -377,10 +377,19 @@ bool locachy_clipboard_allowed(bool primary)
             }
         }
         /* A compositor restarted while the cgroup was frozen has no old
-         * guard table: the kernel remains authoritative. */
-        return read_number(c->cgroup, "cgroup.freeze") != 1;
+         * guard table: the kernel remains authoritative. Fail closed on read error. */
+        return read_number(c->cgroup, "cgroup.freeze") == 0;
     }
     return false;
+}
+
+bool locachy_clipboard_allowed(bool primary)
+{
+    bool allowed = check_clipboard_allowed(primary);
+    sender = NULL;
+    request_interface = NULL;
+    request_name = NULL;
+    return allowed;
 }
 
 void locachy_clipboard_init(void)

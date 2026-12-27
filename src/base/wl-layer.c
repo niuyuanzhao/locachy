@@ -38,30 +38,22 @@ static void overlay_global(void *data, struct wl_registry *r, uint32_t name, con
     if (g->seat_devices) want |= WL_OVERLAY_SEAT;
     if (!(s->flags & WL_OVERLAY_CAPTURE_ONLY))
         want |= WL_OVERLAY_COMPOSITOR | WL_OVERLAY_LAYER_SHELL | WL_OVERLAY_OUTPUTS;
-    const struct {
-        const struct wl_interface *iface;
-        unsigned bit, max;
-        void *field;
-    } globals[] = {
-        { &wl_compositor_interface, WL_OVERLAY_COMPOSITOR, 4, &g->compositor },
-        { &wl_shm_interface, WL_OVERLAY_SHM, 1, &g->shm },
-        { &wl_seat_interface, WL_OVERLAY_SEAT, 4, &g->seat }, /* no pointer frames */
-        { &zwlr_layer_shell_v1_interface, WL_OVERLAY_LAYER_SHELL, 4, &g->layer_shell },
-        { &ext_foreign_toplevel_image_capture_source_manager_v1_interface, WL_OVERLAY_WINDOW_SOURCES, 1, &g->window_sources },
-        { &ext_output_image_capture_source_manager_v1_interface, WL_OVERLAY_OUTPUT_SOURCES, 1, &g->output_sources },
-        { &ext_image_copy_capture_manager_v1_interface, WL_OVERLAY_COPIER, 1, &g->copier },
-        { &wp_fractional_scale_manager_v1_interface, WL_OVERLAY_SCALE, 1, &g->scale_mgr },
-        { &wp_viewporter_interface, WL_OVERLAY_VIEWPORTER, 1, &g->viewporter },
+    const struct wl_binding globals[] = {
+        { .type = &wl_compositor_interface, .max = 4, .bit = WL_OVERLAY_COMPOSITOR, .slot = &g->compositor },
+        { .type = &wl_shm_interface, .max = 1, .bit = WL_OVERLAY_SHM, .slot = &g->shm },
+        { .type = &wl_seat_interface, .max = 4, .bit = WL_OVERLAY_SEAT, .slot = &g->seat }, /* no pointer frames */
+        { .type = &zwlr_layer_shell_v1_interface, .max = 4, .bit = WL_OVERLAY_LAYER_SHELL, .slot = &g->layer_shell },
+        { .type = &ext_foreign_toplevel_image_capture_source_manager_v1_interface, .max = 1, .bit = WL_OVERLAY_WINDOW_SOURCES, .slot = &g->window_sources },
+        { .type = &ext_output_image_capture_source_manager_v1_interface, .max = 1, .bit = WL_OVERLAY_OUTPUT_SOURCES, .slot = &g->output_sources },
+        { .type = &ext_image_copy_capture_manager_v1_interface, .max = 1, .bit = WL_OVERLAY_COPIER, .slot = &g->copier },
+        { .type = &wp_fractional_scale_manager_v1_interface, .max = 1, .bit = WL_OVERLAY_SCALE, .slot = &g->scale_mgr },
+        { .type = &wp_viewporter_interface, .max = 1, .bit = WL_OVERLAY_VIEWPORTER, .slot = &g->viewporter },
     };
-    for (size_t i = 0; i < sizeof globals / sizeof *globals; i++) {
-        if (strcmp(iface, globals[i].iface->name)) continue;
-        if (!(want & globals[i].bit) || (g->available & globals[i].bit)) return;
-        wl_bind_once(r, name, iface, version, globals[i].iface, globals[i].max, globals[i].field, NULL, NULL);
-        void *proxy;
-        memcpy(&proxy, globals[i].field, sizeof proxy);
-        if (!proxy) return;
-        g->available |= globals[i].bit;
-        if (globals[i].bit == WL_OVERLAY_SEAT) wl_seat_devices_attach(g->seat_devices, g->seat);
+    const struct wl_binding *bound = wl_bind_table(r, name, iface, version, globals,
+        sizeof globals / sizeof *globals, want & ~g->available);
+    if (bound) {
+        g->available |= bound->bit;
+        if (bound->bit == WL_OVERLAY_SEAT) wl_seat_devices_attach(g->seat_devices, g->seat);
         return;
     }
     if ((want & WL_OVERLAY_WINDOWS) && g->windows && wl_toplevel_list_bind(g->windows, r, name, iface, version))
@@ -72,11 +64,10 @@ static void overlay_global(void *data, struct wl_registry *r, uint32_t name, con
         if (g->collecting_outputs && !g->registry_error && (want & WL_OVERLAY_OUTPUTS)) {
             struct wl_layer_output *o = calloc(1, s->output_size ? s->output_size : sizeof *o);
             if (o) {
-                unsigned max = s->output_version ? s->output_version : s->output_ops ? 4 : 1;
+                unsigned max = s->output_version ? s->output_version : 1;
                 if (version > max) version = max;
-                if (wl_output_watch(&o->watch, r, name, version, s->output_ops, o) == 0) {
+                if (wl_output_watch(&o->watch, r, name, version) == 0) {
                     o->wl = o->watch.snapshot.output;
-                    o->global = name;
                     struct wl_layer_output **tail = &g->outputs;
                     while (*tail) tail = &(*tail)->next;
                     *tail = o;
@@ -95,9 +86,8 @@ static void overlay_removed(void *data, struct wl_registry *r, uint32_t name)
 {
     struct wl_overlay_globals *g = data;
     (void)r;
-    if (g->removed) g->removed(name);
     for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
-        if (o->global == name && g->finished) *g->finished = 1;
+        if (o->watch.snapshot.global == name && g->finished) *g->finished = 1;
     }
 }
 
@@ -173,10 +163,20 @@ void wl_layer_refresh_input(struct wl_layer_output *o, int commit)
     if (o && o->surf) layer_input_region(o, commit);
 }
 
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t w, uint32_t h)
+static int layer_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
+                       union wl_argument *a)
 {
-    struct wl_layer_output *o = data;
-    zwlr_layer_surface_v1_ack_configure(layer, serial);
+    struct wl_layer_output *o = wl_proxy_get_user_data(target);
+    (void)impl; (void)msg;
+    if (opcode == 1) { /* closed */
+        o->configured = 0;
+        if (o->ops && o->ops->closed) o->ops->closed(o, o->arg);
+        else if (o->owner->finished) *o->owner->finished = 1;
+        return 0;
+    }
+    if (opcode != 0) return 0;
+    zwlr_layer_surface_v1_ack_configure(target, a[0].u);
+    uint32_t w = a[1].u, h = a[2].u;
     /* A zero component means the client can choose that dimension. Prefer the
      * explicit requested size over the previous size so resizes are not clipped. */
     int client_size = o->flags & WL_LAYER_CLIENT_SIZE;
@@ -190,27 +190,19 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uin
     o->dirty = 1;
     if ((!client_size && (!w || !h)) || w > INT_MAX || h > INT_MAX) {
         o->configured = 0;
-        return;
+        return 0;
     }
     int resized = !o->configured || o->w != w || o->h != h;
     o->w = w;
     o->h = h;
     if (layer_input_region(o, 0) < 0) {
         o->configured = 0;
-        return;
+        return 0;
     }
     o->configured = 1;
     if (o->ops && o->ops->configured) o->ops->configured(o, resized, o->arg);
     else if (o->owner->configured) o->owner->configured(o, resized);
-}
-
-static void layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
-{
-    struct wl_layer_output *o = data;
-    (void)layer;
-    o->configured = 0;
-    if (o->ops && o->ops->closed) o->ops->closed(o, o->arg);
-    else if (o->owner->finished) *o->owner->finished = 1;
+    return 0;
 }
 
 static void preferred_scale(void *data, struct wp_fractional_scale_v1 *scale, uint32_t scale120)
@@ -221,13 +213,11 @@ static void preferred_scale(void *data, struct wp_fractional_scale_v1 *scale, ui
     o->scale120 = scale120;
     o->dirty = 1;
     if (o->ops && o->ops->scaled) o->ops->scaled(o, o->arg);
-    else if (o->owner->scaled) o->owner->scaled(o);
 }
 
 int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_globals *g,
                           const struct wl_layer_spec *s)
 {
-    static const struct zwlr_layer_surface_v1_listener layer_listener = { layer_configure, layer_closed };
     static const struct wp_fractional_scale_v1_listener scale_listener = { preferred_scale };
     if (!o || !g || !g->layer_shell || !g->compositor || !s || !s->ns || o->surf ||
         s->width > INT_MAX || s->height > INT_MAX || s->fallback_width > INT_MAX) { errno = EINVAL; return -1; }
@@ -250,7 +240,7 @@ int wl_layer_surface_open(struct wl_layer_output *o, const struct wl_overlay_glo
                                        &scale_listener, o, s->flags & WL_LAYER_VIEWPORT);
     if (o->surf) o->layer = zwlr_layer_shell_v1_get_layer_surface(g->layer_shell, o->surf, s->output, s->layer, s->ns);
     int error = !o->layer ? errno : 0;
-    if (!o->layer || zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o) < 0) {
+    if (!o->layer || wl_proxy_add_dispatcher((struct wl_proxy *)o->layer, layer_event, NULL, o) < 0) {
         if (o->layer) error = EIO;
         wl_layer_surface_close(o);
         errno = error;
@@ -335,6 +325,18 @@ struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const 
     return NULL;
 }
 
+int wl_layer_frame_begin(struct wl_shm_frame *frame, struct wl_layer_output *o, struct wl_shm_buf *pool,
+                         size_t count, int w, int h, uint32_t format, unsigned flags, const char *label)
+{
+    const struct wl_shm_frame_spec spec = {
+        .shm = o->owner ? o->owner->shm : NULL, .surface = o->surf, .viewport = o->viewport,
+        .pool = pool, .pool_count = count, .logical_w = (int)o->w, .logical_h = (int)o->h,
+        .w = w, .h = h, .format = format, .flags = flags, .label = label,
+    };
+    if (!spec.shm) { *frame = (struct wl_shm_frame){0}; errno = EINVAL; return -1; }
+    return wl_shm_frame_begin(frame, &spec, &o->pace);
+}
+
 uint32_t wl_layer_scale(const struct wl_layer_output *o)
 {
     return o->viewport ? o->scale120 : 120;
@@ -358,8 +360,7 @@ int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s
     if (pointer) pointer->g = g;
     struct wl_seat_devices *devices = g->seat_devices;
     void *saved_pointer_data = devices ? devices->pointer_data : NULL;
-    int share_touch = pointer && devices && devices->touch_listener == &wl_layer_touch_listener;
-    void *saved_touch_data = share_touch ? devices->touch_data : NULL;
+    int share_touch = pointer && devices && devices->touch_listener == &wl_layer_touch_listener && !devices->touch_data;
     if (pointer && devices) devices->pointer_data = pointer;
     if (share_touch) devices->touch_data = pointer;
     g->run_spec = s;
@@ -537,11 +538,10 @@ done:
     if (g->display) wl_display_disconnect(g->display);
     *g = (struct wl_overlay_globals){
         .theme_fd = -1, .seat_devices = g->seat_devices, .windows = g->windows,
-        .global = g->global, .removed = g->removed, .configured = g->configured, .scaled = g->scaled,
-        .finished = saved_finished,
+        .global = g->global, .configured = g->configured, .finished = saved_finished,
     };
     if (devices) devices->pointer_data = saved_pointer_data;
-    if (share_touch) devices->touch_data = saved_touch_data;
+    if (share_touch) devices->touch_data = NULL;
     if (pointer) {
         pointer->out = NULL;
         pointer->touch = pointer->touch_active = 0;

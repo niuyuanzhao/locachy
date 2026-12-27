@@ -88,8 +88,8 @@ PY
 #    user+mount namespace (maps root so root-only LOCACHY_* seams apply,
 #    while /proc/self/uid_map has range 1 so no launch UID drop is needed).
 # ---------------------------------------------------------------------------
-if ! unshare --map-root-user --mount true >/dev/null 2>&1; then
-    echo "SKIP: unprivileged user+mount namespace unavailable"
+if ! unshare --map-root-user --mount --net --pid --fork true >/dev/null 2>&1; then
+    echo "SKIP: user, mount, network and PID namespaces unavailable"
     exit 77
 fi
 
@@ -149,6 +149,10 @@ signal.signal(signal.SIGINT, on_term)
 if mode == "exit-after-record":
     log_event("RECORDED")
     sys.exit(0)
+if mode == "hang-before-qmp":
+    log_event("WAITING")
+    stop_ev.wait()
+    sys.exit(5)
 
 if qmp_path:
     Path(qmp_path).parent.mkdir(parents=True, exist_ok=True)
@@ -199,21 +203,19 @@ cat >"$out/fake-helper.py" <<'PY'
 #!/usr/bin/env python3
 """Minimal unix socket helper double standing in for swtpm or virtiofsd."""
 import os
-from pathlib import Path
 import signal
 import socket
 import sys
 import threading
 
-sock_path = ""
-for i, a in enumerate(sys.argv[1:]):
-    if a.startswith("--socket-path="):
-        sock_path = a.split("=", 1)[1]
-    elif a.startswith("type=unixio,path="):
-        sock_path = a.split("path=", 1)[1]
-
-if not sock_path:
-    sys.exit("fake-helper: no socket path in argv")
+for a in sys.argv[1:]:
+    if a.startswith(("--fd=", "type=unixio,fd=")):
+        srv = socket.socket(fileno=int(a.rsplit("=", 1)[1]))
+        sock_path = srv.getsockname()
+        assert srv.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        break
+else:
+    sys.exit("fake-helper: no listening descriptor in argv")
 log = os.environ.get("TEST_HELPER_LOG", "")
 
 
@@ -226,12 +228,6 @@ def note(text):
 stop = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stop.set())
 signal.signal(signal.SIGINT, lambda *_: stop.set())
-Path(sock_path).parent.mkdir(parents=True, exist_ok=True)
-if os.path.lexists(sock_path):
-    os.unlink(sock_path)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(sock_path)
-srv.listen(4)
 note("started")
 try:
     stop.wait(timeout=30)
@@ -372,11 +368,15 @@ setup_cg() {
     printf '0\n' >"$cg/memory.swap.current"
 }
 
-python3 -I - "$run_root/cg" "$run_root/watcher.pid" <<'PY' &
+# The launcher saves this caller cgroup before moving into app_NAME.
+caller_cg="$run_root/cg$(sed -n 's/^0:://p' /proc/self/cgroup)"
+mkdir -p "$caller_cg"
+: >"$caller_cg/cgroup.procs"
+python3 -I - "$run_root/cg" "$run_root/watcher.pid" "$caller_cg/cgroup.procs" <<'PY' &
 import os, signal, sys, time
 from pathlib import Path
 
-cg_root = Path(sys.argv[1])
+cg_root, caller_procs = Path(sys.argv[1]), Path(sys.argv[3])
 Path(sys.argv[2]).write_text(str(os.getpid()), encoding="utf-8")
 
 def alive(pid):
@@ -396,7 +396,10 @@ while True:
         frz_f = d / "cgroup.freeze"
         ev_f = d / "cgroup.events"
         try:
-            pids = [int(x) for x in procs_f.read_text().split() if x.isdigit()]
+            # A write moving the launcher back to the caller's cgroup removes
+            # it from app_NAME on Linux; fixture files retain the old entry.
+            returned = set(caller_procs.read_text().split())
+            pids = [int(x) for x in procs_f.read_text().split() if x.isdigit() and x not in returned]
         except OSError:
             pids = []
         if kill_f.exists() and kill_f.read_text().strip() == "1":
@@ -428,7 +431,7 @@ app() {
 # locachy-app remove goes through the system job queue, which does not exist in
 # this namespace: do_remove runs from the definitions of locachy-app instead.
 sed '/^operation=start/,$d' "$src/link/locachy-app" >"$out/app-defs.sh"
-ln -sf "$src/link/locachy_config.py" "$src/link/locachy_sys.py" "$src/link/locachy_rc.sh" "$out/"
+ln -sf "$src/link/locachy_config.py" "$src/link/locachy_sys.py" "$src/link/locachy_vm.py" "$src/link/locachy_rc.sh" "$out/"
 cat >"$out/remove-driver.sh" <<'SH'
 #!/bin/bash
 set -euo pipefail
@@ -820,7 +823,7 @@ vm="1"
 vm_kind="custom"
 vm_disk="$run_root/vmstate/instate/direct.raw"
 EOF
-mkdir -p "$run_root/vmstate/instate"
+mkdir -p -m 0700 "$run_root/vmstate/instate"
 cp "$run_root/imgs/direct.raw" "$run_root/vmstate/instate/direct.raw"
 setup_cg instate
 expect_refused instate "which remove deletes"
@@ -919,8 +922,8 @@ assert any(f"file={direct},format=raw" in a for a in argv), argv
 assert "virtio-blk-pci,drive=hd0,iothread=io0" in argv, argv
 assert "-nic" in argv and argv[argv.index("-nic") + 1] == "user,model=virtio-net-pci", argv
 assert "tpm-tis,tpmdev=tpm0" in argv, argv
-assert f"file={installer},media=cdrom,readonly=on,if=none,id=cd0" in argv and "ide-cd,drive=cd0,bus=ide.1,bootindex=1" in argv, argv
-assert f"file={virtio},media=cdrom,readonly=on,if=none,id=cd1" in argv, argv
+assert f"file={installer},format=raw,media=cdrom,readonly=on,if=none,id=cd0" in argv and "ide-cd,drive=cd0,bus=ide.1,bootindex=1" in argv, argv
+assert f"file={virtio},format=raw,media=cdrom,readonly=on,if=none,id=cd1" in argv, argv
 assert f"file={seed},format=raw,readonly=on,if=none,id=drv0" in argv, argv
 assert "usb-storage,drive=drv0,bus=xhci.0,removable=on" in argv and "qemu-xhci,id=xhci" in argv, argv
 assert f"driver-seed {virtio} {seed}" in open(calls).read().splitlines(), open(calls).read()
@@ -1021,9 +1024,9 @@ python3 -I - "$run_root/winauto.env.json" "$run_root/isos" "$run_root/vmstate/wi
 import json, sys
 argv = json.loads(open(sys.argv[1]).read())["argv"]
 isos, seed, calls = sys.argv[2:5]
-assert f"file={isos}/windows-11-en-US.iso,media=cdrom,readonly=on,if=none,id=cd0" in argv, argv
+assert f"file={isos}/windows-11-en-US.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd0" in argv, argv
 assert "ide-cd,drive=cd0,bus=ide.1,bootindex=1" in argv, argv
-assert f"file={isos}/virtio-win.iso,media=cdrom,readonly=on,if=none,id=cd1" in argv, argv
+assert f"file={isos}/virtio-win.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd1" in argv, argv
 assert f"file={seed},format=raw,readonly=on,if=none,id=drv0" in argv and "usb-storage,drive=drv0,bus=xhci.0,removable=on" in argv, argv
 assert "virtio-blk-pci,drive=hd0,iothread=io0" in argv, argv
 assert "-nic" in argv and argv[argv.index("-nic") + 1] == "user,model=virtio-net-pci", argv
@@ -1137,9 +1140,11 @@ PY
 stop_vm winsdl
 
 # A helper that fails to start (virtiofsd here) stops the helpers already
-# running (swtpm), and nothing is left in app_NAME, no ready marker.
+# running (swtpm), and nothing is left in app_NAME, no ready marker. swtpm's
+# socket is made for it, so nobody else waits for it to run: this helper does.
 cat >"$run_root/tools/fail-helper" <<'SH'
 #!/bin/sh
+until grep -q '^started .*swtpm.sock$' "$TEST_HELPER_LOG"; do sleep 0.02; done
 echo "fail-helper: not starting" >&2
 exit 1
 SH
@@ -1156,18 +1161,21 @@ vm_display="none"
 network="0"
 EOF
 setup_cg helperfail
+mkdir -m 0700 "$run_root/vmstate/helperfail"
 : >"$run_root/helper.log"
 if TEST_HELPER_LOG="$run_root/helper.log" LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
     LOCACHY_VIRTIOFSD="$run_root/tools/fail-helper" app start helperfail >"$run_root/helperfail.out" 2>&1; then
     fail "a VM whose virtiofsd does not start must not start"
 else
+    helper_status=$?
     # Fixture cgroup.events is maintained by a background poller; give it a bounded
     # window under parallel test load to observe that every process in app_helperfail ended.
     for _ in $(seq 1 100); do
         grep -qx 'populated 0' "$run_root/cg/app_helperfail/cgroup.events" && break
         sleep 0.05
     done
-    if grep -q 'a helper ended before it made' "$run_root/helperfail.out" &&
+    if [ "$helper_status" = 1 ] &&
+       [[ "$(tail -n 1 "$run_root/helperfail.out")" = "locachy-app: helperfail: virtiofsd for 'home' exited (1) "*": fail-helper: not starting" ]] &&
        grep -q '^started .*swtpm.sock$' "$run_root/helper.log" && grep -q '^stopped .*swtpm.sock$' "$run_root/helper.log" &&
        [ ! -e "$run_root/runtime/helperfail.ready" ] && grep -qx 'populated 0' "$run_root/cg/app_helperfail/cgroup.events"; then
         pass "a helper that fails to start stops the helpers already started (swtpm); app_NAME empty, no ready marker"
@@ -1175,6 +1183,29 @@ else
         fail "helper failure left state behind: $(cat "$run_root/helperfail.out") / $(cat "$run_root/helper.log") / $(cat "$run_root/cg/app_helperfail/cgroup.events")"
     fi
 fi
+
+# Stop can interrupt a custom VM which has not published QMP readiness.
+cp "$run_root/conf/helperfail.conf" "$run_root/conf/startcancel.conf"
+printf 'vm_tpm="0"\nvm_share_home="0"\n' >>"$run_root/conf/startcancel.conf"
+setup_cg startcancel
+export TEST_VM_LOG="$run_root/startcancel.ev" TEST_VM_ENV="$run_root/startcancel.env.json"
+TEST_VM_MODE=hang-before-qmp LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" \
+    app start startcancel >"$run_root/startcancel.out" 2>&1 &
+start_pid=$!
+for _ in $(seq 1 150); do
+    grep -qx WAITING "$TEST_VM_LOG" 2>/dev/null && break
+    sleep 0.05
+done
+if grep -qx WAITING "$TEST_VM_LOG" && timeout 10 bash "$src/link/locachy-app" stop startcancel &&
+        [ ! -e "$run_root/runtime/startcancel.ready" ] && grep -q 'start cancelled by stop' "$run_root/startcancel.out"; then
+    pass "stop cancels a custom VM before QMP readiness"
+else
+    fail "stop did not cancel custom VM startup: $(cat "$run_root/startcancel.out")"
+fi
+if [ -e "$run_root/runtime/startcancel/cancel-start" ]; then
+    kill "$start_pid" 2>/dev/null || true
+fi
+wait "$start_pid" || true
 
 # An ISO that is not a regular file (a directory, a device) is refused, for
 # custom VMs and for what is forwarded to winmaint.
@@ -1290,10 +1321,17 @@ if grep -q 'mount -t proc proc /proc' "$src/link/locachy-app"; then
 else
     fail "VM PID namespace does not mount /proc"
 fi
-if grep -q 'install -d -m 0711 /run/locachy/compute$' "$src/link/locachy-app"; then
-    pass "/run/locachy/compute is made 0711 (static check)"
+mkdir -p "$run_root/compute-parent"
+if (umask 077; python3 -I -c 'import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import locachy_vm
+locachy_vm._vm_state_dir(Path(sys.argv[2]), 0)' "$src/link" "$run_root/compute-parent/compute/vm-example") &&
+        [ "$(stat -c %a "$run_root/compute-parent/compute")" = 711 ] &&
+        [ "$(stat -c %a "$run_root/compute-parent/compute/vm-example")" = 700 ]; then
+    pass "compute runtime is traversable; foreground VM state is private"
 else
-    fail "/run/locachy/compute is not made 0711"
+    fail "incorrect compute runtime modes"
 fi
 
 # vm_gpu="gl" must be refused for Windows guests.
@@ -1310,7 +1348,19 @@ setup_cg wingl
 expect_refused wingl "Linux guests only"
 
 # --- Test G: do_remove deletes conf + VM_STATE/NAME but NEVER deletes vm_base/vm_disk ---
-remove_vm linuxvm
+mkdir "$run_root/vmstate/linuxvm/protected"
+touch "$run_root/vmstate/linuxvm/protected/managed"
+chmod 0500 "$run_root/vmstate/linuxvm/protected"
+# Namespace root may not be able to override modes on the test filesystem.
+if ! remove_vm linuxvm; then
+    if [ -f "$run_root/conf/linuxvm.conf" ]; then
+        pass "a failed state removal retains the VM preset for retry"
+    else
+        fail "failed state removal forgot the VM preset"
+    fi
+    [ ! -d "$run_root/vmstate/linuxvm/protected" ] || chmod 0700 "$run_root/vmstate/linuxvm/protected"
+    remove_vm linuxvm
+fi
 if [ ! -e "$run_root/conf/linuxvm.conf" ] && [ ! -e "$run_root/vmstate/linuxvm" ] &&
    [ -f "$run_root/imgs/base.qcow2" ]; then
     pass "remove deletes linuxvm.conf and managed overlay while preserving user vm_base"

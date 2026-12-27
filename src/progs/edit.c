@@ -70,13 +70,12 @@
 #include "font.h"
 /* Private caret hooks used before the editor implementation is included. */
 struct tab;
+struct ui_command_set;
 struct edit_multicursor;
 enum mc_phase { MC_BEGIN, MC_BATCH, MC_END };
 static void mc_transaction(struct doc *, size_t, size_t, enum mc_phase);
 static void copy_selection(struct tab *, int, int);
-static void undo_redo(int, struct tab *, int);
 static void mc_moved(struct tab *, size_t, size_t, size_t);
-static int mc_view_key(int, struct tab *, int, int);
 static int mc_click(int, struct tab *, const struct pointer_event *, size_t, int);
 static int mc_block_point(int, struct tab *, size_t, int, int);
 static void mc_free(struct tab *);
@@ -137,8 +136,7 @@ static int mc_apply(struct tab *, const struct mc_request *);
 #define MAX_NOTES  4
 
 /* What clicks (ui_hit ids). */
-#define HIT_TAB     100000 /* + space * 1000 + tab */
-#define HIT_CLOSE   200000 /* + space * 1000 + tab: its close button */
+#define HIT_TAB     100000 /* + 2 * visible tab slot + close-button bit */
 #define HIT_TREE    300000 /* + row */
 #define HIT_ACTION  400000 /* + space * 100 + note * 10 + action */
 #define HIT_BAR     500000 /* + BAR_* item */
@@ -159,7 +157,6 @@ enum { MENU_FILE, MENU_EDIT, MENU_SELECTION, MENU_GO, MENU_VIEW, MENU_LSP, MENU_
 #define HIT_SCROLL     1000400 /* + space: its scrollbar or mini-map */
 #define HIT_SWITCHER   1001000 /* + row of the document switcher */
 #define HIT_DOCROW     1100000 /* + row of the Documents list */
-#define HIT_QUICKOPEN  1200000 /* + row of Quick Open's list */
 /* The menus' Alt keys, as Kate's: &File, &Edit, Sele&ction, &Go, &View,
  * &LSP Client, &Tools, Sess&ions (edit-actions.inc). */
 static void editor_menu(int menu);
@@ -189,7 +186,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
 static void language_changed(struct doc *d);
 static void language_closed(struct doc *d);
 static void language_saved(struct doc *d);
-static struct language_document *language_sync_doc(struct doc *d);
+static struct language_document *language_attach(struct doc *d, int explicit_request);
 static void language_hover_set(struct doc *d, size_t at);
 static int ask_quit(int confirm_modified);
 /* edit-scrollbar.inc, edit-documents.inc, edit-quickopen.inc */
@@ -205,7 +202,7 @@ static void draw_scrollbar(int s, struct tab *t);
 static int scroll_pointer(int id, const struct pointer_event *e);
 static void preview_draw(void);
 static void preview_hide(void);
-static void docs_prepare(void);
+static void docs_prepare(struct ui_list *);
 static void docs_forget(struct doc *d);
 static int docs_pointer(int id, const struct pointer_event *e);
 static void switcher_draw(void);
@@ -213,11 +210,6 @@ static int switcher_pointer(int id, const struct pointer_event *e);
 enum editor_focus { FOCUS_VIEW, FOCUS_BAR, FOCUS_TREE, FOCUS_SWITCHER };
 static enum editor_focus editor_focus, switcher_return;
 static void editor_focus_set(enum editor_focus focus);
-
-static enum editor_focus editor_draw_focus(void)
-{
-    return editor_focus == FOCUS_SWITCHER ? switcher_return : editor_focus;
-}
 
 /* A KTextEditor::Message: posted to a document, shown in each of its views,
  * above the text until one of its actions (or Close) is chosen, or at the
@@ -252,7 +244,7 @@ struct docui {
     int ab_char;              /* m_currentAutobraceClosingChar, or 0 */
     unsigned long version;    /* changed with each edit (the mini-map's cache) */
     unsigned long hl_gen, bm_gen;
-    long shade_viewed;
+    int shade_rank[2];        /* place among the last viewed and the last edited, 0: none */
     uint32_t shade;
     long edited, raised;      /* when last edited, when last shown or created */
     char base[64];           /* KTextEditor's m_docName */
@@ -260,6 +252,7 @@ struct docui {
     struct note notes[MAX_NOTES];
     int nnotes;
     int check;               /* inotify saw its name: look at the file */
+    int saving;              /* guarded against a nested Save As targeting this document */
     size_t limit;            /* the line length limit it was read with */
     size_t longest;
     size_t *hl;              /* Find All's or Replace All's ranges, pairs */
@@ -306,8 +299,22 @@ static struct doc *live_document(struct doc *d)
     return NULL;
 }
 
+/* Each split's drawn tab range. Hit IDs address the visible slice, not the
+ * unbounded tab index; use low bits for the split and the close button. */
+static struct { int first, count; } tab_hits[MAX_SPACES];
 static struct space spaces[MAX_SPACES];
 static int nspaces = 1, active;
+
+static int tab_hit(int id, int *space, int *index)
+{
+    if (id < HIT_TAB || id >= HIT_TREE) return 0;
+    int k = (id - HIT_TAB) / 2, s = k % MAX_SPACES, slot = k / MAX_SPACES;
+    if (s >= nspaces || slot >= tab_hits[s].count || tab_hits[s].first >= spaces[s].ntabs ||
+        slot >= spaces[s].ntabs - tab_hits[s].first) return 0;
+    *space = s;
+    *index = tab_hits[s].first + slot;
+    return 1;
+}
 static struct edit_layout view_layout;
 static int sidebar_width = SIDE_DEFAULT;
 static struct content_font *editor_font;
@@ -315,38 +322,44 @@ static long use_clock, edit_clock;
 static int quitting;
 static int ui_dirty = 1;
 
-static struct paint_cache {
+/* What a cached drawing was made from. Compared bytewise, so made zeroed by
+ * view_key_init; each cache sets the members its content depends on. */
+struct view_key {
     const struct doc *doc;
     const struct syntax *syntax;
-    int lang;
-    unsigned long version;
-    uint64_t syntax_epoch;
-    size_t base, len;
-    int light;
-    uint32_t normal_fg;
+    unsigned long version, hl_gen, bm_gen;
+    uint64_t epoch, folds;
+    size_t from, total;
+    int lang, light, overwrite, width, rows, cols, h;
+    uint32_t text, bookmark;
+};
+
+static void view_key_init(struct view_key *k, const struct doc *d, int highlighted)
+{
+    memset(k, 0, sizeof *k);
+    k->doc = d; k->version = d->ui->version; k->light = theme_is_light();
+    if (!highlighted) return;
+    k->syntax = d->syntax; k->lang = d->lang;
+    k->epoch = d->syntax ? syntax_epoch(d->syntax) : 0;
+}
+
+static struct paint_cache {
+    struct view_key key;
     uint32_t *colour;
     uint8_t *styles;
     size_t cap;
 } paint_cache[MAX_SPACES];
 
 static struct {
-    const struct doc *doc;
-    const struct syntax *syntax;
-    int lang;
-    unsigned long version;
-    uint64_t syntax_epoch;
-    size_t cursor;
-    int overwrite, light;
+    struct view_key key;
     int found;
     size_t a, b;
 } bracket_cache;
 
 static void invalidate_syntax_caches(const struct doc *d)
 {
-    for (int s = 0; s < MAX_SPACES; s++) {
-        if (!d || paint_cache[s].doc == d) paint_cache[s].doc = NULL;
-    }
-    if (!d || bracket_cache.doc == d) bracket_cache.doc = NULL;
+    for (int s = 0; s < MAX_SPACES; s++) if (paint_cache[s].key.doc == d) paint_cache[s].key.doc = NULL;
+    if (bracket_cache.key.doc == d) bracket_cache.key.doc = NULL;
 }
 
 /* The sidebar: the Documents and Projects tool views, one shown at a time
@@ -362,7 +375,7 @@ static struct project *project;
 /* What a new view shows at its sides (KTextEditor's defaults,
  * src/utils/kateconfig.cpp): Show Scrollbars AlwaysOn, Scroll Bar MiniMap
  * on, Scroll Bar Marks off, Icon Bar off. */
-static int view_scrollbar_default = 1, view_minimap_default = 1, view_marks_default = 0, view_icons_default = 0;
+static struct tab tab_defaults = { .goal = -1, .numbers = 1, .wrap = 1, .scrollbar = 1, .minimap = 1 };
 
 /* Only one pointer operation owns a press at a time. */
 static enum { CAP_NONE, CAP_CHARS, CAP_WORDS, CAP_LINES, CAP_SCROLL, CAP_SPLIT, CAP_SIDEBAR, CAP_ICON, CAP_BAR } capture;
@@ -395,7 +408,6 @@ static struct tab *tab_of(int s)
     return sp->cur >= 0 && sp->cur < sp->ntabs ? &sp->tabs[sp->cur] : NULL;
 }
 static struct tab *cur_tab(void) { return tab_of(active); }
-static struct docui *ui_of(struct doc *d) { return d->ui; }
 
 static uint32_t edit_tint(enum theme_role role, uint32_t legacy, int amount)
 {
@@ -416,12 +428,6 @@ static uint32_t note_bg(int kind)
 
 static int has_sel(const struct tab *t) { return t->anchor != t->cursor; }
 static void sel_range(const struct tab *t, size_t *a, size_t *b) { *a = MIN(t->anchor, t->cursor); *b = MAX(t->anchor, t->cursor); }
-static size_t line_of(const struct doc *d, size_t at) { return buffer_line_of(&d->buf, at); }
-static size_t line_start(const struct doc *d, size_t line) { return buffer_line_start(&d->buf, line); }
-static size_t line_end(const struct doc *d, size_t line) { return buffer_line_start(&d->buf, line) + buffer_line_length(&d->buf, line); }
-static size_t line_next_start(const struct doc *d, size_t line) { return line + 1 < d->buf.lines ? line_start(d, line + 1) : line_end(d, line); }
-static size_t doc_len(const struct doc *d) { return buffer_length(&d->buf); }
-static int byte_at(const struct doc *d, size_t at) { return buffer_byte(&d->buf, at); }
 
 /* The key as typed: Ctrl with a letter as the letter, told apart from
  * Backspace, Tab and Enter (which give the same control characters). */
@@ -455,19 +461,7 @@ static int key_meaning(int key, int mods)
     return key_action(key, mods);
 }
 
-/* A quit asked for by Ctrl+Q, Alt+F4 or the window's close (K_CLOSE), read in
- * any question or list too: that question is cancelled, and the quit question
- * is asked again by handle_quit_request, so no close ends edit unasked. K_CLOSE
- * is kept at once (key_close_kept), so a second close within 3 s cannot force
- * the window shut. 1 when the key asked to quit. */
 static int quit_requested;
-static int quit_key(int key, int mods)
-{
-    if (key_meaning(key, mods) != ACT_QUIT) return 0;
-    if (key == K_CLOSE) key_close_kept();
-    quit_requested = 1;
-    return 1;
-}
 
 /* The one place the quit question is asked: again after each close that
  * cancelled it, so the program never ends without the question. */
@@ -487,11 +481,31 @@ static int edit_modal_result(int result)
     return 0;
 }
 
+static void edit_modal_begin(void)
+{
+    preview_hide();
+    language_hover_set(NULL, 0);
+}
+
+static int edit_menu_run(const struct ui_command_set *set, int col, int row)
+{
+    edit_modal_begin();
+    return edit_modal_result(ui_command_menu(set, col, row));
+}
+
+static int menu_select(int id, void *arg) { (void)arg; return id; }
+
+static int edit_pick_run(const struct ui_pick *picker, int *picked)
+{
+    edit_modal_begin();
+    return edit_modal_result(ui_pick_run(picker, picked));
+}
+
 /* A note for d's views. */
 __attribute__((format(printf, 5, 6)))
 static struct note *post(struct doc *d, int kind, int above, double seconds, const char *fmt, ...)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     if (u->nnotes == MAX_NOTES) {
         memmove(&u->notes[0], &u->notes[1], (MAX_NOTES - 1) * sizeof u->notes[0]);
         u->nnotes--;
@@ -508,10 +522,17 @@ static struct note *post(struct doc *d, int kind, int above, double seconds, con
     return n;
 }
 
+/* The actions n offers; 0 for none. */
+static void note_offer(struct note *n, int first, int second, int third)
+{
+    const int all[] = { first, second, third };
+    for (size_t i = 0; i < G_N_ELEMENTS(all); i++) if (all[i]) n->actions[n->nactions++] = all[i];
+}
+
 /* Remove notes matching action (>0), a single index (-index - 1), or all above (0). */
 static void drop_notes_with(struct doc *d, int action)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     for (int i = u->nnotes - 1; i >= 0; i--) {
         int drop = action < 0 ? i == -action - 1 : !action ? u->notes[i].above : 0;
         for (int k = 0; !drop && k < u->notes[i].nactions; k++) drop = u->notes[i].actions[k] == action;
@@ -541,7 +562,7 @@ static const char *const note_labels[] = {
  * its text if it has one, and " (2)" and on for the same name again. */
 static void doc_name(struct doc *d, char *out, size_t size)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     if (!d->path[0]) {
         if (u->base[0]) snprintf(out, size, _("Untitled (%s)"), u->base);
         else base_copy_z(out, size, _("Untitled"));
@@ -579,7 +600,7 @@ static void doc_name(struct doc *d, char *out, size_t size)
  * 32 characters of it. */
 static void update_name(struct doc *d)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     char base[64] = "";
     if (!d->path[0]) {
         size_t len = MIN(buffer_line_length(&d->buf, 0), 400), o = 0, chars = 0;
@@ -609,7 +630,7 @@ static void update_name(struct doc *d)
     base_copy_z(u->base, sizeof u->base, base);
     int count = -1;
     for (int i = 0; i < ndocs; i++) {
-        struct docui *o = ui_of(docs[i]);
+        struct docui *o = docs[i]->ui;
         if (docs[i] != d && !docs[i]->path[0] == !d->path[0] && strcmp(o->base, u->base) == 0 && o->number > count)
             count = o->number;
     }
@@ -623,6 +644,12 @@ static size_t moved_pos(size_t p, size_t at, size_t removed, size_t inserted, in
 {
     if (p < at || (p == at && !(move_on_insert && removed == 0))) return p;
     return p < at + removed ? at : p - removed + inserted;
+}
+
+static void clear_highlights(struct doc *d)
+{
+    struct docui *u = d->ui;
+    free(u->hl); u->hl = NULL; u->nhl = 0; u->hl_gen++;
 }
 
 static void moved(struct doc *d, size_t at, size_t removed, size_t inserted)
@@ -649,16 +676,16 @@ static void moved(struct doc *d, size_t at, size_t removed, size_t inserted)
             int sel = has_sel(t);
             t->cursor = moved_pos(t->cursor, at, removed, inserted, 1);
             t->anchor = sel ? moved_pos(t->anchor, at, removed, inserted, 0) : t->cursor;
-            t->top = line_start(d, line_of(d, moved_pos(t->top, at, removed, inserted, 0)));
+            t->top = buffer_line_start(&d->buf, buffer_line_of(&d->buf, moved_pos(t->top, at, removed, inserted, 0)));
         }
     }
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     marks_moved(d, at, removed, inserted);
     if (u->scope_valid) {
         u->scope_lo = moved_pos(u->scope_lo, at, removed, inserted, 0);
         u->scope_hi = moved_pos(u->scope_hi, at, removed, inserted, 1);
     }
-    if (u->nhl) { free(u->hl); u->hl = NULL; u->nhl = 0; u->hl_gen++; }
+    if (u->nhl) clear_highlights(d);
     language_changed(d);
 }
 
@@ -689,7 +716,7 @@ static void show_tab(int s, int i)
     use_clock++;
     if (i >= 0) {
         spaces[s].tabs[i].used = use_clock;
-        ui_of(spaces[s].tabs[i].doc)->raised = use_clock; /* the switcher's last used */
+        spaces[s].tabs[i].doc->ui->raised = use_clock; /* the switcher's last used */
     }
 }
 
@@ -704,8 +731,8 @@ static struct tab *show_doc(int s, struct doc *d)
         if (!base_grow(&sp->tabs, &sp->size, (size_t)sp->ntabs + 1, sizeof *sp->tabs)) return tab_of(s);
         i = sp->ntabs++;
         struct tab *t = &sp->tabs[i];
-        *t = (struct tab){ .doc = d, .goal = -1, .numbers = 1, .wrap = 1, .scrollbar = view_scrollbar_default,
-                           .minimap = view_minimap_default, .marks = view_marks_default, .icons = view_icons_default };
+        *t = tab_defaults;
+        t->doc = d;
         for (int o = 0; o < nspaces; o++) {
             int k = o == s ? -1 : tab_index(o, d);
             if (k >= 0) { t->cursor = t->anchor = spaces[o].tabs[k].cursor; break; }
@@ -740,15 +767,12 @@ static void free_doc(struct doc *d)
         int s = (active + k) % nspaces, i = tab_index(s, d);
         if (i >= 0) drop_tab(s, i);
     }
-    for (int i = 0; i < ndocs; i++) {
-        if (docs[i] == d) {
-            memmove(&docs[i], &docs[i + 1], (size_t)(ndocs - i - 1) * sizeof *docs);
-            ndocs--;
-            break;
-        }
+    for (int i = 0; i < ndocs; i++) if (docs[i] == d) {
+        memmove(&docs[i], &docs[i + 1], (size_t)(--ndocs - i) * sizeof *docs);
+        break;
     }
     watch_doc(d, 0);
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     free(u->hl);
     marks_free(d);
     docs_forget(d);
@@ -762,7 +786,7 @@ static void free_doc(struct doc *d)
 static void drop_space(int s)
 {
     if (nspaces == 1) return;
-    if (edit_layout_remove(&view_layout, s) < 0) { say("edit: cannot remove view %d from splitter tree", s); abort(); }
+    if (edit_layout_change(&view_layout, s, EDIT_LAYOUT_REMOVE, 0) < 0) { say("edit: cannot remove view %d from splitter tree", s); abort(); }
     int to = s == active ? (s > 0 ? s - 1 : 1) : active;
     for (int i = 0; i < spaces[s].ntabs; i++) {
         if (tab_index(to, spaces[s].tabs[i].doc) < 0) {
@@ -845,7 +869,7 @@ static struct view_geom view_geometry(int s, const struct tab *t)
     }
     int notes = 0, bars = s != active ? 0 : bar_kind == BAR_POWER ? 2 : bar_kind ? 1 : 0;
     if (t) {
-        struct docui *u = ui_of(t->doc);
+        struct docui *u = t->doc->ui;
         for (int i = 0; i < u->nnotes; i++)
             if (u->notes[i].above) notes += note_layout(&u->notes[i], 0, 0, g.area.w, 0, 0);
     }
@@ -857,13 +881,6 @@ static struct view_geom view_geometry(int s, const struct tab *t)
     int w = g.area.w - g.scroll;
     g.width = (g.own_font ? w * g.bw / g.cw : w) - g.gutter;
     return g;
-}
-
-static int text_width(int s, const struct tab *t) { return MAX(view_geometry(s, t).width, 2); }
-static int view_pointer_col(const struct view_geom *g, const struct pointer_event *e)
-{
-    return MAX(0, g->cw > 0 ? (e->x - g->area.x * g->bw - g->gutter * g->cw + g->cw / 2) / g->cw :
-                  e->col - g->area.x - g->gutter);
 }
 
 /* The character cluster at at (a character and its combining marks, not
@@ -900,13 +917,13 @@ static int cells_between(const struct doc *d, size_t from, size_t to)
 static int layout(const struct tab *t, int width, size_t line, size_t *starts, int max, int *shift)
 {
     const struct doc *d = t->doc;
-    size_t ls = line_start(d, line), le = line_end(d, line);
+    size_t ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line);
     starts[0] = ls;
     *shift = 0;
     if (!t->wrap) return 1;
     int lead = 0, lx = 0;
     for (size_t p = ls; p < le; p++) {
-        int c = byte_at(d, p);
+        int c = buffer_byte(&d->buf, p);
         if (!isblank(c)) { lead = p > ls; break; }
         lx += c == '\t' ? TAB_WIDTH - lx % TAB_WIDTH : 1;
     }
@@ -940,17 +957,18 @@ static size_t row_buf[MAX_ROWS];
  * grapheme widths as edit.c's renderer and hit testing. */
 static int line_cells(const struct doc *d, size_t at)
 {
-    return cells_between(d, line_start(d, line_of(d, at)), at);
+    return cells_between(d, buffer_line_start(&d->buf, buffer_line_of(&d->buf, at)), at);
 }
 
 /* Where at is shown: the visual row of its line, and its column. */
-static void place_of(const struct tab *t, int width, size_t at, int *row, int *x)
+static int place_of(const struct tab *t, int width, size_t at, int *row, int *x)
 {
-    size_t line = line_of(t->doc, at);
-    int shift, r = layout(t, width, line, row_buf, MAX_ROWS, &shift) - 1;
+    size_t line = buffer_line_of(&t->doc->buf, at);
+    int shift, n = layout(t, width, line, row_buf, MAX_ROWS, &shift), r = n - 1;
     while (r > 0 && row_buf[r] > at) r--;
     *row = r;
-    *x = (r > 0 ? shift : 0) + cells_between(t->doc, row_buf[r], at);
+    if (x) *x = (r > 0 ? shift : 0) + cells_between(t->doc, row_buf[r], at);
+    return n;
 }
 
 /* Cell-to-byte conversion, shared by text hit testing and block selection. */
@@ -959,7 +977,7 @@ static size_t at_column(const struct tab *t, int width, size_t line, int r, int 
     int shift, n = layout(t, width, line, row_buf, MAX_ROWS, &shift);
     r = base_clamp(r, 0, n - 1);
     int wrapped = r + 1 < n;
-    size_t from = row_buf[r], end = wrapped ? row_buf[r + 1] : line_end(t->doc, line), last = from;
+    size_t from = row_buf[r], end = wrapped ? row_buf[r + 1] : buffer_line_end(&t->doc->buf, line), last = from;
     x -= r > 0 ? shift : 0;
     int col = 0;
     for (size_t p = from; p < end;) {
@@ -1029,11 +1047,11 @@ static void clamp_top(int s, struct tab *t)
 {
     struct view_geom g = view_geometry(s, t);
     int h = g.rows, width = MAX(g.width, 2);
-    size_t line = fold_map_line(t, t->doc->buf.lines - 1, FOLD_TO_HEADER), top = fold_map_line(t, line_of(t->doc, t->top), FOLD_TO_HEADER);
+    size_t line = fold_map_line(t, t->doc->buf.lines - 1, FOLD_TO_HEADER), top = fold_map_line(t, buffer_line_of(&t->doc->buf, t->top), FOLD_TO_HEADER);
     int row = line_rows(t, width, line) - 1;
     move_rows(t, width, &line, &row, -(h - 1));
-    if (top > line || (top == line && t->sub > row)) { t->top = line_start(t->doc, line); t->sub = row; }
-    int n = line_rows(t, width, line_of(t->doc, t->top));
+    if (top > line || (top == line && t->sub > row)) { t->top = buffer_line_start(&t->doc->buf, line); t->sub = row; }
+    int n = line_rows(t, width, buffer_line_of(&t->doc->buf, t->top));
     t->sub = base_clamp(t->sub, 0, n - 1);
 }
 
@@ -1041,17 +1059,17 @@ static void clamp_top(int s, struct tab *t)
  * the middle (a jump: go to line, a search). */
 static void show_cursor(int s, struct tab *t, int center)
 {
-    fold_reveal(t, line_of(t->doc, t->cursor));
+    fold_action(t, FOLD_REVEAL, buffer_line_of(&t->doc->buf, t->cursor), FOLD_OPEN, 0);
     struct view_geom g = view_geometry(s, t);
     int h = g.rows, width = MAX(g.width, 2), row, x;
     place_of(t, width, t->cursor, &row, &x);
-    size_t cl = line_of(t->doc, t->cursor), tl = line_of(t->doc, t->top);
+    size_t cl = buffer_line_of(&t->doc->buf, t->cursor), tl = buffer_line_of(&t->doc->buf, t->top);
     int above = cl < tl || (cl == tl && row < t->sub);
     int below = rows_between(t, width, tl, t->sub, cl, row, h) >= h;
     if (above || below) {
         size_t line = cl; int r = row;
         move_rows(t, width, &line, &r, center ? -(h / 2) : above ? 0 : -(h - 1));
-        t->top = line_start(t->doc, line); t->sub = r;
+        t->top = buffer_line_start(&t->doc->buf, line); t->sub = r;
     }
     if (!t->wrap) {
         if (x < t->left) t->left = center ? MAX(x - width / 2, 0) : x;
@@ -1112,24 +1130,25 @@ static int note_layout(const struct note *n, int x, int y, int w, int draw, int 
         } else text[o++] = *p;
     }
     text[o] = '\0';
-    for (char *p = text; *p;) {
+    char *p = text;
+    for (int k = 0; *p || k < n->nactions;) {
         if (*p == '\n') { row++; col = 1; p++; if (draw) screen_fill(x, y + row, w, 1, bg); continue; }
-        size_t len = strcspn(p, " \n");
         char word[800];
-        snprintf(word, sizeof word, "%.*s", (int)len, p);
-        int cells = ui_cells(word);
+        int button = !*p;
+        if (button) ui_label_mnemonic(_(note_labels[n->actions[k]]), word, 64);
+        else {
+            size_t len = strcspn(p, " \n");
+            memcpy(word, p, len); word[len] = 0;
+            p += len + (p[len] == ' ');
+        }
+        int cells = ui_cells(word) + 2 * button;
         if (col > 1 && col + cells > w - 1) { row++; col = 1; if (draw) screen_fill(x, y + row, w, 1, bg); }
-        if (draw) ui_put_fit(x + col, y + row, word, w - col, 0, C_WTEXT, bg);
+        if (draw) {
+            if (button) ui_button(x + col, y + row, word, id + k);
+            else ui_put_fit(x + col, y + row, word, w - col, 0, C_WTEXT, bg);
+        }
         col += cells + 1;
-        p += len + (p[len] == ' ');
-    }
-    for (int k = 0; k < n->nactions; k++) {
-        char label[64];
-        ui_label_mnemonic(_(note_labels[n->actions[k]]), label, sizeof label);
-        int cells = ui_cells(label) + 2;
-        if (col > 1 && col + cells > w - 1) { row++; col = 1; if (draw) screen_fill(x, y + row, w, 1, bg); }
-        if (draw) ui_button(x + col, y + row, label, id + k);
-        col += cells + 1;
+        k += button;
     }
     return row + 1;
 }
@@ -1144,7 +1163,7 @@ static int bracket_pair(const struct tab *t, size_t *a, size_t *b);
 static uint32_t *colours_of(struct doc *d, size_t from, size_t to)
 {
     uint32_t *c = d->syntax && to > from ? malloc((to - from) * sizeof *c) : NULL;
-    if (c) syntax_paint(d->syntax, &d->buf, from, to, c, NULL);
+    if (c) syntax_paint(d->syntax, &d->buf, from, to, c, NULL, NULL);
     return c;
 }
 
@@ -1190,7 +1209,7 @@ static void edit_paint_row(const struct edit_paint_context *p, const struct edit
 {
     struct tab *t = p->tab;
     struct doc *d = t->doc;
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     int x = v->indent - (s->decorations ? t->left : 0), rx = 0, run_x = x;
     char run[2048];
     size_t len = 0;
@@ -1230,14 +1249,14 @@ static void edit_paint_row(const struct edit_paint_context *p, const struct edit
             else for (size_t q = at; q < next && len + 4 < sizeof run;) {
                 size_t k;
                 uint32_t c = buffer_char(&d->buf, q, &k);
-                if (c < 0x20 || c == 0x7F || (k == 1 && byte_at(d, q) >= 0x80)) run[len++] = '?';
+                if (c < 0x20 || c == 0x7F || (k == 1 && buffer_byte(&d->buf, q) >= 0x80)) run[len++] = '?';
                 else len += (size_t)base_utf8_encode(c, run + len);
                 q += k ? k : 1;
             }
         }
         x += cells; rx += cells; at = next;
     }
-    if (s->decorations && v->last && v->to < doc_len(d) && mc_selected(t, v->to) && x < p->w)
+    if (s->decorations && v->last && v->to < buffer_length(&d->buf) && mc_selected(t, v->to) && x < p->w)
         content_fill(p, p->x + MAX(0, x), v->y, p->w - MAX(0, x), 1, p->selected);
 }
 
@@ -1245,10 +1264,10 @@ static void draw_text(int s)
 {
     struct tab *t = tab_of(s);
     struct doc *d = t->doc;
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     struct view_geom geom = view_geometry(s, t);
     int x0 = geom.area.x, y0 = geom.y, h = geom.rows, g = geom.gutter, tw = geom.width;
-    int w = tw + g, focus = s == active && editor_draw_focus() == FOCUS_VIEW;
+    int w = tw + g, focus = s == active && (editor_focus == FOCUS_SWITCHER ? switcher_return : editor_focus) == FOCUS_VIEW;
     struct edit_paint_context p = {
         .tab = t, .x = x0 + g, .y = y0, .w = tw, .h = h, .cw = geom.cw, .ch = geom.ch,
         .clip_x = x0 * geom.bw, .clip_w = geom.area.w * geom.bw,
@@ -1257,17 +1276,17 @@ static void draw_text(int s)
         .light = theme_is_light(), .normal = C_TEXT, .selected = C_SELECT,
         .bracket_a = SIZE_MAX, .bracket_b = SIZE_MAX,
     };
-    size_t cl = line_of(d, t->cursor);
+    size_t cl = buffer_line_of(&d->buf, t->cursor);
     bracket_pair(t, &p.bracket_a, &p.bracket_b);
     /* Build the visible-row map once, for the syntax cache and all carets. */
     struct edit_visual_row *rows = calloc((size_t)h, sizeof *rows);
     if (!rows) return;
-    size_t line = fold_map_line(t, line_of(d, t->top), FOLD_TO_HEADER);
+    size_t line = fold_map_line(t, buffer_line_of(&d->buf, t->top), FOLD_TO_HEADER);
     int r = t->sub, n = 0, shift = 0;
     while (n < h && line < d->buf.lines) {
         int count = layout(t, tw, line, row_buf, MAX_ROWS, &shift);
         for (; r < count && n < h; r++, n++)
-            rows[n] = (struct edit_visual_row){ line, row_buf[r], r + 1 < count ? row_buf[r + 1] : line_end(d, line),
+            rows[n] = (struct edit_visual_row){ line, row_buf[r], r + 1 < count ? row_buf[r + 1] : buffer_line_end(&d->buf, line),
                                                 y0 + n, r ? shift : 0, r + 1 == count };
         line = fold_step(t, line, 1); r = 0;
     }
@@ -1275,11 +1294,10 @@ static void draw_text(int s)
     size_t span = n ? rows[n - 1].to - style.base : 0;
     if (span) {
         struct paint_cache *c = &paint_cache[s];
-        uint64_t epoch = d->syntax ? syntax_epoch(d->syntax) : 0;
-        if (!(c->doc == d && c->syntax == d->syntax && c->lang == d->lang &&
-              c->version == u->version && c->syntax_epoch == epoch &&
-              c->base == style.base && c->len == span && c->light == p.light && c->normal_fg == p.normal &&
-              c->colour && c->styles)) {
+        struct view_key key;
+        view_key_init(&key, d, 1);
+        key.from = style.base; key.total = span; key.text = p.normal;
+        if (!c->colour || !c->styles || memcmp(&c->key, &key, sizeof key)) {
             int ok = 1;
             if (span > c->cap) {
                 uint32_t *mc = realloc(c->colour, span * sizeof *mc);
@@ -1288,13 +1306,12 @@ static void draw_text(int s)
                 if (ms) { c->styles = ms; c->cap = span; } else ok = 0;
             }
             if (ok) {
-                if (d->syntax) syntax_paint(d->syntax, &d->buf, style.base, style.base + span, c->colour, c->styles);
+                if (d->syntax) syntax_paint(d->syntax, &d->buf, style.base, style.base + span, c->colour, c->styles, NULL);
                 else for (size_t i = 0; i < span; i++) { c->colour[i] = p.normal; c->styles[i] = 0; }
-                c->doc = d; c->syntax = d->syntax; c->lang = d->lang; c->version = u->version;
-                c->syntax_epoch = epoch; c->base = style.base; c->len = span; c->light = p.light; c->normal_fg = p.normal;
-            } else c->doc = NULL;
+                c->key = key;
+            } else c->key.doc = NULL;
         }
-        if (c->doc == d) { style.colour = c->colour; style.styles = c->styles; }
+        if (c->key.doc == d) { style.colour = c->colour; style.styles = c->styles; }
     }
     content_fill(&p, x0, y0, g, h, C_BORDER);
     if (n < h && tw > 0) content_fill(&p, p.x, y0 + n, tw, h - n, C_BG);
@@ -1304,7 +1321,7 @@ static void draw_text(int s)
         style.bg = v->line == cl ? C_LINE : C_BG;
         if (mark) style.bg = theme_mix(style.bg, C_BOOKMARK, 26); /* KateRenderer: a tenth of the mark's colour */
         content_fill(&p, p.x, y, tw, 1, style.bg);
-        if (v->from == line_start(d, v->line)) {
+        if (v->from == buffer_line_start(&d->buf, v->line)) {
             if (t->numbers) {
                 char num[32];
                 snprintf(num, sizeof num, "%*zu", g - ic - 2, v->line + 1);
@@ -1340,7 +1357,7 @@ static void draw_text(int s)
 static size_t virtual_column(const struct doc *d, size_t at)
 {
     size_t col = 0;
-    for (size_t p = line_start(d, line_of(d, at)); p < at;) {
+    for (size_t p = buffer_line_start(&d->buf, buffer_line_of(&d->buf, at)); p < at;) {
         size_t k;
         uint32_t c = buffer_char(&d->buf, p, &k);
         col = c == '\t' ? (col / TAB_WIDTH + 1) * TAB_WIDTH : col + (c >= 0x10000 ? 2 : 1);
@@ -1363,7 +1380,7 @@ static void draw_status(int s)
     if (!t) return;
     struct doc *d = t->doc;
     char cursor[48], tabs[64];
-    snprintf(cursor, sizeof cursor, "%zu:%zu", line_of(d, t->cursor) + 1, virtual_column(d, t->cursor) + 1);
+    snprintf(cursor, sizeof cursor, "%zu:%zu", buffer_line_of(&d->buf, t->cursor) + 1, virtual_column(d, t->cursor) + 1);
     if (mc_count(t) > 1 || mc_block(t)) {
         size_t n = mc_count(t);
         snprintf(tabs, sizeof tabs, mc_block(t) ? P_("%zu cursor [BLOCK]", "%zu cursors [BLOCK]", n) :
@@ -1428,6 +1445,26 @@ static int tree_clamp(int reveal)
     return n;
 }
 
+static void say_toast(const char *msg);
+
+static void project_skipped(int count)
+{
+    if (!count) return;
+    char note[160];
+    snprintf(note, sizeof note, P_("Skipped %d project entry that could not be inspected.",
+                                      "Skipped %d project entries that could not be inspected.", count), count);
+    say_toast(note);
+}
+
+static void project_error(void)
+{
+    int error = errno;
+    char note[512];
+    snprintf(note, sizeof note, _("Cannot read the project: %s"), strerror(error));
+    say_toast(note);
+    say("edit: project %s: %s", project->root, strerror(error));
+}
+
 /* Keep the selected path and first visible path through insertions/deletions;
  * drawing alone must never pull a wheel-scrolled view back to selection. */
 static void refresh_project(void)
@@ -1437,14 +1474,17 @@ static void refresh_project(void)
     int n = tree_rows(project, tree_nodes, tree_depth, 8192);
     if (tree_sel >= 0 && tree_sel < n) node_path(project, tree_nodes[tree_sel], selected, sizeof selected);
     if (tree_top >= 0 && tree_top < n) node_path(project, tree_nodes[tree_top], first, sizeof first);
-    project_refresh(project);
+    if (project_refresh(project) < 0) { project_error(); return; }
+    int skipped = project->top->skipped;
     n = tree_rows(project, tree_nodes, tree_depth, 8192);
     for (int i = 0; i < n; i++) {
         char path[PATH_MAX];
         node_path(project, tree_nodes[i], path, sizeof path);
         if (strcmp(path, selected) == 0) tree_sel = i;
         if (strcmp(path, first) == 0) tree_top = i;
+        if (tree_nodes[i]->expanded) skipped += tree_nodes[i]->skipped;
     }
+    project_skipped(skipped);
     tree_clamp(0);
 }
 
@@ -1460,7 +1500,7 @@ static void tree_draw_row(int i, struct ui_rect area, int selected, void *arg)
 {
     (void)arg;
     struct node *nd = tree_nodes[i];
-    int tree_focused = editor_draw_focus() == FOCUS_TREE;
+    int tree_focused = (editor_focus == FOCUS_SWITCHER ? switcher_return : editor_focus) == FOCUS_TREE;
     side_row(area, tree_depth[i], nd->dir ? (nd->expanded ? "- " : "+ ") : "  ", nd->name,
              selected && tree_focused ? C_ON_FOCUS(0x2A2E32) : nd->dir ? C_LINK : C_WTEXT,
              selected ? (tree_focused ? C_FOCUS : C_BORDER) : C_WINDOW);
@@ -1472,9 +1512,16 @@ static int side_row_opens(const struct pointer_event *e, int folder, int depth)
     return !folder || e->clicks == 2 || e->col == 1 + 2 * depth;
 }
 
-static struct ui_list sidebar_rows;
+static int tab_label(struct doc *d, char *label, size_t size)
+{
+    char name[256];
+    doc_name(d, name, sizeof name);
+    snprintf(label, size, " %s%s ", doc_modified(d) ? "*" : "", name);
+    return ui_cells(label);
+}
 
-static void draw_frame(int modal_prompt)
+static struct ui_list sidebar_rows;
+static void modal_underlay(void *arg)
 {
     int cols = screen_cols(), rows = screen_rows();
     ui_hits_clear();
@@ -1493,13 +1540,15 @@ static void draw_frame(int modal_prompt)
             ui_hit(x, 2, end - x, 1, HIT_SIDE_TAB + i);
             x = end + 2;
         }
-        int documents = side_view == SIDE_DOCUMENTS;
-        if (documents) docs_prepare();
-        else sidebar_rows = (struct ui_list){ .area = {0, 3, SIDE_W, rows - 3}, .count = tree_clamp(0),
-            .top = tree_top, .selected = tree_sel, .wheel_rows = WHEEL_LINES, .flags = UI_LIST_WHEEL_SCROLL,
-            .hit_base = HIT_TREE, .draw = tree_draw_row };
+        int documents = side_view == SIDE_DOCUMENTS, y = documents ? 4 : 3;
+        int *top = documents ? &docs_top : &tree_top;
+        sidebar_rows = (struct ui_list){ .area = {0, y, SIDE_W, rows - y}, .wheel_rows = WHEEL_LINES,
+            .flags = UI_LIST_WHEEL_SCROLL, .hit_base = documents ? HIT_DOCROW : HIT_TREE, .selected = -1 };
+        if (documents) docs_prepare(&sidebar_rows);
+        else { sidebar_rows.count = tree_clamp(0); sidebar_rows.draw = tree_draw_row; sidebar_rows.selected = tree_sel; }
+        sidebar_rows.top = *top;
         ui_list_draw(&sidebar_rows);
-        *(documents ? &docs_top : &tree_top) = sidebar_rows.top;
+        *top = sidebar_rows.top;
     }
     for (int s = 0; s < nspaces; s++) {
         struct edit_rect r = space_rect(s);
@@ -1509,28 +1558,30 @@ static void draw_frame(int modal_prompt)
         struct space *sp = &spaces[s];
         screen_fill(x0, r.y, w, 1, C_WINDOW);
         ui_hit(x0, r.y, w, 1, HIT_TABBAR + s);
-        char tlabels[sp->ntabs ? sp->ntabs : 1][300];
-        int twidths[sp->ntabs ? sp->ntabs : 1], first = 0;
-        for (int i = 0; i < sp->ntabs; i++) {
-            char name[256];
-            doc_name(sp->tabs[i].doc, name, sizeof name);
-            snprintf(tlabels[i], sizeof tlabels[i], " %s%s ", doc_modified(sp->tabs[i].doc) ? "*" : "", name);
-            twidths[i] = ui_cells(tlabels[i]);
-        }
+        char label[300];
+        int first = 0;
         for (int i = sp->cur, used = 0; i >= 0; i--) {
-            if ((used += twidths[i] + 2) > w) break;
+            int width = tab_label(sp->tabs[i].doc, label, sizeof label) + 2;
+            if (width > w - used) break;
+            used += width;
             first = i;
         }
+        tab_hits[s].first = first;
+        tab_hits[s].count = 0;
         for (int i = first, x = x0; i < sp->ntabs && x < x0 + w; i++) {
-            int n = twidths[i], on = i == sp->cur, end = MIN(x + n + 2, x0 + w);
+            int n = tab_label(sp->tabs[i].doc, label, sizeof label);
+            int on = i == sp->cur, end = MIN(x + n + 2, x0 + w);
             uint32_t bg = on ? (s == active ? C_BG : C_BORDER) : C_WINDOW, fg = on ? C_WTEXT : C_DIM;
             screen_fill(x, r.y, end - x, 1, bg);
-            ui_put_fit(x, r.y, tlabels[i], end - x, 0, fg, bg);
-            ui_hit(x, r.y, end - x, 1, HIT_TAB + s * 1000 + i);
-            if (x + n + 1 < x0 + w) {
-                screen_text(x + n, r.y, "x", fg, bg);
-                ui_hit(x + n, r.y, 1, 1, HIT_CLOSE + s * 1000 + i);
+            ui_put_fit(x, r.y, label, end - x, 0, fg, bg);
+            int slot = i - first;
+            if (slot < (HIT_TREE - HIT_TAB) / (2 * MAX_SPACES)) {
+                int id = HIT_TAB + 2 * (slot * MAX_SPACES + s);
+                ui_hit(x, r.y, end - x, 1, id);
+                if (x + n + 1 < x0 + w) ui_hit(x + n, r.y, 1, 1, id + 1);
+                tab_hits[s].count++;
             }
+            if (x + n + 1 < x0 + w) screen_text(x + n, r.y, "x", fg, bg);
             x = end;
         }
         struct tab *t = tab_of(s);
@@ -1541,14 +1592,13 @@ static void draw_frame(int modal_prompt)
             ui_put_fit(x0 + 2, y, _("No document is open."), w - 2, 0, C_WTEXT, C_BG);
             int c = ui_button(x0 + 2, y + 2, _("New File"), HIT_WELCOME + s * 10);
             ui_button(c, y + 2, _("Open File..."), HIT_WELCOME + s * 10 + 1);
-            draw_status(s);
-            continue;
+        } else {
+            int y = r.y + 1;
+            struct docui *u = t->doc->ui;
+            for (int i = 0; i < u->nnotes; i++)
+                if (u->notes[i].above) y += note_layout(&u->notes[i], x0, y, w, 1, HIT_ACTION + s * 100 + i * 10);
+            draw_text(s);
         }
-        int y = r.y + 1;
-        struct docui *u = ui_of(t->doc);
-        for (int i = 0; i < u->nnotes; i++)
-            if (u->notes[i].above) y += note_layout(&u->notes[i], x0, y, w, 1, HIT_ACTION + s * 100 + i * 10);
-        draw_text(s);
         draw_status(s);
     }
     if (bar_kind) {
@@ -1563,7 +1613,7 @@ static void draw_frame(int modal_prompt)
         for (size_t i = 0; i < G_N_ELEMENTS(bar_controls); i++) {
             if (!(bar_controls[i].modes & mode)) continue;
             int id = (int)i, k = bar_controls[i].row, row = y + k;
-            int focus = editor_draw_focus() == FOCUS_BAR && bar.item == id;
+            int focus = (editor_focus == FOCUS_SWITCHER ? switcher_return : editor_focus) == FOCUS_BAR && bar.item == id;
             const char *label = _(bar_controls[i].label);
             if (bar_controls[i].field) {
                 int col = x0 + 2 + label_width, width = id == ITEM_LINE ? 12 : MAX(w / 4, 12);
@@ -1613,14 +1663,10 @@ static void draw_frame(int modal_prompt)
         }
     }
     preview_draw();
-    char row1[512], row2[512];
-    if (ime_get_overlay(row1, row2, sizeof row1)) {
-        uint32_t bg = theme_rgb(THEME_PANEL, 0x182848), fg = theme_rgb(THEME_FG, 0xFFFFFF);
-        /* A shared prompt occupies the bottom four rows; keep its IME above it. */
-        int row = rows - (modal_prompt ? 5 : 1), two = row2[0] && row > 1;
-        if (row >= 0) { screen_fill(0, row - two, cols, 1, bg); screen_text(1, row - two, row1, fg, bg); }
-        if (two) { screen_fill(0, row, cols, 1, bg); screen_text(1, row, row2, theme_rgb(THEME_ACCENT_TEXT, 0xB8D8FF), bg); }
-    }
+    /* A shared prompt occupies the bottom four rows; keep its IME above it. */
+    ui_ime_draw_overlay(&(struct ui_ime_overlay){ .col = 1, .row = rows - (arg ? 5 : 1), .width = cols, .fill = 1,
+        .bg = theme_rgb(THEME_PANEL, 0x182848), .preedit_fg = theme_rgb(THEME_FG, 0xFFFFFF),
+        .candidates_fg = theme_rgb(THEME_ACCENT_TEXT, 0xB8D8FF) });
     if (toast[0] && uptime() < toast_until) {
         int n = ui_cells(toast), col = cols > n ? (cols - n) / 2 : 0;
         uint32_t bg = theme_rgb(THEME_PANEL, 0x183860);
@@ -1633,7 +1679,7 @@ static void draw_frame(int modal_prompt)
     screen_bar("edit", ime_mode_label());
 }
 
-static void draw(void) { draw_frame(0); screen_flush(); }
+static void draw(void) { modal_underlay(NULL); screen_flush(); }
 
 /*
  * Editing, as KTextEditor's view and document do it.
@@ -1655,7 +1701,7 @@ struct chars { uint32_t *cp; size_t *at; size_t n; };
 
 static size_t line_chars(const struct doc *d, size_t line, size_t at, struct chars *c)
 {
-    size_t ls = line_start(d, line), le = line_end(d, line), idx = 0;
+    size_t ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line), idx = 0;
     c->cp = malloc((le - ls + 1) * sizeof *c->cp);
     c->at = malloc((le - ls + 1) * sizeof *c->at);
     c->n = 0;
@@ -1673,8 +1719,8 @@ static size_t line_chars(const struct doc *d, size_t line, size_t at, struct cha
 /* KateViewInternal::wordNext / wordPrev share the line's character index. */
 static size_t word_step(const struct doc *d, size_t at, int dir)
 {
-    size_t line = line_of(d, at);
-    if (dir > 0 && at >= line_end(d, line)) return line + 1 < d->buf.lines ? line_start(d, line + 1) : at;
+    size_t line = buffer_line_of(&d->buf, at);
+    if (dir > 0 && at >= buffer_line_end(&d->buf, line)) return line + 1 < d->buf.lines ? buffer_line_start(&d->buf, line + 1) : at;
     struct chars c;
     size_t col = line_chars(d, line, at, &c), i = col, r = c.at ? c.at[0] : at;
     if (!c.cp || !c.at) { free(c.cp); free(c.at); return at; }
@@ -1690,7 +1736,7 @@ static size_t word_step(const struct doc *d, size_t at, int dir)
         r = c.at[i];
     } else {
         while (i > 0 && is_space(c.cp[i - 1])) i--;
-        if (i == 0 && line > 0 && col == 0) r = line_end(d, line - 1);
+        if (i == 0 && line > 0 && col == 0) r = buffer_line_end(&d->buf, line - 1);
         else if (i > 0 && in_word(c.cp[i - 1])) {
             long k = (long)(col < c.n ? col : c.n - 1) - 1;
             if (col == c.n && k >= 0 && iswalpha((wint_t)c.cp[k + 1]) && is_space(c.cp[k])) k++;
@@ -1712,7 +1758,7 @@ static size_t word_step(const struct doc *d, size_t at, int dir)
 static void word_at(const struct doc *d, size_t at, size_t *a, size_t *b)
 {
     struct chars c;
-    size_t i = line_chars(d, line_of(d, at), at, &c);
+    size_t i = line_chars(d, buffer_line_of(&d->buf, at), at, &c);
     *a = *b = at;
     if (c.cp && c.at) {
         size_t s = i, e = i;
@@ -1726,8 +1772,8 @@ static void word_at(const struct doc *d, size_t at, size_t *a, size_t *b)
 /* The first character that is not a space, or -1 (Kate's firstChar). */
 static long first_char(const struct doc *d, size_t line)
 {
-    size_t ls = line_start(d, line), le = line_end(d, line);
-    for (size_t p = ls; p < le; p++) if (!isblank(byte_at(d, p))) return (long)(p - ls);
+    size_t ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line);
+    for (size_t p = ls; p < le; p++) if (!isblank(buffer_byte(&d->buf, p))) return (long)(p - ls);
     return -1;
 }
 
@@ -1747,7 +1793,7 @@ static void remove_selection(struct tab *t)
 {
     size_t a, b;
     sel_range(t, &a, &b);
-    doc_remove(t->doc, a, b - a);
+    doc_edit(t->doc, a, NULL, b - a);
     t->cursor = t->anchor = a;
 }
 
@@ -1759,14 +1805,6 @@ static void show_edit(int s, struct tab *t)
 }
 
 /* checkCursorForAutobrace: the pair is forgotten when the cursor leaves it. */
-static void auto_bracket_check(void)
-{
-    struct tab *t = cur_tab();
-    if (!t) return;
-    struct docui *u = ui_of(t->doc);
-    if (u->autobrace && (t->cursor < u->ab_start || t->cursor >= u->ab_end)) u->autobrace = 0;
-}
-
 /* KTextEditor's typeChars: over the selection, or in overwrite mode over as
  * many characters as are typed (not past the line's end); a tab as spaces
  * to the next indentation stop (ReplaceTabsDyn). */
@@ -1776,19 +1814,19 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
 {
     struct doc *d = t->doc;
     if (d->readonly || len == 0) return;
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     int typed = (unsigned char)text[0], selected = has_sel(t), closing = 0;
     const char *pairs = "()[]{}<>", *pair = typed ? strchr(pairs, typed) : NULL;
     if (typed == ')' || typed == ']' || typed == '}') {
         size_t other;
-        if (t->cursor < line_end(d, line_of(d, t->cursor)) && byte_at(d, t->cursor) == typed &&
+        if (t->cursor < buffer_line_end(&d->buf, buffer_line_of(&d->buf, t->cursor)) && buffer_byte(&d->buf, t->cursor) == typed &&
             match_bracket(d, t->cursor, &other)) {
             move_to(s, t, t->cursor + 1, 0, 0); /* type over a balanced closer */
             return;
         }
     }
     if (len == 1 && u->autobrace && u->ab_char == typed && t->cursor >= u->ab_start &&
-        t->cursor < u->ab_end && byte_at(d, t->cursor) == typed) {
+        t->cursor < u->ab_end && buffer_byte(&d->buf, t->cursor) == typed) {
         u->autobrace = 0;
         move_to(s, t, t->cursor + 1, 0, 0);
         return;
@@ -1802,8 +1840,8 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
         sel_range(t, &a, &b);
         char c = (char)closing;
         mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
-        doc_insert(d, b, &c, 1);
-        doc_insert(d, a, text, len);
+        doc_edit(d, b, &c, 1);
+        doc_edit(d, a, text, len);
         t->anchor = a + len; t->cursor = b + len;
         mc_transaction(d, t->cursor, t->anchor, MC_END);
         show_edit(s, t);
@@ -1820,15 +1858,15 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
     if (has_sel(t)) {
         remove_selection(t);
     } else if (d->overwrite) {
-        size_t le = line_end(d, line_of(d, t->cursor)), end = t->cursor;
+        size_t le = buffer_line_end(&d->buf, buffer_line_of(&d->buf, t->cursor)), end = t->cursor;
         const unsigned char *p = (const unsigned char *)text, *last = p + len;
         while (p < last && end < le) {
             base_utf8_decode(&p, last);
             end = MIN(buffer_next_cluster(&d->buf, end), le);
         }
-        doc_remove(d, t->cursor, end - t->cursor);
+        doc_edit(d, t->cursor, NULL, end - t->cursor);
     }
-    doc_insert(d, t->cursor, text, len);
+    doc_edit(d, t->cursor, text, len);
     /* The closing bracket after what was typed, unless a letter or a digit
      * follows; the cursor stays before it. */
     if (closing) {
@@ -1843,22 +1881,22 @@ static void type_text(int s, struct tab *t, const char *text, size_t len)
                         strncmp(cap, "text", 4) == 0 || strncmp(cap, "markup", 6) == 0) ok = 0;
                 }
             }
-            size_t ls = line_start(d, line_of(d, pos)), count = 0;
+            size_t ls = buffer_line_start(&d->buf, buffer_line_of(&d->buf, pos)), count = 0;
             for (size_t p = ls; ok && p < pos; p++) {
-                if (byte_at(d, p) != closing) continue;
+                if (buffer_byte(&d->buf, p) != closing) continue;
                 size_t slashes = 0;
-                while (p - slashes > ls && byte_at(d, p - slashes - 1) == '\\') slashes++;
+                while (p - slashes > ls && buffer_byte(&d->buf, p - slashes - 1) == '\\') slashes++;
                 count += slashes % 2 == 0;
             }
             if (count % 2 == 0) ok = 0;
         }
         if (ok) {
             u->ab_char = closing;
-            size_t le = line_end(d, line_of(d, pos)), n;
+            size_t le = buffer_line_end(&d->buf, buffer_line_of(&d->buf, pos)), n;
             uint32_t next = pos < le ? buffer_char(&d->buf, pos, &n) : ' ';
             if (!(pos < le && !iswspace((wint_t)next) && iswalnum((wint_t)next))) {
                 char c = (char)closing;
-                doc_insert(d, pos, &c, 1);
+                doc_edit(d, pos, &c, 1);
                 t->cursor = pos;
                 u->autobrace = 1; u->ab_start = pos - 1; u->ab_end = pos + 1;
             }
@@ -1880,7 +1918,7 @@ static void newline(int s, struct tab *t, int how)
     struct doc *d = t->doc;
     mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
     if (how == NEWLINE_SMART) {
-        size_t line = line_of(d, t->cursor), ls = line_start(d, line), le = line_end(d, line), keep = le - ls;
+        size_t line = buffer_line_of(&d->buf, t->cursor), ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line), keep = le - ls;
         long first = first_char(d, line), col = (long)(t->cursor - ls);
         if (first >= 0) {
             size_t p = ls + (size_t)(first < col ? first : col);
@@ -1892,28 +1930,28 @@ static void newline(int s, struct tab *t, int how)
             keep = p - ls;
         }
         char *lead = buffer_dup(&d->buf, ls, keep);
-        doc_insert(d, t->cursor, "\n", 1);
-        if (lead) doc_insert(d, line_start(d, line + 1), lead, keep);
+        doc_edit(d, t->cursor, "\n", 1);
+        if (lead) doc_edit(d, buffer_line_start(&d->buf, line + 1), lead, keep);
         free(lead);
     } else {
         if (has_sel(t)) remove_selection(t);
-        size_t line = line_of(d, t->cursor);
-        if (how == NEWLINE_BELOW) t->cursor = line_end(d, line);
-        else if (how == NEWLINE_ABOVE) t->cursor = line > 0 ? line_end(d, line - 1) : 0;
-        doc_insert(d, t->cursor, "\n", 1);
+        size_t line = buffer_line_of(&d->buf, t->cursor);
+        if (how == NEWLINE_BELOW) t->cursor = buffer_line_end(&d->buf, line);
+        else if (how == NEWLINE_ABOVE) t->cursor = line > 0 ? buffer_line_end(&d->buf, line - 1) : 0;
+        doc_edit(d, t->cursor, "\n", 1);
         if (how == NEWLINE_ABOVE && line == 0) t->cursor = 0;
         if (how != NEWLINE_PLAIN) {
-            size_t cur_line = line_of(d, t->cursor);
+            size_t cur_line = buffer_line_of(&d->buf, t->cursor);
             long prev = (long)cur_line - 1;
             while (prev >= 0 && buffer_line_length(&d->buf, (size_t)prev) == 0) prev--;
             if (prev >= 0) {
-                size_t ps = line_start(d, (size_t)prev), pe = ps;
-                while (pe < line_end(d, (size_t)prev) && isblank(byte_at(d, pe))) pe++;
+                size_t ps = buffer_line_start(&d->buf, (size_t)prev), pe = ps;
+                while (pe < buffer_line_end(&d->buf, (size_t)prev) && isblank(buffer_byte(&d->buf, pe))) pe++;
                 char *ws = buffer_dup(&d->buf, ps, pe - ps);
-                size_t ls = line_start(d, cur_line), le = ls;
-                while (le < line_end(d, cur_line) && isblank(byte_at(d, le))) le++;
-                doc_remove(d, ls, le - ls);
-                if (ws) doc_insert(d, ls, ws, pe - ps);
+                size_t ls = buffer_line_start(&d->buf, cur_line), le = ls;
+                while (le < buffer_line_end(&d->buf, cur_line) && isblank(buffer_byte(&d->buf, le))) le++;
+                doc_edit(d, ls, NULL, le - ls);
+                if (ws) doc_edit(d, ls, ws, pe - ps);
                 free(ws);
             }
         }
@@ -1925,21 +1963,24 @@ static void newline(int s, struct tab *t, int how)
 
 /* KateAutoIndent::changeIndent over [a, b]: empty lines left as they are
  * (unless all are), nor the last line when b is at its start. */
-static void change_indent(struct tab *t, size_t a, size_t b, int change)
+static void change_indent(struct tab *t, int change, int whole_lines)
 {
     struct doc *d = t->doc;
     if (d->readonly) return;
-    size_t first = line_of(d, a), last = line_of(d, b), skipped = 0;
+    size_t a, b;
+    sel_range(t, &a, &b);
+    size_t first = buffer_line_of(&d->buf, a), last = buffer_line_of(&d->buf, b), skipped = 0;
+    if (!whole_lines && a == b) b = buffer_line_start(&d->buf, first);
     int delta = change * INDENT_WIDTH;
     mc_transaction(d, t->cursor, t->anchor, MC_BEGIN);
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1 && skipped <= last - first) break;
         for (size_t l = first; l <= last; l++) {
-            size_t ls = line_start(d, l), end = line_end(d, l), p = ls;
+            size_t ls = buffer_line_start(&d->buf, l), end = buffer_line_end(&d->buf, l), p = ls;
             if (pass == 0 && (ls == end || (l == last && b == ls))) { skipped++; continue; }
             int depth = 0, tabs = 0;
-            for (; p < end && isblank(byte_at(d, p)); p++) {
-                int tab = byte_at(d, p) == '\t';
+            for (; p < end && isblank(buffer_byte(&d->buf, p)); p++) {
+                int tab = buffer_byte(&d->buf, p) == '\t';
                 depth = tab ? (depth / TAB_WIDTH + 1) * TAB_WIDTH : depth + 1;
                 tabs |= tab;
             }
@@ -1951,20 +1992,12 @@ static void change_indent(struct tab *t, size_t a, size_t b, int change)
             char *ws = malloc((size_t)depth + 1);
             if (!ws) continue;
             memset(ws, ' ', (size_t)depth);
-            doc_insert(d, ls, ws, (size_t)depth);
-            doc_remove(d, ls + (size_t)depth, old);
+            doc_edit(d, ls, ws, (size_t)depth);
+            doc_edit(d, ls + (size_t)depth, NULL, old);
             free(ws);
         }
     }
     mc_transaction(d, t->cursor, t->anchor, MC_END);
-}
-
-static void indent_selection(struct tab *t, int change)
-{
-    size_t a, b;
-    if (has_sel(t)) sel_range(t, &a, &b);
-    else a = b = line_start(t->doc, line_of(t->doc, t->cursor));
-    change_indent(t, a, b, change);
 }
 
 /* Delete by grapheme, code point, word or whole selected lines. Backspace
@@ -1973,41 +2006,41 @@ static void delete_text(int s, struct tab *t, enum mc_operation op, int right)
 {
     if (t->doc->readonly) return;
     struct doc *d = t->doc;
-    size_t at = t->cursor, line = line_of(d, at), ls = line_start(d, line);
+    size_t at = t->cursor, line = buffer_line_of(&d->buf, at), ls = buffer_line_start(&d->buf, line);
     int back_pair = op == MC_BACKSPACE && !has_sel(t);
     mc_transaction(d, at, t->anchor, MC_BEGIN);
     if (op == MC_LINES) {
         size_t a, b;
         sel_range(t, &a, &b);
-        size_t first = line_of(d, a), last = line_of(d, b);
-        if (last > first && b == line_start(d, last)) last--;
-        size_t from = last + 1 >= d->buf.lines && first ? line_end(d, first - 1) : line_start(d, first);
-        doc_remove(d, from, line_next_start(d, last) - from);
+        size_t first = buffer_line_of(&d->buf, a), last = buffer_line_of(&d->buf, b);
+        if (last > first && b == buffer_line_start(&d->buf, last)) last--;
+        size_t from = last + 1 >= d->buf.lines && first ? buffer_line_end(&d->buf, first - 1) : buffer_line_start(&d->buf, first);
+        doc_edit(d, from, NULL, buffer_line_start(&d->buf, last + 1) - from);
     } else if (op == MC_WORD) {
         size_t to = word_step(d, at, right ? 1 : -1);
-        doc_remove(d, MIN(to, at), MAX(to, at) - MIN(to, at));
+        doc_edit(d, MIN(to, at), NULL, MAX(to, at) - MIN(to, at));
     } else if (has_sel(t)) remove_selection(t);
     else if (op == MC_BACKSPACE) {
         if (at > ls) {
             long first = first_char(d, line);
             if (first < 0 || virtual_column(d, ls + (size_t)first) >= virtual_column(d, at))
-                change_indent(t, ls, ls, -1);
+                change_indent(t, -1, 0);
             else {
                 size_t from = buffer_prev_char(&d->buf, at);
-                doc_remove(d, from, at - from);
+                doc_edit(d, from, NULL, at - from);
             }
-        } else if (line) doc_remove(d, at - 1, 1);
-    } else if (at < doc_len(d)) {
-        size_t le = line_end(d, line);
+        } else if (line) doc_edit(d, at - 1, NULL, 1);
+    } else if (at < buffer_length(&d->buf)) {
+        size_t le = buffer_line_end(&d->buf, line);
         size_t next = at < le ? MIN(buffer_next_cluster(&d->buf, at), le) : at + 1;
-        doc_remove(d, at, next - at);
+        doc_edit(d, at, NULL, next - at);
     }
     if (op != MC_DELETE || back_pair) t->anchor = t->cursor;
     if (back_pair) {
-        struct docui *u = ui_of(d);
-        if (u->autobrace && u->ab_end == u->ab_start + 1 && t->cursor == u->ab_start && t->cursor < doc_len(d)) {
+        struct docui *u = d->ui;
+        if (u->autobrace && u->ab_end == u->ab_start + 1 && t->cursor == u->ab_start && t->cursor < buffer_length(&d->buf)) {
             u->autobrace = 0;
-            doc_remove(d, t->cursor, 1);
+            doc_edit(d, t->cursor, NULL, 1);
         }
     }
     mc_transaction(d, t->cursor, t->anchor, MC_END);
@@ -2017,7 +2050,7 @@ static void delete_text(int s, struct tab *t, enum mc_operation op, int right)
 static int text_at(struct doc *d, size_t at, const char *str)
 {
     size_t n = strlen(str);
-    if (at + n > doc_len(d)) return 0;
+    if (at + n > buffer_length(&d->buf)) return 0;
     char *s = buffer_dup(&d->buf, at, n);
     int same = s && memcmp(s, str, n) == 0;
     free(s);
@@ -2027,11 +2060,11 @@ static int text_at(struct doc *d, size_t at, const char *str)
 /* Remove str at line's start/end (or inside leading/trailing blanks). */
 static int remove_at_edge(struct doc *d, size_t line, const char *str, int at_end)
 {
-    size_t ls = line_start(d, line), le = line_end(d, line), n = strlen(str);
+    size_t ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line), n = strlen(str);
     size_t p1 = ls, p2 = ls;
     if (at_end) {
         size_t last = le;
-        while (last > ls && isblank(byte_at(d, last - 1))) last--;
+        while (last > ls && isblank(buffer_byte(&d->buf, last - 1))) last--;
         p1 = le >= ls + n ? le - n : SIZE_MAX;
         p2 = last >= ls + n ? last - n : SIZE_MAX;
     } else {
@@ -2041,7 +2074,7 @@ static int remove_at_edge(struct doc *d, size_t line, const char *str, int at_en
     }
     size_t pos[2] = { p1, p2 };
     for (int i = 0; i < 2; i++) if (pos[i] != SIZE_MAX && text_at(d, pos[i], str)) {
-        doc_remove(d, pos[i], n);
+        doc_edit(d, pos[i], NULL, n);
         return 1;
     }
     return 0;
@@ -2062,7 +2095,7 @@ static int comment(int s, struct tab *t, int how)
     size_t a, b;
     sel_range(t, &a, &b);
     int sel = has_sel(t), done = 0;
-    size_t line = line_of(d, t->cursor);
+    size_t line = buffer_line_of(&d->buf, t->cursor);
     char m1[16] = "", st[16] = "", en[16] = ""; /* the marks with their space */
     if (mark) snprintf(m1, sizeof m1, "%s ", mark);
     if (start && end) { snprintf(st, sizeof st, "%s ", start); snprintf(en, sizeof en, " %s", end); }
@@ -2071,22 +2104,22 @@ static int comment(int s, struct tab *t, int how)
         if (!sel) {
             if (mark) {
                 long first = first_char(d, line);
-                doc_insert(d, line_start(d, line) + (after && first > 0 ? (size_t)first : 0), m1, strlen(m1));
+                doc_edit(d, buffer_line_start(&d->buf, line) + (after && first > 0 ? (size_t)first : 0), m1, strlen(m1));
             } else {
-                doc_insert(d, line_start(d, line), st, strlen(st));
-                doc_insert(d, line_end(d, line), en, strlen(en));
+                doc_edit(d, buffer_line_start(&d->buf, line), st, strlen(st));
+                doc_edit(d, buffer_line_end(&d->buf, line), en, strlen(en));
             }
         } else {
-            size_t sl = line_of(d, a), el = line_of(d, b);
+            size_t sl = buffer_line_of(&d->buf, a), el = buffer_line_of(&d->buf, b);
             long first = first_char(d, sl);
             if (start && end &&
-                (!mark || (long)(a - line_start(d, sl)) > first ||
-                 (b > line_start(d, el) && b < line_end(d, el)))) {
-                size_t e = b == line_start(d, el) && el > 0 ? line_end(d, el - 1) : b;
-                doc_insert(d, e, end, strlen(end));
-                doc_insert(d, a, start, strlen(start));
+                (!mark || (long)(a - buffer_line_start(&d->buf, sl)) > first ||
+                 (b > buffer_line_start(&d->buf, el) && b < buffer_line_end(&d->buf, el)))) {
+                size_t e = b == buffer_line_start(&d->buf, el) && el > 0 ? buffer_line_end(&d->buf, el - 1) : b;
+                doc_edit(d, e, end, strlen(end));
+                doc_edit(d, a, start, strlen(start));
             } else if (mark) {
-                if (b == line_start(d, el) && el > sl) el--;
+                if (b == buffer_line_start(&d->buf, el) && el > sl) el--;
                 size_t col = 0;
                 if (after) {
                     col = SIZE_MAX;
@@ -2097,7 +2130,7 @@ static int comment(int s, struct tab *t, int how)
                     }
                     if (col == SIZE_MAX) col = 0;
                 }
-                for (size_t l = el + 1; l-- > sl;) doc_insert(d, line_start(d, l) + col, m1, strlen(m1));
+                for (size_t l = el + 1; l-- > sl;) doc_edit(d, buffer_line_start(&d->buf, l) + col, m1, strlen(m1));
             }
         }
         done = 1;
@@ -2108,25 +2141,25 @@ static int comment(int s, struct tab *t, int how)
             if (done && !remove_at_edge(d, line, en, 1)) remove_at_edge(d, line, end, 1);
         }
     } else {
-        size_t sl = line_of(d, a), el = line_of(d, b);
+        size_t sl = buffer_line_of(&d->buf, a), el = buffer_line_of(&d->buf, b);
         /* The start and end marks around the selection, inside its spaces. */
         if (start && end) {
             size_t p = a, q = b;
-            while (p < q && (isblank(byte_at(d, p)) || byte_at(d, p) == '\n')) p++;
-            while (q > p && (isblank(byte_at(d, q - 1)) || byte_at(d, q - 1) == '\n')) q--;
+            while (p < q && (isblank(buffer_byte(&d->buf, p)) || buffer_byte(&d->buf, p) == '\n')) p++;
+            while (q > p && (isblank(buffer_byte(&d->buf, q - 1)) || buffer_byte(&d->buf, q - 1) == '\n')) q--;
             if (q >= p + strlen(start) + strlen(end) && text_at(d, p, start) && text_at(d, q - strlen(end), end)) {
-                doc_remove(d, q - strlen(end), strlen(end));
-                doc_remove(d, p, strlen(start));
+                doc_edit(d, q - strlen(end), NULL, strlen(end));
+                doc_edit(d, p, NULL, strlen(start));
                 done = 1;
             }
         }
         if (!done && mark) {
-            if (b == line_start(d, el) && el > sl) el--;
+            if (b == buffer_line_start(&d->buf, el) && el > sl) el--;
             int all = 1;
             for (size_t l = sl; how == TOGGLE_COMMENT && l <= el && all; l++) {
                 if (buffer_line_length(&d->buf, l) == 0) continue;
                 long f = first_char(d, l);
-                all = f >= 0 && text_at(d, line_start(d, l) + (size_t)f, mark);
+                all = f >= 0 && text_at(d, buffer_line_start(&d->buf, l) + (size_t)f, mark);
             }
             if (all) for (size_t l = el + 1; l-- > sl;)
                 done = remove_at_edge(d, l, m1, 0) || remove_at_edge(d, l, mark, 0) || done;
@@ -2136,14 +2169,6 @@ static int comment(int s, struct tab *t, int how)
     if (!done && how == TOGGLE_COMMENT) return comment(s, t, COMMENT);
     show_edit(s, t);
     return done;
-}
-
-/* KTextEditor's paste: line ends made \n, a step of its own in undo. */
-static void paste_text(int s, struct tab *t, char *text, size_t n)
-{
-    if (t->doc->readonly || n == 0) return;
-    size_t o = file_normalize_lf(text, n, 1, NULL);
-    mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = s, .text = text, .len = o });
 }
 
 static void say_toast(const char *msg);
@@ -2160,7 +2185,9 @@ static void paste(int s, struct tab *t, int primary)
     char *text = malloc(size + 1);
     ssize_t got = text && lseek(fd, 0, SEEK_SET) == 0 ? base_read_bytes_fd(fd, text, size) : -1;
     close(fd);
-    if (text && got == (ssize_t)size) paste_text(s, t, text, size);
+    if (text && got == (ssize_t)size && size && !t->doc->readonly)
+        mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = s,
+            .text = text, .len = file_normalize_lf(text, size, 1, NULL) });
     free(text);
 }
 
@@ -2168,19 +2195,19 @@ static void paste(int s, struct tab *t, int primary)
 /* The bracket at at and the one that matches it (of the same colour). */
 static int match_bracket(struct doc *d, size_t at, size_t *other)
 {
-    int c = byte_at(d, at);
+    int c = buffer_byte(&d->buf, at);
     const char *open = "([{", *close = ")]}";
     const char *o = c > 0 ? strchr(open, c) : NULL, *k = c > 0 ? strchr(close, c) : NULL;
     if (!c || (!o && !k)) return 0;
     int forward = o != NULL, want = forward ? close[o - open] : open[k - close], depth = 0;
-    size_t line = line_of(d, at), lo = line > BRACKET_LINES ? line_start(d, line - BRACKET_LINES) : 0;
-    size_t hi = line + BRACKET_LINES < d->buf.lines ? line_end(d, line + BRACKET_LINES) : doc_len(d);
+    size_t line = buffer_line_of(&d->buf, at), lo = line > BRACKET_LINES ? buffer_line_start(&d->buf, line - BRACKET_LINES) : 0;
+    size_t hi = line + BRACKET_LINES < d->buf.lines ? buffer_line_end(&d->buf, line + BRACKET_LINES) : buffer_length(&d->buf);
     /* The colours of the range, to skip brackets in strings and comments. */
     size_t from = forward ? at : lo, to = forward ? hi : at + 1;
     uint32_t *colour = colours_of(d, from, to);
     uint32_t mine = colour ? colour[at - from] : 0;
     for (size_t p = at;;) {
-        int b = byte_at(d, p);
+        int b = buffer_byte(&d->buf, p);
         if (!colour || colour[p - from] == mine) {
             if (b == c) depth++;
             else if (b == want && --depth == 0) { *other = p; free(colour); return 1; }
@@ -2198,23 +2225,22 @@ static int match_bracket(struct doc *d, size_t at, size_t *other)
 static int bracket_pair(const struct tab *t, size_t *a, size_t *b)
 {
     struct doc *d = t->doc;
-    uint64_t epoch = d->syntax ? syntax_epoch(d->syntax) : 0;
-    int light = theme_is_light();
-    if (bracket_cache.doc == d && bracket_cache.syntax == d->syntax && bracket_cache.lang == d->lang &&
-        bracket_cache.version == ui_of(d)->version && bracket_cache.syntax_epoch == epoch &&
-        bracket_cache.cursor == t->cursor && bracket_cache.overwrite == d->overwrite && bracket_cache.light == light) {
+    struct view_key key;
+    view_key_init(&key, d, 1);
+    key.from = t->cursor; key.overwrite = d->overwrite;
+    if (!memcmp(&bracket_cache.key, &key, sizeof key)) {
         if (bracket_cache.found) { *a = bracket_cache.a; *b = bracket_cache.b; }
         return bracket_cache.found;
     }
-    size_t line = line_of(d, t->cursor), other;
+    size_t line = buffer_line_of(&d->buf, t->cursor), other;
     int found = 0;
-    if (t->cursor < line_end(d, line) && match_bracket(d, t->cursor, &other)) {
+    if (t->cursor < buffer_line_end(&d->buf, line) && match_bracket(d, t->cursor, &other)) {
         *a = t->cursor; *b = other; found = 1;
-    } else if (!d->overwrite && t->cursor > line_start(d, line) && match_bracket(d, t->cursor - 1, &other)) {
+    } else if (!d->overwrite && t->cursor > buffer_line_start(&d->buf, line) && match_bracket(d, t->cursor - 1, &other)) {
         *a = t->cursor - 1; *b = other; found = 1;
     }
-    bracket_cache = (typeof(bracket_cache)){ d, d->syntax, d->lang, ui_of(d)->version, epoch, t->cursor,
-                                             d->overwrite, light, found, found ? *a : 0, found ? *b : 0 };
+    bracket_cache.key = key; bracket_cache.found = found;
+    if (found) { bracket_cache.a = *a; bracket_cache.b = *b; }
     return found;
 }
 
@@ -2225,19 +2251,19 @@ static void move_vertical(int s, struct tab *t, int dir, int sel, int by_page)
     int width = MAX(g.width, 2), row, x;
     place_of(t, width, t->cursor, &row, &x);
     if (t->goal < 0) t->goal = x;
-    size_t cl = line_of(t->doc, t->cursor), line = cl;
+    size_t cl = buffer_line_of(&t->doc->buf, t->cursor), line = cl;
     int r = row;
     long delta = dir;
     if (by_page) {
         int h = g.rows, before_sub = t->sub;
-        size_t before_top = t->top, tl = line_of(t->doc, t->top);
+        size_t before_top = t->top, tl = buffer_line_of(&t->doc->buf, t->top);
         long view_row = rows_between(t, width, tl, t->sub, cl, row, h);
         delta *= MAX(h - 1, 1);
         move_rows(t, width, &tl, &t->sub, delta);
-        t->top = line_start(t->doc, tl);
+        t->top = buffer_line_start(&t->doc->buf, tl);
         clamp_top(s, t);
         if (t->top != before_top || t->sub != before_sub) {
-            line = line_of(t->doc, t->top); r = t->sub;
+            line = buffer_line_of(&t->doc->buf, t->top); r = t->sub;
             move_rows(t, width, &line, &r, view_row);
             move_to(s, t, at_column(t, width, line, r, t->goal, 0), sel, 1);
             return;
@@ -2246,7 +2272,7 @@ static void move_vertical(int s, struct tab *t, int dir, int sel, int by_page)
     move_rows(t, width, &line, &r, delta);
     /* A fold reaching the last visible line stays closed. */
     size_t to = line == cl && r == row ?
-        (dir < 0 ? (line == 0 ? line_start(t->doc, 0) : t->cursor) : line_end(t->doc, line)) :
+        (dir < 0 ? (line == 0 ? buffer_line_start(&t->doc->buf, 0) : t->cursor) : buffer_line_end(&t->doc->buf, line)) :
         at_column(t, width, line, r, t->goal, 0);
     move_to(s, t, to, sel, 1);
 }
@@ -2254,10 +2280,10 @@ static void move_vertical(int s, struct tab *t, int dir, int sel, int by_page)
 /* Ctrl+Up, Ctrl+Down, the wheel: the view only. */
 static void scroll_rows(int s, struct tab *t, long rows)
 {
-    size_t line = line_of(t->doc, t->top);
+    size_t line = buffer_line_of(&t->doc->buf, t->top);
     int r = t->sub;
-    move_rows(t, text_width(s, t), &line, &r, rows);
-    t->top = line_start(t->doc, line); t->sub = r;
+    move_rows(t, MAX(view_geometry(s, t).width, 2), &line, &r, rows);
+    t->top = buffer_line_start(&t->doc->buf, line); t->sub = r;
     clamp_top(s, t);
 }
 
@@ -2275,12 +2301,6 @@ static int pattern_ok(void)
         search_compile(&bar.s, bar.compiled, mode, match_case);
     }
     return bar.s.re != NULL;
-}
-
-static void clear_highlights(struct doc *d)
-{
-    struct docui *u = ui_of(d);
-    free(u->hl); u->hl = NULL; u->nhl = 0; u->hl_gen++;
 }
 
 static void close_bar(void)
@@ -2310,9 +2330,9 @@ static struct tab *search_setup(int s, int edit, int scoped, size_t *lo, size_t 
         return NULL;
     }
     clear_highlights(t->doc);
-    *lo = 0; *hi = doc_len(t->doc);
+    *lo = 0; *hi = buffer_length(&t->doc->buf);
     if (scoped && power && bar.selection_only) {
-        struct docui *u = ui_of(t->doc);
+        struct docui *u = t->doc->ui;
         if (!u->scope_valid) { *lo = *hi = 0; bar.match = MATCH_MISMATCH; return NULL; }
         *lo = MIN(u->scope_lo, *hi);
         *hi = MIN(u->scope_hi, *hi);
@@ -2349,7 +2369,7 @@ static void inc_search(int s)
     if (!t) return;
     if (!bar.find.text[0]) {
         clear_highlights(t->doc);
-        t->cursor = t->anchor = MIN(bar.inc_start, doc_len(t->doc));
+        t->cursor = t->anchor = MIN(bar.inc_start, buffer_length(&t->doc->buf));
         bar.match = MATCH_NOTHING;
         return;
     }
@@ -2407,8 +2427,8 @@ static void find_or_replace(int s, int backwards, const char *replacement)
                 after_a = a; after_b = a + n;
                 hi = hi - (b - a) + n;
                 if (only) {
-                    struct docui *u = ui_of(d);
-                    size_t dlen = doc_len(d);
+                    struct docui *u = d->ui;
+                    size_t dlen = buffer_length(&d->buf);
                     lo = u->scope_valid ? MIN(u->scope_lo, dlen) : 0;
                     hi = u->scope_valid ? MIN(u->scope_hi, dlen) : 0;
                 }
@@ -2427,7 +2447,7 @@ static void find_or_replace(int s, int backwards, const char *replacement)
                               replaced && only ? WRAP_NEVER : WRAP_HINT, found);
     bar.inc_start = t->cursor;
     if (replaced) {
-        struct docui *u = ui_of(d);
+        struct docui *u = d->ui;
         if ((u->hl = malloc(2 * sizeof *u->hl))) {
             u->hl[0] = after_a; u->hl[1] = after_b; u->nhl = 1; u->hl_gen++; u->hl_replace = 1;
         }
@@ -2471,7 +2491,7 @@ static void open_search(int power)
     sel_range(t, &a, &b);
     int was = bar_kind;
     size_t fa = 0, fb = 0;
-    if (has_sel(t) && line_of(d, a) == line_of(d, b)) { fa = a; fb = b; }
+    if (has_sel(t) && buffer_line_of(&d->buf, a) == buffer_line_of(&d->buf, b)) { fa = a; fb = b; }
     else if (!(was == BAR_FIND || was == BAR_POWER) || !bar.find.text[0]) word_at(d, t->cursor, &fa, &fb);
     if (fb > fa || (!(was == BAR_FIND || was == BAR_POWER) || !bar.find.text[0])) {
         char *text = buffer_dup(&d->buf, fa, fb - fa);
@@ -2483,21 +2503,10 @@ static void open_search(int power)
     bar.match = MATCH_NOTHING;
     bar.inc_start = has_sel(t) ? a : t->cursor;
     if (power) {
-        struct docui *u = ui_of(d);
+        struct docui *u = d->ui;
         u->scope_valid = has_sel(t); u->scope_lo = a; u->scope_hi = b;
-        bar.selection_only = has_sel(t) && line_of(d, a) != line_of(d, b);
+        bar.selection_only = has_sel(t) && buffer_line_of(&d->buf, a) != buffer_line_of(&d->buf, b);
     } else if (bar.find.text[0]) inc_search(active);
-}
-
-static void open_goto(void)
-{
-    struct tab *t = cur_tab();
-    if (!t) return;
-    char num[32];
-    snprintf(num, sizeof num, "%zu", line_of(t->doc, t->cursor) + 1);
-    ui_edit_reset(&bar.line, num);
-    bar.line.anchor = 0;
-    bar_kind = BAR_GOTO; editor_focus_set(FOCUS_BAR); bar.item = ITEM_LINE;
 }
 
 /* A bar's item chosen (Enter, Space, a click). */
@@ -2545,7 +2554,7 @@ static void bar_activate(int item, int mods)
             bar.match = MATCH_MISMATCH;
             break;
         }
-        struct docui *u = ui_of(d);
+        struct docui *u = d->ui;
         u->hl = m.hl; u->nhl = m.hl ? nhl : 0; u->hl_gen++; u->hl_replace = replace;
         post(d, NOTE_POSITIVE, 0, 3.0, replace ? P_("%zu replacement made", "%zu replacements made", m.n) :
                                                  P_("%zu match found", "%zu matches found", m.n), m.n);
@@ -2565,7 +2574,7 @@ static void bar_activate(int item, int mods)
         bar.selection_only = !bar.selection_only;
         if (bar.selection_only) {
             struct tab *t = cur_tab();
-            if (t) { struct docui *u = ui_of(t->doc); u->scope_valid = has_sel(t); sel_range(t, &u->scope_lo, &u->scope_hi); }
+            if (t) { struct docui *u = t->doc->ui; u->scope_valid = has_sel(t); sel_range(t, &u->scope_lo, &u->scope_hi); }
         }
         break;
     case ITEM_POWER: open_search(1); break;
@@ -2576,7 +2585,7 @@ static void bar_activate(int item, int mods)
         v = v < -lines ? -lines : v > lines ? lines : v;
         if (v < 0) v += lines; else if (v > 0) v--;
         close_bar();
-        t->anchor = t->cursor = line_start(t->doc, (size_t)v); t->goal = -1;
+        t->anchor = t->cursor = buffer_line_start(&t->doc->buf, (size_t)v); t->goal = -1;
         doc_safe_point(t->doc);
         show_cursor(active, t, 1);
         break;
@@ -2596,8 +2605,6 @@ static void say_toast(const char *msg)
     ui_dirty = 1;
 }
 
-static void modal_underlay(void *arg) { draw_frame(arg != NULL); }
-
 static int edit_modal_wait(void *arg);
 
 static int ask(const char *title, const char *text, const char *const *buttons, int n, int def, int cancel)
@@ -2607,6 +2614,7 @@ static int ask(const char *title, const char *text, const char *const *buttons, 
         .def = def, .cancel = cancel, .width = width > 50 ? width : cols - 2,
         .flags = UI_ASK_CENTER | UI_ASK_MNEMONIC | UI_ASK_OUTSIDE_CANCEL,
         .modal = { .wait = edit_modal_wait, .underlay = modal_underlay } };
+    edit_modal_begin();
     int choice = ui_ask_buttons_run(&dialog);
     return choice == UI_FORM_QUIT ? cancel : choice;
 }
@@ -2622,9 +2630,7 @@ static int prompt_ime(const struct ui_input *in, const char **commit, const char
 {
     (void)arg;
     if (ime_action(in->key, notice)) return 1;
-    int taken = ime_process_key(in->key);
-    *commit = ime_get_commit();
-    return taken || (*commit && **commit);
+    return ui_ime_line_callback(in, commit, notice, NULL);
 }
 
 static void prompt_notice(int status, const char *msg, void *arg) { (void)status; (void)arg; say_toast(msg); }
@@ -2635,8 +2641,7 @@ static const struct ui_edit_spec edit_prompt_spec = {
 
 static int prompt_line(const char *label, char *text, size_t size, int select_all)
 {
-    preview_hide();
-    language_hover_set(NULL, 0);
+    edit_modal_begin();
     ime_set_focus(1);
     struct ui_prompt p = { .select_all = select_all, .edit = &edit_prompt_spec,
         .modal = { .wait = edit_modal_wait, .underlay = modal_underlay } };
@@ -2669,13 +2674,18 @@ static void watch_doc(struct doc *d, int add)
     if (ino < 0 || !d->path[0] || d->watch >= 0) return;
     char target[PATH_MAX];
     if (file_as_user(1) < 0) { say("edit: cannot watch %s: %s", d->path, strerror(errno)); return; }
-    file_resolve(d->path, target, sizeof target);
-    if (base_path_parent(target, target, sizeof target) == 0)
+    if (file_resolve(d->path, target, sizeof target) == 0 && base_path_parent(target, target, sizeof target) == 0)
         d->watch = inotify_add_watch(ino, target, IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_CREATE);
     file_as_user(0);
 }
 
-static int doc_unsaved(const struct doc *d) { return doc_modified(d) && !(doc_len(d) == 0 && !d->path[0]); }
+static int doc_unsaved(const struct doc *d) { return doc_modified(d) && !(buffer_length(&d->buf) == 0 && !d->path[0]); }
+
+static int any_unsaved(void)
+{
+    for (int i = 0; i < ndocs; i++) if (doc_unsaved(docs[i])) return 1;
+    return 0;
+}
 
 static void picker_start_dir(const struct doc *d, char *dir, size_t size)
 {
@@ -2689,15 +2699,14 @@ static void picker_start_dir(const struct doc *d, char *dir, size_t size)
  * messages for what was found. 0, or -1 if it could not be read. */
 static int load(struct doc *d)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     struct edit_file_image image;
     int err = file_load(d->path, u->reopen_encoding - 1, u->limit, &image);
     if (err) {
         struct note *n = post(d, NOTE_ERROR, 1, 0,
                               _("The file %s could not be loaded, as it was not possible to read from it.<br />"
                                 "Check if you have read access to this file."), (d->path[0] ? d->path : _("Untitled")));
-        n->actions[n->nactions++] = MSG_TRY_AGAIN;
-        n->actions[n->nactions++] = MSG_CLOSE;
+        note_offer(n, MSG_TRY_AGAIN, MSG_CLOSE, 0);
         say("edit: %s: %s", d->path, strerror(err));
         return -1;
     }
@@ -2719,8 +2728,7 @@ static int load(struct doc *d)
                "It is set to read-only mode, as saving might destroy its content.<br />"
                "Reopen with the correct encoding, or explicitly enable read-write mode to edit these bytes."),
              (d->path[0] ? d->path : _("Untitled")), file_encoding_name(&d->format));
-        n->actions[n->nactions++] = MSG_REOPEN_ENCODING;
-        n->actions[n->nactions++] = MSG_READ_WRITE;
+        note_offer(n, MSG_REOPEN_ENCODING, MSG_READ_WRITE, 0);
     }
     if (image.flags & FILE_WRAPPED) {
         d->readonly = 1;
@@ -2729,8 +2737,7 @@ static int load(struct doc *d)
                                 "Limit (%zu characters).<br />The longest of those lines was %zu characters long<br/>"
                                 "Those lines were wrapped and the document is set to read-only mode, as saving will "
                                 "modify its content."), (d->path[0] ? d->path : _("Untitled")), u->limit, image.longest);
-        n->actions[n->nactions++] = MSG_RAISE_LIMIT;
-        n->actions[n->nactions++] = MSG_CLOSE;
+        note_offer(n, MSG_RAISE_LIMIT, MSG_CLOSE, 0);
     }
     d->disk = d->disk_shown = DISK_NONE;
     doc_detect_syntax(d);
@@ -2748,9 +2755,9 @@ static void reload(struct doc *d)
         if (i >= 0) doc_line_col(d, spaces[s].tabs[i].cursor, &lines[s], &cols[s]);
     }
     /* The marks stay on their lines (documentReload). */
-    struct anchors *bm = &ui_of(d)->bookmarks;
+    struct anchors *bm = &d->ui->bookmarks;
     size_t nmarks = bm->n, *marks = nmarks ? malloc(nmarks * sizeof *marks) : NULL;
-    for (size_t i = 0; marks && i < nmarks; i++) marks[i] = line_of(d, bm->v[i].at);
+    for (size_t i = 0; marks && i < nmarks; i++) marks[i] = buffer_line_of(&d->buf, bm->v[i].at);
     watch_doc(d, 0);
     load(d);
     watch_doc(d, 1);
@@ -2761,7 +2768,7 @@ static void reload(struct doc *d)
         if (i >= 0) {
             struct tab *t = &spaces[s].tabs[i];
             size_t l = MIN(lines[s], d->buf.lines - 1);
-            t->cursor = line_start(d, l) + MIN(cols[s], buffer_line_length(&d->buf, l));
+            t->cursor = buffer_line_start(&d->buf, l) + MIN(cols[s], buffer_line_length(&d->buf, l));
             t->cursor = t->anchor = buffer_prev_cluster(&d->buf, buffer_next_cluster(&d->buf, t->cursor)) == t->cursor ?
                                     t->cursor : buffer_prev_cluster(&d->buf, t->cursor);
             clamp_top(s, t);
@@ -2785,7 +2792,7 @@ static void reopen_encoding(struct doc *d)
     if (encoding == -2) { error_box(_("Unknown encoding. Choose one of the encodings listed in the prompt.")); return; }
     if (doc_modified(d) && !confirm(_("Reopen with Encoding"), _("Reloading discards unsaved changes. Continue?"),
                                     _("&Discard Changes and Reload"), 1)) return;
-    ui_of(d)->reopen_encoding = encoding + 1;
+    d->ui->reopen_encoding = encoding + 1;
     reload(d);
 }
 
@@ -2811,13 +2818,16 @@ static void follow_project(void)
 {
     struct tab *t = cur_tab();
     if (!t || !t->doc->path[0]) return;
-    struct docui *u = ui_of(t->doc);
-    if (!u->project) u->project = project_for(t->doc->path);
-    if (!u->project) return;
-    if (project != u->project) tree_top = 0;
-    project = u->project;
+    struct doc *d = t->doc;
+    if (!d->ui->project) d->ui->project = project_for(d->path);
+    if (!d->ui->project) return;
+    if (project != d->ui->project) tree_top = 0;
+    project = d->ui->project;
+    int loaded = project->top->loaded;
     refresh_project();
     struct node *n = node_find(project, t->doc->path);
+    if (!n && errno) project_error();
+    else if (!loaded) project_skipped(project->top->skipped);
     int count = tree_rows(project, tree_nodes, tree_depth, 8192);
     for (int i = 0; n && i < count; i++) if (tree_nodes[i] == n) tree_sel = i;
     tree_clamp(1);
@@ -2848,22 +2858,74 @@ static struct doc *open_file(const char *path)
         free_doc(replace);
         show_doc(active, d);
     }
-    language_sync_doc(d);
+    language_attach(d, 0);
     follow_project();
     return d;
 }
 
-/* save() writes at once: 0 when the file was written, -1 when it was not (the
- * reason is shown). Format on Save follows a successful write, as in Kate
- * (language_saved), so close and quit go on as soon as the write succeeded. */
-static int save_as(struct doc *d);
+/* Save to the current file or an explicitly chosen copy. The chosen path is
+ * provisional until the write succeeds; either way there is one write path. */
 static int query_close(struct doc *single);
 
-/* documentSave: Save As for a document without a file (or read-only). */
-static int save(struct doc *d)
+static int save(struct doc *d, int as);
+
+static int save_document(struct doc *d, int as)
 {
-    if (!d->path[0] || d->readonly) return save_as(d);
-    if (d->disk != DISK_NONE) {
+    as |= !d->path[0] || d->readonly;
+    char old[PATH_MAX];
+    struct doc *other = NULL;
+    int readonly = 0, disk = 0, disk_shown = 0, must_be_new = 0;
+    if (as) {
+        if ((d->flags & (FILE_BROKEN | FILE_WRAPPED)) &&
+            !confirm(_("Possible Data Loss"), _("This document contains invalid encoded bytes or lines wrapped while loading.\n"
+                    "The saved copy may differ from the original. Reopen with the correct encoding or raise the line "
+                    "limit for an intact copy. Continue?"), _("&Save Copy"), 1)) return -1;
+        char dir[PATH_MAX], folder[PATH_MAX], path[PATH_MAX];
+        picker_start_dir(d, dir, sizeof dir);
+        /* TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it. */
+        if (!files_pick(dir, NULL, "inode/directory", _("Save As: choose the folder (o), then type the name."), folder,
+                        sizeof folder)) return -1;
+        char name[FIELD_SIZE];
+        base_copy_z(name, sizeof name, d->path[0] ? strrchr(d->path, '/') + 1 : d->ui->base);
+        if (!prompt_line(_("File name:"), name, sizeof name, 1) || !name[0] || strchr(name, '/') ||
+            snprintf(path, sizeof path, "%s/%s", folder, name) >= (int)sizeof path) return -1;
+        other = doc_for_path(path);
+        if (other == d) other = NULL;
+        if (other) {
+            if (other->ui->saving) {
+                error_box(_("This document is already being saved. Choose another name."));
+                return -1;
+            }
+            char text[PATH_MAX + 300];
+            snprintf(text, sizeof text,
+                     _("The file %s is already open in another document.\n\nSaving this document there would leave two "
+                       "documents for the same file, saving one of them would overwrite the changes of the other one."
+                       "\n\nClose the other document and save?"), path);
+            if (!confirm(_("File Already Open"), text, _("Close Other && Save"), 1) || !query_close(other)) return -1;
+        } else {
+            struct stat st;
+            if (base_user_stat(path, &st, 1) == 0) {
+                char text[PATH_MAX + 100];
+                snprintf(text, sizeof text, _("The file \"%s\" already exists. Do you wish to overwrite it?"), name);
+                if (!confirm(_("Overwrite File?"), text, _("&Overwrite"), 1)) return -1;
+            } else if (errno == ENOENT) must_be_new = 1;
+            else {
+                char text[PATH_MAX + 200];
+                snprintf(text, sizeof text, _("Could not check %s before saving: %s"), path, strerror(errno));
+                error_box(text);
+                return -1;
+            }
+        }
+        base_copy_z(old, sizeof old, d->path);
+        watch_doc(d, 0);
+        readonly = d->readonly; disk = d->disk; disk_shown = d->disk_shown;
+        base_copy_z(d->path, sizeof d->path, path);
+        docs_name_gen++;
+        d->readonly = 0; /* Save As writes a chosen copy, even in read-only mode. */
+        d->disk = DISK_NONE;
+        doc_detect_syntax(d);
+        invalidate_syntax_caches(d);
+    } else if (d->disk != DISK_NONE) {
         char text[PATH_MAX + 400];
         const char *why = d->disk == DISK_DELETED
             ? (doc_modified(d)
@@ -2880,7 +2942,8 @@ static int save(struct doc *d)
     struct stat st;
     char final[PATH_MAX];
     uint8_t digest[DIGEST_SIZE];
-    int err = file_save(d->path, buffer_text(&d->buf), doc_len(d), &d->format, &st, final, sizeof final, digest);
+    int err = file_save(d->path, buffer_text(&d->buf), buffer_length(&d->buf), &d->format, must_be_new,
+                        &st, final, sizeof final, digest);
     if (err) {
         char text[PATH_MAX + 400];
         snprintf(text, sizeof text,
@@ -2889,6 +2952,12 @@ static int save(struct doc *d)
                    "damaged. Don't quit the application until the file is successfully written."), d->path);
         say("edit: saving %s: %s", d->path, strerror(err));
         error_box(text);
+        if (as) {
+            base_copy_z(d->path, sizeof d->path, old);
+            docs_name_gen++;
+            d->readonly = readonly; d->disk = disk; d->disk_shown = disk_shown;
+            doc_detect_syntax(d); invalidate_syntax_caches(d); watch_doc(d, 1);
+        }
         return -1;
     }
     d->st = st;
@@ -2898,70 +2967,43 @@ static int save(struct doc *d)
     d->disk = d->disk_shown = DISK_NONE;
     drop_notes_with(d, MSG_IGNORE);
     say("edit: saved %s", final);
+    if (as) {
+        if (other) free_doc(other);
+        d->readonly = readonly;
+        update_name(d);
+        watch_doc(d, 1);
+        d->ui->project = NULL;
+        follow_project();
+    }
     language_saved(d);
     return 0;
 }
 
-/* documentSaveAs: a folder (files_pick), then the name; a file that is there
- * replaced only when the user says so. */
-static int save_as(struct doc *d)
+static int save(struct doc *d, int as)
 {
-    if ((d->flags & (FILE_BROKEN | FILE_WRAPPED)) &&
-        !confirm(_("Possible Data Loss"), _("This document contains invalid encoded bytes or lines wrapped while loading.\n"
-                "The saved copy may differ from the original. Reopen with the correct encoding or raise the line "
-                "limit for an intact copy. Continue?"), _("&Save Copy"), 1)) return -1;
-    char dir[PATH_MAX], folder[PATH_MAX], path[PATH_MAX], old[PATH_MAX];
-    picker_start_dir(d, dir, sizeof dir);
-    /* TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it. */
-    if (!files_pick(dir, NULL, "inode/directory", _("Save As: choose the folder (o), then type the name."), folder,
-                    sizeof folder)) return -1;
-    char name[FIELD_SIZE];
-    base_copy_z(name, sizeof name, d->path[0] ? strrchr(d->path, '/') + 1 : ui_of(d)->base);
-    if (!prompt_line(_("File name:"), name, sizeof name, 1) || !name[0] || strchr(name, '/') ||
-        snprintf(path, sizeof path, "%s/%s", folder, name) >= (int)sizeof path) return -1;
-    struct doc *other = doc_for_path(path);
-    if (other && other != d) {
-        char text[PATH_MAX + 300];
-        snprintf(text, sizeof text,
-                 _("The file %s is already open in another document.\n\nSaving this document there would leave two "
-                   "documents for the same file, saving one of them would overwrite the changes of the other one."
-                   "\n\nClose the other document and save?"), path);
-        if (!confirm(_("File Already Open"), text, _("Close Other && Save"), 1) || !query_close(other)) return -1;
-        free_doc(other);
-    } else {
-        struct stat st;
-        if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", path, strerror(errno)); return -1; }
-        int there = stat(path, &st) == 0;
-        file_as_user(0);
-        if (there) {
-            char text[PATH_MAX + 100];
-            snprintf(text, sizeof text, _("The file \"%s\" already exists. Do you wish to overwrite it?"), name);
-            if (!confirm(_("Overwrite File?"), text, _("&Overwrite"), 1)) return -1;
+    d->ui->saving = 1;
+    int result = save_document(d, as);
+    d->ui->saving = 0;
+    return result;
+}
+
+/* Save As can close a different document and shift the live arrays. Walk
+ * the original order, skipping documents explicitly closed along the way. */
+static int save_all(int closing)
+{
+    int count = ndocs, ok = 1;
+    struct doc **order = count ? malloc((size_t)count * sizeof *order) : NULL;
+    if (count && !order) { error_box(_("Not enough memory to save all documents.")); return 0; }
+    if (order) memcpy(order, docs, (size_t)count * sizeof *order);
+    for (int i = 0; i < count; i++) {
+        struct doc *d = live_document(order[i]);
+        if (d && (closing ? doc_unsaved(d) : doc_modified(d)) && save(d, 0) != 0) {
+            ok = 0;
+            if (closing) break;
         }
     }
-    base_copy_z(old, sizeof old, d->path);
-    watch_doc(d, 0);
-    int readonly = d->readonly, disk = d->disk, disk_shown = d->disk_shown;
-    base_copy_z(d->path, sizeof d->path, path);
-    docs_name_gen++;
-    d->readonly = 0; /* Save As writes a chosen copy, even in read-only mode. */
-    d->disk = DISK_NONE;
-    doc_detect_syntax(d);
-    invalidate_syntax_caches(d);
-    if (save(d) < 0) {
-        base_copy_z(d->path, sizeof d->path, old);
-        docs_name_gen++;
-        d->readonly = readonly; d->disk = disk; d->disk_shown = disk_shown;
-        doc_detect_syntax(d); invalidate_syntax_caches(d); watch_doc(d, 1);
-        return -1;
-    }
-    d->readonly = readonly;
-    update_name(d);
-    watch_doc(d, 1);
-    language_sync_doc(d);
-    ui_of(d)->project = NULL;
-    follow_project();
-    return 0;
+    free(order);
+    return ok && !(closing && any_unsaved());
 }
 
 /* Ctrl+W (KateViewSpace::closeDocument): the document, if this is its only
@@ -2987,14 +3029,7 @@ static void close_doc_views(struct doc *d)
     for (int s = nspaces - 1; s >= 0 && nspaces > 1; s--) if (!spaces[s].ntabs) drop_space(s);
 }
 
-/* The prompt's Close File: 1, or 0 if the user kept the document. */
-static int close_doc(struct doc *d)
-{
-    if (!query_close(d)) return 0;
-    close_doc_views(d);
-    return 1;
-}
-
+/* Close a document everywhere, after confirmation. */
 /* Confirm close for one document, or all documents when single is NULL.
  * Handle on-disk changes before asking what to do with unsaved edits. */
 static int query_close(struct doc *single)
@@ -3007,9 +3042,9 @@ static int query_close(struct doc *single)
                  single->path);
         if (!confirm(_("Possible Data Loss"), text, _("Close Nevertheless"), 1)) return 0;
     }
-    for (int i = 0; !single && i < ndocs; i++) {
+    for (int i = 0; !single && i < ndocs;) {
         struct doc *d = docs[i];
-        if (d->disk == DISK_NONE || !doc_modified(d)) continue;
+        if (d->disk == DISK_NONE || !doc_modified(d)) { i++; continue; }
         const char *const go[] = { _("&Ignore Changes"), _("&Overwrite"), _("&Reload") };
         static const char *const states[] = { "", N_("Modified"), N_("Created"), N_("Deleted") };
         char text[PATH_MAX + 300];
@@ -3018,8 +3053,14 @@ static int query_close(struct doc *single)
         int a = ask(_("Documents Modified on Disk"), text, go, 3, 2, -1);
         if (a < 0) return 0;
         if (a == 0) d->disk = DISK_NONE;
-        else if (a == 1) { d->disk = DISK_NONE; if (save(d) != 0) return 0; }
-        else reload(d);
+        else if (a == 1) {
+            int disk = d->disk;
+            d->disk = DISK_NONE;
+            if (save(d, 0) != 0) { d->disk = disk; return 0; }
+        } else reload(d);
+        /* A nested Save As may remove an earlier document. Resume after d. */
+        while (i > 0 && (i >= ndocs || docs[i] != d)) i--;
+        i++;
     }
     /* Both scopes use the same save question, with different defaults. */
     struct doc **list = single ? &single : docs;
@@ -3042,9 +3083,7 @@ static int query_close(struct doc *single)
     const char *const go[] = { _("&Save"), _("&Discard"), _("&Cancel") };
     int a = ask(modified == 1 ? _("Close Document") : _("Save Documents"), text, go, 3, single ? 0 : 2, 2);
     if (a != 0) return a == 1;
-    if (single) return save(single) == 0;
-    for (int i = 0; i < ndocs; i++) if (doc_unsaved(docs[i]) && save(docs[i]) != 0) return 0;
-    return 1;
+    return single ? save(single, 0) == 0 : save_all(1);
 }
 
 /* Match a watched name, or recheck every named document after overflow. */
@@ -3054,30 +3093,29 @@ static void disk_event(const struct inotify_event *e, void *arg)
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         if (!d->path[0]) continue;
-        if (e->mask & IN_Q_OVERFLOW) { ui_of(d)->check = 1; continue; }
+        if (e->mask & IN_Q_OVERFLOW) { d->ui->check = 1; continue; }
         if (!e->len || d->watch != e->wd) continue;
         char target[PATH_MAX];
-        file_resolve(d->path, target, sizeof target);
-        if (!strcmp(base_path_name(target), e->name)) ui_of(d)->check = 1;
+        if (file_resolve(d->path, target, sizeof target) == 0 && !strcmp(base_path_name(target), e->name)) d->ui->check = 1;
     }
 }
 
 static void disk_events(void)
 {
-    if (projects_changed()) refresh_project();
+    int project_fd = projects_poll_fd();
+    if (project_fd >= 0 && base_inotify_drain(project_fd, 0, NULL, NULL) > 0) refresh_project();
     /* A save may be ready in the same poll; process the whole backlog first. */
     if (ino >= 0 && base_inotify_drain(ino, 0, disk_event, NULL) < 0) {
-        for (int i = 0; i < ndocs; i++) if (docs[i]->path[0]) ui_of(docs[i])->check = 1;
+        for (int i = 0; i < ndocs; i++) if (docs[i]->path[0]) docs[i]->ui->check = 1;
     }
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
-        struct docui *u = ui_of(d);
+        struct docui *u = d->ui;
         if (!u->check) continue;
         char target[PATH_MAX];
         struct stat st;
         if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", d->path, strerror(errno)); continue; }
-        file_resolve(d->path, target, sizeof target);
-        int there = stat(target, &st) == 0;
+        int there = file_resolve(d->path, target, sizeof target) == 0 && stat(target, &st) == 0;
         file_as_user(0);
         int reason;
         if (!there) {
@@ -3117,16 +3155,15 @@ static void disk_events(void)
         drop_notes_with(d, MSG_IGNORE);
         struct note *nt = post(d, NOTE_INFO, 1, 0, reason == DISK_DELETED ? _("The file '%s' was deleted or moved on disk.") :
                                                                           _("The file '%s' was modified on disk."), d->path);
-        if (reason == DISK_DELETED) { nt->actions[nt->nactions++] = MSG_CLOSE_FILE; nt->actions[nt->nactions++] = MSG_SAVE_AS; }
-        else { nt->actions[nt->nactions++] = MSG_AUTO_RELOAD; nt->actions[nt->nactions++] = MSG_RELOAD; }
-        nt->actions[nt->nactions++] = MSG_IGNORE;
+        int gone = reason == DISK_DELETED;
+        note_offer(nt, gone ? MSG_CLOSE_FILE : MSG_AUTO_RELOAD, gone ? MSG_SAVE_AS : MSG_RELOAD, MSG_IGNORE);
     }
 }
 
 /* A note's action. */
 static void note_action(struct doc *d, int note, int action)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     switch (action) {
     case MSG_AUTO_RELOAD: d->auto_reload = 1; /* fall through */
     case MSG_RELOAD: case MSG_TRY_AGAIN: d->disk = d->disk_shown = DISK_NONE; reload(d); break;
@@ -3136,10 +3173,11 @@ static void note_action(struct doc *d, int note, int action)
          * the one about unsaved changes. */
         int disk = d->disk;
         d->disk = DISK_NONE;
-        if (!close_doc(d)) d->disk = disk;
+        if (query_close(d)) close_doc_views(d);
+        else d->disk = disk;
         break;
     }
-    case MSG_SAVE_AS: if (save_as(d) == 0) drop_notes_with(d, MSG_SAVE_AS); break;
+    case MSG_SAVE_AS: if (save(d, 1) == 0) drop_notes_with(d, MSG_SAVE_AS); break;
     case MSG_REOPEN_ENCODING: reopen_encoding(d); break;
     case MSG_READ_WRITE: toggle_readonly(d); break;
     case MSG_RAISE_LIMIT: {
@@ -3156,8 +3194,6 @@ static void note_action(struct doc *d, int note, int action)
  * Spaces, tabs and the sidebar.
  */
 
-static void new_document(void) { struct doc *d = new_doc(1); if (d) show_doc(active, d); }
-
 /* Ctrl+Shift+L: the active space split in two, side by side, the new one
  * at its right showing the same document, and active. */
 static void split_direction(int vertical)
@@ -3165,7 +3201,7 @@ static void split_direction(int vertical)
     if (nspaces == MAX_SPACES) return;
     struct edit_rect r = space_rect(active);
     if ((vertical && r.w < 12) || (!vertical && r.h < 9)) return;
-    if (edit_layout_split(&view_layout, active, active + 1, vertical) < 0) {
+    if (edit_layout_change(&view_layout, active, vertical ? EDIT_LAYOUT_VERTICAL : EDIT_LAYOUT_HORIZONTAL, active + 1) < 0) {
         say("edit: cannot split view %d: %s", active, strerror(errno));
         return;
     }
@@ -3194,7 +3230,8 @@ static void tree_open(int row)
     struct node *nd = tree_nodes[row];
     if (nd->dir) {
         if (nd->expanded) nd->expanded = 0;
-        else node_expand(project, nd);
+        else if (node_expand(project, nd) < 0) project_error();
+        else project_skipped(nd->skipped);
         return;
     }
     char path[PATH_MAX];
@@ -3208,15 +3245,18 @@ static void tree_open(int row)
 
 /* The text position under the pointer in space s: 1 and *at, or 0. With
  * clamp, a point above or below the text is its first or last row. */
-static int point_at(struct tab *t, struct view_geom g, const struct pointer_event *e, size_t *at, int clamp)
+static int point_at(struct tab *t, struct view_geom g, const struct pointer_event *e, size_t *at, int *col, int clamp)
 {
     int dy = e->y - g.top - g.y * g.bh;
     int row = g.own_font ? (dy < 0 ? -1 : dy / g.ch) : e->row - g.y;
+    int x = MAX(0, g.cw > 0 ? (e->x - g.area.x * g.bw - g.gutter * g.cw + g.cw / 2) / g.cw :
+                e->col - g.area.x - g.gutter);
+    if (col) *col = x;
     if (!clamp && (row < 0 || row >= g.rows || e->col < g.area.x || e->col >= g.area.x + g.area.w - g.scroll)) return 0;
-    size_t line = line_of(t->doc, t->top);
+    size_t line = buffer_line_of(&t->doc->buf, t->top);
     int r = t->sub, width = MAX(g.width, 2);
     move_rows(t, width, &line, &r, base_clamp(row, 0, g.rows - 1));
-    *at = at_column(t, width, line, r, view_pointer_col(&g, e) + t->left, 1);
+    *at = at_column(t, width, line, r, x + t->left, 1);
     return 1;
 }
 
@@ -3229,7 +3269,7 @@ static void drag_to(struct tab *t, size_t at, int col)
     else {
         size_t a = at, b = at;
         if (capture == CAP_WORDS) word_at(d, at, &a, &b);
-        else { size_t l = line_of(d, at); a = line_start(d, l); b = line_next_start(d, l); }
+        else { size_t l = buffer_line_of(&d->buf, at); a = buffer_line_start(&d->buf, l); b = buffer_line_start(&d->buf, l + 1); }
         if (at < drag.start) { t->anchor = drag.end; t->cursor = a; }
         else { t->anchor = drag.start; t->cursor = MAX(b, drag.end); }
     }
@@ -3245,8 +3285,8 @@ static int icon_border_at(struct tab *t, struct view_geom g, const struct pointe
     if (!t || !t->icons) return 0;
     int x = g.area.x * g.bw;
     size_t at;
-    if (e->x < x || e->x >= x + ICON_COLS * g.cw || !point_at(t, g, e, &at, 0)) return 0;
-    *line = line_of(t->doc, at);
+    if (e->x < x || e->x >= x + ICON_COLS * g.cw || !point_at(t, g, e, &at, NULL, 0)) return 0;
+    *line = buffer_line_of(&t->doc->buf, at);
     return 1;
 }
 
@@ -3273,10 +3313,9 @@ static void pointer(const struct pointer_event *e)
     if (capture == CAP_SCROLL ? scroll_pointer(id, e) : switcher_pointer(id, e)) return;
     if (capture == CAP_SPLIT || capture == CAP_SIDEBAR) {
         if (e->button == BTN_LEFT && !e->pressed) capture = CAP_NONE;
-        else if (motion) {
-            if (capture == CAP_SPLIT) edit_layout_resize(split_drag.split, split_drag.area, e->col, e->row, split_drag.split->vertical ? 8 : 4);
-            else sidebar_width = base_clamp(e->col, 12, screen_cols() / 2);
-        }
+        else if (motion && capture == CAP_SPLIT)
+            edit_layout_resize(split_drag.split, split_drag.area, e->col, e->row, split_drag.split->vertical ? 8 : 4);
+        else if (motion) sidebar_width = base_clamp(e->col, 12, screen_cols() / 2);
         return;
     }
     if (e->button == BTN_LEFT && e->pressed) {
@@ -3289,19 +3328,19 @@ static void pointer(const struct pointer_event *e)
     struct view_geom g = hit ? view_geometry(s, hit) : (struct view_geom){0};
     int gutter_hit = g.bw > 0 ? e->x < g.area.x * g.bw + g.gutter * g.cw : e->col < g.area.x + g.gutter;
     if (motion) {
-        size_t at;
+        size_t at; int col;
         if (capture >= CAP_CHARS && capture <= CAP_LINES && (e->buttons & 1)) {
             struct tab *t = tab_of(drag.space);
             struct view_geom held = s == drag.space ? g : (t ? view_geometry(drag.space, t) : (struct view_geom){0});
             drag.y = e->row;
-            if (t && point_at(t, held, e, &at, 1)) drag_to(t, at, view_pointer_col(&held, e));
+            if (t && point_at(t, held, e, &at, &col, 1)) drag_to(t, at, col);
         } else {
             if (id < HIT_SCROLL || id >= HIT_SCROLL + MAX_SPACES || (e->buttons & 1)) preview_hide();
             else {
                 preview.space = id - HIT_SCROLL; preview.row = e->row; preview.y = e->y;
                 if (!preview.shown && !preview.due) preview.due = uptime() + 0.25;
             }
-            int over_text = hit && !gutter_hit && point_at(hit, g, e, &at, 0);
+            int over_text = hit && !gutter_hit && point_at(hit, g, e, &at, NULL, 0);
             screen_cursor(over_text ? CURSOR_TEXT : CURSOR_ARROW);
             if (over_text) language_hover_set(hit->doc, at); else language_hover_set(NULL, 0);
         }
@@ -3332,9 +3371,8 @@ static void pointer(const struct pointer_event *e)
             if (e->button == BTN_RIGHT) {
                 char item[64];
                 snprintf(item, sizeof item, "%c %s", on ? '*' : ' ', _("Bookmark"));
-                int chosen = ui_menu(e->col, e->row, (const char *[]){ item, NULL });
-                if (chosen == UI_MENU_QUIT) edit_modal_result(chosen);
-                if (chosen != 0) return;
+                const struct ui_command row = { .id = 1, .projections = UI_CMD_MENU, .name = item };
+                if (!edit_menu_run(&(struct ui_command_set){ &row, 1, menu_select, NULL }, e->col, e->row)) return;
             }
             bookmark_set(hit->doc, icon_line, !on);
         }
@@ -3362,20 +3400,20 @@ static void pointer(const struct pointer_event *e)
         }
         return;
     }
+    int tab_space, tab_index_hit;
+    int over_tab = tab_hit(id, &tab_space, &tab_index_hit);
     if (e->button == BTN_MIDDLE) {
         size_t at;
         if (e->pressed) {
-            int tab = id >= HIT_CLOSE && id < HIT_CLOSE + MAX_SPACES * 1000 ? id - HIT_CLOSE :
-                      id >= HIT_TAB && id < HIT_TAB + MAX_SPACES * 1000 ? id - HIT_TAB : -1;
-            if (tab >= 0) close_tab(tab / 1000, tab % 1000);
-        } else if (hit && point_at(hit, g, e, &at, 0)) {
+            if (over_tab) close_tab(tab_space, tab_index_hit);
+        } else if (hit && point_at(hit, g, e, &at, NULL, 0)) {
             active = s; hit->cursor = hit->anchor = at; paste(s, hit, 1);
         }
         return;
     }
     if (e->button == BTN_RIGHT && e->pressed && hit) {
         size_t at;
-        if (!point_at(hit, g, e, &at, 0)) return;
+        if (!point_at(hit, g, e, &at, NULL, 0)) return;
         active = s; editor_focus_set(FOCUS_VIEW);
         size_t lo = MIN(hit->anchor, hit->cursor), hi = MAX(hit->anchor, hit->cursor);
         if (at < lo || at >= hi) {
@@ -3401,7 +3439,7 @@ static void pointer(const struct pointer_event *e)
     else if (id >= HIT_TABBAR) { if (e->clicks == 2) { active = id - HIT_TABBAR; editor_dispatch(EA_NEW, active, 0); } }
     else if (id >= HIT_STATUS) {
         active = (id - HIT_STATUS) / 10;
-        if ((id - HIT_STATUS) % 10 == 0) open_goto();
+        if ((id - HIT_STATUS) % 10 == 0) editor_dispatch(EA_GOTO, active, EDITOR_MENU);
         else if (cur_tab()) cur_tab()->doc->overwrite = !cur_tab()->doc->overwrite;
     } else if (id >= HIT_WELCOME) {
         active = (id - HIT_WELCOME) / 10;
@@ -3409,8 +3447,8 @@ static void pointer(const struct pointer_event *e)
     } else if (id >= HIT_ACTION) {
         int sp = (id - HIT_ACTION) / 100, note = (id - HIT_ACTION) % 100 / 10, k = (id - HIT_ACTION) % 10;
         struct tab *t = tab_of(sp);
-        if (t && note < ui_of(t->doc)->nnotes && k < ui_of(t->doc)->notes[note].nactions)
-            note_action(t->doc, note, ui_of(t->doc)->notes[note].actions[k]);
+        if (t && note < t->doc->ui->nnotes && k < t->doc->ui->notes[note].nactions)
+            note_action(t->doc, note, t->doc->ui->notes[note].actions[k]);
     } else if (id >= HIT_TREE) {
         editor_focus_set(FOCUS_TREE);
         if (ui_list_step(&sidebar_rows, &(struct ui_input){ .key = K_POINTER, .pointer_kind = UI_POINTER_CLICK, .pointer.hit = id })) {
@@ -3419,27 +3457,30 @@ static void pointer(const struct pointer_event *e)
             int row = tree_sel = sidebar_rows.selected;
             if (row < tree_clamp(0) && side_row_opens(e, tree_nodes[row]->dir, tree_depth[row])) tree_open(row);
         }
-    } else if (id >= HIT_CLOSE) close_tab((id - HIT_CLOSE) / 1000, (id - HIT_CLOSE) % 1000);
-    else if (id >= HIT_TAB) {
-        active = (id - HIT_TAB) / 1000; show_tab(active, (id - HIT_TAB) % 1000);
-        editor_focus_set(FOCUS_VIEW); follow_project();
+    } else if (id >= HIT_TAB) {
+        if (!over_tab) return;
+        if ((id - HIT_TAB) % 2) close_tab(tab_space, tab_index_hit);
+        else {
+            active = tab_space; show_tab(active, tab_index_hit);
+            editor_focus_set(FOCUS_VIEW); follow_project();
+        }
     } else if (hit) {
-        size_t at;
-        if (!point_at(hit, g, e, &at, 0)) return;
-        if (gutter_hit && fold_action(hit, FOLD_HEADER, line_of(hit->doc, at), FOLD_TOGGLE,
+        size_t at; int col;
+        if (!point_at(hit, g, e, &at, &col, 0)) return;
+        if (gutter_hit && fold_action(hit, FOLD_HEADER, buffer_line_of(&hit->doc->buf, at), FOLD_TOGGLE,
                                       (keys_modifiers() & KEYS_SHIFT) != 0)) { active = s; return; }
-        if (mc_click(s, hit, e, at, view_pointer_col(&g, e))) return;
+        if (mc_click(s, hit, e, at, col)) return;
         struct doc *d = hit->doc;
         active = s; editor_focus_set(FOCUS_VIEW); doc_safe_point(d);
         size_t a = at, b = at, other;
         if (e->clicks == 2) {
-            int c = byte_at(d, at);
+            int c = buffer_byte(&d->buf, at);
             if (c > 0 && strchr("()[]{}", c) && match_bracket(d, at, &other)) { a = MIN(at, other); b = MAX(at, other) + 1; }
             else word_at(d, at, &a, &b);
             hit->anchor = a; hit->cursor = b; capture = CAP_WORDS;
         } else if (e->clicks >= 3) {
-            size_t l = line_of(d, at);
-            a = hit->anchor = line_start(d, l); b = hit->cursor = line_next_start(d, l); capture = CAP_LINES;
+            size_t l = buffer_line_of(&d->buf, at);
+            a = hit->anchor = buffer_line_start(&d->buf, l); b = hit->cursor = buffer_line_start(&d->buf, l + 1); capture = CAP_LINES;
         } else if (keys_modifiers() & KEYS_SHIFT) {
             hit->cursor = at; a = b = hit->anchor; capture = CAP_CHARS;
         } else {
@@ -3476,21 +3517,19 @@ static void view_key(int s, struct tab *t, int key, int mods)
         if (!ctrl && !alt) move_vertical(s, t, key == K_PGUP ? -1 : 1, shift, 1);
         return;
     case K_BOL: case K_EOL:
-        if (ctrl) move_to(s, t, key == K_BOL ? 0 : doc_len(d), shift, 0);
+        if (ctrl) move_to(s, t, key == K_BOL ? 0 : buffer_length(&d->buf), shift, 0);
         else {
-            int width = text_width(s, t), end_key = key == K_EOL;
+            int width = MAX(view_geometry(s, t).width, 2), end_key = key == K_EOL;
             if (alt) {
                 int h = view_geometry(s, t).rows;
-                size_t line = line_of(d, t->top);
+                size_t line = buffer_line_of(&d->buf, t->top);
                 int r = t->sub;
                 if (end_key) move_rows(t, width, &line, &r, h - 1);
                 if (t->goal < 0) { int row, x; place_of(t, width, t->cursor, &row, &x); t->goal = x; }
                 move_to(s, t, at_column(t, width, line, r, t->goal, 0), shift, 1);
             } else {
-                int wrap_shift;
-                size_t line = line_of(d, t->cursor), ls = line_start(d, line), le = line_end(d, line);
-                int n = layout(t, width, line, row_buf, MAX_ROWS, &wrap_shift), r = n - 1;
-                while (r > 0 && row_buf[r] > t->cursor) r--;
+                size_t line = buffer_line_of(&d->buf, t->cursor), ls = buffer_line_start(&d->buf, line), le = buffer_line_end(&d->buf, line);
+                int r, n = place_of(t, width, t->cursor, &r, NULL);
                 if (!end_key) {
                     if (r > 0 && t->cursor != row_buf[r]) { move_to(s, t, row_buf[r], shift, 0); return; }
                     long first = first_char(d, line);
@@ -3501,7 +3540,7 @@ static void view_key(int s, struct tab *t, int key, int mods)
                         if (t->cursor != end) { move_to(s, t, end, shift, 0); return; }
                     }
                     size_t to = le;
-                    if (t->cursor == le) while (to > ls && isblank(byte_at(d, to - 1))) to--;
+                    if (t->cursor == le) while (to > ls && isblank(buffer_byte(&d->buf, to - 1))) to--;
                     move_to(s, t, to, shift, 0);
                 }
             }
@@ -3541,17 +3580,12 @@ static void view_key(int s, struct tab *t, int key, int mods)
 
 static void editor_canvas_menu(int col, int row)
 {
-    static const int actions[] = { EA_CUT, EA_COPY, EA_PASTE, EA_SELECT_ALL, EA_UNDO, EA_REDO };
-    struct ui_command rows[G_N_ELEMENTS(actions)];
-    size_t n = 0;
-    const struct ui_command_set *edit = &editor_sets[MENU_EDIT], *selection = &editor_sets[MENU_SELECTION];
-    for (size_t i = 0; i < G_N_ELEMENTS(actions); i++) {
-        const struct ui_command_set *set = actions[i] == EA_SELECT_ALL ? selection : edit;
-        for (size_t j = 0; j < set->count; j++)
-            if (set->commands[j].id == actions[i]) { rows[n++] = set->commands[j]; break; }
+    struct ui_command rows[EDITOR_CONTEXT_COUNT] = {0};
+    for (size_t i = 0; i < G_N_ELEMENTS(editor_rows); i++) {
+        unsigned rank = editor_rows[i].projections / EDITOR_CONTEXT_RANK;
+        if (rank) rows[rank - 1] = editor_rows[i];
     }
-    struct ui_command_set canvas_menu = { rows, n, edit->invoke, edit->arg };
-    edit_modal_result(ui_command_menu(&canvas_menu, col, row));
+    edit_menu_run(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), editor_invoke, &menu_origin }, col, row);
 }
 
 /* What a key does: process 1's and the input method's first, then Rime's
@@ -3590,11 +3624,10 @@ static void key_event(int key)
             { .shortcut = "Ctrl+PgDn, Ctrl+PgUp, Alt+1..0", .name = N_("Next, previous, Nth tab"), .projections = UI_CMD_HELP },
             { .shortcut = "Alt+F", .name = N_("The File menu; the other menus by their letters"), .projections = UI_CMD_HELP },
         };
-        size_t cap = G_N_ELEMENTS(extra), n = 0;
-        for (size_t i = 0; i < G_N_ELEMENTS(editor_sets); i++) cap += editor_sets[i].count;
-        struct ui_command rows[cap];
-        for (size_t i = 0; i < G_N_ELEMENTS(editor_sets); i++) for (size_t j = 0; j < editor_sets[i].count; j++) {
-            const struct ui_command *c = &editor_sets[i].commands[j];
+        size_t n = 0;
+        struct ui_command rows[G_N_ELEMENTS(editor_rows) + G_N_ELEMENTS(extra)];
+        for (size_t i = 0; i < G_N_ELEMENTS(editor_rows); i++) {
+            const struct ui_command *c = &editor_rows[i];
             if (c->name && c->shortcut && *c->shortcut && c->id != EA_QUIT) { rows[n] = *c; rows[n++].projections = UI_CMD_HELP; }
         }
         memcpy(rows + n, extra, sizeof extra);
@@ -3618,7 +3651,9 @@ static void key_event(int key)
             ui_list_step(&doc_switcher.rows, &(struct ui_input){ .key = rkey });
         else if (sact == ACT_CLOSE_TAB) {
             int sel = doc_switcher.rows.selected;
-            if (close_doc(doc_switcher.list[sel])) {
+            struct doc *doc = doc_switcher.list[sel];
+            if (query_close(doc)) {
+                close_doc_views(doc);
                 switcher_list();
                 if (doc_switcher.rows.count) doc_switcher.rows.selected = MIN(sel, doc_switcher.rows.count - 1);
                 else switcher_close(0);
@@ -3651,8 +3686,9 @@ static void key_event(int key)
     ime_set_focus(text_focus);
     if (wl_backend_text_input) wl_backend_text_input(text_focus, 0);
     if (text_focus) {
-        int taken = ime_process_key(key);
-        const char *commit = ime_get_commit();
+        struct ui_ime_line_state ime = {0};
+        const char *commit, *notice;
+        int taken = ui_ime_line_callback(&(struct ui_input){ .key = key, .mods = mods }, &commit, &notice, &ime);
         if (commit && commit[0]) {
             if (bar_kind && editor_focus == FOCUS_BAR) {
                 struct ui_edit *f = bar.item == ITEM_REPLACE ? &bar.replace : &bar.find;
@@ -3660,7 +3696,7 @@ static void key_event(int key)
                 if (f == &bar.find && bar_kind == BAR_FIND) inc_search(active);
             } else mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = commit, .len = strlen(commit) });
         }
-        if (taken) return;
+        if (taken && !ime.passthrough) return;
     }
     int mact = key_meaning(rkey, mods);
     int bar_focused = bar_kind && editor_focus == FOCUS_BAR;
@@ -3677,9 +3713,10 @@ static void key_event(int key)
         else if (n) {
             sidebar_rows.count = n; sidebar_rows.selected = tree_sel; sidebar_rows.page_rows = MAX(h, 1);
             if (ui_list_step(&sidebar_rows, &(struct ui_input){ .key = rkey })) tree_sel = sidebar_rows.selected;
-            else if (rkey == K_RIGHT && tree_sel < n && tree_nodes[tree_sel]->dir && !tree_nodes[tree_sel]->expanded)
-                node_expand(project, tree_nodes[tree_sel]);
-            else if (rkey == K_LEFT && tree_sel < n) {
+            else if (rkey == K_RIGHT && tree_sel < n && tree_nodes[tree_sel]->dir && !tree_nodes[tree_sel]->expanded) {
+                if (node_expand(project, tree_nodes[tree_sel]) < 0) project_error();
+                else project_skipped(tree_nodes[tree_sel]->skipped);
+            } else if (rkey == K_LEFT && tree_sel < n) {
                 struct node *nd = tree_nodes[tree_sel];
                 if (nd->dir && nd->expanded) nd->expanded = 0;
                 else for (int i = tree_sel - 1; i >= 0; i--) if (tree_nodes[i] == nd->parent) { tree_sel = i; break; }
@@ -3719,8 +3756,12 @@ static void key_event(int key)
     if (editor_shortcut(0, rkey, mods, mact)) goto key_done;
     if (mact == ACT_CANCEL && bar_kind) close_bar(); /* Esc: the bar first */
     else if (!bar_focused && !mc_view_key(active, t, rkey, mods)) view_key(active, t, rkey, mods);
-key_done:
-    auto_bracket_check();
+key_done:;
+    struct tab *current = cur_tab();
+    if (current) {
+        struct docui *u = current->doc->ui;
+        if (u->autobrace && (current->cursor < u->ab_start || current->cursor >= u->ab_end)) u->autobrace = 0;
+    }
     handle_quit_request();
 }
 
@@ -3759,7 +3800,7 @@ static void step(void)
     double now = uptime(), note_due = 0;
     if ((preview.due && now >= preview.due) || (toast_shown && now >= toast_until)) ui_dirty = 1;
     for (int i = 0; i < ndocs; i++) {
-        struct docui *u = ui_of(docs[i]);
+        struct docui *u = docs[i]->ui;
         for (int k = u->nnotes - 1; k >= 0; k--) {
             double due = u->notes[k].until;
             if (due <= 0) continue;
@@ -3774,7 +3815,7 @@ static void step(void)
     now = uptime();
     double deadlines[] = { note_due, toast_shown ? toast_until : 0, preview.due,
         session_enabled && !session_blocked ? session_next : 0, primary_pending ? primary_since + 0.5 : 0,
-        outside || language_active() || filesearch_active() || editor_focus == FOCUS_SWITCHER ? now + 0.05 : 0 };
+        outside || (language_servers && language_servers->len) || (filesearch_ui.search && !filesearch_ui.search->done) || editor_focus == FOCUS_SWITCHER ? now + 0.05 : 0 };
     int timeout = more ? 0 : editor_timeout(now, deadlines, G_N_ELEMENTS(deadlines));
     struct pollfd p[2] = { { .fd = ino, .events = POLLIN }, { .fd = projects_poll_fd(), .events = POLLIN } };
     int key = key_poll_many(p, 2, timeout);
@@ -3792,8 +3833,8 @@ static void step(void)
         struct pointer_event e = *pointer_last();
         e.row = drag.y < y0 ? y0 : end - 1;
         e.y = view.top + e.row * view.bh + (drag.y < y0 ? 0 : view.bh - 1);
-        size_t at;
-        if (point_at(held, view, &e, &at, 1)) drag_to(held, at, view_pointer_col(&view, &e));
+        size_t at; int col;
+        if (point_at(held, view, &e, &at, &col, 1)) drag_to(held, at, col);
     }
 }
 

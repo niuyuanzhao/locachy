@@ -18,7 +18,7 @@
 #      name is that container's; any other is no container's
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
-out=/var/tmp/locachy-bar-test
+out=/var/cache/locachy-bar-test # not /tmp or /var/tmp: a container has its own
 rm -rf "$out"
 mkdir -p "$out"
 cd "$out"

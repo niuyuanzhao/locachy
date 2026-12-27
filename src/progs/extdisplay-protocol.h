@@ -12,6 +12,7 @@
  */
 #ifndef LOCACHY_EXTDISPLAY_PROTOCOL_H
 #define LOCACHY_EXTDISPLAY_PROTOCOL_H
+#include "tls.h"
 #include <stddef.h>
 #include <stdint.h>
 #include "extdisplay-ipc.h"
@@ -35,6 +36,12 @@
  * unacknowledged: the pipeline depth (one on the wire or decoding, one queued),
  * not a tuning value. Control messages are never paced. */
 #define EXTDISPLAY_FRAME_WINDOW 2u
+/* A computer that shows its screen elsewhere (extdisplay-sender.c) begins with
+ * that many and measures what the path to its viewer needs: at most this. */
+#define EXTDISPLAY_VIEW_WINDOW_MAX 16u
+/* What a socket on a picture's way keeps that has not gone out yet, at most:
+ * what waits there can no longer be replaced by a newer picture. */
+#define EXTDISPLAY_UNSENT_MAX (64 * 1024)
 #define EXTDISPLAY_FRAME_SHOWN_JSON "{\"type\":\"frameShown\"}"
 /* The other direction (a view): the peer asks to see this computer's screen in
  * its TLS identity (extdisplay-broker-protocol.h) and is the display from then on:
@@ -66,6 +73,13 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_INPUT_MOTION       (1u << 4) /* only a sender takes it: never in a receiver's offer here */
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
                               EXTDISPLAY_INPUT_SCREEN_STATE)
+
+/* Sound, to a viewer only: hello lists its formats in "audio", welcome names the
+ * one taken. A message begins with these four bytes, then the position of its
+ * first sample (uint32 big-endian, frames, wraps), then the samples. It is
+ * never acknowledged and waits for no picture. */
+#define EXTDISPLAY_SOUND_FORMAT "pcm-s16le-48000-2"
+#define EXTDISPLAY_SOUND_MAGIC  "LAU1"
 
 /* Touch point states on the wire (strings: "down", "move", "up", "cancel"). */
 enum extdisplay_touch_state {
@@ -111,8 +125,7 @@ struct extdisplay_control {
 typedef int (*extdisplay_frame_fn)(void *, const unsigned char *, size_t);
 struct extdisplay_parser {
     unsigned char header[4], *payload;
-    size_t header_used, used;
-    uint32_t size;
+    struct base_be_framer frame;
     int failed;
 };
 void extdisplay_parser_clear(struct extdisplay_parser *p);
@@ -128,6 +141,9 @@ int extdisplay_annex_b(const unsigned char *data, size_t size);
 /* Unknown control types are EXTDISPLAY_MSG_UNKNOWN (ignored); a malformed control,
  * a known type with invalid fields, or video that is not Annex-B is -1. */
 int extdisplay_control_parse(const unsigned char *data, size_t size, struct extdisplay_control *out);
+/* Negotiated input capabilities in a parsed hello or welcome object. */
+struct json_object;
+int extdisplay_input_caps(struct json_object *object, uint32_t *caps);
 /* Derive the offer from the actual hello the worker will send to the peer. */
 int extdisplay_hello_input_caps(const char *data, size_t size, uint32_t *caps);
 

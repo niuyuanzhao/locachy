@@ -656,7 +656,67 @@ for from in off/off bridges/off; do
     r=$?
     check "from $from: set again applies $to (exit $r)" "[ $r = 0 ] && applied_ok $to"
 done
+# Missing rc.conf is never an instruction to remove existing protections.
+for policy in bridges/off off/tun; do
+    set_to "$policy" 2>>"$out/set.log"
+    mv "$RC" "$out/rc.missing"
+    mv "$out/state/status.json" "$out/status.before" # Kernel tables are the only evidence.
+    before=$(sig)
+    pol reconcile 2>"$out/fail.log"
+    r=$?
+    check "missing rc.conf: $policy tables alone prevent going direct (exit $r)" \
+        "[ $r = 1 ] && grep -q 'rc.conf is missing; restore it' $out/fail.log && [ \"\$(sig)\" = '$before' ]"
+    mv "$out/rc.missing" "$RC"
+    mv "$out/status.before" "$out/state/status.json"
+done
+# A stopped daemon still owns its cleanup, even without rc.conf.
+for layer in tor clash; do
+    case $layer in
+        tor) set_to bridges/off; touch "$out/tor-run/tor.pid" ;;
+        clash) set_to off/tun ;;
+    esac
+    generation=$(pol daemon claim "$layer")
+    if [ "$layer" = clash ]; then
+        in_ns ip link add mihomo type dummy
+        in_ns ip -4 route add 192.0.2.0/24 dev mihomo table 2022
+        in_ns ip -4 rule add table 2022 priority 9000
+    fi
+    before=$(sig)
+    mv "$RC" "$out/rc.missing"
+    check "missing rc.conf: $layer release cleans up without removing the firewall" \
+        "pol daemon release $layer $generation && [ \"\$(field daemons.$layer.state)\" = stopped ] && [ \"\$(sig)\" = '$before' ]"
+    case $layer in
+        tor) check 'Tor release removed the pid file' '[ ! -e "$out/tor-run/tor.pid" ]' ;;
+        clash) check 'Clash release removed its routes, rules, and device' \
+            '! in_ns ip link show mihomo && [ -z "$(in_ns ip -4 route show table 2022 2>/dev/null)" ] && ! in_ns ip -4 rule show | grep -q "^9000:"' ;;
+    esac
+    mv "$out/rc.missing" "$RC"
+done
+# Model a boot with a fresh namespace: the previous boot's applied state survives.
+set_to off/tun 2>>"$out/set.log"
+in_ns "$NFT" delete table inet locachy-clash
+python3 -I - "$out/state/status.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+state = json.loads(path.read_text())
+state["applied_boot"] = "previous-boot"
+path.write_text(json.dumps(state))
+PY
+mv "$RC" "$out/rc.missing"
+pol reconcile 2>"$out/fail.log"
+r=$?
+check "missing rc.conf at boot: prior applied policy installs a guard before allowing traffic (exit $r)" \
+    "[ $r = 1 ] && grep -q 'rc.conf is missing; restore it' $out/fail.log && blocked_ok"
+pol reconcile 2>"$out/fail.log"
+r=$?
+check "missing rc.conf: a subsequent reconcile leaves the guard in place (exit $r)" "[ $r = 1 ] && blocked_ok"
+mv "$out/rc.missing" "$RC"
+check "restoring rc.conf re-applies the prior policy" "pol reconcile && applied_ok off/tun"
 set_to off/off 2>>"$out/set.log"
+mv "$RC" "$out/rc.missing"
+mv "$out/state/status.json" "$out/status.before"
+check "a fresh fixture with no rc.conf, history or protection still reconciles off" "pol reconcile && applied_ok off/off"
+mv "$out/rc.missing" "$RC"
 
 # 6. Inside a transition.
 echo "hold layers" >"$out/layer/nft"
@@ -782,7 +842,7 @@ rules:
 EOF
     echo "file://$out/clash.yaml" >"$out/clash/subscription"
     start_clash() {
-        bash "$src/link/clash-client" >>"$out/clash.log" 2>&1 &
+        LOCACHY_CLASH_ALLOW_FILE=1 bash "$src/link/clash-client" >>"$out/clash.log" 2>&1 &
         cpid=$!
     }
     up() { in_ns ip link show mihomo >/dev/null 2>&1; }
@@ -852,10 +912,11 @@ EOF
     check "clash-client ended (TERM, exit $r): its TUN, rules and routes gone, stopped; Clash's rules stay" \
         "[ $r = 0 ] && ! up && [ \$(rules9) = 0 ] && [ \$(routes9) = 0 ] && [ \"\$(field daemons.clash.state)\" = stopped ] && applied_ok off/tun"
 
-    # Tor via mihomo: mihomo's port for Tor; killed, nothing goes direct.
+    # Tor via mihomo: mihomo's port for Tor (no TUN); killed, nothing goes direct.
     set_to mihomo/tun 2>>"$out/set.log"
     start_clash
-    until_true 600 "running && [ \"\$(as_user tor python3 -I $net tcp 127.0.0.1 7891)\" = connected ]"
+    until_true 600 "[ -n \"\$(mpid)\" ] && [ \"\$(as_user tor python3 -I $net tcp 127.0.0.1 7891)\" = connected ]"
+    check "Tor via mihomo: no TUN interface created" "! up"
     snap
     r=$(as_user tor python3 -I "$net" socks 7891 192.0.2.1 443)
     until_true 50 "grew | grep -q 'tcp:192.0.2.10:1080'"

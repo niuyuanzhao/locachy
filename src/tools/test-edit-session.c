@@ -197,7 +197,7 @@ static void legacy_roundtrip(void)
     write_raw("legacy", checkpoint, sizeof checkpoint - 1);
     CHECK(edit_session_load("legacy", &legacy) == 0 && legacy.recovered && legacy.ndocuments == 1);
     CHECK(legacy.documents[0].length == 3 && !memcmp(legacy.documents[0].text, "a\0b", 3));
-    CHECK(edit_session_save("legacy", &legacy, !legacy.recovered) == 0);
+    CHECK(edit_session_save("legacy", &legacy, !legacy.recovered, 0) == 0);
     CHECK(edit_session_load("legacy", &reloaded) == 0);
     compare(&legacy, &reloaded, 1);
     CHECK(edit_session_remove("legacy") == 0);
@@ -217,7 +217,16 @@ static void legacy_roundtrip(void)
     free(name);
     CHECK(edit_session_selected(&name) == 0 && !strcmp(name, "legacy"));
     free(name);
-    puts("PASS v1 checkpoint and .selected fixtures load, save and reload identically");
+    /* A sparse, private record larger than the selection-specific limit. */
+    CHECK(file_as_user(1) == 0);
+    fd = open(path, O_WRONLY | O_NOFOLLOW);
+    CHECK(fd >= 0 && !ftruncate(fd, 1025) && !close(fd));
+    CHECK(file_as_user(0) == 0);
+    CHECK(edit_session_selected(&name) == EFBIG && !name);
+    CHECK(edit_session_select("legacy") == EFBIG);
+    struct stat st; CHECK(!stat(path, &st) && st.st_size == 1025);
+    CHECK(!unlink(path) && edit_session_select("legacy") == 0);
+    puts("PASS v1 checkpoint and .selected fixtures round-trip; oversized selections are refused before reading or replacement");
 }
 
 static void roundtrips(struct edit_session_state *s)
@@ -227,21 +236,21 @@ static void roundtrips(struct edit_session_state *s)
     CHECK(edit_session_list(&names, &count) == 0 && !count && !names);
     struct edit_session_state loaded = {0};
     CHECK(edit_session_load(NULL, &loaded) == ENOENT);
-    CHECK(edit_session_save(NULL, s, 0) == 0);
+    CHECK(edit_session_save(NULL, s, 0, 0) == 0);
     CHECK(edit_session_load(NULL, &loaded) == 0);
     compare(s, &loaded, 1);
-    CHECK(edit_session_save(NULL, s, 1) == 0);
+    CHECK(edit_session_save(NULL, s, 1, 0) == 0);
     CHECK(edit_session_load(NULL, &loaded) == 0);
     compare(s, &loaded, 0);
-    CHECK(edit_session_create("work", s, 0) == 0);
-    CHECK(edit_session_create("work", s, 1) == EEXIST);
-    CHECK(edit_session_save("\xe4\xb8\xad\xe6\x96\x87 session", s, 1) == 0);
+    CHECK(edit_session_save("work", s, 0, 1) == 0);
+    CHECK(edit_session_save("work", s, 1, 1) == EEXIST);
+    CHECK(edit_session_save("\xe4\xb8\xad\xe6\x96\x87 session", s, 1, 0) == 0);
     CHECK(edit_session_list(&names, &count) == 0 && count == 3);
     CHECK(!strcmp(names[0], "default") && !strcmp(names[1], "work") && !strcmp(names[2], "\xe4\xb8\xad\xe6\x96\x87 session"));
     edit_session_list_free(names, count);
     char *original = s->documents[2].path;
     s->documents[2].path = strdup("/home/tester/literal\\u0000.txt");
-    CHECK(s->documents[2].path && edit_session_save("literal", s, 1) == 0);
+    CHECK(s->documents[2].path && edit_session_save("literal", s, 1, 0) == 0);
     CHECK(edit_session_load("literal", &loaded) == 0);
     compare(s, &loaded, 0);
     CHECK(edit_session_remove("literal") == 0);
@@ -263,7 +272,7 @@ static void roundtrips(struct edit_session_state *s)
     CHECK(!stat(directory, &st) && st.st_uid == EDIT_USER && (st.st_mode & 0777) == 0700);
     struct edit_session_space welcome = { .current = -1 };
     struct edit_session_state empty = { .spaces = &welcome, .nspaces = 1, .layout = "0" };
-    CHECK(edit_session_save("empty", &empty, 0) == 0);
+    CHECK(edit_session_save("empty", &empty, 0, 0) == 0);
     CHECK(edit_session_load("empty", &loaded) == 0 && loaded.ndocuments == 0 && loaded.spaces[0].current == -1);
     edit_session_free(&loaded);
     CHECK(edit_session_remove("empty") == 0);
@@ -299,7 +308,7 @@ static void owners(struct edit_session_state *s)
     CHECK(edit_session_own(NULL, &second) == 0);
     edit_session_disown(second);
     /* The lock file is private, kept, and never a session. */
-    CHECK(edit_session_save("owned", s, 0) == 0);
+    CHECK(edit_session_save("owned", s, 0, 0) == 0);
     char **names = NULL;
     size_t count = 0;
     CHECK(edit_session_list(&names, &count) == 0 && count == 2);
@@ -409,7 +418,7 @@ static void invalid_case(const char *valid, size_t length, struct edit_session_s
     CHECK(edit_session_load("default", &loaded) == 0);
     char *old_layout = loaded.layout;
     CHECK(edit_session_load("bad", &loaded) != 0 && loaded.layout == old_layout);
-    CHECK(edit_session_save("bad", s, 0) != 0);
+    CHECK(edit_session_save("bad", s, 0, 0) != 0);
     same_checkpoint("bad", data, n);
     edit_session_free(&loaded);
     CHECK(edit_session_remove("bad") == 0);
@@ -432,7 +441,7 @@ static void malformed(struct edit_session_state *s)
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         write_raw("bad", invalid[i], strlen(invalid[i]));
         CHECK(edit_session_load("bad", &loaded) != 0);
-        CHECK(edit_session_save("bad", s, 1) != 0);
+        CHECK(edit_session_save("bad", s, 1, 0) != 0);
         same_checkpoint("bad", invalid[i], strlen(invalid[i]));
         CHECK(edit_session_remove("bad") == 0);
     }
@@ -444,25 +453,25 @@ static void malformed(struct edit_session_state *s)
     free(duplicate);
     const char *badnames[] = {"", "..", ".hidden", "a/b", "a\\b", "line\nbreak", "\xff"};
     for (size_t i = 0; i < sizeof(badnames) / sizeof(badnames[0]); i++) {
-        CHECK(edit_session_save(badnames[i], s, 0) == EINVAL);
+        CHECK(edit_session_save(badnames[i], s, 0, 0) == EINVAL);
         CHECK(edit_session_load(badnames[i], &loaded) == EINVAL);
         CHECK(edit_session_remove(badnames[i]) == EINVAL);
     }
     char over[EDIT_SESSION_MAX_NAME + 2];
     memset(over, 'x', sizeof(over) - 1);
     over[sizeof(over) - 1] = 0;
-    CHECK(edit_session_save(over, s, 0) == EINVAL);
+    CHECK(edit_session_save(over, s, 0, 0) == EINVAL);
     char *path = checkpoint_path("bad");
     CHECK(file_as_user(1) == 0);
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
     CHECK(fd >= 0 && !ftruncate(fd, (off_t)EDIT_SESSION_MAX_FILE + 1) && !close(fd));
     CHECK(file_as_user(0) == 0);
-    CHECK(edit_session_load("bad", &loaded) == EFBIG && edit_session_save("bad", s, 0) == EFBIG);
+    CHECK(edit_session_load("bad", &loaded) == EFBIG && edit_session_save("bad", s, 0, 0) == EFBIG);
     CHECK(edit_session_remove("bad") == 0);
     free(path);
     size_t oldlength = s->documents[0].length;
     s->documents[0].length = EDIT_SESSION_MAX_BUFFER + 1;
-    CHECK(edit_session_save(NULL, s, 0) == EFBIG);
+    CHECK(edit_session_save(NULL, s, 0, 0) == EFBIG);
     s->documents[0].length = oldlength;
     same_checkpoint("default", data, n);
     free(data);
@@ -477,13 +486,13 @@ static void failures(struct edit_session_state *s)
     struct edit_session_state denied = {0};
     deny_account_lookup = 1;
     CHECK(edit_session_load(NULL, &denied) == EACCES && !denied.layout);
-    CHECK(edit_session_save(NULL, s, 1) == EACCES && edit_session_remove(NULL) == EACCES);
+    CHECK(edit_session_save(NULL, s, 1, 0) == EACCES && edit_session_remove(NULL) == EACCES);
     deny_account_lookup = 0;
     same_checkpoint("default", old, n);
     interrupt_write = 1;
     short_write = 1;
     write_calls = 0;
-    CHECK(edit_session_save("short-write", s, 0) == 0);
+    CHECK(edit_session_save("short-write", s, 0, 0) == 0);
     interrupt_write = short_write = 0;
     struct edit_session_state retry = {0};
     CHECK(edit_session_load("short-write", &retry) == 0);
@@ -497,7 +506,7 @@ static void failures(struct edit_session_state *s)
         inject_rename = failure == 2 ? 1 : 0;
         inject_fsync = failure == 3 ? 1 : failure == 4 ? 2 : 0;
         write_calls = rename_calls = directory_syncs = 0;
-        CHECK(edit_session_save(NULL, s, 0) != 0);
+        CHECK(edit_session_save(NULL, s, 0, 0) != 0);
         inject_write = inject_rename = inject_fsync = 0;
         same_checkpoint("default", old, n);
         struct edit_session_state loaded = {0};
@@ -506,31 +515,31 @@ static void failures(struct edit_session_state *s)
     }
     inject_fsync = 1;
     directory_syncs = 0;
-    CHECK(edit_session_save("new-failure", s, 0) != 0);
+    CHECK(edit_session_save("new-failure", s, 0, 0) != 0);
     inject_fsync = 0;
     struct edit_session_state loaded = {0};
     CHECK(edit_session_load("new-failure", &loaded) == ENOENT);
     char *path = checkpoint_path("default");
     CHECK(!chmod(path, 0400));
-    CHECK(edit_session_save(NULL, s, 0) == EACCES);
+    CHECK(edit_session_save(NULL, s, 0, 0) == EACCES);
     CHECK(!chmod(path, 0600));
     same_checkpoint("default", old, n);
     CHECK(!chmod(directory, 0500));
-    CHECK(edit_session_save(NULL, s, 0) == EACCES);
+    CHECK(edit_session_save(NULL, s, 0, 0) == EACCES);
     CHECK(!chmod(directory, 0700));
     same_checkpoint("default", old, n);
     char *bad = checkpoint_path("bad");
     CHECK(!symlink(path, bad));
     CHECK(!lchown(bad, EDIT_USER, EDIT_USER));
-    CHECK(edit_session_save("bad", s, 0) != 0 && edit_session_load("bad", &loaded) != 0);
+    CHECK(edit_session_save("bad", s, 0, 0) != 0 && edit_session_load("bad", &loaded) != 0);
     CHECK(edit_session_remove("bad") != 0);
     same_checkpoint("default", old, n);
     CHECK(!unlink(bad));
     CHECK(!mkfifo(bad, 0600) && !chown(bad, EDIT_USER, EDIT_USER));
-    CHECK(edit_session_save("bad", s, 0) == EACCES && edit_session_load("bad", &loaded) == EACCES);
+    CHECK(edit_session_save("bad", s, 0, 0) == EACCES && edit_session_load("bad", &loaded) == EACCES);
     CHECK(!unlink(bad));
     CHECK(!link(path, bad));
-    CHECK(edit_session_save("bad", s, 0) == EACCES && edit_session_load("bad", &loaded) == EACCES);
+    CHECK(edit_session_save("bad", s, 0, 0) == EACCES && edit_session_load("bad", &loaded) == EACCES);
     CHECK(!unlink(bad));
     free(bad);
     CHECK(!chmod(path, 0644));
@@ -540,12 +549,12 @@ static void failures(struct edit_session_state *s)
     CHECK(asprintf(&saved, "%s-held", directory) > 0);
     CHECK(!rename(directory, saved));
     CHECK(!symlink(saved, directory));
-    CHECK(edit_session_save(NULL, s, 0) != 0 && edit_session_load(NULL, &loaded) != 0);
+    CHECK(edit_session_save(NULL, s, 0, 0) != 0 && edit_session_load(NULL, &loaded) != 0);
     CHECK(!unlink(directory) && !rename(saved, directory));
     free(saved);
     same_checkpoint("default", old, n);
     CHECK(!chown(path, 0, 0));
-    CHECK(edit_session_load(NULL, &loaded) == EACCES && edit_session_save(NULL, s, 0) == EACCES);
+    CHECK(edit_session_load(NULL, &loaded) == EACCES && edit_session_save(NULL, s, 0, 0) == EACCES);
     CHECK(!chown(path, EDIT_USER, EDIT_USER));
     free(path);
     same_checkpoint("default", old, n);
@@ -562,7 +571,7 @@ static void failures(struct edit_session_state *s)
     CHECK(other >= 0 && flock(other, LOCK_EX | LOCK_NB) == 0);
     CHECK(dirlock >= 0 && flock(dirlock, LOCK_EX | LOCK_NB) == 0);
     CHECK(file_as_user(0) == 0);
-    CHECK(edit_session_save(NULL, s, 0) == 0);
+    CHECK(edit_session_save(NULL, s, 0, 0) == 0);
     CHECK(edit_session_load(NULL, &loaded) == 0 && loaded.sidebar_width == oldwidth);
     edit_session_free(&loaded);
     CHECK(close(other) == 0 && close(dirlock) == 0);
@@ -573,13 +582,13 @@ static void crash(struct edit_session_state *s)
 {
     pid_t pid = fork();
     CHECK(pid >= 0);
-    if (!pid) { if (edit_session_save("crashed", s, 0)) _exit(2); _exit(0); }
+    if (!pid) { if (edit_session_save("crashed", s, 0, 0)) _exit(2); _exit(0); }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     struct edit_session_state loaded = {0};
     CHECK(edit_session_load("crashed", &loaded) == 0);
     compare(s, &loaded, 1);
-    CHECK(edit_session_save("crashed", &loaded, 1) == 0);
+    CHECK(edit_session_save("crashed", &loaded, 1, 0) == 0);
     CHECK(edit_session_load("crashed", &loaded) == 0);
     compare(s, &loaded, 0);
     edit_session_free(&loaded);
@@ -591,7 +600,7 @@ static void crash(struct edit_session_state *s)
     inject_fsync = 0;
     same_checkpoint("crashed", before, n);
     CHECK(edit_session_remove("crashed") == 0);
-    CHECK(edit_session_save("crashed", s, 0) == 0);
+    CHECK(edit_session_save("crashed", s, 0, 0) == 0);
     free(before);
     before = read_raw("crashed", &n);
     for (int point = 1; point <= 3; point++) {
@@ -602,7 +611,7 @@ static void crash(struct edit_session_state *s)
             write_calls = rename_calls = 0;
             crash_write = point <= 2 ? point : 0;
             crash_rename = point == 3 ? 1 : 0;
-            (void)edit_session_save("crashed", s, 0);
+            (void)edit_session_save("crashed", s, 0, 0);
             _exit(84);
         }
         CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
@@ -626,7 +635,7 @@ static void user_home(struct edit_session_state *s)
     if (!pid) {
         CHECK(setenv("HOME", home, 1) == 0);
         CHECK(setgid(EDIT_USER) == 0 && setuid(EDIT_USER) == 0);
-        CHECK(edit_session_save("user-home", s, 0) == 0);
+        CHECK(edit_session_save("user-home", s, 0, 0) == 0);
         struct edit_session_state loaded = {0};
         CHECK(edit_session_load("user-home", &loaded) == 0);
         compare(s, &loaded, 1);

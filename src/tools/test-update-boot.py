@@ -251,30 +251,23 @@ def load_tpm():
     return module
 
 
-@case("locachy-tpm: its boot_target runs the shared writer through bash and keeps release=, uki= and cmdline=")
+@case("locachy-tpm: its boot_target runs the shared writer and keeps release=, uki= and cmdline=")
 def _(tmp):
     tpm = load_tpm()
-    lib = tmp / "lib"
-    lib.mkdir()
-    for name in ("locachy_config.py", "locachy_sys.py"):
-        shutil.copyfile(LINK / name, lib / name)
     target = tmp / "boot-target"
     tool = status_tool(tmp, SEALED_SIGNED)
-    text = (LINK / "locachy_rc.sh").read_text()
-    text = re.sub(r'(?m)^LOCACHY_BOOT_TARGET=.*$', f'LOCACHY_BOOT_TARGET="{target}"', text)
-    text = re.sub(r'(?m)^LOCACHY_TPM_TOOL=.*$', f'LOCACHY_TPM_TOOL="{tool}"', text)
-    (lib / "locachy_rc.sh").write_text(text)
     target.write_text(f"release={RELEASE}\nversion={VERSION}\nuki={UKI}\ncmdline={CMDLINE}\nkexec=1\nkexec_reason=\n")
     boot = tmp / "locachy-boot"
-    with mock.patch.object(tpm, "RC_LIBRARY", lib / "locachy_rc.sh"), mock.patch.object(tpm, "LOCACHY_BOOT", boot):
+    with (mock.patch.object(tpm.lsys, "BOOT_TARGET", target),
+          mock.patch.object(tpm.lsys, "TPM_TOOL", tool),
+          mock.patch.object(tpm, "LOCACHY_BOOT", boot)):
         # Without locachy-boot there is no image and no boot target: nothing runs.
-        with mock.patch.object(tpm.subprocess, "run", side_effect=AssertionError("ran")):
+        with mock.patch.object(tpm.lsys, "boot_target", side_effect=AssertionError("ran")):
             expect(tpm.boot_target() == 0, "no locachy-boot: not 0")
         boot.write_text("fixture")
         expect(tpm.boot_target() == 0, "the writer failed")
     values = written(target)
     expect((values["release"], values["uki"], values["cmdline"], values["kexec"]) == (RELEASE, UKI, CMDLINE, "0"), target.read_text())
-    expect(tpm.RC_LIBRARY == LINK / "locachy_rc.sh", f"a source checkout's library first: {tpm.RC_LIBRARY}")
 
 
 # --- The running kernel's modules -------------------------------------------

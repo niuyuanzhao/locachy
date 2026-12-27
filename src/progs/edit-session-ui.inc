@@ -64,7 +64,7 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
         if (d->path[0] && !(to->path = strdup(d->path))) goto memory;
         /* A discarded document keeps its tab in the session, without its unsaved edits. */
         if (!discard_modified || !mod) {
-            to->length = doc_len(d);
+            to->length = buffer_length(&d->buf);
             to->modified = mod;
             if (to->modified && d->path[0] && d->st.st_ino) base_hex_encode(d->digest, DIGEST_SIZE, to->base);
             if ((to->modified || !d->path[0]) && !(to->text = buffer_dup(&d->buf, 0, to->length))) goto memory;
@@ -119,7 +119,7 @@ static int session_apply(const struct edit_session_state *state)
         struct doc *d = new_doc(0);
         if (!d) goto fail;
         prepared[i] = d;
-        struct docui *u = ui_of(d);
+        struct docui *u = d->ui;
         u->reopen_encoding = from->format.encoding + 1;
         if (from->path) base_copy_z(d->path, sizeof d->path, from->path);
         if (from->text) {
@@ -131,8 +131,7 @@ static int session_apply(const struct edit_session_state *state)
                 uint8_t now_digest[DIGEST_SIZE];
                 struct stat st;
                 if (file_as_user(1) < 0) { e = errno; goto fail; }
-                file_resolve(d->path, target, sizeof target);
-                int there = stat(target, &st) == 0;
+                int there = file_resolve(d->path, target, sizeof target) == 0 && stat(target, &st) == 0;
                 if (file_as_user(0) < 0) { e = errno; goto fail; }
                 if (there && !file_digest(target, now_digest)) base_hex_encode(now_digest, DIGEST_SIZE, now_hex);
                 if (from->base[0]) base_hex_decode(from->base, d->digest, DIGEST_SIZE);
@@ -160,13 +159,13 @@ static int session_apply(const struct edit_session_state *state)
         for (size_t j = 0; j < from->ntabs; j++) {
             const struct edit_session_view *v = &from->tabs[j];
             struct doc *d = prepared[v->document];
-            size_t length = doc_len(d);
+            size_t length = buffer_length(&d->buf);
             struct tab *t = &next[s].tabs[j];
-            *t = (struct tab){ .doc = d, .cursor = MIN(v->cursor, length), .anchor = MIN(v->anchor, length),
-                .top = line_start(d, line_of(d, MIN(v->top, length))), .left = v->left, .sub = v->sub,
-                .wrap = v->wrap, .numbers = v->numbers, .font_px = v->font_px, .goal = -1, .used = ++use_clock,
-                .scrollbar = view_scrollbar_default, .minimap = view_minimap_default, .marks = view_marks_default,
-                .icons = view_icons_default };
+            *t = tab_defaults;
+            t->doc = d; t->used = ++use_clock;
+            t->cursor = MIN(v->cursor, length); t->anchor = MIN(v->anchor, length);
+            t->top = buffer_line_start(&d->buf, buffer_line_of(&d->buf, MIN(v->top, length)));
+            t->left = v->left; t->sub = v->sub; t->wrap = v->wrap; t->numbers = v->numbers; t->font_px = v->font_px;
         }
     }
     while (ndocs) free_doc(docs[0]);
@@ -192,7 +191,7 @@ static int session_apply(const struct edit_session_state *state)
         struct doc *d = docs[i];
         update_name(d);
         watch_doc(d, 1);
-        language_sync_doc(d);
+        language_attach(d, 0);
         if (doc_modified(d))
             /* TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name. */
             post(d, NOTE_INFO, 1, 0, _("Unsaved changes to %s were restored from session '%s'."),
@@ -206,11 +205,8 @@ static int session_apply(const struct edit_session_state *state)
             /* No one-click Reload here: it would drop the recovered edits.
              * File > Reload asks Save/Discard first; Save asks Save
              * Nevertheless while d->disk is set. */
-            if (d->disk == DISK_DELETED) {
-                n->actions[n->nactions++] = MSG_CLOSE_FILE;
-                n->actions[n->nactions++] = MSG_SAVE_AS;
-            }
-            n->actions[n->nactions++] = MSG_IGNORE;
+            int gone = d->disk == DISK_DELETED;
+            note_offer(n, gone ? MSG_CLOSE_FILE : 0, gone ? MSG_SAVE_AS : 0, MSG_IGNORE);
         }
     }
     follow_project();
@@ -235,7 +231,7 @@ static void session_fingerprint(char digest[65])
     if (layout) { g_checksum_update(sum, (const guchar *)layout, strlen(layout) + 1); free(layout); }
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
-        size_t length = doc_len(d);
+        size_t length = buffer_length(&d->buf);
         int modified = doc_modified(d);
         g_checksum_update(sum, (const guchar *)d->path, strlen(d->path) + 1);
         const int options[] = { modified, d->readonly, d->format.encoding, d->format.bom, d->format.eol };
@@ -274,7 +270,7 @@ static int session_checkpoint(int clean, int report)
     }
     struct edit_session_state state = {0};
     int e = session_capture(&state, (report & 2) != 0);
-    if (!e) e = edit_session_save(session_name, &state, clean);
+    if (!e) e = edit_session_save(session_name, &state, clean, 0);
     edit_session_free(&state);
     if (!e) { session_fingerprint(session_digest); session_last_error = 0; }
     else if ((report & 1) || e != session_last_error) {
@@ -371,8 +367,7 @@ static void session_startup(void)
  * last periodic checkpoint. */
 static int ask_quit(int confirm_modified)
 {
-    int mod = 0;
-    if (confirm_modified) for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
+    int mod = confirm_modified && any_unsaved();
     if ((mod || !session_enabled) && !query_close(NULL)) return 0;
     if (!session_enabled) return 1;
     if (session_blocked) {
@@ -380,9 +375,7 @@ static int ask_quit(int confirm_modified)
                        "Use Save Session As to preserve current work in another session before quitting."),
                        _("&Quit Without Replacing Recovery"), 1);
     }
-    int discarded = 0;
-    if (mod) for (int i = 0; i < ndocs; i++) discarded |= doc_unsaved(docs[i]);
-    return session_checkpoint(1, discarded ? 3 : 1) == 0;
+    return session_checkpoint(1, mod && any_unsaved() ? 3 : 1) == 0;
 }
 
 enum session_action { SESSION_NEW, SESSION_SWITCH, SESSION_SAVE, SESSION_COPY, SESSION_DELETE };
@@ -419,6 +412,7 @@ static int session_invoke(int id, void *arg)
         for (size_t i = 0; i < count; i++)
             g_ptr_array_add(rows, g_strdup_printf("%c %s", session_enabled && !strcmp(names[i], session_name) ? '*' : ' ', names[i]));
         struct ui_pick picker = { .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
+        edit_modal_begin();
         int picked = edit_modal_result(ui_pick_strings(&picker, NULL, (const char *const *)rows->pdata, (int)rows->len, 0));
         if (picked > 0) base_copy_z(name, sizeof name, names[picked - 1]);
         g_ptr_array_unref(rows);
@@ -431,9 +425,7 @@ static int session_invoke(int id, void *arg)
         return 1;
     }
     if (id == SESSION_NEW || id == SESSION_SWITCH) {
-        int mod = 0;
-        for (int i = 0; i < ndocs; i++) mod |= doc_unsaved(docs[i]);
-        if (session_blocked || (!session_enabled && mod)) {
+        if (session_blocked || (!session_enabled && any_unsaved())) {
             error_box(session_blocked
                 ? _("The previous recovery is protected. Use Save Session As to preserve current work first.")
                 : _("This window does not record a session, so its unsaved changes would be lost.\n"
@@ -468,7 +460,7 @@ static int session_invoke(int id, void *arg)
                                 _("&Restore"), 0);
         if (confirmed && !e) {
             if (id != SESSION_COPY && session_enabled) e = session_checkpoint(1, 1);
-            if (!e && create) e = edit_session_create(name, &state, 0);
+            if (!e && create) e = edit_session_save(name, &state, 0, 1);
             if (!e && id != SESSION_COPY) e = session_apply(&state);
         }
         if (id != SESSION_NEW) edit_session_free(&state);
@@ -501,5 +493,5 @@ static void session_menu(void)
         { .id = SESSION_COPY, .projections = UI_CMD_MENU, .name = N_("Save Session As...") },
         { .id = SESSION_DELETE, .projections = UI_CMD_MENU, .name = N_("Delete Session...") },
     };
-    edit_modal_result(ui_command_menu(&(struct ui_command_set){ actions, 5, session_invoke, NULL }, 2, 2));
+    edit_menu_run(&(struct ui_command_set){ actions, G_N_ELEMENTS(actions), session_invoke, NULL }, 2, 2);
 }

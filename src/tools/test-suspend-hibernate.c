@@ -343,6 +343,7 @@ static int fixture_swapoff(const char *path) { (void)path; errno = EINVAL; retur
 static int fixture_mount(const char *a, const char *b, const char *c, unsigned long d, const void *e)
 { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
+int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 
 static void reset_case(void)
 {
@@ -395,8 +396,8 @@ int main(int argc, char **argv)
     file_text("stats/last_failed_dev", "usb3-port1\n");
     file_text("stats/last_failed_errno", "-16\n");
     file_text("stats/last_failed_step", "suspend\n");
-    nlid = 1;
-    lid_fds[0] = LID_FD;
+    npfd = 1;
+    pfd[0] = LID_FD;
 
     reset_case();
     assert(near(suspend(1), 130) && sleeps == 1 && disk_writes == 1 && timers == 1);

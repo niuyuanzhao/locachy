@@ -1,12 +1,29 @@
 /* libinput end to end through base/pointer.c, in a disposable VM only
  * (test-pointer-libinput.sh): uinput makes a mouse, a clickpad, a TrackPoint,
- * a touchscreen and a screen pen, the real udevd tags them, and pointer.c
- * reads them as the program on the screen reads the copies process 1 lends
- * it. Never run it where a real display or real input is in use. */
+ * a touchscreen, a screen pen and a mouse with absolute axes, the real udevd
+ * tags them, and pointer.c reads them as the program on the screen reads the
+ * copies process 1 lends it. Never run it where a real display or real input is in use. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #define CONFIG_LIBINPUT
+/* Stand-ins take test_ names so liblocachy.a keeps its own symbols. */
+#define control_fd test_control_fd
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
+#define rc_read test_rc_read
+#define screen_pixels test_screen_pixels
+#define screen_cell_at test_screen_cell_at
+#define screen_cursor_move test_screen_cursor_move
+#define screen_cursor_visible test_screen_cursor_visible
+#define screen_scale test_screen_scale
+#define screen_is_extended test_screen_is_extended
+#define screen_output_get test_screen_output_get
+#define screen_desk_count test_screen_desk_count
+#define screen_desk_project test_screen_desk_project
+#define screen_hover test_screen_hover
+#define screen_output_cell_at test_screen_output_cell_at
+#define screen_window_top test_screen_window_top
 #include "../base/pointer.c"
 #include <assert.h>
 #include <dirent.h>
@@ -37,6 +54,19 @@ void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y 
 void screen_cursor_move(int x, int y) { cursor_x = x; cursor_y = y; }
 void screen_cursor_visible(int on) { cursor_shown = on; }
 double screen_scale(void) { return 1.0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_get(int index, struct screen_output *out)
+{
+    if (index) return -1;
+    *out = (struct screen_output){ .width = 1000, .height = 800, .pixel_width = 1000, .pixel_height = 800, .scale = 1.0 };
+    return 0;
+}
+int screen_desk_count(void) { return 0; }
+int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy)
+{ (void)to_desk; (void)x; (void)y; (void)ox; (void)oy; return -1; }
+void screen_hover(int output) { (void)output; }
+int screen_output_cell_at(int output, int lx, int ly, int *col, int *row) { (void)output; screen_cell_at(lx, ly, col, row); return 0; }
+int screen_window_top(void) { return 0; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 { fn("pointer_accel", accel, arg); return 0; }
 
@@ -138,7 +168,7 @@ static struct pointer_event got[512];
 static int ngot;
 static void collect(int ms)
 {
-    for (double end = now() + ms / 1000.0; now() < end;) {
+    for (double end = base_monotonic() + ms / 1000.0; base_monotonic() < end;) {
         struct pollfd p = { .fd = pointer_fd(), .events = POLLIN };
         poll(&p, 1, 5);
         pointer_dispatch();
@@ -323,7 +353,7 @@ static void hotplug(void)
     assert(li == context && ndevices == 2 && !devices[1].input && fcntl(devices[1].fd, F_GETFD) >= 0);
     assert(system("/usr/bin/udevadm control --start-exec-queue") == 0);
     int processed = 0;
-    for (double end = now() + 5; !processed && now() < end;) {
+    for (double end = base_monotonic() + 5; !processed && base_monotonic() < end;) {
         struct pollfd p = { .fd = events, .events = POLLIN };
         poll(&p, 1, 20);
         char message[8192];
@@ -395,7 +425,7 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     hotplug();
-    char mouse_node[64], pad_node[64], stick_node[64], touch_node[64], pen_node[64];
+    char mouse_node[64], pad_node[64], stick_node[64], touch_node[64], pen_node[64], absolute_node[64];
     int mouse = device("LOCachy test mouse", BUS_USB, (const int[]){ BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, -1 },
                        (const int[]){ REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES, -1 },
                        NULL, NULL, mouse_node, sizeof mouse_node);
@@ -419,19 +449,23 @@ int main(void)
                      (const struct axis[]){ { ABS_X, 0, 20000, 80 }, { ABS_Y, 0, 12500, 80 },
                                             { ABS_PRESSURE, 0, 4095, 0 }, { -1, 0, 0, 0 } },
                      (const int[]){ INPUT_PROP_DIRECT, -1 }, pen_node, sizeof pen_node);
+    int absolute = device("LOCachy test absolute mouse", BUS_VIRTUAL, (const int[]){ BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, -1 },
+                          (const int[]){ REL_WHEEL, REL_HWHEEL, -1 },
+                          (const struct axis[]){ { ABS_X, 0, 32767, 0 }, { ABS_Y, 0, 32767, 0 }, { -1, 0, 0, 0 } },
+                          NULL, absolute_node, sizeof absolute_node);
 
-    /* What process 1 lends: all four, by path. */
+    /* What process 1 lends: all six, by path. */
     size_t nlent;
     char paths[64][POINTER_PATH];
     int *lent = pointer_lend(&nlent, paths, 64);
     int found = 0;
     for (size_t i = 0; i < nlent; i++) {
         found += !strcmp(paths[i], mouse_node) + !strcmp(paths[i], pad_node) + !strcmp(paths[i], stick_node) +
-                 !strcmp(paths[i], touch_node) + !strcmp(paths[i], pen_node);
+                 !strcmp(paths[i], touch_node) + !strcmp(paths[i], pen_node) + !strcmp(paths[i], absolute_node);
     }
-    assert(lent && found == 5);
+    assert(lent && found == 6);
     pointer_take_back(lent, nlent);
-    puts("PASS process 1 lends the mouse, clickpad, TrackPoint, touchscreen and pen with their paths");
+    puts("PASS process 1 lends the mice, clickpad, TrackPoint, touchscreen and pen with their paths");
 
     int slow = travel("-1", mouse_node, mouse), normal = travel("0", mouse_node, mouse);
     int fast = travel("1", mouse_node, mouse);
@@ -526,11 +560,11 @@ int main(void)
     touch(screen, 0, 5000, 5000, 1);
     emit(screen, EV_KEY, BTN_TOUCH, 1); syn(screen);
     collect(700); /* the hold timer, through the epoll fd */
-    assert(ngot == 2 && got[0].button == BTN_RIGHT && got[0].pressed && abs(got[0].x - 500) <= 1);
+    assert(!ngot && touch_state == TOUCH_HELD); /* a drag from here selects, the lift is a right click */
     lift(screen, 0);
     emit(screen, EV_KEY, BTN_TOUCH, 0); syn(screen);
     collect(50);
-    assert(ngot == 2);
+    assert(ngot == 2 && got[0].button == BTN_RIGHT && got[0].pressed && abs(got[0].x - 500) <= 1 && !got[1].pressed);
     ngot = 0;
     touch(screen, 0, 5000, 2000, 1);
     emit(screen, EV_KEY, BTN_TOUCH, 1); syn(screen);
@@ -626,6 +660,25 @@ int main(void)
            presses(BTN_RIGHT, 0) == 1 && !cursor_shown);
     pointer_release();
     puts("PASS pen: hovering points and shows the cursor, the tip clicks, the barrel button right-clicks");
+
+    /* A mouse with absolute axes, as a virtual machine's tablet is: the whole
+     * picture (1000x800), no acceleration, buttons and wheel as a mouse's. */
+    take(absolute_node);
+    assert(cursor_shown);
+    emit(absolute, EV_ABS, ABS_X, 8192); emit(absolute, EV_ABS, ABS_Y, 16384); syn(absolute);
+    collect(30);
+    assert(abs(cursor_x - 250) <= 1 && abs(cursor_y - 400) <= 1 && !buttons());
+    emit(absolute, EV_ABS, ABS_X, 32767); emit(absolute, EV_ABS, ABS_Y, 32767); syn(absolute);
+    collect(30);
+    assert(cursor_x == 999 && cursor_y == 799);
+    emit(absolute, EV_KEY, BTN_LEFT, 1); syn(absolute); collect(30);
+    emit(absolute, EV_KEY, BTN_LEFT, 0); syn(absolute); collect(30);
+    emit(absolute, EV_REL, REL_WHEEL, -1); syn(absolute); collect(30);
+    assert(presses(BTN_LEFT, 1) == 1 && presses(BTN_LEFT, 0) == 1 && wheel() == -1 && cursor_x == 999);
+    pointer_release();
+    ioctl(absolute, UI_DEV_DESTROY);
+    close(absolute);
+    puts("PASS absolute mouse: it points at its place on the whole picture, clicks and scrolls");
 
     /* A round touchpad libinput does not know (60 mm across). Without a
      * quirk a finger round its edge points; with settings' section on

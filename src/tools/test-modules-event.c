@@ -67,9 +67,8 @@ double uptime(void)
 
 static void check_packets(const struct packet *p, size_t count, int changed, int matches)
 {
-    static struct alias table[] = { { "test:*", "unused" } };
-    aliases = table;
-    naliases = 1;
+    static char pattern[] = "test:*", unused[] = "unused";
+    if (!naliases) assert(add_alias(pattern, unused) == 0);
     uevents = 91;
     packets = p;
     npackets = count;

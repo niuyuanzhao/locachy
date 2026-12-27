@@ -51,7 +51,7 @@ int keys_open(void) { return 0; }
 void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
 const char *keys_layout_name(const char *field) { (void)field; return "us"; }
-int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return 0; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
 int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
 int monitor_transform(const char *connector) { (void)connector; return 0; }
@@ -175,12 +175,20 @@ int main(void)
     assert(!strcmp(jobs_double_last, "pkg-swap python-dlib python-dlib-cuda"));
     start_pkg_job("remove", "tor lyrebird-proxy");
     assert(!strcmp(jobs_double_last, "pkg-remove tor lyrebird-proxy"));
-    start_repos_job("extra=off", NULL);
-    assert(repos_job && !strcmp(jobs_double_last, "repos-set extra=off"));
-    start_repos_job("rank", NULL);
-    assert(repos_job && !strcmp(jobs_double_last, "repos-rank"));
-    start_repos_job("keyring", NULL);
-    assert(repos_job && !strcmp(jobs_double_last, "repos-keyring"));
+    selected = SR_MIRRORS;
+    assert(setting_dispatch('\n') && !repos_job && strstr(notice, "package job is still running"));
+    pkg_job = 0;
+    repo_on[1] = 1;
+    setting_commit(setting_spec(SR_REPO), 1, 1);
+    assert(repos_job && !strcmp(jobs_double_last, "repos-set extra=off") && !strcmp(repos_what, "extra=off"));
+    assert(setting_dispatch('\n') && strstr(notice, "repositories' job is still running"));
+    repos_job = 0;
+    assert(setting_dispatch('\n'));
+    assert(repos_job && !strcmp(jobs_double_last, "repos-rank") && !strcmp(repos_what, "rank"));
+    selected = SR_KEYRING;
+    repos_job = 0;
+    assert(setting_dispatch('\n'));
+    assert(repos_job && !strcmp(jobs_double_last, "repos-keyring") && !strcmp(repos_what, "keyring"));
     selected = SR_BOOT_IMAGE;
     assert(setting_dispatch('\n'));
     assert(boot_job && !strcmp(jobs_double_last, "boot") && strstr(notice, "Making the boot image"));

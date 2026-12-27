@@ -138,33 +138,29 @@ install the `winmaint` module in Settings).
 
 ### Reclaim (`locachy-winmaint reclaim [--force-no-efi]`)
 
-Reclaiming is completely online and requires no reboot:
+Reclaim normally completes without a reboot:
 
-1. Acquires the exclusive lock `/run/locachy/winmaint.lock` (refuses while the
-   VM is running or any tail partition is mounted).
-2. Removes the Maintenance Windows UEFI entry and any `BootNext` pointing to it
-   (skipped with `--force-no-efi`).
-3. Verifies disk GUID, all three partition GUIDs/types/names against
-   `state.json`, and confirms the triplet sits at the disk tail.
-4. Deletes the three tail partitions with `sfdisk --delete`.
-5. If on the root disk immediately after `locachy-root`, grows the root GPT
-   partition (`sfdisk -N`), notifies the kernel (`partx -u`), attempts online
-   `cryptsetup resize --batch-mode` on the dynamically discovered LUKS mapper
-   name (when LUKS2), and runs online `resize2fs`. When an active LUKS2 volume
-   cannot be resized non-interactively, the GPT partition is still grown online
-   and `/var/lib/locachy/winmaint/grow-root.pending` tells `finalize-create` to
-   expand `ext4` online on the next reboot once LUKS2 reopens at the new size.
-6. Removes `state.json`, virtual OVMF variable state, the shrink plan, and the
-   managed `/etc/locachy/containers/winmaint.conf` (only when it is the managed
-   `vm_kind="winmaint"` entry). If LOCachy is installed on `/efi`, it then runs
-   `locachy-efi --ensure-first` so `LOCachy` remains first in `BootOrder`.
+1. Takes `/run/locachy/winmaint.lock`, verifies the recorded disk and tail
+   partition GUIDs and geometry, and claims the three partitions exclusively.
+   If the VM is attached, or a partition is mounted, is active swap, or is
+   held by another device, reclaim stops without changing GPT or UEFI entries.
+2. Removes the three GPT entries and, when they immediately follow the running
+   system's root partition, extends that partition. It releases the claims,
+   removes the old kernel partition entries and verifies the new root size
+   before resizing the filesystem. If an active LUKS2 volume cannot be resized
+   online, `grow-root.pending` tells `finalize-create` to expand ext4 after
+   LUKS2 reopens at the new size on the next boot.
+3. Removes the Maintenance Windows UEFI entry and its `BootNext`. If LOCachy
+   is installed on `/efi`, it also restores LOCachy to the front of `BootOrder`.
+   `--force-no-efi` skips these two firmware changes.
+4. Removes the VM's private UEFI and TPM state, the shrink plan, and the
+   managed application entry. It removes `state.json` last.
 
-Reclaim fails closed on UEFI return codes. A nonzero exit from the
-`--remove-entry` in step 2 stops reclaim before any partition is deleted. If the
-`--ensure-first` in step 6 exits with anything other than 0 or 3 (3 means
-`LOCachy` was made first again), reclaim exits 1 and reports that the
-partitions were already reclaimed. `--force-no-efi` skips both UEFI-writing
-steps (step 2 and the `--ensure-first` in step 6), because they touch NVRAM.
+If reclaim is interrupted after writing GPT, or the kernel or firmware update
+fails, the tool keeps `state.json` and reports what failed. Release users of the
+old partitions or reboot if the kernel cannot remove them, then run
+`sudo locachy-winmaint reclaim` again. The retry checks the recorded layout
+before completing the remaining work.
 
 ## In-OS installation and updates in QEMU/KVM
 

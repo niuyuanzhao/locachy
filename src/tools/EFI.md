@@ -47,7 +47,12 @@ exact matching active entry, activates an inactive one, or appends it to
 BootOrder if absent. It does not keep moving LOCachy ahead of an order the user
 chose. If no exact entry exists, it creates one. Old entries pointing to other
 partitions, even those named LOCachy, are reported and left untouched. BootNext,
-other operating systems and Secure Boot keys are never changed by this helper.
+other operating systems and Secure Boot keys are left alone during a normal update.
+For security-policy changes, the builder writes and syncs both new ESP copies before
+replacing either one. If staging runs out of space, all old images stay in place.
+The previous image is removed only after both replacements are synced. On a verified
+FAT partition without a usable GPT identity (for example an MBR ESP), the previous
+file is removed but firmware entries are left alone with a warning.
 The installer's registration runs after the final ESP images and any requested
 Secure Boot enrollment, before marking installation complete. Boot#### and
 BootOrder may affect firmware measurements such as PCR 1; LOCachy's default

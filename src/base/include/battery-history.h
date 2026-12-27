@@ -51,6 +51,8 @@ enum bat_charge_control_kind {
     BAT_CTL_NONE = 0,
     BAT_CTL_HW_THRESHOLD,
     BAT_CTL_SW_BEHAVIOUR,
+    BAT_CTL_SW_CURRENT_LIMIT,
+    BAT_CTL_FIXED_PROFILE,
 };
 
 struct bat_device {
@@ -76,11 +78,14 @@ struct bat_device {
     double voltage_design_v; /* < 0 when unknown */
     double temp_c;           /* < -100 when unknown */
     int cycles;              /* > 0 when reported, else -1 */
+    struct power_charge control;
+    int capacity_known;
+    long long current_ua;
+    int current_known;
     int has_start_thresh, has_end_thresh;
     int start_thresh, end_thresh;
     int has_charge_behaviour;              /* 1: charge_behaviour exposes auto + inhibit-charge */
     enum bat_charge_behaviour charge_behaviour;
-    char charge_behaviour_active[32];      /* active token without brackets */
 };
 
 struct bat_sample {
@@ -136,8 +141,8 @@ int bat_safe_name(const char *s);
 int bat_parse_charge_behaviour(const char *line,
                                enum bat_charge_behaviour *behav_out,
                                char *active_out, size_t active_size);
-int bat_probe_charge_behaviour(struct bat_device *b, int strict);
 enum bat_charge_control_kind bat_charge_control_kind(const struct bat_device *b);
+const char *bat_manual_charge_support(const struct bat_device *b);
 const char *bat_charge_support(const struct bat_device *b);
 
 int bat_refresh_dynamic(struct bat_device *b, int64_t now_ts);

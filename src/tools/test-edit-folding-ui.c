@@ -48,7 +48,7 @@ static void test_folding_draw_and_navigation(void)
     folding_position(t, 3);
     t->top = buffer_line_start(&t->doc->buf, 3);
     CHECK(fold_action(t, FOLD_CARET, 0, FOLD_CLOSE, 0));
-    CHECK(line_of(t->doc, t->cursor) == 2 && line_of(t->doc, t->top) == 2);
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 2 && buffer_line_of(&t->doc->buf, t->top) == 2);
     CHECK(fold_marker(t, 2) == '+' && fold_step(t, 2, 1) == 5 && fold_step(t, 5, -1) == 2);
     t->top = 0;
     draw();
@@ -56,27 +56,27 @@ static void test_folding_draw_and_navigation(void)
     CHECK(on_screen("inner_tail") >= 0 && on_screen("outer_tail") >= 0 && on_screen("void after") >= 0);
     /* Actual editor key path must skip hidden body AND closing brace. */
     key(K_DOWN, 0);
-    CHECK(line_of(t->doc, t->cursor) == 5 && fold_marker(t, 2) == '+');
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 5 && fold_marker(t, 2) == '+');
     key(K_UP, 0);
-    CHECK(line_of(t->doc, t->cursor) == 2 && fold_marker(t, 2) == '+');
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 2 && fold_marker(t, 2) == '+');
     /* Kate's WrappingCursor moves Left/Right by DOCUMENT lines and its
      * updateCursor calls ensureLineIsVisible: crossing into the body opens. */
-    t->cursor = t->anchor = line_end(t->doc, 2);
+    t->cursor = t->anchor = buffer_line_end(&t->doc->buf, 2);
     key(K_RIGHT, 0);
-    CHECK(line_of(t->doc, t->cursor) == 3 && t->cursor == buffer_line_start(&t->doc->buf, 3));
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 3 && t->cursor == buffer_line_start(&t->doc->buf, 3));
     CHECK(fold_marker(t, 2) == '-');
-    CHECK(fold_action(t, FOLD_HEADER, 2, FOLD_TOGGLE, 0) && line_of(t->doc, t->cursor) == 2);
+    CHECK(fold_action(t, FOLD_HEADER, 2, FOLD_TOGGLE, 0) && buffer_line_of(&t->doc->buf, t->cursor) == 2);
     t->cursor = t->anchor = buffer_line_start(&t->doc->buf, 5);
     key(K_LEFT, 0);
-    CHECK(line_of(t->doc, t->cursor) == 4 && t->cursor == line_end(t->doc, 4) && fold_marker(t, 2) == '-');
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 4 && t->cursor == buffer_line_end(&t->doc->buf, 4) && fold_marker(t, 2) == '-');
     CHECK(fold_action(t, FOLD_HEADER, 2, FOLD_TOGGLE, 0));
     folding_position(t, 2);
     /* Actual move_rows is shared by PageUp/Down, wheel and point_at. */
     size_t line = 2;
     int row = 0;
-    move_rows(t, text_width(active, t), &line, &row, 1);
+    move_rows(t, MAX(view_geometry(active, t).width, 2), &line, &row, 1);
     CHECK(line == 5 && row == 0);
-    move_rows(t, text_width(active, t), &line, &row, -1);
+    move_rows(t, MAX(view_geometry(active, t).width, 2), &line, &row, -1);
     CHECK(line == 2 && row == 0);
     int y, x;
     y = view_geometry(active, tab_of(active)).y;
@@ -84,11 +84,11 @@ static void test_folding_draw_and_navigation(void)
     struct pointer_event p = { .col = x + gutter(t) + 1, .row = y + 3,
                                .x = (x + gutter(t) + 1) * 10, .y = (y + 3) * 20 };
     size_t at;
-    CHECK(point_at(t, view_geometry(active, t), &p, &at, 0));
-    CHECK(line_of(t->doc, at) == 5);
+    CHECK(point_at(t, view_geometry(active, t), &p, &at, NULL, 0));
+    CHECK(buffer_line_of(&t->doc->buf, at) == 5);
     /* A targeted jump/search must reveal, not normalize the target away. */
     move_to(active, t, buffer_line_start(&t->doc->buf, 3), 0, 0);
-    CHECK(line_of(t->doc, t->cursor) == 3 && fold_marker(t, 2) == '-');
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 3 && fold_marker(t, 2) == '-');
     draw();
     CHECK(on_screen("hidden_needle") >= 0);
     puts("PASS folding real editor: hidden drawing, vertical/horizontal keys, visual rows, pointer hit-testing and jump reveal");
@@ -112,9 +112,9 @@ static void test_folding_hierarchy(void)
     CHECK(fold_action(t, FOLD_HEADER, 0, FOLD_TOGGLE, 1));
     CHECK(fold_marker(t, 0) == '-' && fold_marker(t, 1) == '-' && fold_marker(t, 2) == '-');
     CHECK(fold_action(t, FOLD_TOP, 0, FOLD_CLOSE, 1));
-    CHECK(fold_reveal(t, 1));
+    CHECK(fold_action(t, FOLD_REVEAL, 1, FOLD_OPEN, 0));
     CHECK(fold_marker(t, 0) == '-' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
-    CHECK(fold_reveal(t, 3));
+    CHECK(fold_action(t, FOLD_REVEAL, 3, FOLD_OPEN, 0));
     CHECK(fold_marker(t, 1) == '-' && fold_marker(t, 2) == '-');
     puts("PASS folding real editor: current/top-level/recursive semantics and normal unfold preserves descendants");
 }
@@ -137,7 +137,7 @@ static void test_folding_mapping_split_and_edit(void)
     CHECK(fold_marker(t, 2) == '+');
     /* The actual document moved callback adjusts owned range snapshots so
      * an insertion before a fold preserves the matching new grammar node. */
-    CHECK(doc_insert(t->doc, 0, "// prefix\n", 10) == 0);
+    CHECK(doc_edit(t->doc, 0, "// prefix\n", 10) == 0);
     CHECK(fold_step(t, 3, 1) == 4); /* dirty tree exposes all lines */
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
     CHECK(fold_marker(t, 3) == '+' && fold_step(t, 3, 1) == 6);
@@ -146,7 +146,7 @@ static void test_folding_mapping_split_and_edit(void)
     /* Delete the inner region, then no old hidden interval may survive. */
     size_t start = buffer_line_start(&t->doc->buf, 3), end = buffer_line_start(&t->doc->buf, 6);
     CHECK(fold_action(t, FOLD_HEADER, 3, FOLD_TOGGLE, 0));
-    doc_remove(t->doc, start, end - start);
+    doc_edit(t->doc, start, NULL, end - start);
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
     CHECK(fold_marker(t, 3) == 0 && fold_step(t, 3, 1) == 4);
     fold_release(other);
@@ -170,7 +170,7 @@ static void test_folding_gutter_and_actions(void)
     CHECK(fold_marker(t, 2) == '-');
     folding_position(t, 3);
     editor_dispatch(EA_FOLD_CURRENT, active, 0);
-    CHECK(fold_marker(t, 2) == '+' && line_of(t->doc, t->cursor) == 2);
+    CHECK(fold_marker(t, 2) == '+' && buffer_line_of(&t->doc->buf, t->cursor) == 2);
     editor_dispatch(EA_UNFOLD_CURRENT, active, 0);
     CHECK(fold_marker(t, 2) == '-');
     editor_dispatch(EA_FOLD_ALL, active, 0);
@@ -236,12 +236,12 @@ static void test_folding_recursive_click_data_undo(void)
     CHECK(fold_marker(t, 2) == '+' && fold_step(t, 2, 1) == 5);
     key('z', KEYS_CTRL | KEYS_SHIFT);
     CHECK(syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
-    CHECK(byte_at(t->doc, 0) == 'x' && fold_marker(t, 2) == '+');
+    CHECK(buffer_byte(&t->doc->buf, 0) == 'x' && fold_marker(t, 2) == '+');
     /* Ctrl+Right (Kate's wordNext, a WrappingCursor too) from the header's
      * end lands in the body, which opens. */
-    t->cursor = t->anchor = line_end(t->doc, 2);
+    t->cursor = t->anchor = buffer_line_end(&t->doc->buf, 2);
     key(K_RIGHT, KEYS_CTRL);
-    CHECK(line_of(t->doc, t->cursor) == 3 && fold_marker(t, 2) == '-');
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 3 && fold_marker(t, 2) == '-');
     puts("PASS folding real editor: Shift+click recursive marker; text/save/undo/redo keep hidden bytes and fold state; Ctrl+Right opens as Kate");
 }
 
@@ -259,17 +259,17 @@ static void test_folding_end_of_file(void)
     CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0));
     CHECK(fold_step(t, 1, 1) == t->doc->buf.lines && fold_map_line(t, 3, FOLD_TO_HEADER) == 1);
     scroll_rows(active, t, 1000);
-    CHECK(fold_map_line(t, line_of(t->doc, t->top), FOLD_TO_HEADER) == line_of(t->doc, t->top) && line_of(t->doc, t->top) <= 1);
+    CHECK(fold_map_line(t, buffer_line_of(&t->doc->buf, t->top), FOLD_TO_HEADER) == buffer_line_of(&t->doc->buf, t->top) && buffer_line_of(&t->doc->buf, t->top) <= 1);
     draw();
     CHECK(on_screen("void last") >= 0 && on_screen("hidden_last") < 0);
     folding_position(t, 1);
     key(K_DOWN, 0);
-    CHECK(t->cursor == line_end(t->doc, 1) && fold_marker(t, 1) == '+');
+    CHECK(t->cursor == buffer_line_end(&t->doc->buf, 1) && fold_marker(t, 1) == '+');
     key(K_RIGHT, 0);
-    CHECK(line_of(t->doc, t->cursor) == 2 && fold_marker(t, 1) == '-');
-    CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0) && line_of(t->doc, t->cursor) == 1);
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 2 && fold_marker(t, 1) == '-');
+    CHECK(fold_action(t, FOLD_HEADER, 1, FOLD_TOGGLE, 0) && buffer_line_of(&t->doc->buf, t->cursor) == 1);
     key(K_EOL, KEYS_CTRL);
-    CHECK(t->cursor == doc_len(t->doc) && fold_marker(t, 1) == '-');
+    CHECK(t->cursor == buffer_length(&t->doc->buf) && fold_marker(t, 1) == '-');
     draw();
     CHECK(on_screen("hidden_last") >= 0);
     puts("PASS folding real editor: fold to EOF clamps scrolling; Down stays on the header's end, Right and Ctrl+End open it");
@@ -290,12 +290,12 @@ static void test_folding_page_scroll(void)
     CHECK(fold_action(t, FOLD_HEADER, 0, FOLD_TOGGLE, 0));
     int h = view_geometry(active, tab_of(active)).rows;
     key(K_PGDN, 0);
-    CHECK(line_of(t->doc, t->cursor) == 81 + (size_t)(h - 1));
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 81 + (size_t)(h - 1));
     CHECK(fold_marker(t, 0) == '+');
     key(K_PGUP, 0);
-    CHECK(line_of(t->doc, t->cursor) == 0 && t->top == 0);
+    CHECK(buffer_line_of(&t->doc->buf, t->cursor) == 0 && t->top == 0);
     scroll_rows(active, t, 1);
-    CHECK(line_of(t->doc, t->top) == 82);
+    CHECK(buffer_line_of(&t->doc->buf, t->top) == 82);
     draw();
     CHECK(on_screen("hidden_page_") < 0 && on_screen("visible_page_0") >= 0);
     scroll_rows(active, t, -1);
@@ -311,7 +311,7 @@ static void test_folding_search_and_wrap(void)
     CHECK(on_screen("hidden_needle") < 0 && on_screen("void outer") >= 0 && on_screen("void after") >= 0);
     key('f', KEYS_CTRL);
     keys("hidden_needle");
-    CHECK(bar.match == MATCH_FOUND && line_of(t->doc, t->cursor) == 3);
+    CHECK(bar.match == MATCH_FOUND && buffer_line_of(&t->doc->buf, t->cursor) == 3);
     key(27, 0);
     draw();
     CHECK(fold_marker(t, 0) == '-' && on_screen("hidden_needle") >= 0);

@@ -327,7 +327,9 @@ class Camera(unittest.TestCase):
         text = (SOURCE / "link/locachy-face-camera").read_text()
         self.assertNotIn("imwrite", text)
         self.assertNotIn('"snapshot"', text)
-        self.assertIn('"$src/link/locachy-face-camera" /usr/local/bin/locachy-face-camera', (SOURCE / "make.sh").read_text())
+        make = (SOURCE / "make.sh").read_text()
+        self.assertIn("locachy-face-camera", make)
+        self.assertIn('install_file 755 "$src/link/$f" "/usr/local/bin/$f"', make)
 
 
 if __name__ == "__main__":

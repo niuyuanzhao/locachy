@@ -34,6 +34,11 @@ exec "$@" sh -euc '
     if [ -d /run/locachy/docs ]; then
         mount -t tmpfs -o mode=0755,size=4k,nosuid,nodev,noexec hidden /run/locachy/docs
     fi
+    # ip netns exec mounts a new /sys, which hides the control groups that a
+    # compute container is started in.
+    [ -e /sys/fs/cgroup/cgroup.controllers ] ||
+        mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup ||
+        echo "user-shell: no control groups here: compute containers cannot be started from this terminal" >&2
     cd "$home"
     exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --reset-env -- \
         /bin/sh -c '"'"'[ -z "$1" ] || cd -- "$1" 2>/dev/null; exec "$2" -l'"'"' sh "$5" "$shell"

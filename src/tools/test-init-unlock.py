@@ -36,6 +36,8 @@ PREFIX = r'''
 #include <sys/sysmacros.h>
 #endif
 #include "exec.h"
+static char policy_root_luks_uuid[48], policy_swap_luks_uuid[48];
+static int policy_require_luks;
 static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16], winmaint_luks_pass[256];
 static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered, coldplug_settled = -1;
@@ -46,7 +48,7 @@ static int64_t clock_ms, tpm_at, settled_at, page_at;
 static int dumps, no_screen;
 static const char *asked_why, *stopped;
 static int tpm_there(void) { return tpm_at >= 0 && clock_ms >= tpm_at; }
-static int root_found, swap_found, root_token_ok, swap_token_ok, pass_ok, image;
+static int root_found, swap_found, root_token_ok, swap_token_ok, pass_ok, swap_pass_ok, image;
 static int root_tokens, swap_tokens, root_passphrases, swap_passphrases, prompts, resume_writes;
 static const char *metadata;
 static char order[32];
@@ -59,7 +61,7 @@ static void each_block_dev(int (*fn)(const char *)) {
 static int fixture_access(const char *path, int mode) { (void)mode; return strncmp(path, "/dev/tpm", 8) || tpm_there() ? 0 : -1; }
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
 static void dm_control_open(void) {}
-static void ensure_char_node_from_sysfs(const char *dev, const char *sys) { (void)dev; (void)sys; }
+static void node_from_sysfs(const char *dev, const char *sys, mode_t type) { (void)dev; (void)sys; (void)type; }
 static void measure_phase(const char *phase) { (void)phase; }
 static void say(const char *fmt, ...) { (void)fmt; }
 static int run_cryptsetup(const char *cs, const char *dev, const char *mapper, const char *pass) {
@@ -67,7 +69,7 @@ static int run_cryptsetup(const char *cs, const char *dev, const char *mapper, c
     int swap = strstr(dev, "swap") != NULL;
     if (pass) {
         if (swap) swap_passphrases++; else root_passphrases++;
-        return pass_ok ? 0 : -1;
+        return pass_ok || (swap && swap_pass_ok) ? 0 : -1;
     }
     assert(strlen(order) + 2 < sizeof order);
     strcat(order, swap ? "S" : "R");
@@ -106,9 +108,11 @@ static int duress_matches(const char *pw) { return !strcmp(pw, "fixture duress")
 static void duress_wipe(void) {
     if (!duress_wipes++) wipe_after_passphrases = root_passphrases + swap_passphrases;
 }
-/* The boot policy's lock_mode (boot_policy_high). */
+/* The boot policy's lock_mode (boot_policy_high) and optional require_luks. */
+static const char *policy_text;
 ssize_t base_read_text(const char *path, char *out, size_t size) {
     (void)path;
+    if (policy_text) return snprintf(out, size, "%s", policy_text);
     return high ? snprintf(out, size, "lock_mode=high\n") : 0;
 }
 int64_t base_monotonic_ms(void) { return clock_ms; }
@@ -140,12 +144,15 @@ int base_child_run(const struct base_child_spec *s) {
 SUFFIX = r'''
 static void reset(const char *json) {
     root_found = swap_found = image = swap_token_ok = 1;
-    root_token_ok = pass_ok = 0;
+    root_token_ok = pass_ok = swap_pass_ok = 0;
     root_tokens = swap_tokens = root_passphrases = swap_passphrases = prompts = resume_writes = 0;
     root_open = swap_open = resume_image = luks_only = luks_passphrase_entered = 0;
     luks_root_dev[0] = luks_swap_dev[0] = order[0] = winmaint_luks_pass[0] = '\0';
     cryptsetup_path = NULL; metadata = json;
     boot_duress_enabled = duress_armed = duress_wipes = wipe_after_passphrases = high = 0;
+    policy_text = NULL;
+    policy_root_luks_uuid[0] = policy_swap_luks_uuid[0] = '\0';
+    policy_require_luks = 0;
     clock_ms = tpm_at = page_at = dumps = no_screen = 0;
     settled_at = coldplug_settled = -1;
     asked_why = stopped = NULL;
@@ -227,6 +234,12 @@ int main(void) {
     assert(root_open && swap_open && !duress_wipes);
     puts("PASS armed: text that opens the disk never wipes, even when it matches the verifier");
 
+    /* Swap and root with passphrases of their own: what opens one of them is real, also typed again. */
+    reset(forged[0]); duress_armed = 1; typed = "fixture duress"; swap_token_ok = 0; swap_pass_ok = 1;
+    unlock_luks();
+    assert(swap_open && !root_open && !duress_wipes && prompts == 5 && swap_passphrases == 1);
+    puts("PASS armed: text that opens only the swap never wipes, not even typed again for the root");
+
     reset(forged[0]); typed = "fixture duress";
     unlock_luks();
     assert(!root_open && !duress_wipes && prompts == 5);
@@ -237,6 +250,14 @@ int main(void) {
     assert(!root_tokens && !swap_tokens && !order[0] && prompts == 1);
     assert(root_open && swap_open && root_passphrases == 1 && swap_passphrases == 1 && luks_passphrase_entered);
     puts("PASS high mode: no TPM token is tried even when it would open the disk; the passphrase opens both");
+
+    /* Line-anchored boot-policy parsing: comment or substring must not match. */
+    reset(""); policy_text = "# lock_mode=high\nother_lock_mode=high\nlock_mode=low\nrequire_luks=1\n";
+    assert(!boot_policy_high());
+    root_found = swap_found = 0;
+    unlock_luks();
+    assert(policy_require_luks == 1);
+    puts("PASS boot-policy parsing is line-anchored and honors require_luks=1");
 
     for (size_t i = 1; i < sizeof forged / sizeof forged[0]; i++) {
         reset(forged[i]); root_token_ok = pass_ok = 1; image = 0; drivers_loading(1200, 3000);
@@ -362,7 +383,7 @@ int main(int argc, char **argv) {
 '''
 
 source = (SOURCE / "init/init.c").read_text()
-functions = ["static void boot_drivers_wait(", "static const char *tpm_token_device(", "static void unlock_with_passphrase(",
+functions = ["static int boot_policy_get(", "static void boot_drivers_wait(", "static const char *tpm_token_device(", "static void unlock_with_passphrase(",
              "static const char *unlock_with_tpm(", "static int boot_policy_high(", "static void unlock_luks(",
              "static int check_resume_dev("]
 inc = [f"-I{SOURCE / 'base/include'}", f"-I{SOURCE / 'base'}"]

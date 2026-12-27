@@ -91,9 +91,6 @@ PCR_PRIVATE = Path("/etc/systemd/tpm2-pcr-private-key.pem")
 PCR_PUBLIC = Path("/etc/systemd/tpm2-pcr-public-key.pem")
 PENDING = Path("/var/lib/locachy/tpm-pending")
 LOCACHY_BOOT = Path("/usr/local/bin/locachy-boot")
-# The shared shell library, whose locachy_boot_target writes process 1's boot target file.
-RC_LIBRARY = next((d / "locachy_rc.sh" for d in (Path(__file__).resolve().parent, lsys.LIB_DIR)
-                   if (d / "locachy_rc.sh").is_file()), lsys.LIB_DIR / "locachy_rc.sh")
 BOOT_IMAGE = Path("/usr/local/lib/locachy/boot/locachy.efi")
 ESP_IMAGES = (Path("/efi/EFI/locachy/locachy.efi"), Path("/efi/EFI/BOOT") / lsys.arch_info()["efi_fallback"])
 SECURITYFS = Path("/sys/kernel/security")
@@ -347,8 +344,15 @@ def prepare_pending(devs, unlocks):
         save_pending_request(request)
         if pending_key_present(d, key):
             continue
-        # systemd-cryptenroll --password has no --new-key-file/fd interface; NEWPASSWORD carries only the ephemeral key.
-        if run_cryptenroll(d, ["--password"], unlocks[d], {"NEWPASSWORD": key.read_text()}):
+        if unlocks[d][0] == "passphrase":
+            with lsys.secret_pipe(unlocks[d][1]) as pwfd, lsys.secret_pipe(key.read_bytes()) as nkfd:
+                rc = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode", "--disable-external-tokens",
+                                     "--key-file", f"/proc/self/fd/{pwfd}", d, f"/proc/self/fd/{nkfd}"],
+                                    pass_fds=(pwfd, nkfd)).returncode
+            if rc:
+                raise RuntimeError(f"{d}: no key slot added for its TPM binding (wrong passphrase?); key and request kept")
+        elif run_cryptenroll(d, ["--password"], unlocks[d], {"NEWPASSWORD": key.read_text()}):
+            # systemd-cryptenroll --unlock-tpm2-device=auto has no --new-key-file/fd interface; NEWPASSWORD carries only the ephemeral key.
             raise RuntimeError(f"{d}: no key slot added for its TPM binding (wrong passphrase?); key and request kept")
 
 
@@ -356,20 +360,36 @@ def enroll_tpm12(dev, tpm_dev, passphrase, pcrs):
     raw_key = secrets.token_bytes(32)
     sealed = tpm12_seal_secret(tpm_dev, raw_key, pcrs)
     clear_device_tpm(dev)
-    before_slots = set((luks_meta(dev).get("keyslots") or {}).keys())
-    with lsys.secret_pipe(passphrase) as pwfd, lsys.secret_pipe(raw_key) as nkfd:
-        p = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode",
-                            "--key-file", f"/proc/self/fd/{pwfd}", dev, f"/proc/self/fd/{nkfd}"],
-                           pass_fds=(pwfd, nkfd))
-        if p.returncode != 0:
-            raise RuntimeError(f"cryptsetup luksAddKey failed on {dev} (wrong passphrase?)")
-    new_slots = sorted(set((luks_meta(dev).get("keyslots") or {}).keys()) - before_slots, key=int)
-    if not new_slots:
-        raise RuntimeError("could not identify new LUKS2 keyslot")
-    token_obj = {"type": "locachy-tpm12", "keyslots": [str(new_slots[0])], "blob": sealed.hex(),
-                 "pcrs": list(pcrs), "tpm_device": Path(tpm_dev).name}
-    if subprocess.run(["cryptsetup", "token", "import", dev], input=json.dumps(token_obj), text=True).returncode != 0:
-        raise RuntimeError(f"cryptsetup token import failed on {dev}")
+    slot = None  # Keep rollback disabled until the added slot is unambiguous.
+    try:
+        before_slots = set(luks_meta(dev)["keyslots"])
+        with lsys.secret_pipe(passphrase) as pwfd, lsys.secret_pipe(raw_key) as nkfd:
+            p = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode", "--disable-external-tokens",
+                                "--key-file", f"/proc/self/fd/{pwfd}", dev, f"/proc/self/fd/{nkfd}"],
+                               pass_fds=(pwfd, nkfd))
+            if p.returncode != 0:
+                raise RuntimeError(f"cryptsetup luksAddKey failed on {dev} (wrong passphrase?)")
+        after_slots = set(luks_meta(dev)["keyslots"])
+        new_slots = after_slots - before_slots
+        if len(new_slots) != 1 or not before_slots <= after_slots:
+            raise RuntimeError(f"{dev}: could not identify one new LUKS2 keyslot; no rollback attempted. "
+                               f"Inspect keyslots (before: {sorted(before_slots)}, after: {sorted(after_slots)})")
+        slot = new_slots.pop()
+        token_obj = {"type": "locachy-tpm12", "keyslots": [slot], "blob": sealed.hex(),
+                     "pcrs": list(pcrs), "tpm_device": Path(tpm_dev).name}
+        if subprocess.run(["cryptsetup", "token", "import", dev], input=json.dumps(token_obj), text=True).returncode:
+            raise RuntimeError(f"cryptsetup token import failed on {dev}")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"locachy-tpm: TPM unlocking is now off for {dev}; the recovery passphrase still works",
+              file=sys.stderr)
+        if slot is not None:
+            try:
+                with lsys.secret_pipe(passphrase) as pwfd:
+                    subprocess.run(["cryptsetup", "luksKillSlot", "--batch-mode", "--key-file",
+                                    f"/proc/self/fd/{pwfd}", dev, slot], pass_fds=(pwfd,), check=True)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as rollback:
+                raise RuntimeError(f"{error}; could not remove new LUKS2 keyslot {slot} on {dev}: {rollback}") from error
+        raise
 
 
 def cmd_status(args):
@@ -430,14 +450,8 @@ def rebuild_boot(*args):
 
 
 def boot_target():
-    """After an enrollment change, the kexec lines of process 1's boot target
-    file: a TPM unlock sealed to PCR 11 rules kexec out. Its one writer,
-    locachy_rc.sh's locachy_boot_target, which locachy-boot also runs with each
-    image; without locachy-boot there is no image and no boot target."""
-    if not LOCACHY_BOOT.is_file():
-        return 0
-    return subprocess.run(["bash", "-c", '. "$1" && locachy_boot_target', "locachy-tpm", str(RC_LIBRARY)],
-                          check=False).returncode
+    """Refresh kexec eligibility even if rebuilding the boot image later fails."""
+    return lsys.run_cli("locachy_boot_target", lsys.boot_target) if LOCACHY_BOOT.is_file() else 0
 
 
 def image_on_esp():

@@ -45,6 +45,9 @@ LOCAL_DB = "/var/lib/pacman/local"
 # python3's path through install-pkg-tools' locachy.pth).
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
+import locachy_apps  # noqa: E402
+import locachy_aur  # noqa: E402
+import locachy_board  # noqa: E402
 import locachy_config  # noqa: E402
 import locachy_drivers  # noqa: E402
 import locachy_network  # noqa: E402
@@ -134,7 +137,7 @@ def cmd_status(machine=False):
     unmanaged = sorted(installed_all - keep)
     orphans = sorted(n for n in pacman_names("-Qtdq") if n not in keep)
     recipes = local_recipes(build=False)
-    local_dirty = local_rebuilds(recipes, local_packages(LOCAL_DB)) if local_names(recipes) else []
+    local_dirty = local_rebuilds(recipes, local_packages(LOCAL_DB))
     details = {n: (r["version"], r["size"]) for n, r in locachy_stack.local_db_records(LOCAL_DB).items()}
     if machine:
         for p in leaves:
@@ -260,11 +263,13 @@ def install_prepared(what, step, *args):
         return update_status(getattr(e, "returncode", 1) or 1)
 
 
-def declared_missing(installed):
-    """Declared leaves that are not installed (sync's MISSING), in manifest order."""
+def _missing_targets(installed):
+    """Missing manifest leaves and machine packages separately, in their original order."""
     if not os.path.isfile(MANIFEST):
-        return []
-    return [p for p in load_manifest(MANIFEST) if p not in installed]
+        return [], []
+    leaves = load_manifest(MANIFEST)
+    return ([p for p in leaves if p not in installed],
+            [p for p in machine_module_packages(leaves) if p not in installed])
 
 
 GPU_DRIVERS_INSTALLED = "/usr/local/share/locachy/gpu-drivers.json"  # make.sh installs it beside modules.json
@@ -438,8 +443,7 @@ def install_missing(missing, tracked, installed=()):
             return 1
         missing = [p for p in missing if p != BOARD_KERNEL]
     repo_pkgs, aur_pkgs, local_pkgs = [], [], []
-    baselines = baseline_recipes()
-    recipes = local_recipes(build=False)
+    baselines, recipes = baseline_recipes(), local_recipes(build=False)
     local, outputs = local_names(recipes), recipe_outputs(baselines)
     for p in missing:
         if p in outputs:
@@ -479,30 +483,28 @@ def install_missing(missing, tracked, installed=()):
     return 0
 
 
-def rebuild_dirty_tracked(tracked, first_install):
-    """Tracked packages whose recorded inputs no longer match the host's."""
-    dirty = [n for n, _ in local_rebuilds(local_recipes(build=False), local_packages(LOCAL_DB)) if n in tracked] if tracked else []
-    if not dirty:
-        return 0
-    if first_install:
-        print(f"===> Building tracked packages again, their inputs changed during the installation: {' '.join(dirty)}", flush=True)
-        return install_prepared("tracked rebuild", install_tracked, dirty)
-    print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): {' '.join(dirty)}")
-    return 0
-
-
 def cmd_sync(first_install=False, install=True, strict=False):
     """install=False is a removal's (cmd_remove): nothing is installed or built.
     strict: a driver package that failed fails the sync, once all else is done."""
     leaves = load_manifest()
-    machine_pkgs = machine_module_packages(leaves)
-    wanted_all = set(leaves) | set(machine_pkgs)
+    wanted_all = set(leaves) | set(machine_module_packages(leaves))
     print(f"===> Reconciling system to /etc/locachy/packages ({len(leaves)} declared leaves)...")
     packages, provides_map, explicit_set = load_installed_db()
     installed_all = set(packages)
     missing = sorted(wanted_all - installed_all)
     tracked = tracked_recipes(baseline_recipes())
-    if first_install and (rc := rebuild_dirty_tracked(tracked, True)):
+    def rebuild_dirty_tracked():
+        """Tracked packages whose recorded inputs no longer match the host's."""
+        dirty = [n for n, _ in local_rebuilds(local_recipes(build=False), local_packages(LOCAL_DB)) if n in tracked] if tracked else []
+        if not dirty:
+            return 0
+        if first_install:
+            print(f"===> Building tracked packages again, their inputs changed during the installation: {' '.join(dirty)}", flush=True)
+            return install_prepared("tracked rebuild", install_tracked, dirty)
+        print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): {' '.join(dirty)}")
+        return 0
+
+    if first_install and (rc := rebuild_dirty_tracked()):
         return rc
     if missing and not install:
         print(f"===> Declared, not installed; a removal installs nothing, a sync or an update does ({len(missing)}): {' '.join(missing)}")
@@ -520,7 +522,7 @@ def cmd_sync(first_install=False, install=True, strict=False):
     if install and wanted_all - set(packages):
         print("locachy-pkg: install left declared packages missing; nothing is pruned", file=sys.stderr)
         return 1
-    if first_install and (rc := rebuild_dirty_tracked(tracked, True)):
+    if first_install and (rc := rebuild_dirty_tracked()):
         return rc
     # DKMS is there by now, and not purged yet: built or removed here; a failure is said and stops nothing.
     # Between a source update and its rebuild the machine data is still the old source's.
@@ -552,14 +554,13 @@ def cmd_sync(first_install=False, install=True, strict=False):
             return 1
     # Rebuild non-tracked dirty local packages after purge so they never link drift libraries.
     recipes = local_recipes(build=False) if install else {}
-    dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
-             if n not in tracked]
+    dirty = [(n, r) for n, r in local_rebuilds(recipes, local_packages(LOCAL_DB)) if n not in tracked] if install else []
     baselines = baseline_recipes() if dirty else {}
     for name, reason in dirty:
         print(f"===> Rebuilding local package {name}: {reason}")
         if rc := build_local(name, recipes, baselines, "-i", "-r"):
             return rc
-    if rc := rebuild_dirty_tracked(tracked, first_install):
+    if rc := rebuild_dirty_tracked():
         return rc
     packages, provides_map, _ = load_installed_db()
     _sel, _dep, keep = compute_closure(leaves, packages, provides_map)
@@ -584,7 +585,7 @@ def write_manifest(transform):
 
 def unknown_packages(names):
     """Of names, those that no local recipe, repository (pacman -Sp) or the AUR has."""
-    local = local_names() | ({BOARD_KERNEL} if BOARD_KERNEL in names and board_layer() else set())
+    local = local_names() | ({BOARD_KERNEL} if BOARD_KERNEL in names and os.path.isfile(os.path.join(lsys.BOARD_LAYER, "board.db")) else set())
     left = [n for n in names if n not in local and not transaction_closure([n], resolve=True)]
     found = aur_info(left) if left else {}
     return [n for n in left if n not in found]
@@ -625,20 +626,14 @@ def selected_kernel():
     return lsys.selected_kernel(rc=RC_CONF, mdir=machines_dir())
 
 
-def board_layer():
-    """Whether the board's kernel has been made a package here."""
-    return os.path.isfile(os.path.join(lsys.BOARD_LAYER, "board.db"))
-
-
 def board_note():
     """Check: the board's kernel looked for again when it is in use here, before the databases are merged.
     What to tell the person, "" when there is nothing."""
     if selected_kernel() != BOARD_KERNEL and BOARD_KERNEL not in local_packages(LOCAL_DB):
         return ""
-    board = helper_module("locachy_board")
     try:
-        return board.refresh()
-    except board.KeyNeeded:
+        return locachy_board.refresh()
+    except locachy_board.KeyNeeded:
         return f"not checked: its key is not trusted yet (locachy-pkg kernel select {BOARD_KERNEL} shows it)"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return str(e)
@@ -647,24 +642,22 @@ def board_note():
 def refuse_board_key(key=None):
     """0 when a key for the board's kernel is accepted. Else, or for key (its repository has another one now):
     KEYS_REFUSED, that key shown."""
-    board = helper_module("locachy_board")
-    if key is None and any(board.KEYS_DIR.glob("*.rsa.pub")):
+    if key is None and any(locachy_board.KEYS_DIR.glob("*.rsa.pub")):
         return 0
-    return state.refuse_board_key(key or board.offered_key(), "locachy-build", notice=os.path.join(BUILDER_DIR, "untrusted-keys"))
+    return state.refuse_board_key(key or locachy_board.offered_key(), "locachy-build", notice=os.path.join(BUILDER_DIR, "untrusted-keys"))
 
 
 def refresh_board_kernel():
     """The board's kernel found, downloaded and made a package, for a step that installs it. An update status."""
-    board = helper_module("locachy_board")
     if rc := refuse_board_key():
         return rc
     if not shutil.which("apk") and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", "apk-tools"]):
         return 1
     try:
-        if note := board.refresh():
+        if note := locachy_board.refresh():
             print(f"locachy-pkg: {BOARD_KERNEL}: {note}", file=sys.stderr, flush=True)
         return 0
-    except board.KeyNeeded as key:
+    except locachy_board.KeyNeeded as key:
         return refuse_board_key(key)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         print(f"locachy-pkg: {BOARD_KERNEL}: {e}", file=sys.stderr, flush=True)
@@ -677,24 +670,19 @@ def kernel_packages():
     Linux ARM's all provide linux) cannot. A board described by a DeviceTree may have a kernel of its own
     before its layer exists."""
     query = lambda *args: lsys.run_english(["pacman", *args], timeout=20, check=True).stdout
-    repos = {}
+    repos, info = {}, {}
     for repo, name, *_ in map(str.split, query("-Sl").splitlines()):
         repos.setdefault(name, repo)
     kernels = sorted(name for name in repos if lsys.KERNEL_NAME_RE.fullmatch(name) and name + "-headers" in repos)
-    is_called, refuses, name = {}, {}, ""
-    for line in query("-Si", "--", *kernels).splitlines() if kernels else ():
-        field, _, value = (part.strip() for part in line.partition(":"))
-        values = set() if value == "None" else {locachy_stack.dep_name(word) for word in value.split()}
-        if field == "Name":
-            name = value
-        elif field == "Provides":
-            is_called[name] = {name, *values}
-        elif field == "Conflicts With":
-            refuses[name] = values
+    for record in locachy_stack.parse_repo_info(query("-Si", "--", *kernels)) if kernels else ():
+        if name := record.get("Name"):
+            info.setdefault(name, record)
     current = selected_kernel()
-    excludes = lambda one, other: refuses.get(one, set()) & is_called.get(other, {other})
+    names = lambda kernel, field: {locachy_stack.dep_name(word) for word in info.get(kernel, {}).get(field, "").split()
+                                   if word != "None"}
+    excludes = lambda one, other: names(one, "Conflicts With") & {other, *names(other, "Provides")}
     offered = {k: (repos[k], True) for k in kernels if k == current or not (excludes(k, current) or excludes(current, k))}
-    if board_layer() or any(alias.startswith("of:") for alias in lsys.board_aliases()):
+    if os.path.isfile(os.path.join(lsys.BOARD_LAYER, "board.db")) or any(alias.startswith("of:") for alias in lsys.board_aliases()):
         offered[BOARD_KERNEL] = ("board", False)
     return offered
 
@@ -871,10 +859,13 @@ helper_module = importlib.import_module
 transaction_host_hash = state.host_hash
 
 
+def _upstream_recipes(recipes):
+    return {n: p for n, p in recipes.items() if os.path.isfile(os.path.join(p, "upstream.json"))}
+
+
 def tracked_recipes(recipes):
     """Recipes tracking a distribution package (upstream.json, non-git provider)."""
-    return {n: p for n, p in recipes.items()
-            if os.path.isfile(os.path.join(p, "upstream.json")) and not locachy_upstream.is_git_tracked(p)}
+    return {n: p for n, p in _upstream_recipes(recipes).items() if not locachy_upstream.is_git_tracked(p)}
 
 
 def recipe_outputs(recipes=None):
@@ -930,28 +921,30 @@ STALE_TRACKED = {}
 def local_recipes(build=True):
     """Use the same promoted effective recipe for info/status/sync as builds."""
     recipes = dict(baseline_recipes())
-    resolve = {n: b for n, b in recipes.items() if os.path.isfile(os.path.join(b, "upstream.json"))}
-    if resolve:
-        upstream = helper_module("locachy_upstream")
-        for name, baseline in resolve.items():
-            try:
-                recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
-                STALE_TRACKED.pop(name, None)
-            except upstream.UpstreamError as e:
-                if build:
-                    raise
-                del recipes[name]
-                STALE_TRACKED[name] = str(e)
+    if not (tracked := _upstream_recipes(recipes)):
+        return recipes
+    upstream = helper_module("locachy_upstream")
+    for name, baseline in tracked.items():
+        try:
+            recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
+            STALE_TRACKED.pop(name, None)
+        except upstream.UpstreamError as e:
+            if build:
+                raise
+            del recipes[name]
+            STALE_TRACKED[name] = str(e)
     return recipes
 
 
-def withdrawn_packages(installed=None):
-    """Recorded packages whose recipe LOCachy no longer carries and the selected repositories have: name -> their
-    version. They are the repositories' again. With installed (name -> version), those the next update replaces, by a
-    lower version too: a local build's epoch is raised."""
-    recipes = baseline_recipes()
-    gone = locachy_upstream.recipe_record_names(LOCAL_RECORDS) - recipes.keys() - recipe_outputs(recipes).keys()
-    found = {name: info[1] for name in sorted(gone) if (info := repo_info(name))}
+def withdrawn_packages(installed=None, *, missing=None):
+    """Repository versions of recorded builds whose recipes are gone (or the given missing recipe names).
+
+    With installed (name -> version), return only those to replace, even by a lower version: local builds raise the epoch.
+    """
+    if missing is None:
+        baselines = baseline_recipes()
+        missing = locachy_upstream.recipe_record_names(LOCAL_RECORDS) - baselines.keys() - recipe_outputs(baselines).keys()
+    found = {name: info[1] for name in sorted(missing) if (info := repo_info(name))}
     return found if installed is None else {
         name: version for name, version in found.items()
         if name in installed and (installed[name] != version or local_record(name).get("version") == version)}
@@ -970,16 +963,18 @@ def forget_withdrawn():
 
 def local_names(recipes=None):
     """Records keep a package local even if its source recipe disappears, unless the repositories have it."""
-    names = set(local_recipes(build=False) if recipes is None else recipes)
-    return (names | set(baseline_recipes()) | recipe_outputs().keys() |
-            locachy_upstream.recipe_record_names(LOCAL_RECORDS)) - withdrawn_packages().keys()
+    baselines = baseline_recipes()
+    carried = baselines.keys() | recipe_outputs(baselines).keys()
+    recorded = locachy_upstream.recipe_record_names(LOCAL_RECORDS)
+    # Effective recipes keep their baseline names; only their paths change.
+    return (set(recipes or ()) | carried | recorded) - withdrawn_packages(missing=recorded - carried).keys()
 
 
 def recipe_info(name, path):
     """Version/description without running recipe code on the host."""
     fields = {}
     if os.path.isfile(srcinfo := os.path.join(path, ".SRCINFO")):
-        for key, values in helper_module("locachy_upstream").read_srcinfo(Path(srcinfo).read_text(encoding="utf-8")).items():
+        for key, values in locachy_upstream.read_srcinfo(Path(srcinfo).read_text(encoding="utf-8")).items():
             if values and values[0]:
                 fields.setdefault(key, values[0])
     elif os.path.isfile(recipe := os.path.join(path, "PKGBUILD")):
@@ -1075,15 +1070,14 @@ def apps_rows(fetch=True, pinned=None):
         return []
     rows, found, meta = [], None, {}
     try:
-        apps = helper_module("locachy_apps")
         catalog = os.path.join(APPS_DIR, "catalog")
-        meta = apps.read_meta(catalog) if os.path.isdir(catalog) else {}
+        meta = locachy_apps.read_meta(catalog) if os.path.isdir(catalog) else {}
         branch = repo_url("apps", "", branch=True)
         if fetch:
             print(f"locachy-pkg: app presets from {url} ({branch})", file=sys.stderr)
-            found = apps.check(APPS_DIR, url, branch, CONF_DIR, TRUSTED_SIGNERS, net=in_net)
-        elif pinned and apps.fetched(APPS_DIR, pinned):
-            found = apps.compare(APPS_DIR, pinned, CONF_DIR, TRUSTED_SIGNERS)
+            found = locachy_apps.check(APPS_DIR, url, branch, CONF_DIR, TRUSTED_SIGNERS, net=in_net)
+        elif pinned and locachy_apps.fetched(APPS_DIR, pinned):
+            found = locachy_apps.compare(APPS_DIR, pinned, CONF_DIR, TRUSTED_SIGNERS)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"locachy-pkg: app presets not checked: {e}", file=sys.stderr)
         rows.append(("apps", "note", f"not checked: {e}".replace("\t", " "), "", ""))
@@ -1366,7 +1360,7 @@ def repo_updates():
 
 def aur_info(names, *, raw=False):
     """name -> (version, description) of the AUR's packages among names, or raw RPC dicts."""
-    results = helper_module("locachy_aur").rpc_info([n for n in names if n != BOARD_KERNEL], net=in_net)
+    results = locachy_aur.rpc_info([n for n in names if n != BOARD_KERNEL], net=in_net)
     return results if raw else {r["Name"]: (r["Version"], r.get("Description") or "") for r in results}
 
 
@@ -1387,21 +1381,10 @@ def sync_options(view=None):
 def repo_info(name, *, fields=False):
     """(repository, version, description) of name in sync DBs, or full pacman -Si dict with fields=True."""
     view = CHECK_DB if "/" in name and os.path.isdir(os.path.join(CHECK_DB, "sync")) else None
-    p = lsys.run_english(["pacman", "-Si", *sync_options(view), "--", name])
-    if p.returncode:
-        return None
-    parsed, key = {}, ""
-    for line in (p.stdout or "").splitlines():
-        if line[:1].isspace():
-            if key == "Depends On":
-                parsed[key] += " " + line.strip()
-        elif " : " in line:
-            key, value = line.split(" : ", 1)
-            key = key.rstrip()
-            parsed.setdefault(key, value.strip())
-        else:
-            key = ""
-    return parsed if fields else (parsed.get("Repository", ""), parsed.get("Version", ""), parsed.get("Description", ""))
+    info = locachy_stack.repo_info(name, sync_options(view))
+    if fields or info is None:
+        return info
+    return tuple(info.get(key, "") for key in ("Repository", "Version", "Description"))
 
 
 def cmd_info(names):
@@ -1482,10 +1465,12 @@ def cmd_search(terms):
 
 def cmd_commands(name):
     """Desktop entries and /usr/bin programs from a container's declared packages."""
-    upper, stack = os.path.join(STATE_DIR, name, "upper"), helper_module("locachy_stack")
+    if not locachy_config.valid_app_name(name):
+        print(f"locachy-pkg: invalid container name: {name}", file=sys.stderr)
+        return 1
+    upper = os.path.join(STATE_DIR, name, "upper")
     conf = read_conf(os.path.join(CONF_DIR, name + ".conf"))
-    files = [item for pkg in (conf.get("package", "") + " " + conf.get("extras", "")).split()
-             for item in stack.package_files(pkg, [upper, "/"])]
+    files = [item for pkg in locachy_apps.packages(conf).split() for item in locachy_stack.package_files(pkg, [upper, "/"])]
     seen = set()
     for root, p in files:
         if not (p.startswith("usr/share/applications/") and p.endswith(".desktop")):
@@ -1555,12 +1540,11 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=(), *, target_vers
             for line in output.splitlines():
                 if (m := pattern.search(line)) and m[4] in foreign and m[4] in aur:
                     blockers.setdefault(m[4], []).append(m[1])
-    records = helper_module("locachy_stack").local_db_records(LOCAL_DB) if os.path.isdir(LOCAL_DB) else {}
+    records = locachy_stack.local_db_records(LOCAL_DB) if os.path.isdir(LOCAL_DB) else {}
     py_ver = (target_versions or {}).get("python") or records.get("python", {}).get("version", "")
     if py_ver and (py_m := re.match(r"^(?:\d+:)?(\d+\.\d+)(?:\.|-|$)", py_ver)):
         target_py = py_m.group(1)
         site_re = re.compile(r"^usr/lib/python(\d+\.\d+)/site-packages/")
-        parse_desc = helper_module("locachy_stack").parse_desc_file
         for name in foreign:
             if name not in aur or name not in records:
                 continue
@@ -1568,7 +1552,7 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=(), *, target_vers
             if os.path.islink(files_path) or not os.path.isfile(files_path):
                 continue
             try:
-                owned = parse_desc(files_path).get("FILES", [])
+                owned = locachy_stack.parse_desc_file(files_path).get("FILES", [])
             except OSError:
                 continue
             owned_set = set(owned)
@@ -1580,7 +1564,6 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=(), *, target_vers
 def aur_snapshot_entries(blockers, host, aur):
     """Pinned AUR rebuild entries stored in the transaction snapshot."""
     entries, patches_dir = {}, os.path.join(SRC, "aur-patches")
-    stack = helper_module("locachy_stack") if blockers else None
     for name in sorted(blockers):
         installed_version = host.get(name, "")
         rpc_version = aur.get(name, installed_version)
@@ -1589,7 +1572,7 @@ def aur_snapshot_entries(blockers, host, aur):
         entry = {
             "installed_version": installed_version, "target_version": target_version,
             "reason": blockers[name],
-            "provides": stack.local_db_records(LOCAL_DB, name=name, strict=True).get(name, {}).get("raw_provides", []),
+            "provides": locachy_stack.local_db_records(LOCAL_DB, name=name, strict=True).get(name, {}).get("raw_provides", []),
         }
         patch = os.path.join(patches_dir, name + ".sed")
         if os.path.isfile(patch) and not os.path.islink(patch):
@@ -1642,8 +1625,8 @@ def plan(check_source=True, apps_commit=None):
             recipes[name] = (candidates[name]["recipe_dir"] if name in candidates
                              else str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS)))
         git_candidates, git_locks = {}, {}
-        for name, baseline in baselines.items():
-            if name in tracked or name not in host or not os.path.isfile(os.path.join(baseline, "upstream.json")):
+        for name, baseline in _upstream_recipes(baselines).items():
+            if name in tracked or name not in host:
                 continue
             try:
                 eff, lock, git_candidates[name] = upstream.sync_git_candidate(name, baseline, LOCAL_RECORDS, net=in_net, activate=False)
@@ -1655,9 +1638,7 @@ def plan(check_source=True, apps_commit=None):
             STALE_TRACKED.pop(name, None)
         local_owned = local_names(recipes)
         local_rebuildable = local_owned - recipe_outputs(baselines).keys()
-        machine_missing = ([p for p in machine_module_packages(load_manifest(MANIFEST)) if p not in host]
-                           if os.path.isfile(MANIFEST) else [])
-        missing = declared_missing(host)
+        missing, machine_missing = _missing_targets(host)
         withdrawn = withdrawn_packages(host)
         declared = [n for n in dict.fromkeys(missing + machine_missing) if n in newest and n not in local_owned] + [*withdrawn]
         foreign = {n: v for n, v in host.items() if n not in newest and n not in local_owned}
@@ -1730,7 +1711,7 @@ def plan(check_source=True, apps_commit=None):
             if not built:
                 rows.append((name, "rebuild", "not built from its configuration yet", "", ""))
             else:
-                cpkgs = (conf.get("package", "") + " " + conf.get("extras", "")).split()
+                cpkgs = locachy_apps.packages(conf).split()
                 if sorted(cpkgs) != sorted(built.get("packages", "").split()):
                     rows.append((name, "rebuild", "its configuration names other packages",
                                  built.get("packages", ""), " ".join(cpkgs)))
@@ -1900,9 +1881,8 @@ def install_planned_missing(mine, tracked):
     update has succeeded. No sync: nothing is pruned or re-marked."""
     planned = {r[2] for r in mine if r[1] == "missing"}
     installed = local_packages(LOCAL_DB)
-    machine_missing = ([p for p in machine_module_packages(load_manifest(MANIFEST)) if p not in installed]
-                       if os.path.isfile(MANIFEST) else [])
-    missing = [n for n in dict.fromkeys(declared_missing(installed) + machine_missing) if n in planned]
+    leaves, machine = _missing_targets(installed)
+    missing = [n for n in dict.fromkeys(leaves + machine) if n in planned]
     if missing:
         print(f"===> Installing declared packages that are not installed: {' '.join(missing)}", flush=True)
         if rc := install_missing(missing, tracked, installed):
@@ -1958,8 +1938,8 @@ def apply_target(t, rows):
         what, commit = cat_rows[-1][2], cat_rows[-1][4]
         branch = what[len(APPS_CATALOG_ROW):] if what.startswith(APPS_CATALOG_ROW) else repo_url("apps", "", branch=True)
         try:
-            changed = helper_module("locachy_apps").apply(APPS_DIR, commit, CONF_DIR, TRUSTED_SIGNERS,
-                                                          repo_url("apps", DEFAULT_APPS_REPO), branch)
+            changed = locachy_apps.apply(APPS_DIR, commit, CONF_DIR, TRUSTED_SIGNERS,
+                                         repo_url("apps", DEFAULT_APPS_REPO), branch)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-pkg: app presets not updated, the installed catalog stays: {e}", file=sys.stderr)
             return 1
@@ -1970,10 +1950,8 @@ def apply_target(t, rows):
     if t == "host":
         installed, baselines = local_packages(LOCAL_DB), baseline_recipes()
         tracked = tracked_recipes(baselines)
-        git_tracked = {n for n, p in baselines.items()
-                       if n not in tracked and os.path.isfile(os.path.join(p, "upstream.json"))}
         blocking_aur = _blocking_host_aur(mine, getattr(rows, "prepared", None))
-        if ((set(tracked) | git_tracked) & set(installed)) or blocking_aur:
+        if ((_upstream_recipes(baselines).keys() | set(tracked)) & installed.keys()) or blocking_aur:
             if getattr(rows, "prepared", None) is None:
                 print("locachy-pkg: prepared host update failed: update plan has no prepared reference; Check again",
                       file=sys.stderr)
@@ -2002,8 +1980,7 @@ def apply_target(t, rows):
             return rc
         forget_withdrawn()
         recipes, installed = local_recipes(build=False), local_packages(LOCAL_DB)
-        local = {r[2] for r in mine if r[1] == "local"} | (
-            {n for n, _ in local_rebuilds(recipes, installed)} if local_names(recipes) else set())
+        local = {r[2] for r in mine if r[1] == "local"} | {n for n, _ in local_rebuilds(recipes, installed)}
         for name in sorted(local):
             if rc := build_local(name, recipes, baselines, "-i", "-r"):
                 return rc
@@ -2327,13 +2304,13 @@ def prune_caches():
     try:
         with locachy_config.file_lock(os.path.join(BUILDER_DIR, "lock"), nonblocking=True):
             built = transaction.package_outputs([BUILT_PACKAGES], newest=True, strict=False)
-            names, aur = {key.rsplit("-", 2)[0] for key in keep}, helper_module("locachy_aur")
+            names = {key.rsplit("-", 2)[0] for key in keep}
             deps = lambda info: [s for field in ("depend", "makedepend", "checkdepend") for s in info.get(field, ())]
             needed, wanted = set(), [s for _, info in built.values() if info["name"] in names for s in deps(info)]
             while wanted:
                 spec = wanted.pop()
                 for _, info in built.values():
-                    if info["name"] not in needed and aur.dep_satisfied_by(spec, info["name"], info["version"], info.get("provides", ())):
+                    if info["name"] not in needed and locachy_aur.dep_satisfied_by(spec, info["name"], info["version"], info.get("provides", ())):
                         needed.add(info["name"])
                         wanted += deps(info)
             kept = keep | {f"{info['name']}-{info['version']}" for _, info in built.values() if info["name"] in needed}

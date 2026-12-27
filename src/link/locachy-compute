@@ -17,10 +17,10 @@ Manages:
 """
 from __future__ import annotations
 
-import argparse, errno, hashlib, http.client, ipaddress, json, os, pwd, re, select, shlex, shutil
-import signal, socket, socketserver, ssl, stat, struct, subprocess, sys, tarfile, tempfile, termios
+import argparse, errno, hashlib, http.client, ipaddress, json, os, re, select, shlex, shutil
+import signal, socket, socketserver, ssl, stat, subprocess, sys, tarfile, tempfile, termios
 import threading, time, tty, urllib.parse, uuid
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial, wraps
@@ -77,15 +77,6 @@ def _as_compute_error(*kinds: type[BaseException], what: str = ""):
         raise ComputeError(f"{what}: {exc}" if what else str(exc)) from exc
 
 
-@contextmanager
-def _owned_fd(fd: int):
-    """Close fd when the block ends."""
-    try:
-        yield fd
-    finally:
-        os.close(fd)
-
-
 _abs_env = partial(locachy_sys.env_path, must_be_abs=True, err_cls=ComputeError, strip=False)
 
 
@@ -96,47 +87,17 @@ _ROOT_STORE = Path("/var/lib/locachy/compute")
 _MAINTENANCE_LOCK = ContextVar("compute_maintenance_lock", default=None)
 
 
-def _ensure_public_dir(path: Path, mode: int = 0o755, dir_fd: int | None = None, *,
-                       owner: tuple[int, int] | None = None, new: bool = False) -> int | None:
-    """Create and set mode through a pinned fd; new directories must still be ours and return the owned fd."""
-    with ExitStack() as stack:
-        if dir_fd is None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            dir_fd = os.open(path.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-            stack.callback(os.close, dir_fd)
-        try:
-            os.mkdir(path.name, mode, dir_fd=dir_fd)
-        except FileExistsError:
-            if new:
-                raise
-        try:
-            fd = os.open(path.name, _DIR_FLAGS, dir_fd=dir_fd)
-        except OSError as exc:
-            raise ComputeError(f"cannot use {path} as a directory: {exc.strerror} "
-                               "(a symlink or another file there is refused)") from exc
-        stack.callback(os.close, fd)
-        st = os.fstat(fd)
-        if new and st.st_uid != os.geteuid():
-            raise ComputeError(f"{path} changed while it was made")
-        if owner is not None:
-            os.fchown(fd, *owner)
-        if (owner is not None or st.st_uid == os.geteuid()) and stat.S_IMODE(st.st_mode) != mode:
-            os.fchmod(fd, mode)
-        if new:  # always beneath the caller's dir_fd, so only the new fd is on the stack
-            stack.pop_all()
-            return fd
-        return None
+_open_store_dir = partial(storage_mod.open_store_dir, err_cls=ComputeError)
 
 
 def _open_store_kind(kind: str, base: Path | None = None) -> int:
     """Open or create a private (0700) store subdirectory through no-follow fds.
-    Real host root hands the directory to the operator."""
+    Real host root hands the store and the directory to the operator."""
     base = compute_base() if base is None else base
-    _ensure_public_dir(base, 0o755)
-    with _owned_fd(os.open(base, _DIR_FLAGS)) as base_fd:
-        hand = _is_real_host_root() and os.environ.get("LOCACHY_COMPUTE_USERNS") != "root"
-        _ensure_public_dir(Path(kind), 0o700, base_fd, owner=_operator() if hand else None)
-        return os.open(kind, _DIR_FLAGS, dir_fd=base_fd)
+    hand = _is_real_host_root() and os.environ.get("LOCACHY_COMPUTE_USERNS") != "root"
+    owner = _operator() if hand else None
+    with locachy_sys.owned_fd(_open_store_dir(base, 0o755, owner=owner)) as base_fd:
+        return _open_store_dir(Path(kind), 0o700, base_fd, owner=owner)
 
 
 _storage_volume = lambda: "" if os.environ.get("LOCACHY_COMPUTE_BASE") or (v := _read_rc("compute_storage").strip()) in ("none", "off") else v
@@ -152,10 +113,9 @@ def compute_base() -> Path:
     base = mp / "locachy-compute"
     if os.geteuid() == 0 or os.access(base if base.exists() else base.parent, os.W_OK):
         with suppress(_MaintenanceBusy), _maintenance_guard():
-            _ensure_public_dir(base, 0o755)
             for sub in ("images", "envs", "vms"):
                 os.close(_open_store_kind(sub, base))
-            _ensure_public_dir(base / "data", 0o755)
+            os.close(_open_store_dir(base / "data", 0o755))
     return base
 
 
@@ -200,8 +160,8 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 def env_assignment(item: str) -> tuple[str, str]:
     """KEY=VALUE of an env variable for a container."""
-    key, sep, value = item.partition("=")
-    if not sep or not ENV_NAME_RE.match(key):
+    key, sep, value = item.partition("=") if isinstance(item, str) else ("", "", "")
+    if not sep or not ENV_NAME_RE.fullmatch(key):
         raise ComputeError(f"invalid environment variable {item!r}; expected KEY=VALUE with KEY [A-Za-z_][A-Za-z0-9_]*")
     if "\0" in value:
         raise ComputeError(f"environment variable {key} holds a NUL byte")
@@ -222,13 +182,13 @@ def _maintenance_guard(*, exclusive: bool = False):
             return
         raise _MaintenanceBusy("compute store operations are in progress; retry maintenance when they finish")
     # Keep the filename so an already-running serve and make.sh lock the same inode across upgrades.
-    path = compute_run() / "migrate.lock"
+    path, uid = compute_run() / "migrate.lock", os.geteuid()
     now = time.monotonic()
     missing = False
     spec = locachy_sys.LockSpec(mode=0o644, shared=not exclusive, create=False, writable=False)
     try:
         if not path.parent.exists():
-            _ensure_public_dir(path.parent, 0o711 if os.geteuid() == 0 else 0o700)
+            locachy_sys.ensure_dir(path.parent, 0o711 if uid == 0 else 0o700)
         try:
             lock = locachy_sys.flock_at(None, path, spec, deadline=now)
         except FileNotFoundError:
@@ -243,10 +203,10 @@ def _maintenance_guard(*, exclusive: bool = False):
         raise _MaintenanceBusy(message) from None
     except OSError as exc:
         hint = (_("; run 'locachy-compute repair-modes' as root or reboot")
-                if missing and exc.errno in (errno.EACCES, errno.EPERM) and os.geteuid() != 0 else "")
-        raise ComputeError(f"compute maintenance lock {path} cannot be created or opened by uid {os.geteuid()}: {exc}{hint}") from exc
+                if missing and exc.errno in (errno.EACCES, errno.EPERM) and uid != 0 else "")
+        raise ComputeError(f"compute maintenance lock {path} cannot be created or opened by uid {uid}: {exc}{hint}") from exc
     with lock:
-        if lock.stat.st_uid == os.geteuid() and stat.S_IMODE(lock.stat.st_mode) != 0o644:
+        if lock.stat.st_uid == uid and stat.S_IMODE(lock.stat.st_mode) != 0o644:
             os.fchmod(lock.fd, 0o644)
         token = _MAINTENANCE_LOCK.set(exclusive)
         try:
@@ -263,22 +223,9 @@ def _store_operation(func):
     return guarded
 
 
-def _write_lock_pid(fd: int, pid: int) -> None:
-    with suppress(OSError):
-        data = f"{pid}\n".encode("ascii")
-        os.pwrite(fd, data, 0)
-        os.ftruncate(fd, len(data))
-
-
-def _read_runtime_record(name, size=64, *, dir_fd=None, single_link=False, as_pid=False):
-    """Read a bounded regular record (or its leading positive PID) without following symlinks or blocking."""
-    with _owned_fd(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)) as fd:
-        st = os.fstat(fd)
-        raw = os.pread(fd, size, 0) if stat.S_ISREG(st.st_mode) and (not single_link or st.st_nlink == 1) else b""
-    if not as_pid:
-        return raw
-    text = raw.decode("ascii", errors="replace")
-    first = text.splitlines()[0].strip() if text else ""
+def _read_pid(name, dir_fd):
+    raw = config_mod.read_record_bytes(name, dir_fd=dir_fd, policy=config_mod.RecordPolicy(64))
+    first = raw.decode("ascii", errors="replace").partition("\n")[0].strip()
     return (int(first) or None) if first.isdigit() else None
 
 
@@ -297,38 +244,36 @@ def _acquire_state_lock(kind: str, name: str, *, deadline: float | None = None):
     lock_name, wait = f"{kind}.lock", _ENV_LOCK_WAIT if kind == "env" else 0.0
     base = compute_base()
     lock_path = base / f"{kind}s" / name / lock_name
-    try:
-        dir_fd = locachy_sys.open_dir_nofollow(base, f"{kind}s", name, search_ancestors=True)
-    except FileNotFoundError as exc:
-        raise ComputeError(not_found_msg) from exc
-    except OSError as exc:
-        raise ComputeError(f"refusing the {kind} directory {lock_path.parent}: {exc.strerror} (a symlink or "
-                           "another file on the way is refused)") from exc
     with ExitStack() as stack:
-        stack.callback(os.close, dir_fd)
+        try:
+            dir_fd = stack.enter_context(locachy_sys.owned_fd(
+                locachy_sys.open_dir_nofollow(base, f"{kind}s", name, search_ancestors=True)))
+        except FileNotFoundError as exc:
+            raise ComputeError(not_found_msg) from exc
+        except OSError as exc:
+            raise ComputeError(f"refusing the {kind} directory {lock_path.parent}: {exc.strerror} (a symlink or "
+                               "another file on the way is refused)") from exc
+        uid, app_uid = os.geteuid(), _app_uid()
+        owner = (app_uid, -1) if uid == 0 and (_is_real_host_root() or os.environ.get("LOCACHY_COMPUTE_APP_UID")) else None
         until = time.monotonic() + wait
         try:
             lock = stack.enter_context(locachy_sys.flock_at(
-                dir_fd, lock_name, locachy_sys.LockSpec(owners=frozenset({os.geteuid(), _app_uid()})),
-                deadline=until if deadline is None else min(until, deadline)))
+                dir_fd, lock_name, locachy_sys.LockSpec(owners=frozenset({uid, app_uid})),
+                deadline=until if deadline is None else min(until, deadline),
+                owner=owner, mode=0o600 if uid in (0, app_uid) else None, write_pid=True))
         except BlockingIOError:
             holder = None
-            with suppress(OSError):
-                holder = _read_runtime_record(lock_name, dir_fd=dir_fd, single_link=True, as_pid=True)
+            with suppress(OSError, ValueError):
+                holder = _read_pid(lock_name, dir_fd)
             raise ComputeError(f"{kind} busy: {name}{f' (held by pid {holder})' if holder is not None else ''}") from None
+        except FileNotFoundError as exc:
+            raise ComputeError(not_found_msg) from exc
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ComputeError(f"refusing symlink lock file: {lock_path}") from exc
-            if exc.errno == errno.ENOENT:
-                raise ComputeError(not_found_msg) from exc
             raise ComputeError(_("cannot lock {path}: {error}").format(path=lock_path, error=exc)) from exc
-
-        st = lock.stat
-        if (os.geteuid() == 0 or st.st_uid == os.geteuid()) and stat.S_IMODE(st.st_mode) != 0o600:
+        if uid not in (0, app_uid) and lock.stat.st_uid == uid and stat.S_IMODE(lock.stat.st_mode) != 0o600:
             os.fchmod(lock.fd, 0o600)
-        if os.geteuid() == 0 and (_is_real_host_root() or os.environ.get("LOCACHY_COMPUTE_APP_UID")):
-            os.fchown(lock.fd, _app_uid(), -1)
-        _write_lock_pid(lock.fd, os.getpid())
         # A real state directory holds its record (not a stale empty shell left after
         # a failed create or a removed record).
         try:
@@ -344,9 +289,8 @@ def _acquire_state_lock(kind: str, name: str, *, deadline: float | None = None):
 def _store_lock():
     """Serialize image and bind changes across envs. Acquire after a per-env lock, never before it."""
     base, owner = compute_base(), (_operator() if _is_real_host_root() else None)
-    _ensure_public_dir(base, 0o755, owner=owner)
-    spec = locachy_sys.LockSpec(owners=frozenset({0, os.geteuid(), owner[0] if owner is not None else _app_uid()}))
-    with _owned_fd(os.open(base, _DIR_FLAGS)) as dir_fd:
+    with locachy_sys.owned_fd(_open_store_dir(base, 0o755, owner=owner)) as dir_fd:
+        spec = locachy_sys.LockSpec(owners=frozenset({0, os.geteuid(), owner[0] if owner is not None else _app_uid()}))
         with _as_compute_error(OSError, what=f"cannot open image store lock {base / 'images.lock'}"):
             try:
                 lock = locachy_sys.flock_at(dir_fd, "images.lock", spec)
@@ -402,14 +346,31 @@ def _check_writable_mounts(env_name: str | None, mounts: list[dict[str, str]], *
                     raise ComputeError(f"refusing writable host mount {cand!r}: already reserved writable by env {inst.get('env')!r} ({resolved!r})")
 
 
+_BIND_SPECS = {
+    "mount": ("mount spec", "HOST:CONTAINER[:ro|:rw]"),
+    "--share": ("--share", "HOST_DIR:TAG[:ro|rw]"),
+    "--volume": ("--volume", "NAME[:TAG[:ro|rw]]"),
+}
+
+
+def _parse_bind(spec, kind):
+    """Parse the CLI bind tuple; registered container volumes use storage's own grammar."""
+    label, usage = _BIND_SPECS[kind]
+    volume = kind == "--volume"
+    parts = spec.split(":")
+    if not (1 if volume else 2) <= len(parts) <= 3:
+        raise ComputeError(f"invalid {label} {spec!r}; expected {usage}")
+    src, target, mode = parts + [""] * (3 - len(parts))
+    if len(parts) < 3 or (volume and not mode):
+        mode = "rw" if volume else "ro"
+    if mode not in ("ro", "rw"):
+        raise ComputeError(f"invalid {kind} mode {mode!r}; expected ro or rw")
+    return src, (target or src) if volume else target, mode
+
+
 def parse_mount_spec(spec: str) -> dict[str, str]:
     """Parse HOST:CONTAINER[:ro|:rw] (default ro) and enforce mount path policy."""
-    parts = spec.split(":")
-    if len(parts) not in (2, 3):
-        raise ComputeError(f"invalid mount spec {spec!r}; expected HOST:CONTAINER[:ro|:rw]")
-    host_raw, cont_raw, mode = parts[0], parts[1], (parts[2] if len(parts) == 3 else "ro")
-    if mode not in ("ro", "rw"):
-        raise ComputeError(f"invalid mount mode {mode!r}; expected ro or rw")
+    host_raw, cont_raw, mode = _parse_bind(spec, "mount")
     if not (os.path.isabs(host_raw) and os.path.isabs(cont_raw)):
         raise ComputeError(f"mount paths must be absolute: {spec!r}")
     host_real = _cdi_path(os.path.realpath(host_raw), "host mount path")
@@ -440,16 +401,13 @@ def resolve_volume_mount_spec(spec: str) -> dict[str, str]:
     """Parse NAME[:CONTAINER_PATH[:ro|rw]] and enforce storage volume role & mount state."""
     with _as_compute_error(storage_mod.StorageError):
         parsed = storage_mod.parse_compute_volume_spec(spec)
-        _vol, mp = storage_mod.resolve_compute_volume(parsed["name"], require_mounted=True)
-    host_real = _cdi_path(os.path.realpath(str(mp)), f"storage volume {parsed['name']!r} mountpoint")
-    if not os.path.isdir(host_real):
-        raise ComputeError(f"storage volume {parsed['name']!r} mountpoint does not exist: {host_real}")
-    return {
-        "volume": parsed["name"],
-        "host": host_real,
-        "target": _cdi_path(parsed["target"], "volume container path", target=True),
-        "mode": parsed["mode"],
-    }
+        name = parsed["name"]
+        _vol, mp = storage_mod.resolve_compute_volume(name, require_mounted=True)
+    host = _cdi_path(os.path.realpath(mp), f"storage volume {name!r} mountpoint")
+    if not os.path.isdir(host):
+        raise ComputeError(f"storage volume {name!r} mountpoint does not exist: {host}")
+    return dict(volume=name, host=host, mode=parsed["mode"],
+                target=_cdi_path(parsed["target"], "volume container path", target=True))
 
 
 def parse_device_spec(spec: str) -> dict[str, str]:
@@ -463,14 +421,19 @@ def parse_device_spec(spec: str) -> dict[str, str]:
     path = _cdi_path(cont_raw or host_raw, "--device container path", target=True)
     if ":" in host or ":" in path:
         raise ComputeError(f"--device {spec}: device paths cannot contain ':'")
-    try:
-        with _owned_fd(os.open(host, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)) as fd:
-            st = os.fstat(fd)
-    except OSError as exc:
-        raise ComputeError(f"--device {spec}: {host}: {exc.strerror}") from None
-    if not stat.S_ISCHR(st.st_mode):
-        raise ComputeError(f"--device {spec}: {host} is not a character device")
+    _require_char_device(host, f"--device {spec}: {host}")
     return {"host": host, "path": path}
+
+
+def _require_char_device(host, label, *, hint=""):
+    # Resolve the configured node first; O_PATH does not call the device driver's open.
+    try:
+        with locachy_sys.owned_fd(os.open(host, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)) as fd:
+            if stat.S_ISCHR(os.fstat(fd).st_mode):
+                return
+    except OSError as exc:
+        raise ComputeError(f"{label}: {exc.strerror}{hint}") from None
+    raise ComputeError(f"{label} is not a character device{hint}")
 
 
 def _root_manifest(root: Path) -> dict:
@@ -502,7 +465,7 @@ def _root_manifest(root: Path) -> dict:
             elif stat.S_ISREG(mode):
                 key = st.st_dev, st.st_ino
                 if key not in inodes:
-                    with _owned_fd(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)) as fd:
+                    with locachy_sys.owned_fd(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)) as fd:
                         if not os.path.samestat(st, os.fstat(fd)):
                             raise ComputeError(f"{root / rel} changed while being read")
                         inodes[key] = rel, config_mod.sha256_file(f"/proc/self/fd/{fd}")
@@ -577,13 +540,17 @@ def _sync_root_worker(old_id: str, new_id: str, mount_argv: list[str]) -> None:
             raise ComputeError(f"verification mismatch at {dst / bad}")
 
 
-def _host_resources() -> tuple[int, int]:
-    """Return (memory_bytes, online_cpus) for the host."""
-    return max(0, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")), max(1, os.sysconf("SC_NPROCESSORS_ONLN"))
-
-
-def node_status() -> dict:
-    """Return full live Compute Node state without failing if compute_storage is unmounted."""
+def node_status(*, storage_only=False) -> dict:
+    """Compute status, optionally just the selectable storage volumes."""
+    if storage_only:
+        info = dict(storage_volume=_storage_volume(), compute_base=str(compute_base()), available_volumes=[])
+        with suppress(storage_mod.StorageError):
+            for vol in storage_mod.load_config()["volumes"]:
+                if vol["role"] in ("shared", "compute"):
+                    mp = storage_mod.volume_mountpoint(vol["name"])
+                    info["available_volumes"].append(dict(name=vol["name"], role=vol["role"], mountpoint=str(mp),
+                                                          mounted=storage_mod.is_mountpoint(mp)))
+        return info
     rc_vals = _read_rc()
     storage = dict(volume=_storage_volume(), mounted=True, nosuid=False,
                    base="", free_bytes=0, total_bytes=0, error="")
@@ -616,7 +583,7 @@ def node_status() -> dict:
                 shared=True, create=False, writable=False), deadline=time.monotonic()).close()
         except BlockingIOError:
             daemon_running = True
-    mem_bytes, cpus = _host_resources()
+    mem_bytes, cpus = locachy_sys.host_resources()
     return {
         "service_enabled": bool(rc_vals.get("service_compute", "").strip()),
         "daemon_running": daemon_running,
@@ -635,7 +602,9 @@ def node_status() -> dict:
     }
 
 
-_cdi_dirs = lambda: [Path(d) for d in (os.environ.get("LOCACHY_COMPUTE_CDI_DIRS", "").split(":") if os.environ.get("LOCACHY_COMPUTE_CDI_DIRS", "") else DEFAULT_CDI_DIRS) if os.path.isabs(d)]
+def _cdi_dirs() -> list[Path]:
+    raw = "" if locachy_sys.is_host_init_root() else os.environ.get("LOCACHY_COMPUTE_CDI_DIRS", "")
+    return [Path(d) for d in (raw.split(":") if raw else DEFAULT_CDI_DIRS) if os.path.isabs(d)]
 
 
 def _cdi_path(raw: object, what: str, *, target: bool = False) -> str:
@@ -666,13 +635,32 @@ def parse_cdi_spec(obj: dict, origin: str = "spec") -> list[dict]:
             raise ComputeError(f"{origin}: invalid device entry {dev!r}")
         raw = {} if dev.get("containerEdits") is None else dev["containerEdits"]
         where = f"{origin} ({kind}{'=' + dev['name'] if idx else ''})"
-        edits: dict = {"env": [], "devices": [], "mounts": [], "skipped": []}
+        edits: dict = {"devices": [], "mounts": []}
         if not isinstance(raw, dict):
             raise ComputeError(f"{where}: containerEdits must be a mapping")
+        if raw.get("hooks") is not None:
+            hooks = raw["hooks"]
+            if not isinstance(hooks, list):
+                raise ComputeError(f"{where}: containerEdits.hooks must be a list")
+            allowed_names = {"prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"}
+            allowed_prefixes = ("/usr/bin/", "/usr/lib/", "/usr/libexec/", "/usr/local/bin/")
+            for hook in hooks:
+                if not isinstance(hook, dict):
+                    raise ComputeError(f"{where}: invalid hook entry {hook!r}")
+                hname = hook.get("hookName")
+                if not isinstance(hname, str) or hname not in allowed_names:
+                    raise ComputeError(f"{where}: invalid hookName {hname!r}")
+                hpath = _cdi_path(hook.get("path"), f"{where} hook path")
+                if not any(hpath.startswith(pfx) for pfx in allowed_prefixes):
+                    raise ComputeError(f"{where}: refusing CDI hook outside system binary paths: {hpath!r}")
+                for key in ("args", "env"):
+                    vals = hook.get(key)
+                    if vals is not None and (not isinstance(vals, list)
+                                             or not all(isinstance(v, str) and "\x00" not in v for v in vals)):
+                        raise ComputeError(f"{where}: invalid hook {key}: {vals!r}")
         for item in raw.get("env") or []:
-            if not isinstance(item, str) or "=" not in item or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", item):
-                raise ComputeError(f"{where}: invalid env entry {item!r}")
-            edits["env"].append(item)
+            with _as_compute_error(ComputeError, what=f"{where}: invalid env entry {item!r}"):
+                env_assignment(item)
         for node in raw.get("deviceNodes") or []:
             if not isinstance(node, dict):
                 raise ComputeError(f"{where}: invalid deviceNodes entry {node!r}")
@@ -685,12 +673,10 @@ def parse_cdi_spec(obj: dict, origin: str = "spec") -> list[dict]:
             opts = mnt.get("options") or []
             if not isinstance(opts, list) or not all(isinstance(o, str) and CDI_MOUNT_OPT_RE.match(o) for o in opts):
                 raise ComputeError(f"{where}: invalid mount options {opts!r}")
-            if (mtype := mnt.get("type") or "bind") not in ("bind", "none") and "bind" not in opts and "rbind" not in opts:
-                edits["skipped"].append(f"{where}: mount of type {mtype} at {mnt.get('containerPath')!r} (only bind mounts)")
-                continue
+            if (mnt.get("type") or "bind") not in ("bind", "none") and "bind" not in opts and "rbind" not in opts:
+                continue  # Only a bind mount has a host source to check; Podman applies them all.
             edits["mounts"].append({"host": _cdi_path(mnt.get("hostPath"), f"{where} mount hostPath"),
-                                    "path": _cdi_path(mnt.get("containerPath"), f"{where} mount containerPath", target=True),
-                                    "ro": "ro" in opts, "rbind": "rbind" in opts})
+                                    "path": _cdi_path(mnt.get("containerPath"), f"{where} mount containerPath", target=True)})
         if idx == 0:
             spec_edits = edits
         else:
@@ -702,29 +688,48 @@ def parse_cdi_spec(obj: dict, origin: str = "spec") -> list[dict]:
 def discover_cdi_devices() -> dict:
     """Every CDI device in the spec directories (later dirs override same name); unreadable specs are reported."""
     by_name, errors = {}, []
+    trusted = locachy_sys.is_host_init_root()
+    policy = config_mod.RecordPolicy(1 << 20, owners=frozenset({0}) if trusted else None,
+                                     forbidden_mode=0o022 if trusted else 0, single_link=False)
     for directory in _cdi_dirs():
-        for path in sorted(directory.iterdir()) if directory.is_dir() else ():
-            if path.suffix not in (".json", ".yaml", ".yml") or not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
+        try:
+            dfd = locachy_sys.open_dir_nofollow(directory, err_cls=ComputeError, search_ancestors=True)
+        except FileNotFoundError:
+            continue
+        except (ComputeError, OSError) as exc:
+            errors.append(str(exc))
+            continue
+        with locachy_sys.owned_fd(dfd):
+            if trusted:
                 try:
-                    obj = json.loads(text)
-                except ValueError:
-                    if path.suffix == ".json":
-                        raise ComputeError(f"{path}: not valid JSON") from None
+                    locachy_sys.check_trusted_path(dfd, want_dir=True,
+                        diagnostic=lambda _st: f"{directory}: refusing CDI directory not owned by root or writable by others")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+            for name in sorted(os.listdir(dfd)):
+                path = directory / name
+                if path.suffix not in (".json", ".yaml", ".yml"):
+                    continue
+                try:
+                    text = config_mod.read_record_bytes(name, dir_fd=dfd, policy=policy).decode("utf-8")
                     try:
-                        import yaml  # python-yaml: CDI generators write YAML by default
-                        obj = yaml.safe_load(text)
-                    except ImportError:
-                        raise ComputeError(f"{path}: a YAML CDI spec needs python-yaml (install it, or generate the spec as JSON)") from None
-                    except Exception as exc:
-                        raise ComputeError(f"{path}: not valid YAML: {exc}") from None
-                if not isinstance(obj, dict):
-                    raise ComputeError(f"{path}: a CDI spec is a mapping")
-                by_name.update({dev["name"]: dev for dev in parse_cdi_spec(obj, str(path))})
-            except (ComputeError, OSError) as exc:
-                errors.append(str(exc))
+                        obj = json.loads(text)
+                    except ValueError:
+                        if path.suffix == ".json":
+                            raise ComputeError(f"{path}: not valid JSON") from None
+                        try:
+                            import yaml  # python-yaml: CDI generators write YAML by default
+                            obj = yaml.safe_load(text)
+                        except ImportError:
+                            raise ComputeError(f"{path}: a YAML CDI spec needs python-yaml (install it, or generate the spec as JSON)") from None
+                        except Exception as exc:
+                            raise ComputeError(f"{path}: not valid YAML: {exc}") from None
+                    if not isinstance(obj, dict):
+                        raise ComputeError(f"{path}: a CDI spec is a mapping")
+                    by_name.update({dev["name"]: dev for dev in parse_cdi_spec(obj, str(path))})
+                except (OSError, ValueError, ComputeError) as exc:
+                    errors.append(str(exc) if isinstance(exc, ComputeError) else f"{path}: {exc}")
     return {"devices": [by_name[k] for k in sorted(by_name)], "errors": errors}
 
 
@@ -737,34 +742,31 @@ def select_gpu_devices(devices: list[dict]) -> list[dict]:
     return [d for kind in sorted(kinds) for d in ([x for x in kinds[kind] if x["device"] == "all"] or kinds[kind])]
 
 
-def resolve_gpu_edits() -> dict:
-    """The container edits --gpu applies, or ComputeError saying why none can be."""
+def gpu_probe(*, resolve=False) -> dict:
+    """Report CDI selections; for launch, resolve and validate their container edits."""
     found = discover_cdi_devices()
     chosen = select_gpu_devices(found["devices"])
+    if not resolve:
+        return {"cdi_dirs": [str(d) for d in _cdi_dirs()], "devices": [d["name"] for d in found["devices"]],
+                "gpu_devices": [d["name"] for d in chosen], "gpu_kinds": sorted({d["kind"] for d in chosen}),
+                "errors": found["errors"]}
     if not chosen:
         why = "; ".join(found["errors"]) if found["errors"] else "no spec defines a device of class gpu"
         raise ComputeError("--gpu needs a CDI GPU specification in "
                            + " or ".join(str(d) for d in _cdi_dirs())
                            + f" ({why}); generate one with your GPU vendor's CDI generator (tools/COMPUTE.md)")
-    edits: dict = {"env": [], "devices": [], "mounts": [], "skipped": list(found["errors"]),
-                   "names": [d["name"] for d in chosen]}
+    edits: dict = {"devices": [], "mounts": [], "names": [d["name"] for d in chosen]}
     seen_specs: set[str] = set()
     for dev in chosen:
         for src in ([dev["spec_edits"]] if dev["origin"] not in seen_specs else []) + [dev["edits"]]:
             seen_specs.add(dev["origin"])
-            for key in ("env", "devices", "mounts", "skipped"):
+            for key in ("devices", "mounts"):
                 edits[key].extend(src[key])
     for key in ("devices", "mounts"):
         edits[key] = list({item["path"]: item for item in edits[key]}.values())
     for node in edits["devices"]:
-        try:
-            st = os.stat(node["host"])
-        except OSError as exc:
-            raise ComputeError(f"CDI device node {node['host']} ({', '.join(edits['names'])}) is missing: "
-                               f"{exc.strerror}; regenerate the CDI spec or load the driver") from None
-        if not stat.S_ISCHR(st.st_mode):
-            raise ComputeError(f"CDI device node {node['host']} ({', '.join(edits['names'])}) is not a character "
-                               "device; only character devices are bound into an env")
+        _require_char_device(os.path.realpath(node["host"]), f"CDI device node {node['host']} ({', '.join(edits['names'])})",
+                             hint="; regenerate the CDI spec or load the driver")
     for mnt in edits["mounts"]:
         if not os.path.exists(mnt["host"]):
             raise ComputeError(f"CDI mount source {mnt['host']} ({', '.join(edits['names'])}) is missing; "
@@ -772,14 +774,7 @@ def resolve_gpu_edits() -> dict:
     return edits
 
 
-def gpu_probe() -> dict:
-    """Report CDI spec directories, all discovered devices, --gpu selections, and spec errors."""
-    found = discover_cdi_devices()
-    chosen = select_gpu_devices(found["devices"])
-    return {"cdi_dirs": [str(d) for d in _cdi_dirs()], "devices": [d["name"] for d in found["devices"]],
-            "gpu_devices": [d["name"] for d in chosen], "gpu_kinds": sorted({d["kind"] for d in chosen}),
-            "errors": found["errors"]}
-
+resolve_gpu_edits = partial(gpu_probe, resolve=True)
 
 GUEST_INIT_PATHS = ("/sbin/init", "/usr/sbin/init")  # a rootfs's own init: the first one present
 
@@ -789,18 +784,19 @@ def _new_store_dir(kind: str, name: str, *, prefix: str = "", check_existing: bo
     """Create a private (0700) store directory, or with prefix a staging one whose name PENDING holds;
     roll back its inode when the block fails or, for a staging one, while its name is still pending."""
     with ExitStack() as stack:
-        parent_fd = stack.enter_context(_owned_fd(_open_store_kind(f"{kind}s")))
+        parent = stack.enter_context(locachy_sys.owned_fd(_open_store_kind(f"{kind}s")))
         if check_existing:
-            _require_unused_name(parent_fd, name, _RECORD_LABEL[kind])
+            _require_unused_name(parent, name, _RECORD_LABEL[kind])
         pending = [f".{prefix}-{name}-{uuid.uuid4().hex}" if prefix else name]
-        fd = stack.enter_context(_owned_fd(_ensure_public_dir(Path(f"{kind}s", *pending), 0o700, parent_fd, new=True)))
+        fd = stack.enter_context(locachy_sys.owned_fd(
+            _open_store_dir(Path(pending[0]), 0o700, parent, new=True)))
         try:
-            yield (parent_fd, fd, pending) if prefix else fd
+            yield (parent, fd, pending) if prefix else fd
             if not prefix:
                 pending.clear()
         finally:
             if pending:
-                _remove_tree(parent_fd, pending[0], Path(pending[0]), fresh_fd=fd)
+                _remove_tree(parent, pending[0], Path(pending[0]), fresh_fd=fd)
 
 
 def _require_unused_name(dirfd, name, kind):
@@ -820,22 +816,15 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
         # An open regular source file prevents rename/FIFO attacks, but cannot
         # prevent another writer mutating it. Hash and load the same anonymous
         # snapshot, on the selected volume, never the source path.
-        with _owned_fd(os.open(source, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)) as source_fd:
+        with locachy_sys.owned_fd(os.open(source, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)) as source_fd:
             st = os.fstat(source_fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ComputeError(f"image source {label} is not a regular archive file (symlinks and directories are refused)")
             src = open(f"/proc/self/fd/{source_fd}", "rb")
         with src, tempfile.TemporaryFile(dir=f"/proc/self/fd/{stage_fd}") as archive:
-            remaining, hasher = st.st_size, hashlib.sha256()
-            while remaining:
-                chunk = src.read(min(1 << 20, remaining))
-                if not chunk:
-                    raise ComputeError(f"image source {label} became shorter while reading it")
-                archive.write(chunk)
-                hasher.update(chunk)
-                remaining -= len(chunk)
+            with _as_compute_error(EOFError):
+                computed_sha = locachy_sys.copy_sha256(src.read, archive.write, size=st.st_size, source=f"image source {label}")
             archive.flush()
-            computed_sha = hasher.hexdigest()
             if expected_sha256.lower() != computed_sha:
                 raise ComputeError(f"SHA-256 mismatch for {label}: expected {expected_sha256.lower()}, got {computed_sha}")
             archive.seek(0)
@@ -899,7 +888,7 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
                         "sha256": computed_sha, "verification": "catalog-sha256" if catalog_meta else "user-sha256",
                         "podman_image": image_id, "archive_kind": kind, "guest_init": guest_init, **(catalog_meta or {})}
                 owner = _operator() if _is_real_host_root() else None
-                config_mod.write_json_record("image.json", meta, locked=False, dir_fd=stage_fd, owner=owner)
+                _write_state_record("image", meta, stage_fd, owner=owner)
                 stage, = pending
                 if not os.path.samestat(os.fstat(stage_fd), os.stat(stage, dir_fd=images_fd, follow_symlinks=False)):
                     raise ComputeError(f"image {name}: staging directory changed while it was imported")
@@ -911,29 +900,9 @@ def image_import(name: str, source: str, *, source_label: str | None = None,
                 return meta
 
 
-def _validate_catalog_url(raw: str) -> str:
-    url = raw.strip().rstrip("/")
-    if not HTTPS_URL_RE.match(url):
-        raise ComputeError(f"catalog URL must be a valid https:// URL: {raw!r}")
-    if not urllib.parse.urlparse(url).netloc:
-        raise ComputeError(f"catalog URL missing host: {raw!r}")
-    return url
-
-
 _safe_stream_relpath = lambda raw: (
     raw if isinstance(raw, str) and raw and "\\" not in raw and not any(ch.isspace() for ch in raw)
     and not any(p in ("", ".", "..") for p in raw.split("/")) else None)
-
-
-def _select_simplestreams_images_path(index_obj: dict) -> str:
-    if not isinstance(index_obj, dict) or not isinstance(idx := index_obj.get("index"), dict):
-        raise ComputeError("invalid Simplestreams index.json: missing 'index' map")
-    for stream in idx.values():
-        if isinstance(stream, dict) and stream.get("datatype") == "image-downloads" and stream.get("format") == "products:1.0":
-            if not (rel := _safe_stream_relpath(stream.get("path"))):
-                raise ComputeError(f"unsafe Simplestreams stream path: {stream.get('path')!r}")
-            return rel
-    raise ComputeError("Simplestreams index.json has no image-downloads (products:1.0) stream")
 
 
 def parse_simplestreams_catalog(
@@ -994,7 +963,11 @@ def fetch_catalog(
     """Fetch (with atomic local caching) and parse Simplestreams v1 catalog entries."""
     raw = next((url for url in (catalog_url, os.environ.get("LOCACHY_COMPUTE_CATALOG_URL"),
                                 _read_rc("compute_image_catalog")) if url and url.strip()), DEFAULT_CATALOG_URL)
-    base_url = _validate_catalog_url(raw)
+    base_url = raw.strip().rstrip("/")
+    if not HTTPS_URL_RE.match(base_url):
+        raise ComputeError(f"catalog URL must be a valid https:// URL: {raw!r}")
+    if not urllib.parse.urlparse(base_url).netloc:
+        raise ComputeError(f"catalog URL missing host: {raw!r}")
     cpath = None
     with suppress(ComputeError):
         cpath = compute_base() / "catalog-cache.json"
@@ -1017,9 +990,17 @@ def fetch_catalog(
                 path, url = tmp_dir / name, f"{base_url}/{rel}"
                 dl(url, path, progress=False)
                 with _as_compute_error(ValueError, what=f"invalid JSON in {url}"):
-                    images_obj = config_mod.read_json(path, default=config_mod.RAISE_IF_MISSING)
-                if name == "index.json":
-                    rel = _select_simplestreams_images_path(images_obj)
+                    images_obj = config_mod.read_json_record(path, policy=config_mod.RecordPolicy(DOWNLOAD_MAX_BYTES))
+                if name != "index.json":
+                    continue
+                if not isinstance(images_obj, dict) or not isinstance(idx := images_obj.get("index"), dict):
+                    raise ComputeError("invalid Simplestreams index.json: missing 'index' map")
+                stream = next((item for item in idx.values() if isinstance(item, dict)
+                               and (item.get("datatype"), item.get("format")) == ("image-downloads", "products:1.0")), None)
+                if stream is None:
+                    raise ComputeError("Simplestreams index.json has no image-downloads (products:1.0) stream")
+                if not (rel := _safe_stream_relpath(stream.get("path"))):
+                    raise ComputeError(f"unsafe Simplestreams stream path: {stream.get('path')!r}")
             if not isinstance(images_obj, dict) or not isinstance(images_obj.get("products"), dict):
                 raise ComputeError(f"invalid Simplestreams images document from {base_url}/{rel}")
         if cpath is not None:
@@ -1136,7 +1117,6 @@ _store_record_policy = lambda: config_mod.RecordPolicy(
 def _list_records(kind: str, *, raw=False, enrich=False) -> list:
     """Read pinned, nonblocking records; raw mode returns directory names with their records or errors."""
     subdir, filename = f"{kind}s", f"{kind}.json"
-    kind = "VM" if kind == "vm" else kind
     base = compute_base()
     try:
         kind_fd = locachy_sys.open_dir_nofollow(base, subdir, search_ancestors=True)
@@ -1145,43 +1125,48 @@ def _list_records(kind: str, *, raw=False, enrich=False) -> list:
     except OSError as exc:
         raise ComputeError(f"cannot read {base / subdir}: {exc.strerror} (a symlink or another file "
                            "there is refused)") from exc
-    found: list[tuple[str, object]] = []
-    with _owned_fd(kind_fd):
+    records = []
+    label = "VM" if kind == "vm" else kind
+    with locachy_sys.owned_fd(kind_fd):
         policy = _store_record_policy()
         for entry in sorted(os.listdir(kind_fd)):
             if entry.startswith("."):
-                continue  # a staging directory or a temporary: never a record
+                continue  # staging and temporary entries are not records
             try:
                 fd = os.open(entry, _DIR_FLAGS, dir_fd=kind_fd)
             except PermissionError as exc:
-                found.append((entry, exc))
-                continue
+                rec = exc
             except OSError:
                 continue  # not a directory (a symlink is not one)
-            try:
-                with _owned_fd(fd), suppress(FileNotFoundError):
-                    found.append((entry, config_mod.read_json_record(filename, dir_fd=fd, policy=policy)))
-            except (OSError, ValueError) as exc:
-                found.append((entry, exc))
-    if raw:
-        return found
-    for entry, rec in found:
-        if isinstance(rec, PermissionError):
-            if kind not in _UNREADABLE_NOTED:
-                _UNREADABLE_NOTED.add(kind)
-                print(f"locachy-compute: some {kind} records in {base / subdir} are not readable by this user; "
-                      "the list is incomplete (the compute service hands the store to the operator when "
-                      "it starts: service_compute)", file=sys.stderr)
-        elif not isinstance(rec, dict):
-            print(f"locachy-compute: {kind} record {base / subdir / entry / filename} skipped: "
-                  f"{rec if isinstance(rec, Exception) else 'not a JSON object'}", file=sys.stderr, flush=True)
-    records = [rec for _entry, rec in found if isinstance(rec, dict)]
-    for rec in records if enrich else ():
+            else:
+                try:
+                    with locachy_sys.owned_fd(fd):
+                        rec = config_mod.read_json_record(filename, dir_fd=fd, policy=policy)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    rec = exc
+            if raw:
+                records.append((entry, rec))
+            elif isinstance(rec, dict):
+                records.append(rec)
+            elif isinstance(rec, PermissionError):
+                if kind not in _UNREADABLE_NOTED:
+                    _UNREADABLE_NOTED.add(kind)
+                    print(f"locachy-compute: some {label} records in {base / subdir} are not readable by this user; "
+                          "the list is incomplete (the compute service hands the store to the operator when "
+                          "it starts: service_compute)", file=sys.stderr)
+            else:
+                print(f"locachy-compute: {label} record {base / subdir / entry / filename} skipped: "
+                      f"{rec if isinstance(rec, Exception) else 'not a JSON object'}", file=sys.stderr, flush=True)
+    if raw or not enrich:
+        return records
+    for rec in records:
         if kind == "image":
             rec.setdefault("guest_init", "")
             continue
         name = str(rec.get("name") or "")
-        if kind == "VM":
+        if kind == "vm":
             rec["running"] = bool(NAME_RE.match(name) and _vm_pidfd(name, check=True))
         else:
             valid = NAME_RE.fullmatch(name)
@@ -1211,11 +1196,15 @@ def image_remove(name: str) -> None:
                                    f"{compute_base() / 'envs' / entry / 'env.json'} is unreadable or malformed ({rec})")
             if rec.get("image") == name:
                 raise ComputeError(f"image {name} is still used by env {str(rec.get('name') or entry)}")
-        with _owned_fd(_open_store_kind("images")) as images_fd:
+        with locachy_sys.owned_fd(_open_store_kind("images")) as images_fd:
             try:
                 os.stat(name, dir_fd=images_fd, follow_symlinks=False)
             except FileNotFoundError:
                 raise ComputeError(f"image not found: {name}") from None
+            # Podman's copy goes with the last record that names it.
+            ids = {entry: str(rec.get("podman_image")) for entry, rec in _list_records("image", raw=True) if isinstance(rec, dict)}
+            if SHA256_RE.fullmatch(image_id := ids.pop(name, "")) and image_id not in ids.values():
+                _podman("image", "rm", "--ignore", image_id, timeout=DOWNLOAD_MAX_SECONDS)
             _remove_tree(images_fd, name, compute_base() / "images" / name)
 
 
@@ -1224,14 +1213,16 @@ _RECORD_LABEL = {"image": "image", "env": "compute env", "vm": "compute VM"}
 
 def _check_state_dir(kind, name, fd):
     """Check the current name without reopening it for I/O or re-resolving the pinned fd."""
-    with _owned_fd(locachy_sys.open_dir_nofollow(compute_base(), f"{kind}s", search_ancestors=True, path_only=True)) as parent:
+    with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(compute_base(), f"{kind}s", search_ancestors=True, path_only=True)) as parent:
         if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
             raise ComputeError(f"the locked {_RECORD_LABEL[kind]} directory {name} changed")
 
 
-_write_state_record = lambda kind, meta, fd, *, expected=config_mod.ANY: config_mod.write_json_record(
-    f"{kind}.json", meta, locked=False, dir_fd=fd, expected=expected,
-    owner=((st := os.fstat(fd)).st_uid, st.st_gid) if os.geteuid() == 0 else None)
+def _write_state_record(kind, meta, fd, *, expected=config_mod.ANY, owner=config_mod.ANY):
+    if owner is config_mod.ANY:
+        st = os.fstat(fd) if os.geteuid() == 0 else None
+        owner = (st.st_uid, st.st_gid) if st else None
+    config_mod.write_json_record(f"{kind}.json", meta, locked=False, dir_fd=fd, expected=expected, owner=owner)
 
 
 def _load_record(kind: str, name: str, *, removal=False, dir_fd=None, expected=None) -> dict:
@@ -1239,12 +1230,9 @@ def _load_record(kind: str, name: str, *, removal=False, dir_fd=None, expected=N
     what = _RECORD_LABEL[kind]
     validate_name(name, f"{kind} name")
     try:
-        with ExitStack() as stack:
-            if dir_fd is None:
-                dir_fd = locachy_sys.open_dir_nofollow(compute_base(), f"{kind}s", name, search_ancestors=True)
-                stack.callback(os.close, dir_fd)
-            rec = config_mod.read_json_record(f"{kind}.json", dir_fd=dir_fd, policy=_store_record_policy(),
-                                              expected=expected)
+        with (nullcontext(dir_fd) if dir_fd is not None else locachy_sys.owned_fd(
+                locachy_sys.open_dir_nofollow(compute_base(), f"{kind}s", name, search_ancestors=True))) as fd:
+            rec = config_mod.read_json_record(f"{kind}.json", dir_fd=fd, policy=_store_record_policy(), expected=expected)
     except (OSError, ValueError) as exc:
         if isinstance(exc, FileNotFoundError):
             raise ComputeError(f"{what} not found: {name}") from None
@@ -1294,26 +1282,20 @@ def parse_cpu_limit(raw: object) -> str:
 def env_changes(values, previous=None):
     """Validate a new env's defaults or normalize just the supplied patch."""
     creating = previous is None
-    changes = {}
-    for key in ("gpu", "autostart", "net", "memory_max", "cpu_max", "workdir", "init"):
-        value = values[key]
-        if value is None and not creating:
-            continue
-        if key in ("gpu", "autostart"):
-            value = bool(value)
-        elif key == "net" and value not in ("locachy-net", "none"):
-            raise ComputeError(f"invalid network mode: {value!r}")
-        elif key == "memory_max" and value and not MEM_RE.match(value):
-            raise ComputeError(f"invalid memory limit: {value!r}")
-        elif key == "cpu_max":
-            value = parse_cpu_limit(value)
-        elif key == "workdir" and not os.path.isabs(value):
-            if not creating:
-                raise ComputeError(f"workdir must be absolute: {value!r}")
-            value = "/"
-        elif key == "init" and value:
-            value = _cdi_path(value, "guest init path", target=True)
-        changes[key] = value
+    changes = {key: values[key] for key in ("gpu", "autostart", "net", "memory_max", "cpu_max", "workdir", "init")
+               if creating or values[key] is not None}
+    if "net" in changes and changes["net"] not in ("locachy-net", "none"):
+        raise ComputeError(f"invalid network mode: {changes['net']!r}")
+    if (memory := changes.get("memory_max")) and not MEM_RE.match(memory):
+        raise ComputeError(f"invalid memory limit: {memory!r}")
+    if "workdir" in changes and not os.path.isabs(changes["workdir"]):
+        if not creating:
+            raise ComputeError(f"workdir must be absolute: {changes['workdir']!r}")
+        changes["workdir"] = "/"
+    for key, normalize in (("gpu", bool), ("autostart", bool), ("cpu_max", parse_cpu_limit),
+                           ("init", lambda v: _cdi_path(v, "guest init path", target=True) if v else v)):
+        if key in changes:
+            changes[key] = normalize(changes[key])
     for key, field, parse in (("mounts", "target", parse_mount_spec),
                               ("volumes", "name", resolve_volume_mount_spec),
                               ("devices", "path", parse_device_spec)):
@@ -1360,7 +1342,7 @@ def env_create(
             meta = {"version": 1, "name": name, "image": image, "created_at": now, "reset_at": now,
                     **changes, "env": env_map, "init": init}
             owner = _operator() if _is_real_host_root() else None
-            config_mod.write_json_record("env.json", meta, locked=False, dir_fd=env_fd, owner=owner)
+            _write_state_record("env", meta, env_fd, owner=owner)
             if owner is not None:
                 os.fchown(env_fd, *owner)
             return meta
@@ -1467,7 +1449,7 @@ def _cgroup_enter(rel: str, pid: int) -> None:
     shared Podman client group is made on first use; an env's or VM's exists."""
     if rel == _PODMAN_CLIENTS:
         # Traversable as _cgroup_setup leaves it, whatever the umask.
-        _ensure_public_dir(_cgroup_root(), 0o755)
+        os.close(_open_store_dir(_cgroup_root(), 0o755))
         _cgroup_setup(rel)
     (_cgroup_root() / rel / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
 
@@ -1513,89 +1495,11 @@ def _cgroup_setup(group=None):
                 return None
             raise ComputeError(f"cannot create cgroup {cg}: {exc}") from exc
     with _as_compute_error(OSError, what=f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}"):
-        _ensure_public_dir(root, 0o755)  # traversal is independent of the caller's umask
+        os.close(_open_store_dir(root, 0o755))  # traversal is independent of the caller's umask
         if (root / "cgroup.controllers").is_file():
             _enable_subtree(root, _CGROUP_CONTROLLERS, optional=_CGROUP_OPTIONAL_CONTROLLERS)
         elif not allow_missing:
             raise ComputeError(f"{root} is not a cgroup v2 directory")
-
-
-def _cgroup_wait_empty(cg: Path, timeout: float) -> bool:
-    try:
-        return locachy_sys.cgroup_wait_empty(cg, deadline=time.monotonic() + timeout, missing="gone")
-    except ValueError as exc:
-        raise OSError(errno.EINVAL, str(exc), cg / "cgroup.events") from exc
-
-
-@contextmanager
-def _cgroup_may_be_gone():
-    """End the block quietly when its group vanished meanwhile; every other error stays one."""
-    try:
-        yield
-    except OSError as exc:
-        if exc.errno not in _CGROUP_GONE:
-            raise
-
-
-def _cgroup_terminate(cg: Path, timeout: float, comm: str | None = None) -> bool:
-    """SIGTERM a cgroup tree's processes, or only those named comm, through pidfds; whether they ended in time."""
-    waiting, pending = select.poll(), set()
-    with ExitStack() as fds:
-        for top, _dirs, _files in os.walk(cg):
-            procs, opened = Path(top) / "cgroup.procs", {}
-            with _cgroup_may_be_gone(), ExitStack() as group_fds:  # a large tree has more processes than descriptors
-                for pid in [int(tok) for tok in procs.read_text(encoding="utf-8").split()]:
-                    with suppress(OSError):
-                        opened[pid] = fd = os.pidfd_open(pid)
-                        group_fds.callback(os.close, fd)
-                for pid in [int(tok) for tok in procs.read_text(encoding="utf-8").split()]:
-                    if (fd := opened.get(pid)) is None:
-                        continue
-                    with suppress(ProcessLookupError, FileNotFoundError, PermissionError):
-                        if comm is not None:
-                            actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
-                            if actual != comm[:15] or _pidfd_exited(fd):
-                                continue
-                        signal.pidfd_send_signal(fd, signal.SIGTERM)
-                        signal.pidfd_send_signal(fd, signal.SIGCONT)
-                        if timeout:
-                            fds.callback(os.close, kept := os.dup(fd))
-                            waiting.register(kept, select.POLLIN)
-                            pending.add(kept)
-        deadline = time.monotonic() + timeout
-        while pending and (left := deadline - time.monotonic()) > 0:
-            for fd, _ev in waiting.poll(int(left * 1000) + 1):
-                waiting.unregister(fd)
-                pending.remove(fd)
-        return not pending
-
-
-def _cgroup_tree_remove(cg: Path, timeout: float) -> None:
-    """Stop and reap a cgroup tree: SIGTERM and _CGROUP_STOP_GRACE to end, then cgroup.kill."""
-    deadline, grace = None, _CGROUP_STOP_GRACE
-    while True:
-        if not _cgroup_wait_empty(cg, 0):
-            if grace:
-                _cgroup_terminate(cg, 0)
-            if not _cgroup_wait_empty(cg, grace):
-                with _cgroup_may_be_gone():
-                    (cg / "cgroup.kill").write_text("1\n", encoding="utf-8")
-                if not _cgroup_wait_empty(cg, timeout):  # a group that is gone counts as empty
-                    raise OSError(errno.EBUSY, f"processes are still in {cg} {timeout:g} s after cgroup.kill")
-        grace = 0
-        try:
-            for child in sorted(p for p in cg.iterdir() if p.is_dir()):
-                _cgroup_tree_remove(child, timeout)
-            cg.rmdir()
-            return
-        except OSError as exc:
-            if exc.errno in _CGROUP_GONE:
-                return
-            if deadline is None:
-                deadline = time.monotonic() + timeout
-            if exc.errno != errno.EBUSY or time.monotonic() >= deadline:
-                raise
-        time.sleep(0.05)
 
 
 # Every Podman client runs in a compute group, never in its caller's (an SSH
@@ -1606,15 +1510,9 @@ def _cgroup_tree_remove(cg: Path, timeout: float) -> None:
 # it never counts as compute work (env-*, vm-*).
 _PODMAN_CLIENTS = "podman"
 _CGROUP_CLIENT_RE = re.compile(_PODMAN_CLIENTS + r"|env-[A-Za-z0-9][A-Za-z0-9._-]{0,63}/podman/launcher")
-# A VM's cgroup gets this grace after TERM before cgroup.kill.
-_CGROUP_STOP_GRACE = 2.0
 # Required controllers for limits; optional controllers delegated when offered by the parent.
 _CGROUP_CONTROLLERS = ("cpu", "memory")
 _CGROUP_OPTIONAL_CONTROLLERS = ("pids",)
-# What a group gone meanwhile gives: ENOENT by path, ENODEV on an open file.
-_CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
-
-
 _cgroup_direct = lambda: os.access(r if (r := _cgroup_root()).exists() else r.parent, os.W_OK)
 
 
@@ -1622,6 +1520,7 @@ _cgroup_direct = lambda: os.access(r if (r := _cgroup_root()).exists() else r.pa
 # the delegated instance cgroups and runtime directory.
 _ENV_RUNNING = "env {name} is running: {why}; stop it first: locachy-compute env stop {name}"
 SERVICE_DOWN = "compute service is not running (start service_compute)"
+_CHECK_LAST_START = "env {name}: verify its last start with locachy-compute env stop {name} first"
 
 
 def _refuse_while_stopping() -> None:
@@ -1633,11 +1532,7 @@ def _control_request(req: dict) -> dict:
     """One request to the compute service's local control socket."""
     path = compute_run() / "control"
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as s:
-            s.settimeout(5.0)
-            s.connect(str(path))
-            s.send(json.dumps(req).encode("utf-8"))
-            raw = s.recv(65536)
+        raw = locachy_sys.seqpacket_request(path, config_mod.json_bytes(req, indent=None, sort_keys=False, newline=False))
     except (FileNotFoundError, ConnectionRefusedError) as exc:
         raise ComputeError(SERVICE_DOWN) from exc
     except OSError as exc:
@@ -1656,8 +1551,9 @@ def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
     if conn is not None:
         with conn:
             conn.settimeout(5.0)
+            reply = {"ok": True}
             try:
-                pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                pid, uid, _gid = locachy_sys.unix_peer(conn)
                 if uid != _app_uid():
                     reply: dict = {"error": f"uid {uid} is not the compute operator"}
                 else:
@@ -1666,43 +1562,33 @@ def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
                         reply = {"error": "malformed request"}
                     elif req.get("op") == "prepare":
                         _delegate_instance(str(req.get("name", "")))
-                        reply = {"ok": True}
                     elif req.get("op") != "enter" or not _CGROUP_CLIENT_RE.fullmatch(name := str(req.get("name", ""))):
                         reply = {"error": "not a compute launcher or Podman client request"}
                     else:
-                        with _owned_fd(os.pidfd_open(pid)) as fd:
-                            if os.stat(f"/proc/{pid}").st_uid != uid or _pidfd_exited(fd):
+                        with locachy_sys.owned_fd(os.pidfd_open(pid)) as fd:
+                            if os.stat(f"/proc/{pid}").st_uid != uid or locachy_sys.pidfd_exited(fd):
                                 reply = {"error": f"pid {pid} is no longer uid {uid} or has exited"}
                             else:
                                 _cgroup_enter(name, pid)
-                                reply = {"ok": True}
             except Exception as exc:  # one bad request never stops the service
                 reply = {"error": f"{type(exc).__name__}: {exc}"}
             with suppress(OSError):
-                conn.send(json.dumps(reply).encode("utf-8"))
+                conn.send(config_mod.json_bytes(reply, indent=None, sort_keys=False, newline=False))
         return
     path = compute_run() / "control"
-    _ensure_public_dir(path.parent, 0o711)
-    path.unlink(missing_ok=True)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as srv:
-            srv.bind(str(path))
-            os.chmod(path, 0o666)
-            srv.listen(16)
-            srv.settimeout(1.0)
-            if not stop_event.is_set():
-                threading.Thread(target=_autostart_envs, args=(stop_event,), name="compute-autostart", daemon=True).start()
-            while not stop_event.is_set():
-                try:
-                    client, _addr = srv.accept()
-                except OSError:
-                    continue
-                try:
-                    threading.Thread(target=_control_listen, args=(None, client), name="compute-control", daemon=True).start()
-                except RuntimeError:  # no thread to be had: served here, in turn
-                    _control_listen(None, client)
-    finally:
-        path.unlink(missing_ok=True)
+    locachy_sys.ensure_dir(path.parent, 0o711)
+    with locachy_sys.seqpacket_listen(path, 0o666, backlog=16, timeout=1.0) as srv:
+        if not stop_event.is_set():
+            threading.Thread(target=_autostart_envs, args=(stop_event,), name="compute-autostart", daemon=True).start()
+        while not stop_event.is_set():
+            try:
+                client, _addr = srv.accept()
+            except OSError:
+                continue
+            try:
+                threading.Thread(target=_control_listen, args=(None, client), name="compute-control", daemon=True).start()
+            except RuntimeError:  # no thread to be had: served here, in turn
+                _control_listen(None, client)
 
 
 class LaunchOverrides:
@@ -1735,7 +1621,8 @@ def _instance_network(pid: int | None = None) -> list[str]:
     if locachy_sys.in_target_netns(ns):
         return []
     if not _is_real_host_root():
-        raise ComputeError(f"the caller must already be inside {ns}; enter it through the host's managed session")
+        raise ComputeError(f"this session is not on the network {ns} that the container uses: run the command with sudo, "
+                           "or turn on Settings > Networking > Terminal > Network in the terminal and open a new terminal")
     # ip netns exec remounts sysfs; Podman must see the host cgroup2 mount.
     return ["/usr/bin/nsenter", f"--net={ns_path}", "--"]
 
@@ -1821,16 +1708,18 @@ _PODMAN_STOP_SECONDS = 10
 def _podman_pause_pid() -> int | None:
     """Read the live operator's Podman pause PID through a pinned, no-follow directory path."""
     try:
-        with _owned_fd(locachy_sys.open_dir_nofollow(compute_run() / "envs", "podman", "libpod", "tmp", search_ancestors=True)) as fd:
-            pid = _read_runtime_record("pause.pid", dir_fd=fd, single_link=True, as_pid=True)
+        with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(compute_run() / "envs", "podman", "libpod", "tmp", search_ancestors=True)) as fd:
+            pid = _read_pid("pause.pid", fd)
         if pid is None:
             return None
         proc = f"/proc/{pid}"
         if Path(proc).exists() and (not _is_real_host_root() or os.stat(proc).st_uid == _operator()[0]):
             return pid
     except OSError as exc:
-        if exc.errno not in (errno.ENOENT, errno.ESRCH, errno.ENOTDIR, errno.EACCES, errno.ELOOP):
+        if exc.errno not in (errno.ENOENT, errno.ESRCH, errno.ENOTDIR, errno.EACCES, errno.ELOOP, errno.EINVAL):
             raise
+    except ValueError:
+        return None  # A runtime record larger than the PID bound is not a PID.
     return None
 
 
@@ -1858,8 +1747,7 @@ def _ensure_podman_store_mount() -> bool:
             root = compute_base() / "podman"
             try:
                 if host_root:
-                    os.close(_open_store_kind("podman", root.parent))
-                    changed = storage_mod.ensure_podman_suid_mount(root, owner_uid=_operator()[0])
+                    changed = storage_mod.prepare_podman_store(root.parent, _operator())
                 elif not root.is_dir() or storage_mod.path_has_nosuid(root):
                     return False
                 else:
@@ -1902,8 +1790,8 @@ def _instances_dir_ready() -> Path:
         if root:
             # Podman runs as the operator even for a root CLI call. The validated
             # run directory must be searchable before the service has started.
-            _ensure_public_dir(rdir.parent, 0o711)
-        _ensure_public_dir(rdir, 0o755, owner=_operator() if hand else None)
+            locachy_sys.ensure_dir(rdir.parent, 0o711)
+        os.close(_open_store_dir(rdir, 0o755, owner=_operator() if hand else None))
     except OSError as exc:
         if not root and not rdir.exists():
             raise ComputeError(SERVICE_DOWN) from exc
@@ -1925,15 +1813,13 @@ def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | Non
     if not os.access("/usr/bin/podman", os.X_OK) or not os.access("/usr/bin/crun", os.X_OK):
         raise ComputeError("rootless compute requires the compute module's Podman and crun packages")
     base = compute_base() / "podman"
-    _ensure_public_dir(base, 0o700, owner=(uid, gid) if root else None)
     runtime = _instances_dir_ready() / "podman"
-    # Podman requires an existing private XDG_RUNTIME_DIR. Open beneath the
-    # initialized run directory by fd so root never follows an operator symlink.
-    with _owned_fd(os.open(runtime.parent, _DIR_FLAGS)) as fd:
-        _ensure_public_dir(Path("podman"), 0o700, fd, owner=(uid, gid) if root else None)
-    home = pwd.getpwuid(uid).pw_dir
+    # Podman needs both directories private; _open_store_dir pins their parents and refuses symlink leaves.
+    for path in (base, runtime):
+        os.close(_open_store_dir(path, 0o700, owner=(uid, gid) if root else None))
+    home = locachy_sys.primary_user(uid).pw_dir
     enter = [*_self_argv, "_enter-cgroup", str(_cgroup_root() / _PODMAN_CLIENTS if cg is None else cg)]
-    drop = [] if operator_child else _operator_argv()
+    drop = locachy_sys.setpriv_argv(uid, gid) if root and not operator_child else []
     return [*(net_prefix or []), *enter, *drop, "/usr/bin/env", "-i", "-C", home,
             f"PATH={INSTANCE_PATH}", f"HOME={home}", f"XDG_RUNTIME_DIR={runtime}",
             f"TERM={os.environ.get('TERM', 'dumb')}", "/usr/bin/podman", "--remote=false", "--runtime=/usr/bin/crun",
@@ -2071,6 +1957,9 @@ def _instance_parent(name: str) -> str:
     cg = mount = _instance_cgroup(name)
     while mount.parent != mount and (mount.parent / "cgroup.controllers").is_file():
         mount = mount.parent
+    if mount == cg:  # a path made up from here would not be the one the instance was made with
+        raise ComputeError(f"env {name}: the control groups under {_cgroup_root()} cannot be seen from this session; "
+                           "nothing was changed. Start it from a session that has the host's /sys/fs/cgroup")
     return "/" + str(cg.relative_to(mount))
 
 
@@ -2078,19 +1967,19 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
     """Keep the env lock through launch, the store lock only through the bind reservation."""
     pending = _reserved_mounts(name)
     if pending and pending.get("preparing") is not True:
-        raise ComputeError(f"env {name}: verify its last start with locachy-compute env stop {name} first")
+        raise ComputeError(_CHECK_LAST_START.format(name=name))
     _refuse_while_stopping()
     launch, args, raw_mounts, volume_hosts = _prepare_instance(name, opts)
     net_prefix = launch.pop("net_prefix")
     reservation = _mount_reservation(name)
     _instances_dir_ready()
+    reserved = {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}
     with _store_lock():
         _refuse_while_stopping()
         _ensure_podman_store_mount()
         if _instance_running(name) is not None:
             raise ComputeError(_ENV_RUNNING.format(name=name, why="another instance cannot be started"))
         _check_writable_mounts(name, raw_mounts, volume_hosts=volume_hosts)
-        reserved = {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}
         config_mod.write_json_record(reservation, {**reserved, "preparing": True}, mode=0o644, locked=False)
     keep_reservation = False
     try:
@@ -2186,10 +2075,11 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         except (OSError, ValueError, ComputeError) as exc:
             try:
                 _podman("container", "stop", "--ignore", "--time=0", destination, timeout=5)
-                if _instance_running(name) or not _cgroup_wait_empty(cg, 1):
+                if _instance_running(name) or not locachy_sys.cgroup_wait_empty(
+                        cg, deadline=time.monotonic() + 1, missing="gone"):
                     raise ComputeError("runtime helpers or guest processes are still present")
                 keep_reservation = False
-            except (ComputeError, OSError) as stop_exc:
+            except (ComputeError, OSError, ValueError) as stop_exc:
                 raise ComputeError(f"{exc}; cannot clean up failed startup: {stop_exc}") from exc
             raise
     finally:
@@ -2262,7 +2152,10 @@ def env_stop(name: str, *, deadline: float | None = None) -> dict:
             if state["ExitCode"] != 0:
                 raise ComputeError(f"env {name}: guest shutdown failed (exit {state['ExitCode']})")
         if _reserved_mounts(name):
-            if not _cgroup_wait_empty(_instance_cgroup(name), _remaining(deadline, 1)):
+            with _as_compute_error(ValueError):
+                empty = locachy_sys.cgroup_wait_empty(_instance_cgroup(name), missing="gone",
+                                                       deadline=time.monotonic() + _remaining(deadline, 1))
+            if not empty:
                 raise ComputeError(f"env {name}: cannot clear its reservation while runtime processes are present")
             _mount_reservation(name).unlink()
         _autostart_note(name, "")
@@ -2277,7 +2170,7 @@ def _stop_all(timeout: int) -> int:
         raise ComputeError("stop-all requires host root and a timeout from 1 to 30 seconds")
     deadline = time.monotonic() + timeout
     run = compute_run()
-    _ensure_public_dir(run, 0o711)
+    locachy_sys.ensure_dir(run, 0o711)
     config_mod.write_json_record(run / "stopping", {"started_at": locachy_sys.utc_now()}, mode=0o644, locked=False)
     # A starter not yet visible here publishes its reservation before checking
     # the marker again; it cannot proceed to Podman start. Do not wait on the
@@ -2356,17 +2249,17 @@ _process_record = lambda pid: f"{pid} {Path('/proc/sys/kernel/random/boot_id').r
 
 def _vm_pidfd(name=None, *, record=None, check=False):
     """Pin a still-live process before checking its identity. Check-only callers keep no fd."""
-    with suppress(OSError, IndexError), ExitStack() as stack:
-        if record is None:
-            validate_name(name, "vm name")
-            path = compute_run() / f"vm-{name}" / "qemu.pid"
-            record = _read_runtime_record(path, 4096).decode("utf-8", errors="replace")
+    path = _vm_run_dir(name) / "qemu.pid" if record is None else None
+    with suppress(OSError, IndexError, ValueError, OverflowError), ExitStack() as stack:
+        if path is not None:
+            record = config_mod.read_record_bytes(path, policy=config_mod.RecordPolicy(4096, single_link=False)).decode(
+                "utf-8", errors="replace")
         parts = record.split()
         if len(parts) != 3 or not parts[0].isdigit() or (pid := int(parts[0])) <= 0:
             return None
         fd = os.pidfd_open(pid)
         stack.callback(os.close, fd)
-        if parts[1:] != _process_record(pid).split()[1:] or _pidfd_exited(fd):
+        if parts[1:] != _process_record(pid).split()[1:] or locachy_sys.pidfd_exited(fd):
             return None
         if check:
             return True
@@ -2375,28 +2268,27 @@ def _vm_pidfd(name=None, *, record=None, check=False):
     return None
 
 
-_pidfd_exited = lambda fd: bool(select.select([fd], [], [], 0)[0])
+def _vm_run_dir(name):
+    return compute_run() / f"vm-{validate_name(name, 'vm name')}"
 
 
-def _pidfd_stop(fd: int, what: str, timeout: float) -> None:
-    """SIGTERM+CONT then SIGKILL a pidfd (always closing fd); error if it still lives."""
-    with _owned_fd(fd):
-        if _is_real_host_root():
-            raise ComputeError(f"real root does not signal {what} by a pid a record names")
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
-        for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
-            try:
-                signal.pidfd_send_signal(fd, sig)
-                if sig == signal.SIGTERM:
-                    signal.pidfd_send_signal(fd, signal.SIGCONT)
-            except ProcessLookupError:
-                return
-            except PermissionError as exc:
-                raise ComputeError(f"cannot signal {what}: {exc}") from exc
-            if poller.poll(int(wait * 1000)):
-                return
-        raise ComputeError(f"{what} is still running")
+@_store_operation
+def vm_prepare_run(name):
+    """Hand off the stopped VM's runtime directory to its foreground user."""
+    if not _is_real_host_root():
+        raise ComputeError(_("preparing a foreground VM requires root"))
+    uid, gid = _operator()
+    with _vm_start_gate(name), _acquire_state_lock("vm", name):
+        rdir = _vm_run_dir(name)
+        if _vm_pidfd(name, check=True):
+            raise ComputeError(f"VM {name} is already running")
+        with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(rdir.parent, path_only=True)) as parent:
+            with locachy_sys.owned_fd(locachy_sys.open_checked_dir(rdir.name, dir_fd=parent, owner=None,
+                                                                  forbidden_mode=0, create_mode=0o700)) as fd:
+                if os.fstat(fd).st_uid not in (0, uid):
+                    raise ComputeError(_("unexpected owner of VM run directory {path}").format(path=rdir))
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o700)
 
 
 VM_DISPLAYS = ("none", "gtk", "sdl")
@@ -2422,30 +2314,13 @@ def vm_create(
     if not Path(base_disk).is_file():
         raise ComputeError(f"base qcow2 disk does not exist: {base_disk}")
     base_real = Path(base_disk).resolve()
-    parsed_shares, parsed_volumes, seen_tags = [], [], set()
-    for is_vol, items in ((False, shares or ()), (True, volumes or ())):
-        for raw in items:
-            parts = raw.split(":")
-            if len(parts) not in ((1, 2, 3) if is_vol else (2, 3)):
-                raise ComputeError(f"invalid --{'volume' if is_vol else 'share'} {raw!r}; expected "
-                                   + ("NAME[:TAG[:ro|rw]]" if is_vol else "HOST_DIR:TAG[:ro|rw]"))
-            src = parts[0]
-            tag = parts[1] if not is_vol else (parts[1] if len(parts) >= 2 and parts[1] else src)
-            mode = parts[2] if len(parts) == 3 and (parts[2] or not is_vol) else ("rw" if is_vol else "ro")
-            if mode not in ("ro", "rw"):
-                raise ComputeError(f"invalid --{'volume' if is_vol else 'share'} mode {mode!r}; expected ro or rw")
-            validate_name(tag, "share tag")
-            if is_vol:
-                entry = {"name": resolve_volume_mount_spec(src)["volume"], "tag": tag, "mode": mode}
-            else:
-                m = parse_mount_spec(f"{src}:/share/{tag}:{mode}")
-                if not os.path.isdir(m["host"]):
-                    raise ComputeError(f"share path must be a directory: {m['host']}")
-                entry = {"host": m["host"], "tag": tag, "mode": mode}
-            if tag in seen_tags:
-                raise ComputeError(f"duplicate share tag: {tag}")
-            seen_tags.add(tag)
-            (parsed_volumes if is_vol else parsed_shares).append(entry)
+    parsed_shares, parsed_volumes = [], []
+    for option, items, parsed, field in (("--share", shares, parsed_shares, "host"), ("--volume", volumes, parsed_volumes, "name")):
+        parsed.extend({field: src, "tag": tag, "mode": mode}
+                      for src, tag, mode in (_parse_bind(raw, option) for raw in items or ()))
+    resolved = _vm_resolve_shares({"name": name, "shares": parsed_shares, "volumes": parsed_volumes}, creating=True)
+    for entry, bind in zip(parsed_shares, resolved):
+        entry["host"] = bind["host"]
     if cloud_init and not Path(cloud_init).is_file():
         raise ComputeError(f"cloud-init image not found: {cloud_init}")
     with _store_lock():
@@ -2486,9 +2361,9 @@ def vm_build_argv(meta: dict, *, kvm: bool | None = None, display: str = "none",
         raise ComputeError(f"invalid LOCACHY_COMPUTE_AIO {aio!r}; expected io_uring or threads")
     if kvm is None:
         kvm = os.environ.get("LOCACHY_COMPUTE_KVM", "") != "0" and os.path.exists("/dev/kvm")
-    rdir = compute_run() / f"vm-{validate_name(meta['name'], 'vm name')}"
+    rdir = _vm_run_dir(meta["name"])
     with _as_compute_error(ValueError, RuntimeError):
-        socks = vm_mod.virtiofs_endpoints(_vm_resolve_shares(meta), rdir, "vfs") if share_socks is None else share_socks
+        socks = share_socks if share_socks is not None else vm_mod.virtiofs_endpoints(_vm_resolve_shares(meta), rdir, "vfs")
         is_user = meta.get("net") == "user"
         qemu = locachy_sys.arch_info()["qemu_bin"]
         return vm_mod.build_vm_argv(
@@ -2502,16 +2377,51 @@ def vm_build_argv(meta: dict, *, kvm: bool | None = None, display: str = "none",
             share_sockets=socks, enable_kvm=kvm)
 
 
+@contextmanager
+def _vm_start_gate(name, *, stop=False):
+    """A stop sends cancellation before joining the start/stop serialization gate."""
+    run = compute_run()
+    validate_name(name, "vm name")
+    fifo = f"vm-{name}.cancel"
+    with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(run, path_only=True)) as parent:
+        try:
+            with suppress(FileExistsError):
+                os.mkfifo(fifo, 0o600, dir_fd=parent)
+            channel = os.open(fifo, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        except PermissionError:
+            if not stop:
+                raise ComputeError(_("starting a detached VM requires access to {path}").format(path=run)) from None
+            yield None  # only the root-owned detached launch uses this channel
+            return
+        with locachy_sys.owned_fd(channel) as fd:
+            info = os.fstat(fd)
+            if not stat.S_ISFIFO(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o077:
+                raise ComputeError(_("unsafe VM cancellation channel: {path}").format(path=run / fifo))
+            if stop:
+                with suppress(BlockingIOError):  # already requested
+                    os.write(fd, b"stop")
+            with locachy_sys.flock_at(parent, f"vm-{name}.start.lock", locachy_sys.LockSpec()):
+                try:
+                    yield fd
+                finally:
+                    if stop:
+                        with suppress(BlockingIOError):
+                            os.read(fd, 65536)
+
+
 @_store_operation
 def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", detach=True):
-    with _acquire_state_lock("vm", name) as (vm_lock, fd, record):
+    with (_vm_start_gate(name) if detach else nullcontext()) as cancel_fd, \
+            _acquire_state_lock("vm", name) as (vm_lock, fd, record):
+        if cancel_fd is not None and locachy_sys.pidfd_exited(cancel_fd):
+            raise ComputeError(_("VM startup cancelled by stop"))
         meta = _load_record("vm", name, dir_fd=fd, expected=record)
         _check_state_dir("vm", name, fd)
         if _vm_pidfd(name, check=True):
             raise ComputeError(f"VM {name} is already running")
         if not shutil.which(qemu := locachy_sys.arch_info()["qemu_bin"]):
             raise ComputeError(f"{qemu} is not installed")
-        rdir = compute_run() / f"vm-{name}"
+        rdir = _vm_run_dir(name)
         shares = _vm_resolve_shares(meta)  # refuse malformed shares before creating anything
         cg = _cgroup_setup(f"vm-{name}") if detach else None
         if meta.get("shares"):
@@ -2525,24 +2435,13 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", detach=Tru
             if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") != "1":
                 raise ComputeError(f"not a cgroup v2 directory: {cg} (no cgroup.procs)")
             cg = None
-        prefix = [*([*_self_argv, "_enter-cgroup", str(cg)] if cg is not None else []), *_operator_argv(vm=True)]
+        prefix = [*([*_self_argv, "_enter-cgroup", str(cg)] if cg is not None else []), *_vm_operator_argv()]
         detached = False
-
-        def _wait_ready(proc, _helpers):
-            try:
-                vm_mod.wait_socket(rdir / "qmp.sock", proc=proc, timeout=10.0, require_socket_mode=True, label=f"QEMU of VM {name}")
-            except RuntimeError as exc:
-                if proc.poll() is None:
-                    raise ComputeError(f"VM {name} did not start: {exc}; see {rdir / 'qemu.log'}") from None
-            time.sleep(0.2)
-            if proc.poll() is not None:
-                log.seek(0)
-                raise ComputeError(f"VM {name} exited immediately ({proc.returncode}): {log.read().decode('utf-8', errors='replace').strip()}")
 
         with ExitStack() as stack:
             with _as_compute_error(OSError, what=f"VM run directory {rdir} cannot be created by uid {os.geteuid()}"):
                 rdir.mkdir(parents=True, mode=0o700, exist_ok=True)
-                rfd = stack.enter_context(_owned_fd(os.open(rdir, _DIR_FLAGS)))
+                rfd = stack.enter_context(locachy_sys.owned_fd(os.open(rdir, _DIR_FLAGS)))
             if _is_real_host_root():
                 os.fchown(rfd, 0, _operator()[1])
                 os.fchmod(rfd, 0o1770)
@@ -2565,13 +2464,15 @@ def vm_start(name: str, *, display: str = "none", qmp_sock: str = "", detach=Tru
                             rfd, "virtiofsd.pids", "".join(_process_record(p.pid) for p in helpers).encode("utf-8"),
                             0o644, dir_fsync=False)
                         if detach and helpers else None),
+                    # After VM launch the inherited locker is the QEMU process, not its launcher.
                     on_start=lambda proc: (
-                        detach and _write_lock_pid(vm_lock.fd, proc.pid),
+                        detach and locachy_sys.write_lock_pid(vm_lock.fd, proc.pid),
                         config_mod.atomic_write_bytes_at(rfd, "qemu.pid", _process_record(proc.pid).encode("utf-8"),
                                                          0o644, dir_fsync=False)),
                     qemu_options=dict(stdin=subprocess.DEVNULL, **(
                         dict(stdout=log, stderr=subprocess.STDOUT, pass_fds=(vm_lock.fd,)) if detach else {})),
-                    ready=_wait_ready if detach else None, detach=detach,
+                    qmp_ready=rdir / "qmp.sock" if detach else None, detach=detach,
+                    socket_owner=_operator() if _is_real_host_root() else None, cancel_fd=cancel_fd,
                     helper_grace=2.0, abort_on_signal=True)
                 if not detach:
                     return result
@@ -2596,46 +2497,59 @@ vm_run = partial(vm_start, detach=False)
 def vm_stop(name: str) -> dict:
     """Stop QEMU first (QMP when present, then SIGTERM in cgroup or verified pidfd),
     then virtiofsd daemons, then the VM's cgroup vm-NAME."""
-    _load_record("vm", name, removal=True)
-    rdir = compute_run() / f"vm-{name}"
-    cg = _cgroup_root() / f"vm-{name}"
-    result: dict = {"name": name, "running": False}
-    qemu_wait = 5.0
-    if not _is_real_host_root() and (rdir / "qmp.sock").is_socket():
-        with suppress(OSError, RuntimeError, ValueError):
-            vm_mod.qmp_shutdown(rdir / "qmp.sock", wait_s=qemu_wait, quit_after=True, timeout=2.0)
-    if (cg / "cgroup.procs").is_file():
-        with _as_compute_error(OSError, what=f"cannot stop VM {name} through its cgroup {cg}"):
-            if not (stopped := _cgroup_terminate(cg, qemu_wait, locachy_sys.arch_info()["qemu_bin"])):
-                result["killed"] = (f"QEMU of VM {name} did not exit within {qemu_wait:g} s of SIGTERM: its cgroup "
-                                    f"{cg} was killed (cgroup.kill), so guest writes it had not flushed are lost")
-            else:
-                daemon = ""
-                with suppress(RuntimeError):
-                    daemon = Path(vm_mod.find_virtiofsd()).name
-                stopped = not daemon or _cgroup_terminate(cg, _CGROUP_STOP_GRACE, daemon)
-            if not stopped:
-                with _cgroup_may_be_gone():
-                    (cg / "cgroup.kill").write_text("1\n", encoding="utf-8")
-    elif not _is_real_host_root() and (fd := _vm_pidfd(name)) is not None:
-        _pidfd_stop(fd, f"QEMU of VM {name} (VM not marked stopped)", 3.0)
-    with _as_compute_error(OSError, what=f"cannot remove cgroup {cg}"):
-        _cgroup_tree_remove(cg, 5.0)
-    if _vm_pidfd(name, check=True):
-        raise ComputeError(f"VM {name} runs outside its cgroup {cg} (vm run, in its app's cgroup): stop it from its app")
-    (rdir / "qemu.pid").unlink(missing_ok=True)
-    pfile = rdir / "virtiofsd.pids"
-    if not _is_real_host_root() and pfile.is_file():
-        for line in pfile.read_text(encoding="utf-8", errors="replace").splitlines():
-            if (fd := _vm_pidfd(record=line)) is not None:
-                _pidfd_stop(fd, f"virtiofsd {line.split()[0]} (its share is not released)", 2.0)
-    for path in (pfile, *rdir.glob("vfs-*.sock")):
-        path.unlink(missing_ok=True)
-    return result
+    with _vm_start_gate(name, stop=True):
+        _load_record("vm", name, removal=True)
+        rdir = _vm_run_dir(name)
+        cg = _cgroup_root() / f"vm-{name}"
+        result: dict = {"name": name, "running": False}
+        qemu_wait = 5.0
+        if not _is_real_host_root() and (rdir / "qmp.sock").is_socket():
+            with suppress(OSError, RuntimeError, ValueError):
+                vm_mod.qmp_shutdown(rdir / "qmp.sock", wait_s=qemu_wait, quit_after=True, timeout=2.0)
+        if (cg / "cgroup.procs").is_file():
+            with _as_compute_error(OSError, what=f"cannot stop VM {name} through its cgroup {cg}"):
+                if not (stopped := locachy_sys.cgroup_terminate(cg, qemu_wait, locachy_sys.arch_info()["qemu_bin"])):
+                    result["killed"] = (f"QEMU of VM {name} did not exit within {qemu_wait:g} s of SIGTERM: its cgroup "
+                                        f"{cg} was killed (cgroup.kill), so guest writes it had not flushed are lost")
+                else:
+                    daemon = ""
+                    with suppress(RuntimeError):
+                        daemon = Path(vm_mod.find_virtiofsd()).name
+                    stopped = not daemon or locachy_sys.cgroup_terminate(cg, locachy_sys.CGROUP_STOP_GRACE, daemon)
+                if not stopped:
+                    locachy_sys.cgroup_kill(cg, missing="gone")
+        elif not _is_real_host_root() and (fd := _vm_pidfd(name)) is not None:
+            with locachy_sys.owned_fd(fd), _as_compute_error(OSError, what=f"QEMU of VM {name} (VM not marked stopped)"):
+                locachy_sys.pidfd_stop(fd, 3.0)
+        with _as_compute_error(OSError, ValueError, what=f"cannot remove cgroup {cg}"):
+            locachy_sys.cgroup_terminate_and_remove(cg, 5.0)
+        if _vm_pidfd(name, check=True):
+            raise ComputeError(f"VM {name} runs outside its cgroup {cg} (vm run, in its app's cgroup): stop it from its app")
+        try:
+            rfd = locachy_sys.open_dir_nofollow(rdir, err_cls=ComputeError, search_ancestors=True)
+        except FileNotFoundError:
+            return result
+        with locachy_sys.owned_fd(rfd):
+            if not _is_real_host_root():
+                records = b""
+                try:
+                    records = config_mod.read_record_bytes("virtiofsd.pids", dir_fd=rfd, default=b"")
+                except (OSError, ValueError) as exc:
+                    print(f"locachy-compute: {rdir}/virtiofsd.pids ignored after stop: {exc}", file=sys.stderr)
+                for line in records.decode("utf-8", errors="replace").splitlines():
+                    if (fd := _vm_pidfd(record=line)) is not None:
+                        with (locachy_sys.owned_fd(fd), _as_compute_error(OSError,
+                              what=f"virtiofsd {line.split()[0]} (its share is not released)")):
+                            locachy_sys.pidfd_stop(fd, 2.0)
+            for entry in os.listdir(rfd):
+                if entry in ("qemu.pid", "virtiofsd.pids") or (entry.startswith("vfs-") and entry.endswith(".sock")):
+                    with suppress(FileNotFoundError, IsADirectoryError):
+                        os.unlink(entry, dir_fd=rfd)
+        return result
 
 
 def _app_uid() -> int:
-    raw = os.environ.get("LOCACHY_COMPUTE_APP_UID", "1000").strip()
+    raw = os.environ.get("LOCACHY_COMPUTE_APP_UID", str(locachy_sys.PRIMARY_UID)).strip()
     if not raw.isdigit():
         raise ComputeError(f"LOCACHY_COMPUTE_APP_UID must be a number: {raw!r}")
     return int(raw)
@@ -2646,7 +2560,7 @@ def _operator() -> tuple[int, int]:
     and the store belongs to it."""
     uid = _app_uid()
     try:
-        return uid, pwd.getpwuid(uid).pw_gid
+        return uid, locachy_sys.primary_user(uid).pw_gid
     except KeyError as exc:
         raise ComputeError(f"compute operator uid {uid} has no account") from exc
 
@@ -2665,7 +2579,7 @@ def _ensure_operator_subids() -> None:
     The idle check, usermod and podman system migrate run under the exclusive
     maintenance lock, so no store operation can start a container in between."""
     uid, _gid = _operator()
-    name = pwd.getpwuid(uid).pw_name
+    name = locachy_sys.primary_user(uid).pw_name
     initial = {k: locachy_sys.operator_subid_bounds(uid, k) for k in ("uid", "gid")}
     if all(entries and entries[0][1] - entries[0][0] >= _SUBID_MIN
            and sum(hi - lo for lo, hi in entries) >= _SUBID_PREFERRED for entries in initial.values()):
@@ -2765,15 +2679,14 @@ def _remove_tree(dirfd: int, name: str, path: Path, expect=None, *, fresh_fd=Non
     """Remove a real, pinned directory; a failed create cleans up only its own inode."""
     try:
         st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-        if fresh_fd is not None:
-            if os.path.samestat(os.fstat(fresh_fd), st):
-                shutil.rmtree(name, dir_fd=dirfd)
-            return
-        if not stat.S_ISDIR(st.st_mode):
+        if fresh_fd is None and not stat.S_ISDIR(st.st_mode):
             raise ComputeError(f"refusing to remove {path}: it is not a directory (a symlink or another file there is "
                                "refused, never followed)")
-        with _owned_fd(os.open(name, _DIR_FLAGS, dir_fd=dirfd)) as fd:
+        with (nullcontext(fresh_fd) if fresh_fd is not None else
+              locachy_sys.owned_fd(os.open(name, _DIR_FLAGS, dir_fd=dirfd))) as fd:
             if not os.path.samestat(st, os.fstat(fd)) or (expect is not None and not os.path.samestat(st, expect)):
+                if fresh_fd is not None:
+                    return
                 raise ComputeError(f"{path} changed while it was being removed; nothing was removed")
             shutil.rmtree(name, dir_fd=dirfd)
     except OSError as exc:
@@ -2783,22 +2696,20 @@ def _remove_tree(dirfd: int, name: str, path: Path, expect=None, *, fresh_fd=Non
             print(f"locachy-compute: cannot remove the unfinished {name}: {exc}", file=sys.stderr, flush=True)
 
 
-def _operator_argv(*, vm: bool = False) -> list[str]:
+def _vm_operator_argv() -> list[str]:
     """setpriv prefix dropping real root to operator uid/gid (plus /dev/kvm gid + no_new_privs for VMs)."""
     if not _is_real_host_root():
         return []
     uid, gid = _operator()
     kvm = 0
-    if vm:
-        with suppress(OSError):
-            kvm = os.stat("/dev/kvm").st_gid
-    groups = [f"--groups={kvm}" if kvm else "--clear-groups", *(["--no-new-privs"] if vm else [])]
-    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", *groups, "--"]
+    with suppress(OSError):
+        kvm = os.stat("/dev/kvm").st_gid
+    return locachy_sys.setpriv_argv(uid, gid, groups=(kvm,) if kvm else (), nnp=True)
 
 
-def _vm_resolve_shares(meta: dict) -> list[dict[str, str]]:
+def _vm_resolve_shares(meta: dict, *, creating=False) -> list[dict[str, str]]:
     """Validate directory and volume shares; recheck volume role and mount state at startup."""
-    name, shares = meta.get("name"), []
+    name, shares, seen = meta.get("name"), [], set()
     for key, src_k, default in (("shares", "host", "ro"), ("volumes", "name", "rw")):
         items = meta.get(key) or []
         if not isinstance(items, list):
@@ -2806,22 +2717,34 @@ def _vm_resolve_shares(meta: dict) -> list[dict[str, str]]:
         for idx, item in enumerate(items):
             entry = item if isinstance(item, dict) else {}
             src_val, tag, mode = entry.get(src_k), entry.get("tag"), entry.get("mode", default)
-            needs = [
-                *([("'host' (an absolute path)" if src_k == "host" else "'name' (a storage volume's name)")]
-                  if not isinstance(src_val, str) or not (os.path.isabs(src_val) if src_k == "host" else src_val) else []),
-                *([f"'tag' (a name: {NAME_RE.pattern})"] if not isinstance(tag, str) or not NAME_RE.match(tag) else []),
-                *(["'mode' (ro or rw)"] if mode not in ("ro", "rw") else []),
-            ]
-            if needs:
-                raise ComputeError(f"compute VM {name}: {key[:-1]} {idx} in its vm.json ({json.dumps(item)}) "
-                                   f"needs {' and '.join(needs)}; correct that entry in vm.json, or remove the VM (vm remove {name}) and create it again")
-            shares.append({"host": resolve_volume_mount_spec(src_val)["host"] if key == "volumes" else src_val, "tag": tag, "mode": mode})
+            if creating:
+                validate_name(tag, "share tag")
+            else:
+                fields = (
+                    (isinstance(src_val, str) and (os.path.isabs(src_val) if src_k == "host" else bool(src_val)),
+                     "'host' (an absolute path)" if src_k == "host" else "'name' (a storage volume's name)"),
+                    (isinstance(tag, str) and NAME_RE.match(tag), f"'tag' (a name: {NAME_RE.pattern})"),
+                    (mode in ("ro", "rw"), "'mode' (ro or rw)"),
+                )
+                if needs := [label for valid, label in fields if not valid]:
+                    raise ComputeError(f"compute VM {name}: {key[:-1]} {idx} in its vm.json ({json.dumps(item)}) "
+                                       f"needs {' and '.join(needs)}; correct that entry in vm.json, or remove the VM (vm remove {name}) and create it again")
+            target = f"/share/{tag}" if creating else "/share"
+            host = (resolve_volume_mount_spec(src_val)["host"] if key == "volumes"
+                    else parse_mount_spec(f"{src_val}:{target}:{mode}")["host"])
+            if creating:
+                if key == "shares" and not os.path.isdir(host):
+                    raise ComputeError(f"share path must be a directory: {host}")
+                if tag in seen:
+                    raise ComputeError(f"duplicate share tag: {tag}")
+                seen.add(tag)
+            shares.append(dict(host=host, tag=tag, mode=mode))
     return shares
 
 
 def _create_vm_overlay(name, base, fd):
     with _as_compute_error(RuntimeError, OSError, what=f"compute VM {name}"):
-        vm_mod.create_qcow2_overlay(base, VM_OVERLAY, dir_fd=fd, backing_format="qcow2", replace=True, prefix=_operator_argv(vm=True))
+        vm_mod.create_qcow2_overlay(base, VM_OVERLAY, dir_fd=fd, backing_format="qcow2", replace=True, prefix=_vm_operator_argv())
 
 
 @_store_operation
@@ -2876,7 +2799,7 @@ def _change_guest_state(name: str, *, kind: str, remove=False) -> dict | None:
             if _instance_running(name) is not None:
                 raise ComputeError(_ENV_RUNNING.format(name=name, why="this operation needs exclusive use of its writable root"))
             if _reserved_mounts(name):
-                raise ComputeError(f"env {name}: verify its last start with locachy-compute env stop {name} first")
+                raise ComputeError(_CHECK_LAST_START.format(name=name))
             if item := _podman_inspect(name):
                 _podman("container", "rm", item["Id"])
             if remove:
@@ -2888,14 +2811,17 @@ def _change_guest_state(name: str, *, kind: str, remove=False) -> dict | None:
                 parent = _open_store_kind("envs") if kind == "env" else locachy_sys.open_dir_nofollow(compute_base(), "vms", search_ancestors=True)
             except OSError as exc:
                 raise ComputeError(f"cannot remove compute VM {name}: {exc.strerror or exc} (a symlink or another file on the way is refused)") from exc
-            with _owned_fd(parent):
+            with locachy_sys.owned_fd(parent):
                 _remove_tree(parent, name, compute_base() / f"{kind}s" / name, os.fstat(fd))
             if kind == "vm":
-                rdir = compute_run() / f"vm-{name}"
+                rdir = _vm_run_dir(name)
                 try:
-                    with suppress(FileNotFoundError):
-                        shutil.rmtree(rdir)
-                except OSError as exc:
+                    with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(
+                            rdir.parent, err_cls=ComputeError, search_ancestors=True)) as rparent:
+                        _remove_tree(rparent, rdir.name, rdir)
+                except FileNotFoundError:
+                    pass
+                except (ComputeError, OSError) as exc:
                     print(f"locachy-compute: VM {name} is removed, its run directory {rdir} is not: {exc}", file=sys.stderr, flush=True)
             return None
         if kind == "vm":
@@ -2914,12 +2840,12 @@ vm_remove = partial(_change_guest_state, kind="vm", remove=True)
 
 # ---- OpenSSH ProxyJump Config Generator ----
 
+
 def _ssh_host_addresses() -> tuple[str, str]:
     ts_ip = lan_ip = ""
-    for entry in locachy_network.interface_addresses(family=socket.AF_INET):
+    for entry in locachy_network.select_interface_addresses(family=socket.AF_INET):
         ip = entry.address
-        if (entry.flags & {"tentative", "dadfailed"} or ip.is_multicast
-                or ip.is_loopback or ip.is_link_local or ip.is_unspecified or entry.scope not in (None, "", "global")):
+        if ip.is_multicast or ip.is_loopback or ip.is_link_local or entry.scope not in (None, "", "global"):
             continue
         if entry.ifname == "tailscale0":
             ts_ip = ts_ip or str(ip)
@@ -2954,7 +2880,7 @@ def _ssh_fields(host: str, user: str, port: int | None, prefix: str) -> dict:
     else:
         candidates = [os.environ.get("SUDO_USER", "").strip()]
         with suppress(KeyError, ComputeError):
-            candidates.append(pwd.getpwuid(_app_uid()).pw_name)
+            candidates.append(locachy_sys.primary_user(_app_uid()).pw_name)
         candidates.append(os.environ.get("USER", "").strip())
         user = next((c for c in candidates if c and SSH_USER_RE.fullmatch(c)), "user")
     port = _configured_tcp_port("ssh_port", 22) if port is None else int(port)
@@ -3000,36 +2926,63 @@ def _mtls_context(protocol: int, *, certfile: str, keyfile: str, cafile: str | N
 
 class _ComputeHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads, allow_reuse_address = True, True
+    _HANDSHAKE_LIMIT = 16  # Per listener, so unrelated bind addresses retain their own capacity.
+    _HANDSHAKE_TIMEOUT = 15.0  # Upper bound on a TLS handshake.
 
-    def __init__(self, bind_addr: tuple, family: int, get_ctx, peers_base: Path):
+    def __init__(self, bind_addr: tuple, family: int, get_ctx, peers_base: Path, *, bind_iface: str = ""):
         self.address_family, self._get_ctx, self.peers_base = family, get_ctx, peers_base
+        self._handshakes = threading.BoundedSemaphore(self._HANDSHAKE_LIMIT)
         super().__init__(bind_addr, _ComputeHandler, bind_and_activate=False)
         if family == socket.AF_INET6:
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if bind_iface and hasattr(socket, "SO_BINDTODEVICE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, bind_iface.encode("ascii") + b"\0")
         self.server_bind()
         self.server_activate()
 
-    def get_request(self):
-        newsock, fromaddr = self.socket.accept()
-        if (ctx := self._get_ctx()) is None:
-            newsock.close()
-            raise ssl.SSLError("no paired compute peers configured")
-        newsock.settimeout(15.0)
+    def paired_peer(self, tls):
+        return peers_mod.verify_compute_peer_cert(tls.getpeercert(binary_form=True) or b"", self.peers_base)
+
+    def process_request(self, request, client_address):
+        if not self._handshakes.acquire(blocking=False):
+            self.close_request(request)
+            return
         try:
-            tls_sock = ctx.wrap_socket(newsock, server_side=True)
-        except Exception:
-            newsock.close()
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handshakes.release()
             raise
-        tls_sock.settimeout(30.0)
-        return tls_sock, fromaddr
+
+    def process_request_thread(self, request, client_address):
+        tls = None
+        try:
+            try:
+                if (ctx := self._get_ctx()) is None:
+                    return
+                request.settimeout(self._HANDSHAKE_TIMEOUT)
+                try:
+                    tls = ctx.wrap_socket(request, server_side=True)
+                except (ssl.SSLError, TimeoutError, ConnectionError):
+                    return  # Incomplete or refused TLS is not an HTTP request.
+                if self.paired_peer(tls) is None:
+                    return
+                tls.settimeout(30.0)
+            finally:
+                self._handshakes.release()
+            super().process_request_thread(tls, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            (tls if tls is not None else request).close()
 
 
 # Method, path (braces capture a segment), service, optional CLI alias.
+# The same segment description binds request path arguments and registers CLI positionals.
 REMOTE_ROUTES = (
     ("GET", "/v1/health", lambda pbase, peer: dict(
         peer_id=peer["peer_id"], peer_name=peer["name"], hostname=socket.gethostname(),
         host_id=(peers_mod.load_host(pbase) or {}).get("host_id", ""),
-        cpus=(res := _host_resources())[1], memory_kb=res[0] // 1024,
+        cpus=(res := locachy_sys.host_resources())[1], memory_kb=res[0] // 1024,
         gpu_devices=gpu_probe()["gpu_devices"], envs=len(_list_records("env", enrich=True)),
         vms=len(_list_records("vm", enrich=True)),
         storage_volume=_storage_volume(),
@@ -3044,6 +2997,10 @@ REMOTE_ROUTES = (
 )
 
 
+_ROUTES = [(verb, path, parts, {i: p[1:-1] for i, p in enumerate(parts) if p.startswith("{")}, service, alias)
+           for verb, path, service, alias in REMOTE_ROUTES for parts in [path[1:].split("/")]]
+
+
 class _ComputeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     log_message = lambda self, format, *args: None
@@ -3051,8 +3008,9 @@ class _ComputeHandler(BaseHTTPRequestHandler):
     def _dispatch_remote(self, method: str) -> None:
         if not isinstance(self.connection, ssl.SSLSocket):
             status, payload = 403, {"error": "TLS required"}
-        elif (peer := peers_mod.verify_compute_peer_cert(
-                self.connection.getpeercert(binary_form=True) or b"", self.server.peers_base)) is None:
+        # Also recheck at dispatch: a peer may be revoked while an authenticated
+        # socket is open and the handler is waiting for its request.
+        elif (peer := self.server.paired_peer(self.connection)) is None:
             status, payload = 403, {"error": "peer not paired or revoked"}
         else:
             status, payload = 404, {"error": "not found"}
@@ -3064,12 +3022,10 @@ class _ComputeHandler(BaseHTTPRequestHandler):
                         raise ComputeError("request body too large")
                     if length and not isinstance(json.loads(self.rfile.read(length).decode("utf-8")), dict):
                         raise ComputeError("JSON object expected")
-                for verb, path, service, _alias in REMOTE_ROUTES:
-                    pattern = path[1:].split("/")
+                for verb, _path, pattern, params, service, _alias in _ROUTES:
                     if method == verb and len(parts) == len(pattern) and all(
-                            expected.startswith("{") or part == expected for part, expected in zip(parts, pattern)):
-                        args = ([part for part, expected in zip(parts, pattern) if expected.startswith("{")]
-                                if method == "POST" else (self.server.peers_base, peer))
+                            idx in params or part == expected for idx, (part, expected) in enumerate(zip(parts, pattern))):
+                        args = ([parts[idx] for idx in params] if method == "POST" else (self.server.peers_base, peer))
                         status, payload = 200, service(*args)
                         break
             except (ComputeError, ValueError) as exc:
@@ -3088,31 +3044,33 @@ class _ComputeHandler(BaseHTTPRequestHandler):
     do_POST = lambda self: self._dispatch_remote("POST")
 
 
-def discover_bind_endpoints(port: int, bind_tb: bool, tb_ifaces_override: list[str] | None = None) -> list[tuple[int, tuple]]:
-    """Return strictly scoped (family, sockaddr) bind endpoints:
-    tailscale0 addresses + optional thunderbolt-net fe80::%scope link-local.
-    Never returns 0.0.0.0 or ::.
-    """
+def discover_bind_endpoints(port: int, bind_tb: bool, tb_ifaces_override: list[str] | None = None,
+                            *, with_interfaces=False):
+    """Tailnet and optional Thunderbolt bind endpoints, with interfaces for SO_BINDTODEVICE."""
     try:
-        addresses = locachy_network.interface_addresses()
+        addresses = locachy_network.select_interface_addresses()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         _note(_("cannot discover compute bind addresses: {error}").format(error=locachy_sys.command_detail(exc)))
-        return []
-    endpoints: list[tuple[int, tuple]] = []
+        return {} if with_interfaces else []
+    ifaces: dict[tuple[int, tuple], str] = {}
     tb_allow = set(tb_ifaces_override or [])
     for entry in addresses:
         ip = entry.address
-        if ip.is_unspecified or entry.flags & {"tentative", "dadfailed"}:
-            continue
         if entry.ifname == "tailscale0":
             if entry.family == socket.AF_INET:
-                endpoints.append((socket.AF_INET, (str(ip), port)))
+                ifaces[(socket.AF_INET, (str(ip), port))] = entry.ifname
             elif not ip.is_link_local:
-                endpoints.append((socket.AF_INET6, (str(ip), port, 0, 0)))
+                ifaces[(socket.AF_INET6, (str(ip), port, 0, 0))] = entry.ifname
         elif (bind_tb and (entry.ifname in tb_allow or entry.driver == "thunderbolt-net")
               and entry.family == socket.AF_INET6 and ip.is_link_local and entry.ifindex > 0):
-            endpoints.append((socket.AF_INET6, (str(ip), port, 0, entry.ifindex)))
-    return endpoints
+            ifaces[(socket.AF_INET6, (str(ip), port, 0, entry.ifindex))] = entry.ifname
+    return ifaces if with_interfaces else list(ifaces)
+
+
+def _scoped_host(host, fallback=""):
+    address, sep, zone = host.partition("%")
+    zone = zone if sep else fallback
+    return address, int(zone) if zone.isdigit() else socket.if_nametoindex(zone) if sep or zone else 0
 
 
 def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None = None,
@@ -3144,23 +3102,17 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
         pid_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             serve_lock = locachy_sys.flock_at(None, pid_path, locachy_sys.LockSpec(
-                mode=0o644, owners=frozenset({os.geteuid()}), forbidden_mode=0o022), deadline=time.monotonic())
+                mode=0o644, owners=frozenset({os.geteuid()}), forbidden_mode=0o022), deadline=time.monotonic(), write_pid=True)
         except BlockingIOError:
             raise ComputeError(f"compute service is already running (serve lock {pid_path} is held)") from None
-        try:
-            os.ftruncate(serve_lock.fd, 0)
-            locachy_sys.write_all(serve_lock.fd, f"{os.getpid()}\n".encode("ascii"))
-        except BaseException:
-            serve_lock.close()
-            raise
 
     ssl_lock, ssl_state = threading.Lock(), [None, None]
     def get_ctx() -> ssl.SSLContext | None:
         with ssl_lock:
-            stamp = []  # what the context was made from: the host's key pair and the peer records
-            for path in (pbase / "host-cert.pem", pbase / "host-key.pem", *sorted((pbase / "peers").glob("*.json"))):
-                with suppress(OSError):
-                    stamp.append((path.name, (st := path.stat()).st_mtime_ns, st.st_size))
+            # Track replacement of the host keys or peer records even if the metadata is unchanged.
+            paths = [*(pbase / name for name in ("host.json", "host-cert.pem", "host-key.pem")),
+                     *sorted((pbase / "peers").glob("*.json"))]
+            stamp = [(path.name, locachy_sys.file_identity(path, with_meta=True)) for path in paths]
             if ssl_state[1] is not None and stamp == ssl_state[0]:
                 return ssl_state[1]
             host = peers_mod.load_host(pbase)
@@ -3184,31 +3136,31 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
     for spec in explicit_binds or ():
         if spec in ("0.0.0.0", "::", "*"):
             raise ComputeError("refusing wildcard bind address (0.0.0.0 / ::)")
-        host, sep, zone = spec.partition("%")
-        if sep:
-            explicit_desired.append((socket.AF_INET6, (str(ipaddress.IPv6Address(host)), port, 0,
-                                                       int(zone) if zone.isdigit() else socket.if_nametoindex(zone))))
-        else:
-            addr = ipaddress.ip_address(host)
-            if addr.is_loopback and not allow_loopback:
-                raise ComputeError("loopback bind requires --allow-loopback-test")
-            explicit_desired.append((socket.AF_INET6, (str(addr), port, 0, 0)) if addr.version == 6 else (socket.AF_INET, (str(addr), port)))
+        host, scope_id = _scoped_host(spec)
+        addr = ipaddress.IPv6Address(host) if "%" in spec else ipaddress.ip_address(host)
+        if addr.is_loopback and not allow_loopback and "%" not in spec:
+            raise ComputeError("loopback bind requires --allow-loopback-test")
+        explicit_desired.append((socket.AF_INET6, (str(addr), port, 0, scope_id)) if addr.version == 6
+                                else (socket.AF_INET, (str(addr), port)))
 
     try:
         first = True
         while first or not stop_event.is_set():
-            desired = explicit_desired if explicit_binds else discover_bind_endpoints(port, bind_tb=bind_tb, tb_ifaces_override=tb_ifaces_override)
-            for key in list(servers):
-                if key not in desired:
-                    srv = servers.pop(key)
-                    with suppress(OSError):
+            desired = (dict.fromkeys(explicit_desired, "") if explicit_binds else
+                       discover_bind_endpoints(port, bind_tb, tb_ifaces_override, with_interfaces=True))
+            for key in [key for key in servers if key not in desired]:
+                with suppress(OSError):
+                    with servers.pop(key) as srv:
                         srv.shutdown()
-                        srv.server_close()
             for fam, addr in desired:
                 if (fam, addr) in servers:
                     continue
+                bind_iface = desired[(fam, addr)]
+                if not bind_iface and fam == socket.AF_INET6 and len(addr) == 4 and addr[3] > 0:
+                    with suppress(OSError):
+                        bind_iface = socket.if_indextoname(addr[3])
                 try:
-                    srv = _ComputeHTTPServer(addr, fam, get_ctx, pbase)
+                    srv = _ComputeHTTPServer(addr, fam, get_ctx, pbase, bind_iface=bind_iface)
                 except OSError as exc:
                     print(f"locachy-compute: cannot bind {addr}: {exc}", file=sys.stderr, flush=True)
                     continue
@@ -3223,9 +3175,8 @@ def serve_daemon(*, port: int = DEFAULT_PORT, explicit_binds: list[str] | None =
     finally:
         stop_event.set()
         for srv in servers.values():
-            with suppress(OSError):
+            with suppress(OSError), srv:
                 srv.shutdown()
-                srv.server_close()
         if control is not None:
             control.join(timeout=6.0)
         serve_lock.close()
@@ -3239,9 +3190,7 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
     meta = json.loads((creds_dir / "peer.json").read_text(encoding="utf-8"))
     ctx = _mtls_context(ssl.PROTOCOL_TLS_CLIENT, certfile=str(creds_dir / "client-cert.pem"),
                         keyfile=str(creds_dir / "client-key.pem"), cafile=str(creds_dir / "host-cert.pem"))
-    connect_host, sep, zone = host.partition("%")
-    zone = zone if sep else scope_iface
-    scope_id = int(zone) if zone.isdigit() else socket.if_nametoindex(zone) if sep or zone else 0
+    connect_host, scope_id = _scoped_host(host, scope_iface)
     with ExitStack() as stack:
         if scope_id:
             raw_sock = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
@@ -3257,7 +3206,7 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
             raise ComputeError(f"host certificate fingerprint mismatch: {actual} != {meta['host_cert_sha256']}")
         conn = http.client.HTTPSConnection(connect_host, port=port, timeout=15.0, context=ctx)
         conn.sock = tls_sock
-        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        payload = config_mod.json_bytes(body, indent=None, sort_keys=False, newline=False) if body is not None else None
         headers = {"Content-Type": "application/json", "Content-Length": str(len(payload))} if payload is not None else {}
         conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
@@ -3272,12 +3221,29 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
 # ---- CLI ----
 
 _print_tsv = lambda *fields: print("\t".join(
-    str(f[0]).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()[:f[1]]
-    if isinstance(f, tuple) else str(f) for f in fields))
+    locachy_sys.clean_tsv(str(field[0]))[:field[1]] if isinstance(field, tuple) else str(field) for field in fields))
+
+# The Settings reader (settings-compute.inc) uses column positions, including the reserved env column.
+_TSV_RECORD_FIELDS = {
+    "image": (("name", 64), ("imported_at", 32), ("source", 160), ("verification", 24),
+              ("sha256", 16), ("guest_init", None), ("catalog_product", 96)),
+    "env": (("name", 64), ("image", 64), "gpu", ("net", 24), ("volumes", None), ("mounts", None),
+            ("memory_max", 32), ("cpu_max", 32), ("workdir", 120), "running", "pid", ("started_at", 32),
+            "reserved", ("devices", None), "autostart", ("error", 240), ("init", None)),
+    "vm": (("name", 64), "running", "memory_mb", "cpus", "ssh_port", ("ssh_user", 64)),
+}
+_BIND_COLUMNS = {"volumes": (("name", ""), ("target", ""), ("mode", "rw")),
+                 "mounts": (("host", ""), ("target", ""), ("mode", "ro")), "devices": (("host", ""), ("path", ""))}
 
 
 def _emit_text(kind: str, data, args) -> None:
-    if kind == "gpu":
+    if kind == "ssh-config":
+        print(data["config"], end="")
+    elif kind == "storage":
+        print(f"storage_volume: {data['storage_volume'] or 'none (root)'}\ncompute_base: {data['compute_base']}")
+        for vol in data["available_volumes"]:
+            print(f"  {vol['name']}\trole={vol['role']}\t{'mounted' if vol['mounted'] else 'unmounted'}\t{vol['mountpoint']}")
+    elif kind == "gpu":
         print(f"cdi_dirs={':'.join(data['cdi_dirs'])} devices={len(data['devices'])} gpu={len(data['gpu_devices'])}")
         for device in data["devices"]:
             print(f"  {'gpu' if device in data['gpu_devices'] else '   '} {device}")
@@ -3311,28 +3277,23 @@ def _emit_text(kind: str, data, args) -> None:
                 *((f"ssh_{k}", ssh[k]) for k in ("host", "user", "port", "prefix")),
             ):
                 _print_tsv("meta", k, (v, 240))
-            for it in data["images"]:
-                _print_tsv("image", (it.get("name", ""), 64), (it.get("imported_at", ""), 32), (it.get("source", ""), 160),
-                           (str(it.get("verification") or ""), 24), (str(it.get("sha256") or "")[:12], 16),
-                           (it.get("guest_init", ""), None), (it.get("catalog_product", ""), 96))
-            for it in data["envs"]:
-                vols, mounts, devices = (
-                    ",".join(":".join(f"{row.get(k, default)}" for k, default in fields) for row in (it.get(key) or []))
-                    for key, fields in (("volumes", (("name", ""), ("target", ""), ("mode", "rw"))),
-                                        ("mounts", (("host", ""), ("target", ""), ("mode", "ro"))),
-                                        ("devices", (("host", ""), ("path", ""))))
-                )
-                inst = it.get("instance") or {}
-                _print_tsv("env", (it.get("name", ""), 64), (it.get("image", ""), 64), int(bool(it.get("gpu"))),
-                           (it.get("net", "none"), 24), (vols, None), (mounts, None), (it.get("memory_max", ""), 32),
-                           (it.get("cpu_max", ""), 32), (it.get("workdir", "/"), 120),
-                           "" if inst.get("running") is None else int(inst["running"]), int(inst.get("pid") or 0),
-                           (inst.get("started_at", ""), 32), "",
-                           (devices, None), int(bool(it.get("autostart"))),
-                           (inst.get("error") or it.get("autostart_error", ""), 240), (it.get("init", ""), None))
-            for it in data["vms"]:
-                _print_tsv("vm", (it.get("name", ""), 64), int(bool(it.get("running"))),
-                           *(int(it.get(k) or 0) for k in ("memory_mb", "cpus", "ssh_port")), (it.get("ssh_user", ""), 64))
+            for record, fields in _TSV_RECORD_FIELDS.items():
+                for it in data[f"{record}s"]:
+                    row = it.copy()
+                    if record == "image":
+                        row.update(verification=str(it.get("verification") or ""), sha256=str(it.get("sha256") or "")[:12])
+                    elif record == "env":
+                        inst = it.get("instance") or {}
+                        row.update({key: ",".join(":".join(str(bind.get(k, default)) for k, default in columns)
+                                                  for bind in it.get(key) or ()) for key, columns in _BIND_COLUMNS.items()})
+                        row.update(gpu=int(bool(it.get("gpu"))), net=it.get("net", "none"), workdir=it.get("workdir", "/"),
+                                   running="" if inst.get("running") is None else int(inst["running"]), pid=int(inst.get("pid") or 0),
+                                   started_at=inst.get("started_at", ""), reserved="", autostart=int(bool(it.get("autostart"))),
+                                   error=inst.get("error") or it.get("autostart_error", ""))
+                    else:
+                        row.update(running=int(bool(it.get("running"))),
+                                   **{k: int(it.get(k) or 0) for k in ("memory_mb", "cpus", "ssh_port")})
+                    _print_tsv(record, *((row.get(f[0], ""), f[1]) if isinstance(f, tuple) else row[f] for f in fields))
         else:
             stor, gpu, cnt = (data[k] for k in ("storage", "gpu", "counts"))
             print(f"api: {'enabled' if data['service_enabled'] else 'disabled'} "
@@ -3374,7 +3335,7 @@ def _repair_modes(_args=None):
                     raise
                 yield None
                 return
-            with _owned_fd(fd):
+            with locachy_sys.owned_fd(fd):
                 st = os.fstat(fd)
                 if directory or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
                     pinned = f"/proc/self/fd/{fd}"
@@ -3392,7 +3353,7 @@ def _repair_modes(_args=None):
                 _instances_dir_ready()
             path = compute_base()
             if hand and not os.path.lexists(path):
-                _ensure_public_dir(path)
+                os.close(_open_store_dir(path, 0o755))
             with repair(None, path, directory=True) as base:
                 if base is not None:
                     if hand:
@@ -3408,10 +3369,13 @@ def _repair_modes(_args=None):
         _cgroup_setup()
 
 
+_OVERRIDE_OPTIONS = (("gpu", "gpu"), ("net", "net"), ("mounts", "mount"), ("volumes", "volume"),
+                     ("workdir", "workdir"), ("env", "env"), ("memory", "memory"), ("cpu", "cpu"))
+
+
 def _cli_shell(args, *, run=False):
     cmd = args.command or None
-    overrides = dict(gpu=args.gpu, net=args.net, mounts=args.mount, volumes=args.volume,
-                     workdir=args.workdir, env=args.env, memory=args.memory, cpu=args.cpu)
+    overrides = {key: getattr(args, option) for key, option in _OVERRIDE_OPTIONS}
     if run:
         if cmd is None:
             raise ComputeError("a command is required to run inside the compute container")
@@ -3439,14 +3403,10 @@ def _cli_shell(args, *, run=False):
     if args.console:
         if cmd:
             raise ComputeError("cannot pass a command with --console; serial console is interactive")
-        sock_path = compute_run() / f"vm-{name}" / "serial.sock"
+        sock_path = _vm_run_dir(name) / "serial.sock"
         with ExitStack() as stack:
-            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
             try:
-                with _owned_fd(os.open(sock_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)) as fd:
-                    if not stat.S_ISSOCK(os.fstat(fd).st_mode):
-                        raise OSError(errno.ENOTSOCK, "not a socket (a symlink or another file there is refused)")
-                    sock.connect(f"/proc/self/fd/{fd}")
+                sock = stack.enter_context(locachy_sys.connect_unix_socket(sock_path, timeout=None))
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     raise ComputeError(f"VM {name!r} serial console socket not found: {sock_path}") from None
@@ -3462,10 +3422,10 @@ def _cli_shell(args, *, run=False):
                     if stdin_fd in readable:
                         if not (data := os.read(stdin_fd, 4096)):
                             break
-                        detach_idx = data.find(b"\x1d")
-                        if payload := (data[:detach_idx] if detach_idx >= 0 else data):
+                        payload, detach, _rest = data.partition(b"\x1d")
+                        if payload:
                             sock.sendall(payload)
-                        if detach_idx >= 0:
+                        if detach:
                             break
                     if sock_fd in readable:
                         if not (data := sock.recv(4096)):
@@ -3485,75 +3445,69 @@ def _cli_shell(args, *, run=False):
                            *(["-i", args.identity] if args.identity else []), "127.0.0.1", *(cmd or [])], check=False).returncode
 
 
-def _cli_storage(args):
-    info = dict(storage_volume=_storage_volume(), compute_base=str(compute_base()), available_volumes=[])
-    with suppress(storage_mod.StorageError):
-        for vol in storage_mod.load_config()["volumes"]:
-            if vol["role"] in ("shared", "compute"):
-                mp = storage_mod.volume_mountpoint(vol["name"])
-                info["available_volumes"].append(dict(name=vol["name"], role=vol["role"], mountpoint=str(mp),
-                                                      mounted=storage_mod.is_mountpoint(mp)))
-    locachy_sys.emit_status(info, args, (
-        f"storage_volume: {info['storage_volume'] or 'none (root)'}\ncompute_base: {info['compute_base']}",
-        *(f"  {v['name']}\trole={v['role']}\t{'mounted' if v['mounted'] else 'unmounted'}\t{v['mountpoint']}"
-          for v in info["available_volumes"])), sort_keys=True)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    container_args = lambda mode: (
-        ("--gpu", dict(dest="gpu", action="store_true", default=False if mode == "create" else None)),
-        ("--no-gpu", dict(dest="gpu", action="store_false")),
-        ("--net", dict(choices=("locachy-net", "none"), default="locachy-net" if mode == "create" else None)),
-        *(item for key, help_kw in (("mount", {}), ("volume", dict(help="Storage volume NAME[:CONTAINER_PATH[:ro|rw]]")))
-          for item in ((f"--{key}", dict(action="append", default=None if mode == "set" else [], **help_kw)),
-                       *(((f"--clear-{key}s", dict(action="store_true")),) if mode == "set" else ()))),
-        *((("--memory", dict(default="" if mode == "create" else None)),
-           ("--cpu", dict(default="" if mode == "create" else None, help="CPU limit: cores (2, 1.5) or cpu.max QUOTA PERIOD")),
-           ("--workdir", dict(default="/" if mode == "create" else None)),
-           *((("--env", dict(action="append", default=[])),) if mode != "set" else ())) if mode != "start" else ()),
-    )
+    flag, app = dict(action="store_true"), dict(action="append", default=[])
+
+    create, modify, start, connect = "create", "set", "start", "connect"
+    container_args = {}
+    for mode in (create, modify, start, connect):
+        opts = container_args[mode] = [
+            ("--gpu", dict(**flag, default=False if mode == create else None)),
+            ("--no-gpu", dict(dest="gpu", action="store_false")),
+            ("--net", dict(choices=("locachy-net", "none"), default="locachy-net" if mode == create else None)),
+        ]
+        for key, help_text in (("mount", None), ("volume", "Storage volume NAME[:CONTAINER_PATH[:ro|rw]]")):
+            opts.append((f"--{key}", dict(action="append", default=None if mode == modify else [], help=help_text)))
+            if mode == modify:
+                opts.append((f"--clear-{key}s", flag))
+        if mode != start:
+            opts += [("--memory", dict(default="" if mode == create else None)),
+                     ("--cpu", dict(default="" if mode == create else None, help="CPU limit: cores (2, 1.5) or cpu.max QUOTA PERIOD")),
+                     ("--workdir", dict(default="/" if mode == create else None))]
+            if mode != modify:
+                opts.append(("--env", app))
+
     def bind(func, fields="", *, output=True, text=None, options=(), **aliases):
         pos, kw = fields.split(), {**{k: k for k in options}, **aliases}
-        def run_cmd(a):
-            data = func(*(getattr(a, k) for k in pos), **{d: getattr(a, k) for k, d in kw.items()})
-            if not output:  # an exit status (vm run's QEMU, stop-all's errors) is the command's
+
+        def run(args):
+            data = func(*(getattr(args, k) for k in pos), **{out: getattr(args, k) for k, out in kw.items()})
+            if not output:
                 return data if isinstance(data, int) else 0
-            if text is None:
-                return locachy_sys.print_json(data, indent=None)
-            if not a.json:
-                return text(data, a)
-            return locachy_sys.emit_status(data, a, (), sort_keys=True)
-        return run_cmd
-    list_command = lambda kind, **spec: dict(
-        json=True, func=bind(partial(_list_records, kind, enrich=True), text=partial(_emit_text, kind)), **spec)
+            if text is None or args.json:
+                return locachy_sys.print_json(data, indent=None if text is None else 2)
+            return _emit_text(text, data, args)
+
+        return run
 
     p = argparse.ArgumentParser(prog="locachy-compute", description="LOCachy headless compute node CLI.")
     p.set_defaults(prepare_store=False)
     name_arg, prep = (("name",),), dict(prepare_store=True)
-    flag, app = dict(action="store_true"), dict(action="append", default=[])
+
     cat_opts = (("--refresh", flag), ("--arch", {}), ("--variant", dict(default="default")), ("--all-variants", flag),
                 ("--catalog", dict(help="Override Simplestreams v1 catalog HTTPS base URL")))
+    catalog_fields = ("refresh", "arch", "variant", "all_variants")
     sha = ("--sha256", dict(default="", help="Expected SHA-256 hex digest"))
     images = {
         "import": dict(help="Import a rootfs, OCI, or Docker archive", defaults=prep,
                        func=bind(image_import, "name source", sha256="expected_sha256"), args=(("name",), ("source",), sha)),
         "catalog": dict(help="Query Simplestreams v1 base rootfs catalog", json=True,
-                        func=bind(fetch_catalog, text=partial(_emit_text, "catalog"), catalog="catalog_url",
-                                  options=("refresh", "arch", "variant", "all_variants", "search")),
+                        func=bind(fetch_catalog, text="catalog", catalog="catalog_url",
+                                  options=(*catalog_fields, "search")),
                         args=(*cat_opts, ("--search", dict(default="")), ("--tsv", flag))),
         "fetch": dict(help="Download, check SHA-256, and import a catalog rootfs or HTTPS tarball", defaults=prep,
                       func=bind(image_fetch, "ref", catalog="catalog_url",
-                                options=("name", "url", "sha256", "refresh", "arch", "variant", "all_variants")),
+                                options=("name", "url", "sha256", *catalog_fields)),
                       args=(("ref", dict(nargs="?")), ("--name", {}), ("--url", {}), sha, *cat_opts)),
-        "list": list_command("image", help="List imported images"),
-        "remove": dict(help="Remove an unused image", args=name_arg, func=bind(image_remove, "name", output=False), defaults=prep),
+        "list": {"help": "List imported images"},
+        "remove": {"help": "Remove an unused image", "op": image_remove},
     }
     envs = {
         mode: dict(help=help_text, defaults=prep, func=bind(
             handler, "name", options=("gpu", "net", "workdir", "autostart", "init"),
             mount="mounts", volume="volumes", device="devices", memory="memory_max", cpu="cpu_max",
             **({"image": "image", "env": "env_vars"} if mode == "create" else {f"clear_{k}": f"clear_{k}" for k in ("mounts", "volumes", "devices")})),
-            args=(*name_arg, *init_args, *container_args(mode),
+            args=(*name_arg, *init_args, *container_args[mode],
                   ("--device", dict(action="append", default=[] if mode == "create" else None)),
                   *((("--clear-devices", flag),) if mode == "set" else ()),
                   ("--autostart", dict(dest="autostart", action="store_true", default=False if mode == "create" else None)),
@@ -3564,13 +3518,13 @@ def build_parser() -> argparse.ArgumentParser:
         )
     }
     envs.update({
-        "list": list_command("env", help="List compute environments"),
-        "reset": dict(help="Discard writable root, preserving base image and host data", args=name_arg, defaults=prep, func=bind(env_reset, "name")),
-        "remove": dict(help="Remove a compute environment", args=name_arg, defaults=prep, func=bind(env_remove, "name", output=False)),
-        "start": dict(help="Start the env's instance", args=(*name_arg, *container_args("start")), defaults=prep,
+        "list": {"help": "List compute environments"},
+        "reset": {"help": "Discard writable root, preserving base image and host data", "op": env_reset},
+        "remove": {"help": "Remove a compute environment", "op": env_remove},
+        "start": dict(help="Start the env's instance", args=(*name_arg, *container_args["start"]), defaults=prep,
                       func=lambda a: locachy_sys.print_json({k: inst.get(k) for k in ("env", "pid", "started_at")} if (
-                          inst := env_start(a.name, LaunchOverrides(gpu=a.gpu, net=a.net, mounts=a.mount, volumes=a.volume))) else {}, indent=None)),
-        "stop": dict(help="Stop the env's instance", args=name_arg, defaults=prep, func=bind(env_stop, "name")),
+                          inst := env_start(a.name, LaunchOverrides(**{k: getattr(a, opt) for k, opt in _OVERRIDE_OPTIONS if hasattr(a, opt)}))) else {}, indent=None)),
+        "stop": {"help": "Stop the env's instance", "op": env_stop},
     })
     qmp, show = ("--qmp-sock", dict(default="")), ("--display", dict(default="none", choices=VM_DISPLAYS))
     vms = {
@@ -3583,6 +3537,7 @@ def build_parser() -> argparse.ArgumentParser:
                     func=lambda a: locachy_sys.emit_status(
                         data := vm_build_argv(_load_record("vm", a.name), display=a.display, qmp_sock=a.qmp_sock or None),
                         a, (shlex.join(data),), indent=None, sort_keys=True)),
+        "prepare-run": dict(args=(("name",),), func=bind(vm_prepare_run, "name", output=False)),
         "run": dict(help="Run a VM in the foreground", args=(("name",), show, qmp),
                     func=bind(vm_run, "name", options=("display", "qmp_sock"), output=False)),
         "export-app": dict(help="Write /etc/locachy/containers/APP.conf so Home shows the VM", args=(
@@ -3591,31 +3546,36 @@ def build_parser() -> argparse.ArgumentParser:
             func=lambda a: locachy_sys.print_json(vm_export_app(
                 a.name, app_name=a.app_name, display=a.display, freeze=a.freeze,
                 network=None if a.network is None else a.network == "1"), indent=None)),
-        "list": list_command("vm"),
-        **{name: dict(func=bind(handler, "name", output=name != "remove"), args=name_arg)
+        "list": {},
+        **{name: {"op": handler}
            for name, handler in (("start", vm_start), ("stop", vm_stop), ("reset", vm_reset), ("remove", vm_remove))},
     }
+    for kind, family in (("image", images), ("env", envs), ("vm", vms)):
+        family["list"].update(json=True, func=bind(partial(_list_records, kind, enrich=True), text=kind))
+        for name, spec in family.items():
+            if handler := spec.pop("op", None):
+                spec.update(args=name_arg, defaults=prep if kind != "vm" else {}, func=bind(handler, "name", output=name != "remove"))
     command = ("command", dict(nargs="*"))
     commands = {
         "image": dict(help="Manage base rootfs images", subcommands=images, subparser_options=dict(dest="img_cmd")),
         "env": dict(help="Manage rootless Podman compute environments", subcommands=envs),
-        "run": dict(help="Run a command in an env", func=partial(_cli_shell, run=True), args=(("env_name",), *container_args("run"), command)),
+        "run": dict(help="Run a command in an env", func=partial(_cli_shell, run=True), args=(("env_name",), *container_args[connect], command)),
         "shell": dict(help="Open a shell in an env or VM", func=_cli_shell, args=(
-            *name_arg, ("--kind", dict(choices=("auto", "env", "vm"), default="auto")), *container_args("shell"),
+            *name_arg, ("--kind", dict(choices=("auto", "env", "vm"), default="auto")), *container_args[connect],
             ("--console", flag), ("-u", "--user", dict(default="")), ("-i", "--identity", dict(default="")), command)),
         "ssh-config": dict(help="Generate SSH config for this host and its VMs", json=True,
-            func=bind(ssh_config_generate, options=("host", "user", "port", "prefix"), text=lambda data, _a: print(data["config"], end="")),
+            func=bind(ssh_config_generate, options=("host", "user", "port", "prefix"), text="ssh-config"),
             args=(("--host", dict(default="")), ("--user", dict(default="")), ("--port", dict(type=int)), ("--prefix", dict(default="")))),
         "vm": dict(help="Manage optional KVM micro-VMs", subcommands=vms),
-        "status": dict(help="Show live compute node status", json=True, func=bind(node_status, text=partial(_emit_text, "status")), args=(("--tsv", flag),)),
-        "gpu-probe": dict(help="Show CDI devices and GPU selections", json=True, func=bind(gpu_probe, text=partial(_emit_text, "gpu"))),
+        "status": dict(help="Show live compute node status", json=True, func=bind(node_status, text="status"), args=(("--tsv", flag),)),
+        "gpu-probe": dict(help="Show CDI devices and GPU selections", json=True, func=bind(gpu_probe, text="gpu")),
         "gpu-test": dict(help="Run a container with --gpu and verify CDI nodes/mounts", args=(("env_name",),),
             func=lambda a: (edits := resolve_gpu_edits(), print(f"CDI devices: {', '.join(edits['names'])}", flush=True),
                             shell_container(a.env_name, ["/bin/sh", "-c", GPU_TEST_SCRIPT, "gpu-test",
                                             *(f"{k}:{item['path']}" for k, key in (("dev", "devices"), ("mnt", "mounts")) for item in edits[key])],
                                             LaunchOverrides(gpu=True), tty=False))[-1]),
         "port": dict(help="Print the control-plane port", func=lambda _a: print(_configured_tcp_port("compute_port", DEFAULT_PORT))),
-        "storage": dict(help="Show compute storage", json=True, func=_cli_storage),
+        "storage": dict(help="Show compute storage", json=True, func=bind(partial(node_status, storage_only=True), text="storage")),
         "repair-modes": dict(help="Normalize compute store permissions", func=_repair_modes),
         "stop-all": dict(help="Stop compute instances as host root", args=(("--timeout", dict(type=int, default=12)),), func=bind(_stop_all, "timeout", output=False)),
         "serve": dict(help="Run mTLS HTTPS compute control plane", defaults=prep, args=(
@@ -3633,8 +3593,8 @@ def build_parser() -> argparse.ArgumentParser:
                     (res := remote_request(Path(a.creds_dir), a.host, a.port, _m, _p.format_map(vars(a)),
                                            {} if _m == "POST" else None, scope_iface=a.scope_iface)),
                     locachy_sys.print_json(res[1]), int(not 200 <= res[0] < 300))[-1],
-                    args=tuple((segment[1:-1],) for segment in path.split("/") if segment.startswith("{")))
-                for method, path, _svc, alias in REMOTE_ROUTES if alias is not None
+                    args=tuple((field,) for field in params.values()))
+                for method, path, _parts, params, _svc, alias in _ROUTES if alias is not None
             }),
     }
     locachy_sys.add_subcommands(p.add_subparsers(dest="cmd", required=True), commands)

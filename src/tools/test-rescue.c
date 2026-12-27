@@ -322,7 +322,7 @@ static void action(int which)
 static void reset(void)
 {
     assert(!child.pid);
-    close_fd(&lock_fd);
+    base_close(lock_fd); lock_fd = -1;
     state = (struct snapshot){0};
     known = status_scroll = own_keyboard = 0;
     boot_session = session_closed = closed_selected = signal_exit = 0;
@@ -359,11 +359,11 @@ static void lock_tests(void)
     lock_fd = -1;
     assert(session_lock() < 0);
     close(first);
-    assert(session_lock() == 0); close_fd(&lock_fd);
+    assert(session_lock() == 0); base_close(lock_fd); lock_fd = -1;
     char target[1024]; snprintf(target, sizeof target, "%s", path("run/ui.lock"));
     assert(!unlink(target)); assert(!symlink("../calls", target));
     assert(session_lock() < 0); assert(!unlink(target));
-    assert(session_lock() == 0); close_fd(&lock_fd);
+    assert(session_lock() == 0); base_close(lock_fd); lock_fd = -1;
     printf("PASS single UI ownership and symlink refusal\n");
 }
 int main(int argc, char **argv)

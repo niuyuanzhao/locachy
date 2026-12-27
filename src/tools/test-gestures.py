@@ -370,7 +370,7 @@ class Gestures(unittest.TestCase):
         module.Context.return_value = context
         module.Monitor.from_netlink.return_value = monitor
 
-        def run(actual_context, actual_monitor, stopped, *, reload_pending):
+        def run(actual_context, actual_monitor, stopped, *, reload_pending, wakeup_fd=None):
             calls.append((actual_context, actual_monitor))
             self.assertFalse(stopped())
             self.assertFalse(reload_pending())

@@ -125,12 +125,16 @@ if name == "pipewire" and not os.environ.get("TEST_PIPEWIRE_NO_SOCKET"):
     endpoints = [Path(os.environ["PIPEWIRE_RUNTIME_DIR"]) / s for s in ("pipewire-0", "pipewire-0-manager", "host/pipewire-0", "restricted/pipewire-0")]
 if name == "pipewire-pulse":
     endpoints = [Path(os.environ["PULSE_RUNTIME_PATH"]) / s for s in ("host/native", "restricted/native")]
-for path in endpoints:
-    endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    endpoint.bind(str(path))
-    endpoint.listen(1)
-while True:
-    time.sleep(0.1)
+try:
+    for path in endpoints:
+        endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        endpoint.bind(str(path))
+        endpoint.listen(1)
+    while True:
+        time.sleep(0.1)
+finally: # as the servers do
+    for path in endpoints:
+        path.unlink(missing_ok=True)
 ''')
         tool.chmod(0o755)
         for name in ("udevadm", "alsactl", "locachy-config", "systemd-sysusers", "getent", "setpriv", "install", "chown", "stat") + SERVERS:
@@ -234,11 +238,13 @@ while True:
         self.assertEqual(servers["pipewire-pulse"]["env"]["PULSE_RUNTIME_PATH"], str(self.pulse_runtime))
         self.assertEqual(servers["wireplumber"]["env"]["XDG_STATE_HOME"], str(self.state))
         self.assertEqual(servers["wireplumber"]["env"]["GIO_USE_VFS"], "local")
-        # The runtime directories are the servers' alone; in each, the
+        # The runtime directories are the servers' alone (PipeWire's also root's
+        # without capabilities, whose group its sockets take); in each, the
         # directory of the containers' socket (restricted, 0755: a container
         # gets the directory, not the socket); the sockets keep the modes
         # PipeWire gave them (no chmod here).
-        for directory in (self.pw_runtime, self.pulse_runtime, self.state / "wireplumber"):
+        self.assertEqual(self.pw_runtime.stat().st_mode & 0o7777, 0o2710)
+        for directory in (self.pulse_runtime, self.state / "wireplumber"):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
         for directory in (self.pw_runtime / "host", self.pulse_runtime / "host"):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o750, directory)
@@ -246,7 +252,7 @@ while True:
             self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
         owner = ["-d", "-o", "pipewire", "-g", "pipewire", "-m"]
         self.assertEqual([c[2] for c in self.calls("install") if str(self.pw_runtime) in " ".join(c[2])],
-                         [owner + ["0700", str(self.pw_runtime), str(self.pulse_runtime)],
+                         [["-d", "-o", "pipewire", "-g", "root", "-m", "2710", str(self.pw_runtime)],
                           owner + ["0750", str(self.pw_runtime / "host"), str(self.pulse_runtime / "host")],
                           owner + ["0755", str(self.pw_runtime / "restricted"), str(self.pulse_runtime / "restricted")]])
         self.assertNotIn("chmod", self.text)
@@ -263,7 +269,7 @@ while True:
         self.assertFalse(os.path.lexists(self.root_runtime / "pulse"))
         self.assertEqual(self.kmsg.read_text(), "")
         print("PASS audio servers run as pipewire (audio group only, CAP_SYS_NICE, no_new_privs), "
-              "WirePlumber main-systemwide, runtime directories 0700, the containers' socket directories 0755, "
+              "WirePlumber main-systemwide, runtime directories closed to others, the containers' socket directories 0755, "
               "root's pipewire-0 and pulse/native links to the host sockets", flush=True)
 
     def test_without_its_user_nothing_runs(self):
@@ -357,6 +363,7 @@ while True:
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=LIMIT), 0, self.output())
         self.log.unlink()
+        self.envlog.unlink()
         self.control.touch()
         self.start(TEST_UDEV="")
         self.wait_ready()

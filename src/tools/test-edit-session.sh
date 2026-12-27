@@ -16,7 +16,7 @@ fi
 # shellcheck disable=SC2046,SC2086
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -g -O1 $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
     $(pkg-config --cflags json-glib-1.0) \
-    "$src/progs/edit-session.c" "$src/progs/edit-layout.c" "$src/progs/edit-file.c" \
+    "$src/progs/edit-session.c" "$src/progs/edit-layout.c" "$src/progs/edit-file.c" "$src/progs/edit-lsp.c" \
     "$here/test-edit-session.c" \
     -Wl,--wrap=write -Wl,--wrap=renameat -Wl,--wrap=fsync -Wl,--wrap=getpwuid \
     $BASE_TEST_LINK $(pkg-config --libs json-glib-1.0) -o "$tmp/test-edit-session"

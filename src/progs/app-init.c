@@ -116,11 +116,25 @@ int main(int argc, char **argv)
             _exit(125);
         }
         const char *uid_str = getenv("LOCACHY_APP_UID");
-        if (uid_str && *uid_str) {
+        if (uid_str) {
             const char *gid_str = getenv("LOCACHY_APP_GID");
             const char *gids_str = getenv("LOCACHY_APP_GIDS");
-            uid_t uid = (uid_t)strtoul(uid_str, NULL, 10);
-            gid_t gid = gid_str && *gid_str ? (gid_t)strtoul(gid_str, NULL, 10) : (gid_t)uid;
+            const char *ids[] = { uid_str, gid_str };
+            unsigned value[2] = { 0 };
+            for (size_t i = 0; i < sizeof ids / sizeof *ids; i++) {
+                const char *text = ids[i];
+                if (!text) { value[i] = value[0]; continue; } /* no GID: use UID */
+                char *end;
+                errno = 0;
+                unsigned long id = strtoul(text, &end, 10);
+                if (errno || *text == '-' || *text == '+' || end == text || *end || id == 0 || id > UINT_MAX) {
+                    int error = EINVAL;
+                    (void)write(exec_status[1], &error, sizeof error);
+                    fprintf(stderr, "locachy-app-init: invalid LOCACHY_APP_%s\n", i ? "GID" : "UID");
+                    _exit(126);
+                }
+                value[i] = (unsigned)id;
+            }
             gid_t supp[16];
             size_t nsupp = 0;
             for (const char *p = gids_str ? gids_str : ""; *p;) {
@@ -140,7 +154,7 @@ int main(int argc, char **argv)
             unsetenv("LOCACHY_APP_UID");
             unsetenv("LOCACHY_APP_GID");
             unsetenv("LOCACHY_APP_GIDS");
-            if (setgroups(nsupp, nsupp ? supp : NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0) {
+            if (setgroups(nsupp, nsupp ? supp : NULL) < 0 || setgid((gid_t)value[1]) < 0 || setuid((uid_t)value[0]) < 0) {
                 int error = errno;
                 (void)write(exec_status[1], &error, sizeof error);
                 perror("locachy-app-init: drop privileges");

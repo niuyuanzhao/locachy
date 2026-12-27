@@ -197,7 +197,8 @@
   "clash": {
     "description": "Clash TUN/HTTP proxy (mihomo)",
     "packages": [
-      "mihomo"
+      "mihomo",
+      "python-yaml"
     ],
     "rc": {},
     "default_standalone": false,

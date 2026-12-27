@@ -29,6 +29,8 @@
 
 #include "file-io.h"
 #include "internal.h"
+#include "input-match.h"
+#include "osk.h"
 #include "include/wayland-backend.h"
 #include "include/tty-backend.h"
 #ifdef CONFIG_WAYLAND
@@ -46,12 +48,10 @@
 #define MAX_HIGH      256 /* keys past code 255 with a keysym (KEY_VENDOR's XF86VendorLogo) */
 #define KEYSYM_NAME   32  /* a keysym name and its NUL (XF86MonBrightnessCycle) */
 
-/* US, when there is no key table: what the character keys type, and the
- * keysyms of the others xkeyboard-config's pc and inet symbols give these
- * evdev codes (the keys rc.conf's defaults name, and those keys_sym_to_key
- * and the raw keys need). */
-static const char normal[] = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-static const char shifted[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+/* US, when there is no key table: what the character keys type is
+ * keys_us_chars; here the keysyms of the others xkeyboard-config's pc and inet
+ * symbols give these evdev codes (the keys rc.conf's defaults name, and those
+ * keys_sym_to_key and the raw keys need). */
 static const struct {
     unsigned short code;
     uint32_t sym;
@@ -195,6 +195,7 @@ __attribute__((weak)) void ime_set_caps(int locked);
  * when screen.c is absent. */
 __attribute__((weak)) int screen_osk_tick_ms(void);
 __attribute__((weak)) int screen_cc_key(int key);
+__attribute__((weak)) int screen_is_locked(void);
 __attribute__((weak)) int screen_bar_poll_prepare(struct pollfd *fds, int max, int *timeout_ms);
 __attribute__((weak)) void screen_bar_poll_dispatch(const struct pollfd *fds, int n, int polled);
 
@@ -260,25 +261,20 @@ static void add_binding(struct table *tb, int code, int mods, int action)
     };
 }
 
-/* The keysym code gives in state st (keys past 255 in any state their first
- * one's); 0 for none. */
-static uint32_t table_sym(const struct table *tb, int st, int code)
+/* A code's symbol and/or name. Extended codes have one symbol in every state. */
+static uint32_t table_key(const struct table *tb, int st, int code, const char **name)
 {
-    if (code > 0 && code < 256) return tb->syms[st][code];
-    for (int i = 0; i < tb->nhigh; i++) {
-        if (tb->high[i].code == code) return tb->high[i].sym;
+    if (code > 0 && code < 256) {
+        if (name) *name = tb->keysym[code][0] ? tb->keysym[code] : NULL;
+        return tb->syms[st][code];
     }
+    for (int i = 0; i < tb->nhigh; i++) {
+        if (tb->high[i].code != code) continue;
+        if (name) *name = tb->high[i].name;
+        return tb->high[i].sym;
+    }
+    if (name) *name = NULL;
     return 0;
-}
-
-/* code's keysym name, or NULL. */
-static const char *table_name(const struct table *tb, int code)
-{
-    if (code > 0 && code < 256) return tb->keysym[code][0] ? tb->keysym[code] : NULL;
-    for (int i = 0; i < tb->nhigh; i++) {
-        if (tb->high[i].code == code) return tb->high[i].name;
-    }
-    return NULL;
 }
 
 /* The table at path into tb: 0, or -1 when there is none (tb types US). */
@@ -287,8 +283,8 @@ static int load_table(struct table *tb, const char *path)
     free(tb->sequences);
     memset(tb, 0, sizeof *tb);
     /* US fallback: Caps affects letters only, with no AltGr or compose table. */
-    for (size_t i = 0; i < sizeof normal - 1; i++) {
-        uint32_t n = (unsigned char)normal[i], u = (unsigned char)shifted[i];
+    for (int i = 0; i < KEYS_US_CHARS; i++) {
+        uint32_t n = (unsigned char)keys_us_chars[0][i], u = (unsigned char)keys_us_chars[1][i];
         for (int st = 0; st < NSTATES; st++) {
             uint32_t ch = (!!(st & 1) != (isalpha((int)n) && (st & 2))) ? u : n;
             tb->chars[st][i] = ch;
@@ -368,10 +364,8 @@ static int load_table(struct table *tb, const char *path)
             if (!base_grow(&tb->sequences, &size, (size_t)tb->nsequences + 1, sizeof *tb->sequences)) continue;
             tb->sequences[tb->nsequences++] = q;
         } else if (sscanf(line, "%15s %63s", field, value) == 2) {
-            for (int i = 0; i < 5; i++) {
-                if (strcmp(field, layout_fields[i]) == 0 && strcmp(value, "-") != 0)
-                    base_copy_z(tb->layout_names[i], sizeof tb->layout_names[i], value);
-            }
+            int i = base_text_index(layout_fields, 0, sizeof layout_fields / sizeof *layout_fields, field);
+            if (i >= 0 && strcmp(value, "-")) base_copy_z(tb->layout_names[i], sizeof tb->layout_names[i], value);
         }
     }
     fclose(f);
@@ -398,7 +392,7 @@ static int load_table(struct table *tb, const char *path)
     return 0;
 }
 
-/* The keyboards' own tables go; each keyboard's is looked up again. */
+/* The keyboard tables are reloaded on demand. */
 static void drop_device_tables(void)
 {
     for (int t = 1; t < ntables; t++) {
@@ -479,10 +473,10 @@ static int device_keymap(const char *id, char *keymap, size_t size)
 /* Keyboard fd's table: its own keymap's (keyboards.conf), read once for all
  * keyboards with that keymap; the system's for the others, and when its own
  * table is missing. */
-static int resolve(int fd)
+static int resolve(const char *id)
 {
-    char id[KEYS_ID_SIZE], keymap[64], path[sizeof KEYS_TABLES + 72];
-    if (keys_device_id(fd, id, sizeof id) < 0 || device_keymap(id, keymap, sizeof keymap) < 0 ||
+    char keymap[64], path[sizeof KEYS_TABLES + 72];
+    if (device_keymap(id, keymap, sizeof keymap) < 0 ||
         strcmp(keymap, tables[0].layout_names[0]) == 0) {
         return 0;
     }
@@ -509,7 +503,10 @@ static int find_device(int fd)
 static struct table *device_table_of(int i)
 {
     read_table();
-    if (kbd[i].table < 0) kbd[i].table = (signed char)resolve(keyboards[i]);
+    if (kbd[i].table < 0) {
+        char id[KEYS_ID_SIZE];
+        kbd[i].table = keys_device_id(keyboards[i], id, sizeof id) < 0 ? 0 : (signed char)resolve(id);
+    }
     return &tables[kbd[i].table];
 }
 
@@ -525,7 +522,7 @@ static struct table *table_of(int fd)
     for (int i = 0; i < nothers; i++) {
         if (strcmp(others[i].id, id) == 0) return &tables[others[i].table];
     }
-    int t = resolve(fd);
+    int t = resolve(id);
     if (nothers == MAX_KEYBOARDS) memmove(others, others + 1, (size_t)--nothers * sizeof *others);
     base_copy_z(others[nothers].id, sizeof others[0].id, id);
     others[nothers++].table = (signed char)t;
@@ -536,9 +533,8 @@ const char *keys_device_layout(int fd, const char *field)
 {
     if (fd < 0) read_table();
     const struct table *tb = fd < 0 ? &tables[0] : table_of(fd);
-    for (int i = 0; i < 5; i++)
-        if (!strcmp(field, layout_fields[i])) return tb->layout_names[i][0] ? tb->layout_names[i] : NULL;
-    return NULL;
+    int i = base_text_index(layout_fields, 0, sizeof layout_fields / sizeof *layout_fields, field);
+    return i >= 0 && tb->layout_names[i][0] ? tb->layout_names[i] : NULL;
 }
 
 const char *keys_layout_name(const char *field) { return keys_device_layout(-1, field); }
@@ -618,22 +614,26 @@ static void load_keybindings(struct table *tb)
                 continue;
             }
             if (!k.ch && !k.name[0]) { add_binding(tb, 0, k.mods, action); continue; }
+            int found = 0;
             for (int code = 1; code < 256; code++) {
-                if (k.ch ? tb->chars[0][code] == k.ch : strcasecmp(tb->keysym[code], k.name) == 0)
-                    add_binding(tb, code, k.mods, action);
+                if (k.ch ? tb->chars[0][code] != k.ch : strcasecmp(tb->keysym[code], k.name)) continue;
+                add_binding(tb, code, k.mods, action);
+                found = 1;
             }
             for (int i = 0; !k.ch && i < tb->nhigh; i++) {
-                if (strcasecmp(tb->high[i].name, k.name) == 0) add_binding(tb, tb->high[i].code, k.mods, action);
+                if (strcasecmp(tb->high[i].name, k.name)) continue;
+                add_binding(tb, tb->high[i].code, k.mods, action);
+                found = 1;
             }
             if (tb != &tables[0] || !k.name[0] || k.ch) continue;
-            int known = 0, can_tell = 0;
+            int known, can_tell;
 #ifdef CONFIG_WAYLAND
+            (void)found;
             can_tell = 1;
             known = xkb_keysym_from_name(k.name, XKB_KEYSYM_CASE_INSENSITIVE) != XKB_KEY_NoSymbol;
 #else
             can_tell = tb->generated;
-            for (int code = 1; !known && code < 256; code++) known = strcasecmp(tb->keysym[code], k.name) == 0;
-            for (int i = 0; !known && i < tb->nhigh; i++) known = strcasecmp(tb->high[i].name, k.name) == 0;
+            known = found;
             for (size_t i = 0; !known && keys_settings[i].key; i++) {
                 char dbuf[256], *dsave = NULL;
                 base_copy_z(dbuf, sizeof dbuf, keys_settings[i].value);
@@ -844,36 +844,16 @@ void keys_release(void)
     kq_head = kq_len = kq_has_mods = 0;
 }
 
-int keys_sync(int *fds, int *n, int max)
-{
-    int changed = 0;
-    for (int i = 0; i < *n;) {
-        int found = 0;
-        for (int k = 0; k < count; k++) found |= input_same(fds[i], keyboards[k]);
-        if (found && !input_suppressed_fd(fds[i])) { i++; continue; }
-        keys_take_back(fds + i, 1);
-        --*n;
-        memmove(fds + i, fds + i + 1, (size_t)(*n - i) * sizeof *fds);
-        changed = 1;
-    }
-    for (int i = 0; i < count && *n < max; i++) {
-        if (input_suppressed_fd(keyboards[i])) continue;
-        int found = 0;
-        for (int k = 0; k < *n; k++) found |= input_same(fds[k], keyboards[i]);
-        if (found) continue;
-        int fd = open(kbd[i].path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        if (!input_same(fd, keyboards[i]) || input_suppressed_fd(fd)) { close(fd); continue; }
-        fds[(*n)++] = fd;
-        changed = 1;
-    }
-    return changed;
-}
-
 int keys_lend(int *fds, int max)
 {
     int n = 0;
-    keys_sync(fds, &n, max);
+    for (int i = 0; i < count && n < max; i++) {
+        if (input_suppressed_fd(keyboards[i])) continue;
+        int fd = open(kbd[i].path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (input_same(fd, keyboards[i])) fds[n++] = fd;
+        else close(fd); /* another device has the path now */
+    }
     return n;
 }
 
@@ -1029,10 +1009,10 @@ static int translate(struct table *tb, int code, int repeat)
         typed_text[len] = '\0';
         return K_TEXT;
     }
-    uint32_t sym = table_sym(tb, st, code);
+    const char *name;
+    uint32_t sym = table_key(tb, st, code, &name);
     int key = keys_sym_to_key(sym, code, mods);
     if (key) return key;
-    const char *name = table_name(tb, code);
     if (code < 1 || code > 255) return name_any && name && !never_alone(sym) ? K_NAMED : 0;
     uint32_t c = tb->chars[st][code];
     if (c == 0 && bare && sym) {
@@ -1070,13 +1050,14 @@ int keys_last_name(char *out, size_t size)
     {
         const struct table *tb = last_table;
         read_table();
-        const char *name = table_name(tb, last_code);
+        const char *name;
+        uint32_t sym = table_key(tb, 0, last_code, &name);
         uint32_t c = last_code > 0 && last_code < 256 ? tb->chars[0][last_code] : 0;
         if (last_code == KEY_SPACE || last_code == KEY_ENTER || last_code == KEY_TAB) {
             base_copy_z(key, sizeof key, last_code == KEY_SPACE ? "Space" : last_code == KEY_ENTER ? "Enter" : "Tab");
         } else if (c && c < 0x80 && isalnum((int)c)) {
             snprintf(key, sizeof key, "%c", toupper((int)c));
-        } else if (!c && name && !never_alone(table_sym(tb, 0, last_code))) {
+        } else if (!c && name && !never_alone(sym)) {
             base_copy_z(key, sizeof key, name); /* Henkan_Mode, XF86AudioMicMute */
         } else {
             return -1;
@@ -1105,15 +1086,26 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
             dropping[device] = 0;
             if (gamepad) return 0;
             /* Resync held modifiers from the kernel, without typing a key. */
-            unsigned long down[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
-            if (ioctl(keyboards[device], EVIOCGKEY(sizeof down), down) >= 0) {
-                const struct table *tb = device_table_of(device);
+            const struct table *tb = device_table_of(device);
+            uint8_t check[KEY_CNT] = {0};
+            int caps = caps_code;
+            for (int code = 1; code < 256; code++) {
+                int role = tb->modifier_role[code];
+                check[code] = role && role != KEYS_CAPS && role != KEYS_NUM;
+            }
+            if (caps) check[caps] = 1;
+            uint16_t released[256];
+            int count = base_evdev_sync_released(keyboards[device], check, sizeof check, released,
+                                                  sizeof released / sizeof *released);
+            if (count >= 0) {
+                for (int i = 0; i < count; i++) {
+                    check[released[i]] = 0;
+                    if (released[i] == caps) caps_code = 0;
+                }
                 for (int code = 1; code < 256; code++) {
                     int role = tb->modifier_role[code];
-                    if (role && role != KEYS_CAPS && role != KEYS_NUM)
-                        kbd[device].modifiers[code] = (unsigned char)base_input_bit(down, code);
+                    if (role && role != KEYS_CAPS && role != KEYS_NUM) kbd[device].modifiers[code] = check[code];
                 }
-                if (caps_code && !base_input_bit(down, caps_code)) caps_code = 0;
                 update_modifiers();
             }
         }
@@ -1147,7 +1139,7 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
     int live = mod_mask & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META);
     if (base_raw_emit && !(ev->value == 2 && role)) {
         int st = ((mod_mask & KEYS_SHIFT) ? 1 : 0) | (caps ? 2 : 0) | ((mod_mask & KEYS_ALTGR) ? 4 : 0) | (num ? 8 : 0);
-        uint32_t sym = table_sym(tb, st, ev->code);
+        uint32_t sym = table_key(tb, st, ev->code, NULL);
         uint32_t id = device >= 0 ? kbd[device].rdev : fd_raw_id(fd);
         int local = !exclusive && ev->value == 1 && key_action_is_system(match_action(tb, ev->code, live | role));
         uint32_t raw_mods = (uint32_t)(mod_mask | (caps ? KEYS_CAPS : 0) | (num ? KEYS_NUM : 0));
@@ -1276,6 +1268,7 @@ static int kq_take_key(void)
         if (!item.injected && screen_cc_key && screen_cc_key(item.q.key)) return 0;
         return item.q.key;
     }
+    if (screen_is_locked && screen_is_locked()) return 0;
     control(item.q.key, NULL, 0);
     if (screen_bar_poll_dispatch) screen_bar_poll_dispatch(NULL, 0, 1);
     return 0;
@@ -1296,38 +1289,24 @@ struct transport {
     const char *(*text)(void);
     int (*modifiers)(void);
     int (*wait)(struct pollfd *extra, size_t count, int timeout_ms); /* < 0 gone, 0 or 2 time up or extra ready */
-    void (*gone)(void);    /* never returns: nothing can show the program any more */
+    const char *gone; /* nothing can show the program any more */
+    int exit_status;
 };
 
 #ifdef CONFIG_WAYLAND
 /* The program ends here only when closing is asked again within 3 s of an
  * unanswered K_CLOSE, or when the compositor has gone. */
-static void window_gone(void)
-{
-    if (wl_backend_close_forced()) {
-        say("keys: closed again within 3 s of an unanswered close: the program ends");
-        exit(0);
-    }
-    say("keys: the compositor has gone: the window cannot be shown any more");
-    exit(WL_EXIT_UNAVAILABLE);
-}
-
 static const struct transport window_transport = {
     .shown = screen_window_shown, .recolor = wl_backend_theme_changed, .next_key = wl_backend_next_key,
-    .text = wl_backend_text, .modifiers = wl_backend_modifiers, .wait = wl_backend_wait, .gone = window_gone,
+    .text = wl_backend_text, .modifiers = wl_backend_modifiers, .wait = wl_backend_wait,
+    .gone = "the compositor has gone: the window cannot be shown any more", .exit_status = WL_EXIT_UNAVAILABLE,
 };
 #endif
 
 #ifdef CONFIG_TTY
-static void terminal_gone(void)
-{
-    say("keys: terminal closed (EOF/HUP)");
-    exit(0);
-}
-
 static const struct transport terminal_transport = {
     .shown = tty_backend_shown, .next_key = tty_backend_next_key,
-    .text = tty_backend_text, .modifiers = tty_backend_modifiers, .wait = tty_backend_wait, .gone = terminal_gone,
+    .text = tty_backend_text, .modifiers = tty_backend_modifiers, .wait = tty_backend_wait, .gone = "terminal closed (EOF/HUP)",
 };
 #endif
 
@@ -1370,7 +1349,16 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             int key = t->next_key();
             if (key) return key;
             int r = t->wait(extra, nextra, base_deadline_left_ms(timeout_ms >= 0 ? &dl : NULL));
-            if (r < 0) t->gone();
+            if (r < 0) {
+#ifdef CONFIG_WAYLAND
+                if (t == &window_transport && wl_backend_close_forced()) {
+                    say("keys: closed again within 3 s of an unanswered close: the program ends");
+                    exit(0);
+                }
+#endif
+                say("keys: %s", t->gone);
+                exit(t->exit_status);
+            }
             if (r == 0 || r == 2) return 0;
         }
     }

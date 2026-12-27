@@ -104,106 +104,57 @@ int bat_safe_name(const char *s)
     return power_supply_safe_name(s) && !strchr(s, ':');
 }
 
-/* Parse a kernel charge_behaviour token list such as
- * "[auto] inhibit-charge force-discharge".
- * Returns:
- *   0  valid and controllable (exactly 1 [active] token, and both "auto"
- *      and "inhibit-charge" appear in the token list)
- *   1  well-formed (exactly 1 [active] token) but missing "auto" or
- *      "inhibit-charge" (not controllable for charge capping)
- *  -1  malformed (empty, invalid chars, unmatched brackets, 0 or >1 active) */
-int bat_parse_charge_behaviour(const char *line,
-                               enum bat_charge_behaviour *behav_out,
+int bat_parse_charge_behaviour(const char *line, enum bat_charge_behaviour *behav_out,
                                char *active_out, size_t active_size)
 {
-    if (behav_out) *behav_out = BAT_BEHAV_UNKNOWN;
-    if (active_out && active_size > 0) active_out[0] = '\0';
-    if (!line || !line[0]) return -1;
-
-    int active_count = 0, has_auto = 0, has_inhibit = 0;
-    char active_tok[32] = "";
-    size_t len;
-    for (const char *start = line; *(start += strspn(start, " \t")); start += len) {
-        len = strcspn(start, " \t");
-        size_t tlen = len;
-        const char *tok = start;
-        int bracketed = start[0] == '[' || start[len - 1] == ']';
-        if (bracketed) {
-            if (len < 3 || start[0] != '[' || start[len - 1] != ']') return -1;
-            tok = start + 1;
-            tlen = len - 2;
-        }
-        if (tlen == 0 || tlen >= sizeof active_tok) return -1;
-        for (size_t i = 0; i < tlen; i++) {
-            unsigned char c = (unsigned char)tok[i];
-            if (!(isalnum(c) || c == '-' || c == '_')) return -1;
-        }
-        if (tlen == 4 && memcmp(tok, "auto", 4) == 0) has_auto = 1;
-        else if (tlen == 14 && memcmp(tok, "inhibit-charge", 14) == 0) has_inhibit = 1;
-        if (bracketed) {
-            if (++active_count > 1) return -1;
-            memcpy(active_tok, tok, tlen);
-            active_tok[tlen] = '\0';
-        }
-    }
-    if (active_count != 1) return -1;
-
-    enum bat_charge_behaviour bh = !strcmp(active_tok, "auto") ? BAT_BEHAV_AUTO :
-        !strcmp(active_tok, "inhibit-charge") ? BAT_BEHAV_INHIBIT : BAT_BEHAV_OTHER;
-    if (behav_out) *behav_out = bh;
-    if (active_out && active_size > 0) snprintf(active_out, active_size, "%s", active_tok);
-    return (has_auto && has_inhibit) ? 0 : 1;
-}
-
-/* Read charge_behaviour into b's cached fields; returns the parse result, or
- * -1 with errno (EINVAL: malformed). strict: a list that is not controllable
- * (1) clears the cache as an unreadable one (-1) does, for callers about to
- * act on it. */
-int bat_probe_charge_behaviour(struct bat_device *b, int strict)
-{
-    enum bat_charge_behaviour bh = BAT_BEHAV_UNKNOWN;
-    char active[32] = "", buf[256];
-    int rc = -1;
-    if (b->name[0] && base_read_attr(power_supply_root(), b->name, "charge_behaviour", buf, sizeof buf) == 0 &&
-        (rc = bat_parse_charge_behaviour(buf, &bh, active, sizeof active)) < 0) errno = EINVAL;
-    int keep = rc == 0 || (rc > 0 && !strict);
-    b->has_charge_behaviour = rc == 0;
-    b->charge_behaviour = keep ? bh : BAT_BEHAV_UNKNOWN;
-    snprintf(b->charge_behaviour_active, sizeof b->charge_behaviour_active, "%s", keep ? active : "");
+    const char *normal = power_charge_mode(POWER_CHARGE_BEHAVIOUR, 0);
+    const char *hold = power_charge_mode(POWER_CHARGE_BEHAVIOUR, 1);
+    char active[32];
+    int rc = power_charge_parse_modes(line, normal, hold, active);
+    if (behav_out) *behav_out = rc < 0 ? BAT_BEHAV_UNKNOWN : !strcmp(active, normal) ? BAT_BEHAV_AUTO :
+                               !strcmp(active, hold) ? BAT_BEHAV_INHIBIT : BAT_BEHAV_OTHER;
+    if (active_out && active_size) snprintf(active_out, active_size, "%s", rc < 0 ? "" : active);
     return rc;
 }
 
-/* Hardware charge_control_end_threshold always takes precedence over
- * charge_behaviour so standard EC threshold controls stay authoritative. */
+/* Unreadable or malformed: unknown. Controllable only with both modes listed. */
+static void bat_probe_charge_behaviour(struct bat_device *b)
+{
+    enum bat_charge_behaviour mode = BAT_BEHAV_UNKNOWN;
+    char buf[256];
+    b->has_charge_behaviour = b->name[0] &&
+        base_read_attr(power_supply_root(), b->name, power_charge_key(POWER_CHARGE_BEHAVIOUR), buf, sizeof buf) == 0 &&
+        bat_parse_charge_behaviour(buf, &mode, NULL, 0) == 0;
+    b->charge_behaviour = mode;
+}
+
 enum bat_charge_control_kind bat_charge_control_kind(const struct bat_device *b)
 {
     if (!b) return BAT_CTL_NONE;
-    if (b->has_end_thresh) return BAT_CTL_HW_THRESHOLD;
-    return b->has_charge_behaviour ? BAT_CTL_SW_BEHAVIOUR : BAT_CTL_NONE;
+    switch (b->control.backend) {
+    case POWER_CHARGE_THRESHOLD: case POWER_CHARGE_EC_SUSTAIN: return BAT_CTL_HW_THRESHOLD;
+    case POWER_CHARGE_BEHAVIOUR: case POWER_CHARGE_EC_IDLE: return BAT_CTL_SW_BEHAVIOUR;
+    case POWER_CHARGE_CURRENT: return BAT_CTL_SW_CURRENT_LIMIT;
+    case POWER_CHARGE_PROFILE: return BAT_CTL_FIXED_PROFILE;
+    default: return BAT_CTL_NONE;
+    }
 }
 
-/* Single authoritative managed-charging support policy (shared by
- * battery-history and settings-power.inc):
- *   - Requires a usable pack serial number (non-empty, not "0" or "unknown").
- *   - Uses standard Linux power_supply ABI only:
- *     charge_control_end_threshold (+ charge_control_start_threshold when present),
- *     failing with "error" if either exists on sysfs but is unreadable/malformed
- *     (never silently falling back to charge_behaviour);
- *     otherwise controllable charge_behaviour (auto + inhibit-charge).
- * Returns NULL when supported, or "unsupported" / "error". */
+const char *bat_manual_charge_support(const struct bat_device *b)
+{
+    if (!b || !b->present || b->is_peripheral || b->is_offline_pack) return "unsupported";
+    if (b->control.error) return "error";
+    return b->control.backend ? NULL : "unsupported";
+}
+
+/* The caller also checks that this is the only system pack. */
 const char *bat_charge_support(const struct bat_device *b)
 {
     if (!b || !b->serial[0] || !strcmp(b->serial, "0") || !strcasecmp(b->serial, "unknown"))
         return "unsupported";
-    struct power_supply_limits limits;
-    if (power_supply_read_limits(NULL, b->name, &limits) < 0 ||
-        ((limits.present & ~limits.valid) & (POWER_LIMIT_START | POWER_LIMIT_END)))
-        return "error";
-    if ((limits.valid & POWER_LIMIT_END) || b->has_charge_behaviour) return NULL;
-    struct bat_device now = *b;
-    int rc = bat_probe_charge_behaviour(&now, 0);
-    if (rc == 0) return NULL;
-    return rc > 0 || errno == ENOENT ? "unsupported" : "error";
+    const char *support = bat_manual_charge_support(b);
+    if (!support && b->control.backend == POWER_CHARGE_THRESHOLD && !b->has_end_thresh) return "unsupported";
+    return support;
 }
 
 static int bat_cmp_devices(const void *a, const void *b)
@@ -229,6 +180,9 @@ static void bat_decode_dynamic(const struct power_supply_pack *p, struct bat_dev
 {
     snprintf(b->status, sizeof b->status, "%s", p->status[0] ? p->status : "Unknown");
     b->present = 1;
+    b->current_known = (p->valid & (1u << POWER_PACK_CURRENT_NOW)) != 0;
+    b->current_ua = b->current_known ? p->raw[POWER_PACK_CURRENT_NOW] : 0;
+    b->capacity_known = 0;
     b->last_seen_ts = now_ts;
     b->voltage_v = bat_pack_pos(p, POWER_PACK_VOLTAGE_NOW);
     double ref_v = b->voltage_design_v > 0 ? b->voltage_design_v : b->voltage_v;
@@ -249,12 +203,14 @@ static void bat_decode_dynamic(const struct power_supply_pack *p, struct bat_dev
         double dp = (b->energy_now_wh / b->energy_full_wh) * 1000.0;
         b->capacity_decipct = dp < 0 ? 0 : dp > 1000 ? 1000 : (int)(dp + 0.5);
         b->capacity_pct = (b->capacity_decipct + 5) / 10;
+        b->capacity_known = 1;
     } else if ((p->valid & (1u << POWER_PACK_CAPACITY)) && p->raw[POWER_PACK_CAPACITY] >= 0) {
         long long cap = p->raw[POWER_PACK_CAPACITY] > 100 ? 100 : p->raw[POWER_PACK_CAPACITY];
         b->capacity_pct = (int)cap;
         b->capacity_decipct = (int)cap * 10;
+        b->capacity_known = 1;
     }
-    (void)bat_probe_charge_behaviour(b, 0);
+    bat_probe_charge_behaviour(b);
 }
 
 /* Refresh only the dynamic attributes of a live battery pack already discovered
@@ -338,13 +294,6 @@ static void bat_scan_visit(const char *name, const struct power_supply_pack *p, 
     long long v;
     if (base_read_attr_ll(root, name, "cycle_count", &v) == 0 && v > 0 && v < 60000) b->cycles = (int)v;
     if (base_read_attr_ll(root, name, "temp", &v) == 0 && v > -400 && v < 1200) b->temp_c = (double)v / 10.0;
-    struct power_supply_limits limits;
-    if (power_supply_read_limits(root, name, &limits) == 0) {
-        b->has_start_thresh = (limits.valid & POWER_LIMIT_START) != 0;
-        b->has_end_thresh = (limits.valid & POWER_LIMIT_END) != 0;
-        b->start_thresh = limits.start_pct;
-        b->end_thresh = limits.end_pct;
-    }
     /* Derive stable physical pack identifier from vendor + model + serial (+ design
      * capacity when serial is omitted). Falls back to slot name when none exist. */
     char tok[3][36] = { "", "", "" };
@@ -384,6 +333,18 @@ int bat_scan_live(struct bat_device *devs, int max, struct power_supply_ac *ac)
     int rc = power_supply_snapshot(s.root, flags, &snap, bat_scan_visit, &s);
     if (ac) *ac = snap.ac;
     if (rc < 0) return 0;
+    int packs = snap.batteries;
+    for (int i = 0; i < s.count; i++) packs -= devs[i].is_peripheral;
+    for (int i = 0; i < s.count; i++) {
+        struct bat_device *b = &devs[i];
+        if (b->is_peripheral) continue;
+        power_charge_probe(s.root, b->name, packs == 1, &b->control);
+        const struct power_supply_limits *limits = &b->control.limits;
+        b->has_start_thresh = !!(limits->valid & POWER_LIMIT_START);
+        b->has_end_thresh = !!(limits->valid & POWER_LIMIT_END);
+        b->start_thresh = limits->start_pct;
+        b->end_thresh = limits->end_pct;
+    }
     if (s.count > 1) qsort(devs, (size_t)s.count, sizeof devs[0], bat_cmp_devices);
     bat_infer_ac_from_packs(ac, devs, s.count);
     return s.count;

@@ -46,7 +46,7 @@ class TargetRoot(unittest.TestCase):
         self.command("uname", "echo x86_64")
         (self.root / "link/locachy-repos").write_text("# No additional repository levels in the fixture.\n")
         self.command("mount", 'test "$*" = "-t cgroup2 cgroup2 /sys/fs/cgroup"')
-        self.command("grep", 'test "$*" = "-q ^Server /etc/pacman.d/mirrorlist"')
+        self.command("grep", 'test "$*" = "-q ^[[:blank:]]*Server /etc/pacman.d/mirrorlist"')
         self.marker = self.target / ".locachy-installer/install-id"
         self.install_id = "a" * 32
         self.command("id", "printf '0\\n'")
@@ -269,7 +269,7 @@ class TargetRoot(unittest.TestCase):
         script = "\n".join((
             'set -euo pipefail', 'die() { echo "$*" >&2; exit 1; }', "repos=$here/link/locachy-repos",
             *(line for line in self.text.splitlines() if line.startswith("arch_fact() ")),
-            self.text[start:self.text.index('cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"', start)],
+            self.text[start:self.text.index('python3 -I "$here/link/locachy_install_keys.py" stage-mirrors', start)],
             'printf "%s\\n" "$march $rust_cpu" "$cachy" "$alhp" "$keyrings" "${packages[*]}" "${assume[*]}"'))
         first = "base base-devel git python curl pacman-contrib"
         x86 = ("archlinux cachyos", f"{first} cachyos-keyring cachyos-mirrorlist", "--assume-installed initramfs")

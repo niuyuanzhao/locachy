@@ -7,14 +7,22 @@
 #include <limits.h>
 #include <linux/input.h>
 #include <stdarg.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <poll.h>
 static int fake_audio(int, char *, size_t);
 static int fake_brightness(int, char *, size_t);
 static int keyboard_ioctl(int fd, unsigned long request, ...);
 #define ioctl keyboard_ioctl
+#define base_evdev_sync_released test_evdev_sync_released
+#define base_as_user test_as_user
+#define open_type test_open_type
+struct wl_layer_output;
+static void test_layer_surface_close(struct wl_layer_output *layer);
+#define wl_layer_surface_close test_layer_surface_close
 #define keys_device_layout test_device_layout
 #define keys_reload test_keys_reload
+int kill(pid_t pid, int sig); /* the real call, for the fixtures */
 static int signalled; /* the last signal the bar sent its seat */
 static int fake_signal(pid_t pid, int sig) { (void)pid; signalled = sig; return 0; }
 #define kill fake_signal
@@ -66,9 +74,13 @@ static int fixture_access(const char *path, int mode);
 #define open_set_rule test_open_set_rule
 #define open_program test_open_program
 #define open_shared test_open_shared
+#define open_shared_resolve test_open_shared_resolve
 #define open_host test_open_host
 #define open_user_dirs test_open_user_dirs
+static int native_stat(const char *, struct stat *);
+#define stat(path, st) native_stat(path, st)
 #include "../base/native.c" /* the catalog's capability checks through the fixtures above */
+#undef stat
 #define main bar_main
 /* The bar's sockets, relative: in the exec test's own directory. */
 #define OPEN_DIR "bar-exec-open"
@@ -88,6 +100,39 @@ static int fixture_access(const char *path, int mode);
 #undef access
 #include "i18n-stub.h"
 
+/* Model a directory that becomes inaccessible during the request, after
+ * the type or shared-path lookup. The native validator still uses real stat
+ * for every other path. The fixture works without root on the test runner. */
+static int user_file_credentials, inject_release;
+static const char *denied_target, *native_fixture;
+int test_as_user(int on)
+{
+    assert(user_file_credentials != on);
+    user_file_credentials = on;
+    return 0;
+}
+static int native_stat(const char *path, struct stat *st)
+{
+    if (denied_target && !strcmp(path, denied_target) && user_file_credentials) { errno = EACCES; return -1; }
+    return stat(path, st);
+}
+int test_open_type(const char *target, char *type, size_t size)
+{
+    assert(denied_target && !strcmp(target, denied_target) && user_file_credentials);
+    snprintf(type, size, "%s", native_fixture ? "application/pdf" : "inode/directory");
+    return 0;
+}
+#undef wl_layer_surface_close
+void wl_layer_surface_close(struct wl_layer_output *layer); /* wl-layer.h named the double */
+static void test_layer_surface_close(struct wl_layer_output *layer)
+{
+    if (inject_release && layer == &desktop_wait.l) {
+        inject_release = 0;
+        assert(raise(SIGUSR2) == 0);
+    }
+    wl_layer_surface_close(layer);
+}
+
 static int fixture_access(const char *path, int mode)
 {
     if (mode == X_OK && launch_bin_dir[0] && path[0] == '/') {
@@ -106,7 +151,7 @@ static int fixture_access(const char *path, int mode)
 #define KEYS_LOCK_NUM 2
 #endif
 
-static int own_us, own_jis, reload_count, grabs[2], release_during_grab;
+static int own_us, own_jis, reload_count, hup_count, grabs[2], release_during_grab;
 static int keyboard_index(int fd);
 static char system_table[PATH_MAX];
 void keys_reload(void);
@@ -128,10 +173,6 @@ static int keyboard_ioctl(int fd, unsigned long request, ...)
         *(int *)arg = EV_VERSION;
         return 0;
     }
-    if (request == EVIOCGKEY(sizeof(unsigned long) * (KEY_MAX / (8 * sizeof(long)) + 1))) {
-        memset(arg, 0, _IOC_SIZE(request)); /* every key up in the kernel */
-        return 0;
-    }
     assert(request == EVIOCGRAB);
     int i = keyboard_index(fd);
     if (i >= 0) grabs[i] = arg != NULL;
@@ -140,6 +181,14 @@ static int keyboard_ioctl(int fd, unsigned long request, ...)
         assert(raise(SIGUSR2) == 0);
     }
     return 0;
+}
+
+int test_evdev_sync_released(int fd, const uint8_t *held, size_t max_code, uint16_t *out, size_t cap)
+{
+    assert(keyboard_index(fd) >= 0);
+    size_t n = 0;
+    for (size_t code = 0; code < max_code && n < cap; code++) if (held[code]) out[n++] = (uint16_t)code;
+    return (int)n; /* synthetic device's kernel snapshot has every key up */
 }
 
 #ifdef CONFIG_IME
@@ -263,15 +312,37 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
 { (void)name; (void)ids; (void)max; return 0; }
 int test_window_owner(const struct base_window_ref *ref, char *out, size_t size)
 { (void)ref; if (size) out[0] = '\0'; return 0; }
-void test_window_owner_invalidate(void) {}
+void test_window_owner_invalidate(void) { hup_count++; }
 int open_vm(const char *name) { (void)name; return 0; }
-int open_candidates(const char *type, char names[][OPEN_NAME], int max) { (void)type;(void)names;(void)max;return 0; }
+int open_candidates(const char *type, char names[][OPEN_NAME], int max)
+{
+    if (!native_fixture || !max || strcmp(type, "application/pdf")) return 0;
+    snprintf(names[0], OPEN_NAME, "%s", "program:view");
+    return 1;
+}
 int test_open_choose(const char *type, size_t max, int all, struct base_open_choice *out)
 { (void)type;(void)max;(void)all; *out = (struct base_open_choice){ .all = 1, .ask = 1 }; return 0; }
 int open_set_rule(const char *type, const char *value) { (void)type;(void)value;return 0; }
 int open_program(const char *name, const char *target, char *spec, size_t size, char *argv[], int max)
-{ (void)name;(void)target;(void)spec;(void)size;(void)argv;(void)max;return 0; }
+{
+    (void)spec; (void)size;
+    if (!native_fixture || max < 3 || strcmp(name, "program:view")) return 0;
+    argv[0] = "/usr/local/bin/view";
+    argv[1] = (char *)target;
+    argv[2] = NULL;
+    return 2;
+}
 int open_shared(const char *path, char *why, size_t size) { (void)path;(void)why;(void)size;return 0; }
+int open_shared_resolve(const char *path, char *real, char *why, size_t size)
+{
+    if (native_fixture && !strcmp(path, native_fixture)) {
+        assert(user_file_credentials);
+        return realpath(path, real) != NULL;
+    }
+    if (real) real[0] = '\0';
+    if (why && size) snprintf(why, size, "%s", "not shared");
+    return 0;
+}
 int open_host(const char *name) { (void)name;return 0; }
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
 { snprintf(home, hsize, "/nonexistent/home"); snprintf(dirs, dsize, "Documents"); }
@@ -343,11 +414,17 @@ static void integration_global(void *data, struct wl_registry *reg, uint32_t nam
 static void integration_remove(void *data, struct wl_registry *reg, uint32_t name)
 { (void)data; (void)reg; (void)name; }
 
+static void handle_kbd_fd(int fd)
+{
+    for (int i = 0; i < nkbds; i++) if (kbds[i].fd == fd) { handle_kbd_event(&kbds[i]); return; }
+    assert(!"keyboard was not lent");
+}
+
 static void key(int code, int value)
 {
     struct input_event e = { .type = EV_KEY, .code = (unsigned short)code, .value = value };
     assert(write(events[1], &e, sizeof e) == sizeof e);
-    handle_kbd_event(events[0]);
+    handle_kbd_fd(events[0]);
 }
 
 /* A key of the second keyboard (other: its pipe). */
@@ -374,7 +451,7 @@ static void okey(int code, int value)
 {
     struct input_event e = { .type = EV_KEY, .code = (unsigned short)code, .value = value };
     assert(write(other[1], &e, sizeof e) == sizeof e);
-    handle_kbd_event(other[0]);
+    handle_kbd_fd(other[0]);
 }
 
 static int sym(int l, int code)
@@ -390,7 +467,6 @@ static int mod(int l, const char *name, enum xkb_state_component kind)
 static void layout_transition(void)
 {
     assert(ime_mode() == IME_MODE_RAW);
-    register_keyboard_signals(); /* the same registrations production main uses */
     set_grab(0);
     assert(raise(SIGUSR2) == 0);
     keyboard_signals();
@@ -399,7 +475,7 @@ static void layout_transition(void)
     int before = reload_count, fonts_before = font_reloads;
     assert(raise(SIGHUP) == 0); /* settings owns the screen while changing keyboards.conf */
     keyboard_signals();
-    assert(reload_count == before + 1 && nlayouts == 2 && kbd_layout[1] == 1 && want_grab);
+    assert(reload_count == before + 1 && nlayouts == 2 && kbds[1].layout == 1 && want_grab);
     assert(font_reloads == fonts_before + 1); /* fonts installed meanwhile (Chinese Pinyin's) are seen */
     assert(!active && !grabbed && !grabs[0] && !grabs[1]);
     /* Neither queue is monopolised: the direct program can still read y. */
@@ -410,40 +486,56 @@ static void layout_transition(void)
     assert(got.code == KEY_Y);
     set_grab(1); /* a delayed UI callback must not reacquire a released seat */
     assert(!grabbed && !grabs[0] && !grabs[1]);
-    on_bar_signal(SIGUSR1);
+    assert(raise(SIGUSR1) == 0);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1] && nlayouts == 2);
     key(KEY_F5, 1); key(KEY_F5, 0);
     okey(KEY_F6, 1); okey(KEY_F6, 0);
-    on_bar_signal(SIGUSR2);
+    assert(raise(SIGUSR2) == 0);
     own_us = 0;
-    on_bar_signal(SIGHUP);
+    assert(raise(SIGHUP) == 0);
     keyboard_signals();
     assert(!active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 1);
     own_us = 1;
-    on_bar_signal(SIGHUP);
+    assert(raise(SIGHUP) == 0);
     keyboard_signals();
     assert(!active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 2);
-    on_bar_signal(SIGUSR1);
+    assert(raise(SIGUSR1) == 0);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1]);
     key(KEY_F7, 1); key(KEY_F7, 0);
     okey(KEY_F8, 1); okey(KEY_F8, 0);
     set_grab(0);
-    void (*previous)(int) = signal(SIGUSR2, on_bar_signal);
-    assert(previous != SIG_ERR);
     release_during_grab = 1;
     set_grab(1);
-    assert(!release_during_grab && !active && !grabbed && !grabs[0] && !grabs[1]);
-    assert(signal(SIGUSR2, previous) != SIG_ERR);
-    keyboard_signals();
-    on_bar_signal(SIGUSR1);
+    assert(!release_during_grab && active && grabbed && grabs[0] && grabs[1]);
+    assert(keyboard_signals());
+    assert(!active && !grabbed && !grabs[0] && !grabs[1]);
+    assert(raise(SIGUSR1) == 0);
     keyboard_signals();
     assert(active && grabbed && grabs[0] && grabs[1]);
     own_us = 0;
-    on_bar_signal(SIGHUP);
+    assert(raise(SIGHUP) == 0);
     keyboard_signals();
     assert(active && !grabbed && !grabs[0] && !grabs[1] && nlayouts == 1);
+    int link[2];
+    assert(keys_link == -1 && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, link) == 0);
+    keys_link = link[0];
+    desktop_wait_generation = 1;
+    inject_release = 1;
+    assert(raise(SIGUSR2) == 0 && keyboard_signals() && keyboard_signals());
+    char report[16];
+    for (int i = 0; i < 2; i++) assert(recv(link[1], report, sizeof report, MSG_DONTWAIT) > 0);
+    assert(!inject_release && !active);
+    close(link[0]); close(link[1]); keys_link = -1;
+    assert(raise(SIGUSR1) == 0 && keyboard_signals());
+    puts("PASS a second seat release while the first closes its overlay is acknowledged");
+    assert(raise(SIGUSR2) == 0 && raise(SIGUSR1) == 0 && keyboard_signals() && active);
+    assert(raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0 && keyboard_signals() && !active);
+    assert(sigprocmask(SIG_BLOCK, &seat_signals, NULL) == 0);
+    assert(kill(getpid(), SIGUSR1) == 0 && kill(getpid(), SIGUSR2) == 0);
+    assert(enable_keyboard_signals() && keyboard_signals() && active);
+    puts("PASS seat changes delivered before the bar can dispatch them finish in delivery order");
     puts("PASS first per-keyboard setup, clear and re-enable never grab the direct program's keyboards; "
          "only the seat take enables forwarding");
 }
@@ -524,12 +616,20 @@ static void warning_targets(int base)
     key(KEY_ENTER, 0);
     assert(grabbed == base && !layouts[0].down[KEY_ENTER]);
     reply_is(replacement[1], "ok tor-browser");
-    int status;
-    assert(waitpid(-1, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* deliver_app double-forks and reaps its intermediary; no zombie child remains. */
+    assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
     snprintf(log, sizeof log, "%s/tor-browser.log", launch_run_dir);
     char text[512] = "";
-    FILE *f = fopen(log, "r");
-    assert(f && fread(text, 1, sizeof text - 1, f) > 0 && fclose(f) == 0);
+    for (int i = 0; i < 200; i++) {
+        FILE *f = fopen(log, "r");
+        if (f) {
+            size_t got = fread(text, 1, sizeof text - 1, f);
+            text[got] = '\0';
+            fclose(f);
+            if (strcmp(text, "open\n--own-tor\ntor-browser\nhttps://example.org/a b\n") == 0) break;
+        }
+        usleep(10000);
+    }
     assert(strcmp(text, "open\n--own-tor\ntor-browser\nhttps://example.org/a b\n") == 0);
     unlink(log);
 
@@ -538,12 +638,12 @@ static void warning_targets(int base)
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
         modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://locked.invalid/" });
         if (shown) warning_tick();
-        on_bar_signal(SIGUSR2);
+        assert(raise(SIGUSR2) == 0);
         keyboard_signals();
         warning_tick();
         assert(!again.pending && visible_modal != MODAL_WARNING && again.client == -1 && !grabbed);
         reply_is(pair[1], "error cancelled");
-        on_bar_signal(SIGUSR1);
+        assert(raise(SIGUSR1) == 0);
         keyboard_signals();
         assert(active && grabbed == base && !question_active());
     }
@@ -595,7 +695,11 @@ static void request_is(const char *path, const char *request, const char *expect
 {
     int fd = base_unix_connect(path, SOCK_SEQPACKET, NULL);
     assert(fd >= 0 && send(fd, request, strlen(request), 0) == (ssize_t)strlen(request));
-    socket_request(0);
+    socket_accept(0);
+    for (int i = 0; i < BAR_PENDING; i++) if (pending[0][i].until) {
+        struct pollfd p = { .fd = pending[0][i].fd, .events = POLLIN };
+        if (poll(&p, 1, 0) > 0) socket_dispatch(&pending[0][i], 0, p.revents, base_monotonic_ms());
+    }
     reply_is(fd, expected);
 }
 
@@ -618,12 +722,12 @@ static void view_while_released(const char *directory)
     open_fd = base_unix_listen(path, SOCK_SEQPACKET, 0600);
     assert(open_fd >= 0);
     bars = &here;
-    on_bar_signal(SIGUSR2);
+    assert(raise(SIGUSR2) == 0);
     keyboard_signals();
     /* No other deadline: the clock's alone is measured. */
     tray_watching = 1;
     tray_changed = toast_active = 0;
-    bars_dirty = launcher_dirty = question_dirty = quick_dirty = notes_center_dirty = 0;
+    bar_draw.dirty = launcher_ovl.dirty = question.dirty = quick_ovl.dirty = notes_center_ovl.dirty = 0;
     host_notes.generation = 1;
     assert(!active && !desktop_seen() && wait_ms() == -1);
     request_is(path, "open /x", "error the shared display is not on the screen");
@@ -632,7 +736,49 @@ static void view_while_released(const char *directory)
     bars = &view;
     assert(!active && desktop_seen() && wait_ms() > 0 && wait_ms() <= 5000);
     assert(overlay_screen(&question) == view.output);
-    request_is(path, "other", "error unknown request"); /* past the refusal */
+    int silent = base_unix_connect(path, SOCK_SEQPACKET, NULL);
+    assert(silent >= 0);
+    socket_accept(0);
+    assert(pending[0][0].until && fcntl(pending[0][0].fd, F_GETFD) >= 0);
+    request_is(path, "other", "error unknown request"); /* another peer got through */
+    assert(send(silent, "other", 5, 0) == 5);
+    socket_dispatch(&pending[0][0], 0, POLLIN, base_monotonic_ms());
+    reply_is(silent, "error unknown request");
+    silent = base_unix_connect(path, SOCK_SEQPACKET, NULL);
+    assert(silent >= 0);
+    socket_accept(0);
+    assert(pending[0][0].until);
+    socket_dispatch(&pending[0][0], 0, 0, pending[0][0].until);
+    char reply;
+    assert(recv(silent, &reply, 1, MSG_DONTWAIT) == 0);
+    close(silent);
+    puts("PASS silent open peers do not delay ready peers and are closed at their request deadline");
+
+    char request[512], name[OPEN_NAME + 1];
+    memset(name, 'a', OPEN_NAME);
+    name[OPEN_NAME] = '\0';
+    snprintf(request, sizeof request, "with %s /x", name);
+    request_is(path, request, "error invalid program name");
+    request_is(path, "with  /x", "error invalid program name");
+    puts("PASS open socket refuses overlong and empty program names before dispatch");
+
+    int before_wins = win_calls;
+    denied_target = directory;
+    snprintf(request, sizeof request, "open %s", denied_target);
+    char expected[96];
+    snprintf(expected, sizeof expected, "error cannot show folder: %s", strerror(EACCES));
+    request_is(path, request, expected);
+    char file[256];
+    snprintf(file, sizeof file, "%s/target.pdf", directory);
+    make_exec_file(file);
+    denied_target = native_fixture = file;
+    snprintf(request, sizeof request, "with program:view %s", file);
+    snprintf(expected, sizeof expected, "error cannot open target: %s", strerror(EACCES));
+    request_is(path, request, expected);
+    assert(!user_file_credentials && win_calls == before_wins);
+    denied_target = native_fixture = NULL;
+    unlink(file);
+    puts("PASS native folder and document validation fails under the user's credentials even after classification");
 
     view_xkb.st = xkb_state_new(layouts[0].map);
     assert(view_xkb.st);
@@ -681,12 +827,12 @@ static void view_while_released(const char *directory)
     assert(visible_modal == MODAL_NONE);
     modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     assert(visible_modal == MODAL_NONE);
-    bars_dirty = launcher_dirty = question_dirty = quick_dirty = notes_center_dirty = 0;
+    bar_draw.dirty = launcher_ovl.dirty = question.dirty = quick_ovl.dirty = notes_center_ovl.dirty = 0;
     assert(wait_ms() == -1);
 
     /* The seat taken again: the focused window's screen decides, view or not. */
     bars = &view;
-    on_bar_signal(SIGUSR1);
+    assert(raise(SIGUSR1) == 0);
     keyboard_signals();
     question.pin = here.output;
     assert(active && overlay_screen(&question) == here.output);
@@ -899,11 +1045,11 @@ static void launcher_keys(void)
     set_grab(grab_wanted());
     int base = grabbed; /* the keyboard's owner without the launcher */
     key(KEY_LEFTALT, 1);
-    assert(!kbd_forwarded[0][KEY_LEFTALT] && !layouts[0].down[KEY_LEFTALT]);
+    assert(!kbds[0].forwarded[KEY_LEFTALT] && !layouts[0].down[KEY_LEFTALT]);
     key(KEY_F1, 1);
-    assert(visible_modal == MODAL_LAUNCHER && grabbed == base && grabs[0] == base && !kbd_forwarded[0][KEY_LEFTALT]);
+    assert(visible_modal == MODAL_LAUNCHER && grabbed == base && grabs[0] == base && !kbds[0].forwarded[KEY_LEFTALT]);
     key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    assert(visible_modal == MODAL_LAUNCHER && grabbed && grabs[0] && keys_down == 0 && !kbd_forwarded[0][KEY_LEFTALT]);
+    assert(visible_modal == MODAL_LAUNCHER && grabbed && grabs[0] && keys_down == 0 && !kbds[0].forwarded[KEY_LEFTALT]);
     assert(launcher.list.selected == 0 && launcher.items[0].kind == LAUNCH_HOME && launcher.items[1].kind == LAUNCH_HEADER);
     /* Verify sections & exact order mirror home: Containers, Programs, System and hardware. */
     int hdr_cont = -1, hdr_prog = -1, hdr_sys = -1;
@@ -1060,18 +1206,18 @@ static void launcher_keys(void)
                                  "tor-browser\tfailed\t0\t0\tapplication exited before becoming ready\n"
                                  "wechat\tfreezing\t0\t0\t\n";
     modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_LAUNCHER });
-    launcher_dirty = 0;
+    launcher_ovl.dirty = 0;
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
-    assert(launcher_dirty && visible_modal == MODAL_LAUNCHER);
+    assert(launcher_ovl.dirty && visible_modal == MODAL_LAUNCHER);
     assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "stopping") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "opening") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "freezing"));
-    launcher_dirty = 0;
+    launcher_ovl.dirty = 0;
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
-    assert(!launcher_dirty); /* the same states: nothing to draw */
+    assert(!launcher_ovl.dirty); /* the same states: nothing to draw */
     puts("PASS process 1's opening, stopping, freezing and failed reach an open launcher at once through the seat's link");
 
     /* Rows that are not a container and a known state are left out; a
@@ -1080,7 +1226,7 @@ static void launcher_keys(void)
     static const char partial[] = "apps\0edge\trunning\t1048576\t0\t\nbad/name\tclosed\t0\t0\t\nfoot\tbogus\t0\t0\t\n";
     assert(control_send(sl[1], partial, sizeof partial - 1, NULL, 0) == 0);
     keyboards_message();
-    assert(launcher_dirty && napp_states == 1);
+    assert(launcher_ovl.dirty && napp_states == 1);
     assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "closed") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "closed") &&
@@ -1096,10 +1242,10 @@ static void launcher_keys(void)
     assert(app_states_known && napp_states == 0 && !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running"));
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
-    launcher_dirty = 0;
+    launcher_ovl.dirty = 0;
     napp_states = app_states_known = 0;
     if (visible_modal == MODAL_LAUNCHER) launcher_refresh_states(0); /* as when the seat's link ends */
-    assert(launcher_dirty && !app_states_known &&
+    assert(launcher_ovl.dirty && !app_states_known &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
     modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
@@ -1119,14 +1265,14 @@ static void launcher_keys(void)
     assert(visible_modal != MODAL_LAUNCHER && grabbed == base);
     modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     assert(visible_modal == MODAL_LAUNCHER);
-    on_bar_signal(SIGUSR2); /* home or the lock comes to the front */
+    assert(raise(SIGUSR2) == 0); /* home or the lock comes to the front */
     keyboard_signals();
     modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal != MODAL_LAUNCHER && !active && !grabbed && !grabs[0]);
     modal_step(MODAL_TOGGLE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
     assert(visible_modal != MODAL_LAUNCHER && !grabbed && !grabs[0]);
-    on_bar_signal(SIGUSR1);
+    assert(raise(SIGUSR1) == 0);
     keyboard_signals();
     assert(active && visible_modal != MODAL_LAUNCHER);
     puts("PASS the launcher closes when another window gets the focus or the seat is released (home, the lock), "
@@ -1158,7 +1304,6 @@ static void launcher_keys(void)
  * "quit".
  */
 static int report_fd = -1;
-int kill(pid_t pid, int sig); /* the real one: the bar's was fake_signal, declared under that name */
 
 static void report(const char *fmt, ...)
 {
@@ -1185,7 +1330,7 @@ static int exec_child(char **argv)
     init_xkb();
     bar_inherit();
     bar_listen();
-    register_keyboard_signals();
+    assert(register_keyboard_signals() && enable_keyboard_signals());
     sigprocmask(SIG_SETMASK, NULL, &mask);
     assert(!sigismember(&mask, SIGHUP) && !sigismember(&mask, SIGUSR2));
     /* A request made while the previous image ran waits in the backlog. */
@@ -1196,12 +1341,9 @@ static int exec_child(char **argv)
     for (;;) {
         struct pollfd p[2] = { { .fd = wake_pipe[0], .events = POLLIN }, { .fd = commands, .events = POLLIN } };
         poll(p, 2, exec_wanted ? 100 : -1);
-        char drain[64];
-        while (read(wake_pipe[0], drain, sizeof drain) > 0) {
-        }
-        int hup = sig_reload;
-        keyboard_signals();
-        if (hup) report("hup wanted=%d", exec_wanted);
+        int before = hup_count;
+        assert(keyboard_signals());
+        if (hup_count != before) report("hup wanted=%d", exec_wanted);
         if (p[1].revents & POLLIN) {
             char line[64];
             ssize_t n = read(commands, line, sizeof line - 1);
@@ -1210,13 +1352,21 @@ static int exec_child(char **argv)
             if (!strncmp(line, "lend", 4)) {
                 int kbd[2];
                 assert(pipe2(kbd, O_NONBLOCK | O_CLOEXEC) == 0);
-                take_keyboards(&kbd[0], 1);
+                reconcile_keyboards(&kbd[0], 1);
                 report("lent kbds=%d", nkbds);
+            } else if (!strncmp(line, "peer", 4)) {
+                socket_accept(0);
+                assert(pending[0][0].until && !exec_ready() && exec_wanted);
+                report("peer pending");
+            } else if (!strncmp(line, "serve", 5)) {
+                socket_dispatch(&pending[0][0], 0, POLLIN, base_monotonic_ms());
+                report("peer served");
             } else if (!strncmp(line, "busy ", 5)) {
                 nnotes = atoi(line + 5);
                 if (nnotes > 0) notes[0].popup = 1;
                 report("busy %d", nnotes);
             } else {
+                ime_done();
                 return 0;
             }
         }
@@ -1276,6 +1426,7 @@ static void test_exec_in_place(void)
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        assert(sigprocmask(SIG_UNBLOCK, &seat_signals, NULL) == 0);
         char number[16];
         fcntl(reports[1], F_SETFD, 0);
         fcntl(commands[0], F_SETFD, 0);
@@ -1315,8 +1466,17 @@ static void test_exec_in_place(void)
     expect(in, "hup wanted=1", line, sizeof line);
     assert(!read_line(in, line, sizeof line, 500));
     puts("PASS bar exec: a new build waits while something is on the screen to answer or read");
+    int peer = base_unix_connect(OPEN_SOCKET, SOCK_SEQPACKET, NULL);
+    assert(peer >= 0);
+    assert(write(out, "peer", 4) == 4);
+    expect(in, "peer pending", line, sizeof line);
     assert(write(out, "busy 0", 6) == 6);
     expect(in, "busy 0", line, sizeof line);
+    assert(!read_line(in, line, sizeof line, 200));
+    assert(send(peer, "open /x", 7, 0) == 7 && write(out, "serve", 5) == 5);
+    expect(in, "peer served", line, sizeof line);
+    reply_is(peer, "error the shared display is not on the screen");
+    puts("PASS bar exec: an admitted client keeps its connection until answered");
     snprintf(want, sizeof want, "start pid=%d inherited=2 keys=1 kbds=1 active=0 held=1 waiting=1", (int)pid);
     expect(in, want, line, sizeof line);
     close(waiting);
@@ -1340,10 +1500,11 @@ static void test_exec_in_place(void)
 
 int main(int argc, char **argv)
 {
-    osk_init(&osk, osk_dock_pref); /* as main does */
+    osk_init(&osk, 1); /* as main does */
     if (argc == 2 && !strcmp(argv[1], "exec-child")) return exec_child(argv);
     int integration = argc >= 2 && !strcmp(argv[1], "--headless");
     assert(argc == 1 || integration);
+    assert(register_keyboard_signals() && enable_keyboard_signals());
 #ifdef CONFIG_IME
     if (integration) {
         assert(argc == 4);
@@ -1364,7 +1525,7 @@ int main(int argc, char **argv)
     }
     assert(pipe2(events, O_NONBLOCK | O_CLOEXEC) == 0);
     nkbds = 1;
-    kbds[0] = events[0];
+    kbds[0].fd = events[0];
     active = 1;
     want_grab = grabbed = 0;
     xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -1431,25 +1592,29 @@ int main(int argc, char **argv)
     assert(!caps_locked());
     puts("PASS graphical shortcuts track XKB Ctrl/Caps roles, not physical positions");
     assert(pipe2(other, O_NONBLOCK | O_CLOEXEC) == 0);
-    nkbds = 2; kbds[1] = other[0];
+    nkbds = 2; kbds[1].fd = other[0];
     key(KEY_CAPSLOCK, 1);
     struct input_event both = { .type = EV_KEY, .code = KEY_CAPSLOCK, .value = 1 };
     assert(write(other[1], &both, sizeof both) == sizeof both);
-    handle_kbd_event(other[0]);
+    handle_kbd_fd(other[0]);
     key(KEY_CAPSLOCK, 0);
     assert((held_mods & KEYS_CTRL) && layouts[0].fed[KEY_CAPSLOCK] == 1);
     both.value = 0;
     assert(write(other[1], &both, sizeof both) == sizeof both);
-    handle_kbd_event(other[0]);
+    handle_kbd_fd(other[0]);
     assert(!(held_mods & KEYS_CTRL) && keys_down == 0);
     puts("PASS identical modifier keycodes on two devices remain held until both release");
     key(KEY_CAPSLOCK, 1);
     both.value = 1;
-    assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
+    assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_fd(other[0]);
+    int saved_events = dup(events[0]);
+    assert(saved_events >= 0);
     reconcile_keyboards(&other[0], 1);
-    assert(nkbds == 1 && kbds[0] == other[0] && (held_mods & KEYS_CTRL));
+    assert(fcntl(events[0], F_GETFD) < 0 && errno == EBADF);
+    events[0] = saved_events;
+    assert(nkbds == 1 && kbds[0].fd == other[0] && (held_mods & KEYS_CTRL));
     both.value = 0;
-    assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
+    assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_fd(other[0]);
     assert(!(held_mods & KEYS_CTRL));
     int reconnect[] = { events[0], other[0] };
     reconcile_keyboards(reconnect, 2);
@@ -1462,7 +1627,7 @@ int main(int argc, char **argv)
     const char *const us[4] = { "us", "pc105", NULL, NULL };
     assert(layout_init(&layouts[1], us) == 0);
     nlayouts = 2;
-    kbd_layout[1] = 1;
+    kbds[1].layout = 1;
     assert(grab_wanted()); /* in direct input too: the compositor has one layout */
     key(KEY_LEFTSHIFT, 1);
     assert(sym(1, KEY_2) == XKB_KEY_at && sym(0, KEY_2) == XKB_KEY_quotedbl);
@@ -1484,20 +1649,23 @@ int main(int argc, char **argv)
     const char *const jp_plain[4] = { "jp", "jp106", NULL, NULL };
     assert(layout_init(&layouts[2], jp_plain) == 0);
     nlayouts = 3;
-    kbd_layout[1] = 2;
+    kbds[1].layout = 2;
     okey(KEY_LEFTSHIFT, 1); okey(KEY_CAPSLOCK, 1); okey(KEY_CAPSLOCK, 0); okey(KEY_LEFTSHIFT, 0);
     assert(mod(2, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) && mod(0, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) &&
            mod(1, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED));
     key(KEY_LEFTCTRL, 1); key(KEY_LEFTCTRL, 0); /* unlocked by the other keyboard's */
     assert(!mod(2, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) && !mod(0, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED));
-    kbd_layout[1] = 1;
+    kbds[1].layout = 1;
     okey(KEY_LEFTSHIFT, 1);
     assert((held_mods & KEYS_SHIFT) && sym(0, KEY_2) == XKB_KEY_quotedbl);
     int jp_only[] = { events[0] };
+    saved_events = dup(other[0]);
+    assert(saved_events >= 0);
     reconcile_keyboards(jp_only, 1); /* the us keyboard gone with Shift held */
     assert(!mod(0, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) && nothing_fed() && !grab_wanted());
+    reconnect[1] = other[0] = saved_events;
     reconcile_keyboards(reconnect, 2);
-    kbd_layout[1] = 1;
+    kbds[1].layout = 1;
     puts("PASS a keyboard of its own layout: its keys by it, modifiers of both keyboards in both, one Caps Lock, "
          "unplugged held keys released");
     /* Chinese mode's width keys, rc.conf's key_ime_width_cn: Ctrl+. and
@@ -1529,7 +1697,7 @@ int main(int argc, char **argv)
     assert(ime_width_match('.', KEYS_CTRL) && ime_width_match(' ', KEYS_SHIFT) && keys_down == 0);
     puts("PASS changed Chinese punctuation bindings match each keyboard's first-level keysym");
 #endif
-    kbd_layout[1] = 0;
+    kbds[1].layout = 0;
     layout_transition();
     if (integration) {
         assert(wl_display_roundtrip(display) >= 0);
@@ -1577,12 +1745,12 @@ int main(int argc, char **argv)
         key(KEY_A, 0);
         key(KEY_C, 1);
         both.code = KEY_C; both.value = 1;
-        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
+        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_fd(other[0]);
         assert(layouts[0].down[KEY_C] == 2);
         key(KEY_C, 0);
         assert(layouts[0].down[KEY_C] == 1);
         both.value = 0;
-        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
+        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_fd(other[0]);
         assert(!layouts[0].down[KEY_C]);
         key(KEY_RIGHT, 1);
         assert(layouts[0].down[KEY_RIGHT]);
@@ -1593,11 +1761,14 @@ int main(int argc, char **argv)
         key(KEY_RIGHT, 0);
         key(KEY_D, 1); key(KEY_D, 0);
         both.code = KEY_E; both.value = 1;
-        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_event(other[0]);
+        assert(write(other[1], &both, sizeof both) == sizeof both); handle_kbd_fd(other[0]);
         assert(layouts[0].down[KEY_E] == 1);
         int remaining[] = { events[0] };
+        saved_events = dup(other[0]);
+        assert(saved_events >= 0);
         reconcile_keyboards(remaining, 1);
         assert(!layouts[0].down[KEY_E]);
+        reconnect[1] = other[0] = saved_events;
         reconcile_keyboards(reconnect, 2);
         assert(wl_display_roundtrip(display) >= 0);
         puts("PASS real virtual-keyboard delivery keeps text commit separate from held passthrough keys");
@@ -1606,7 +1777,7 @@ int main(int argc, char **argv)
          * keyboard's keymap, with the modifiers of both. */
         const char *const us_own[4] = { "us", "pc105", NULL, NULL };
         assert(layout_init(&layouts[nlayouts], us_own) == 0);
-        kbd_layout[1] = nlayouts++;
+        kbds[1].layout = nlayouts++;
         grabbed = want_grab = 1;
         key(KEY_LEFTSHIFT, 1);
         assert(layouts[0].down[KEY_LEFTSHIFT] == 1);
@@ -1623,13 +1794,13 @@ int main(int argc, char **argv)
          * while a non-intercepted Alt combo (Alt+F4) lazily forwards Alt before
          * the combo key and releases both cleanly. */
         key(KEY_LEFTALT, 1);
-        assert(!layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(!layouts[0].down[KEY_LEFTALT] && !kbds[0].forwarded[KEY_LEFTALT]);
         key(KEY_F1, 1);
         assert(visible_modal == MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !layouts[0].down[KEY_F1]);
         key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        assert(visible_modal == MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(visible_modal == MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbds[0].forwarded[KEY_LEFTALT]);
         key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        assert(visible_modal != MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(visible_modal != MODAL_LAUNCHER && !layouts[0].down[KEY_LEFTALT] && !kbds[0].forwarded[KEY_LEFTALT]);
         key(KEY_LEFTALT, 1);
         assert(!layouts[0].down[KEY_LEFTALT]);
         key(KEY_F4, 1);
@@ -1637,7 +1808,7 @@ int main(int argc, char **argv)
         key(KEY_F4, 0);
         assert(layouts[0].down[KEY_LEFTALT] == 1 && !layouts[0].down[KEY_F4]);
         key(KEY_LEFTALT, 0);
-        assert(!layouts[0].down[KEY_LEFTALT] && !kbd_forwarded[0][KEY_LEFTALT]);
+        assert(!layouts[0].down[KEY_LEFTALT] && !kbds[0].forwarded[KEY_LEFTALT]);
         puts("PASS Alt+F1 intercepts cleanly without leaking bare Alt; non-intercepted Alt combos lazily forward Alt");
         key(KEY_LEFTCTRL, 1); key(KEY_LEFTCTRL, 0); /* jp's Caps Lock */
         okey(KEY_A, 1); okey(KEY_A, 0); /* A on the us keyboard: one Caps Lock */
@@ -1659,7 +1830,10 @@ int main(int argc, char **argv)
             for (int c = 0; c <= KEY_MAX; c++) assert(!layouts[l].down[c]);
         }
         int one[] = { events[0] };
+        saved_events = dup(other[0]);
+        assert(saved_events >= 0);
         reconcile_keyboards(one, 1);
+        reconnect[1] = other[0] = saved_events;
         reconcile_keyboards(reconnect, 2);
         assert(wl_display_roundtrip(display) >= 0);
         puts("PASS real delivery through a second layout's virtual keyboard: its keymap, both keyboards' modifiers");
@@ -1673,8 +1847,8 @@ int main(int argc, char **argv)
         layout_free(&layouts[1]);
         assert(layout_init(&layouts[0], plain_us) == 0 && layout_init(&layouts[1], plain_jp) == 0);
         nlayouts = 2;
-        kbd_layout[0] = 1;
-        kbd_layout[1] = 0;
+        kbds[0].layout = 1;
+        kbds[1].layout = 0;
         own_us = 0;
         own_jis = 1;
         grabbed = want_grab = 1;
@@ -1815,7 +1989,7 @@ int main(int argc, char **argv)
         okey(KEY_F12, 1); okey(KEY_F12, 0);
         puts("PASS real Rime CN Ctrl+1..0 on page 1 and page 2 commits cleanly without Ctrl leak; idle passes through");
         own_jis = 0;
-        kbd_layout[0] = 0;
+        kbds[0].layout = 0;
         ime_set_mode(IME_MODE_RAW);
 #endif
         grabbed = want_grab = 0;
@@ -1825,11 +1999,12 @@ int main(int argc, char **argv)
     }
     key(KEY_CAPSLOCK, 1);
     layouts[0].down[KEY_RIGHT] = 1;
-    kbd_forwarded[0][KEY_RIGHT] = 1;
+    kbds[0].forwarded[KEY_RIGHT] = 1;
     reset_keyboard_state();
-    assert(!(held_mods & KEYS_CTRL) && !keys_down && !layouts[0].down[KEY_RIGHT] && !kbd_forwarded[0][KEY_RIGHT]);
+    assert(!(held_mods & KEYS_CTRL) && !keys_down && !layouts[0].down[KEY_RIGHT] && !kbds[0].forwarded[KEY_RIGHT]);
     assert(nothing_fed());
-    close(other[0]); close(other[1]); nkbds = 1;
+    reconcile_keyboards(&events[0], 1);
+    close(other[1]);
     puts("PASS output/seat state reset clears depressed modifiers and forwarded key ownership");
     key(KEY_BRIGHTNESSUP, 1);
     key(KEY_BRIGHTNESSUP, 0);
@@ -1846,12 +2021,9 @@ int main(int argc, char **argv)
     grabbed = 0;
     set_grab(0);
     assert(!layouts[0].down[KEY_LEFTMETA]);
-    sig_release = 0;
-    on_bar_signal(SIGUSR2);
-    assert(sig_release && !active && !grabbed);
-    clear_virtual_keys();
-    assert(!layouts[0].down[KEY_LEFTMETA]);
-    sig_release = 0; /* consumed before the handoff test below restores active = 1 */
+    layouts[0].down[KEY_LEFTMETA] = 1;
+    assert(raise(SIGUSR2) == 0 && keyboard_signals());
+    assert(!active && !grabbed && !layouts[0].down[KEY_LEFTMETA]);
     puts("PASS seat release schedules balanced virtual-key cleanup even after the physical grab ended");
 
     /* The keyboards seat passes on: the same device again keeps its queue
@@ -1861,13 +2033,13 @@ int main(int argc, char **argv)
     assert((held_mods & KEYS_SHIFT) && keys_down == 1);
     int again = dup(events[0]), fresh[2];
     assert(again >= 0 && pipe2(fresh, O_NONBLOCK | O_CLOEXEC) == 0);
-    take_keyboards(&again, 1);
-    assert(nkbds == 1 && kbds[0] == events[0] && (held_mods & KEYS_SHIFT) && fcntl(again, F_GETFD) < 0);
+    reconcile_keyboards(&again, 1);
+    assert(nkbds == 1 && kbds[0].fd == events[0] && (held_mods & KEYS_SHIFT) && fcntl(again, F_GETFD) < 0);
     struct input_event stale = { .type = EV_KEY, .code = KEY_A, .value = 1 };
     assert(write(fresh[1], &stale, sizeof stale) == sizeof stale);
     int lent[] = { dup(events[0]), fresh[0] };
-    take_keyboards(lent, 2);
-    assert(nkbds == 2 && kbds[0] == events[0] && kbds[1] == fresh[0] && (held_mods & KEYS_SHIFT));
+    reconcile_keyboards(lent, 2);
+    assert(nkbds == 2 && kbds[0].fd == events[0] && kbds[1].fd == fresh[0] && (held_mods & KEYS_SHIFT));
     assert(read(fresh[0], &stale, sizeof stale) < 0 && errno == EAGAIN);
     puts("PASS keyboards from seat: a device lent again keeps its state, a new one starts drained");
     struct input_event lost[] = {
@@ -1875,15 +2047,15 @@ int main(int argc, char **argv)
         { .type = EV_SYN, .code = SYN_REPORT },
     };
     assert(write(events[1], lost, sizeof lost) == sizeof lost);
-    handle_kbd_event(events[0]);
-    assert(!(held_mods & KEYS_SHIFT) && keys_down == 0 && !kbd_down[0][KEY_LEFTSHIFT]);
+    handle_kbd_fd(events[0]);
+    assert(!(held_mods & KEYS_SHIFT) && keys_down == 0 && !kbds[0].down[KEY_LEFTSHIFT]);
     puts("PASS after SYN_DROPPED a key the kernel has up is released, none left down");
     revoked_fd = fresh[0];
     drop_dead_keyboards();
     revoked_fd = -1;
-    assert(nkbds == 1 && kbds[0] == events[0] && fcntl(fresh[0], F_GETFD) < 0);
+    assert(nkbds == 1 && kbds[0].fd == events[0] && fcntl(fresh[0], F_GETFD) < 0);
     close(fresh[1]);
-    take_keyboards(NULL, 0);
+    reconcile_keyboards(NULL, 0);
     assert(nkbds == 0 && fcntl(events[0], F_GETFD) < 0);
     events[0] = -1;
     puts("PASS a revoked keyboard is closed; none lent, none held");
@@ -1905,27 +2077,27 @@ int main(int argc, char **argv)
     puts("PASS the bar given the keyboards after none starts from process 1's locks (Caps Lock on)");
     struct input_event tap = { .type = EV_KEY, .code = KEY_LEFTCTRL, .value = 1 }; /* jp, ctrl:swapcaps: Caps Lock */
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     tap.value = 0;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     int rfds[CONTROL_MAX_FDS], nfds = 0, got = control_recv(link[1], msg, sizeof msg, rfds, &nfds);
     assert(!caps_locked() && got == 7 && !strcmp(msg, "locks") && !strcmp(msg + 6, "0") && nfds == 0);
     tap.value = 1;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     tap.value = 0;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     got = control_recv(link[1], msg, sizeof msg, rfds, &nfds);
     assert(caps_locked() && got == 7 && !strcmp(msg + 6, "1"));
     assert(control_recv(link[1], msg, sizeof msg, rfds, &nfds) < 0 && errno == EAGAIN); /* once per change */
     puts("PASS each Caps Lock the bar sees is reported on the seat's link (locks 0, locks 1)");
-    on_bar_signal(SIGHUP);
+    assert(raise(SIGHUP) == 0);
     keyboard_signals();
     assert(caps_locked());
     puts("PASS the layouts made again (settings' reload) keep the locks");
-    int two[2] = { dup(kbds[0]), extra[0] };
+    int two[2] = { dup(kbds[0].fd), extra[0] };
     len = snprintf(msg, sizeof msg, "keys%c%d", 0, 0);
     assert(control_send(link[1], msg, (size_t)len, two, 2) == 0);
     close(two[0]);
@@ -1944,18 +2116,18 @@ int main(int argc, char **argv)
     grabbed = 0;
     tap = (struct input_event){ .type = EV_KEY, .code = KEY_LEFTSHIFT, .value = 1 };
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     tap.value = 0;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     assert(control_recv(link[1], msg, sizeof msg, rfds, &nfds) < 0 && errno == EAGAIN);
     grabbed = 1;
     tap.value = 1;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     tap.value = 0;
     assert(write(board[1], &tap, sizeof tap) == sizeof tap);
-    handle_kbd_event(kbds[0]);
+    handle_kbd_event(&kbds[0]);
     got = control_recv(link[1], msg, sizeof msg, rfds, &nfds);
     assert(got == 8 && strcmp(msg, "activity") == 0 && nfds == 0);
     grabbed = 0;
@@ -1972,7 +2144,7 @@ int main(int argc, char **argv)
     ime_done();
     for (int l = 0; l < nlayouts; l++) layout_free(&layouts[l]);
     xkb_context_unref(xkb_ctx);
-    close(events[1]); /* events[0]: closed by take_keyboards */
+    close(events[1]); /* the read end is owned and closed by reconciliation */
     assert(unlink(system_table) == 0);
     if (!integration) test_exec_in_place();
     return 0;

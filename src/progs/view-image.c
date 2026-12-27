@@ -62,8 +62,14 @@ int magick_start(void)
         ExceptionInfo *ex = AcquireExceptionInfo();
         state = SetMagickSecurityPolicy(policy, ex) == MagickTrue ? 1 : -1;
         DestroyExceptionInfo(ex);
-        /* Its pixels in memory, never in a cache on the disk. */
+        /* Bound memory, dimensions, wall time and threads before decoding untrusted images. */
         MagickSetResourceLimit(DiskResource, 0);
+        MagickSetResourceLimit(MemoryResource, 256ull << 20);
+        MagickSetResourceLimit(MapResource, 256ull << 20);
+        MagickSetResourceLimit(WidthResource, 16384);
+        MagickSetResourceLimit(HeightResource, 16384);
+        MagickSetResourceLimit(TimeResource, 30);
+        MagickSetResourceLimit(ThreadResource, 1);
     }
     return state > 0;
 }

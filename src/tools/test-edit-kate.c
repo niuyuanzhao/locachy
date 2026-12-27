@@ -157,11 +157,16 @@ static void test_quick_open(void)
     push('\n', 0, NULL);
     key('o', KEYS_CTRL | KEYS_ALT);
     CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/src/util.c")) == 0);
-    CHECK(row_from(3, "util.c src") == 3 && row_from(3, "README.md") < 0); /* the list under the text typed */
+    CHECK(row_from(4, "util.c src") == 4 && row_from(4, "README.md") < 0); /* the list under the text typed */
     CHECK(ndocs == 3);
     /* Esc closes it, nothing opened. */
     push_text("index");
     push(27, 0, NULL);
+    key('o', KEYS_CTRL | KEYS_ALT);
+    CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/src/util.c")) == 0 && ndocs == 3);
+    /* Enter with no match dismisses Quick Open without opening a document. */
+    push_text("no_such_file");
+    push('\n', 0, NULL);
     key('o', KEYS_CTRL | KEYS_ALT);
     CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/src/util.c")) == 0 && ndocs == 3);
     /* Up, Down, Page Down and Page Up move in the list. */
@@ -187,7 +192,7 @@ static void test_quick_open(void)
     push_text(":3");
     push('\n', 0, NULL);
     key('o', KEYS_CTRL | KEYS_ALT);
-    CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/src/main.c")) == 0 && line_of(cur_tab()->doc, cur_tab()->cursor) == 2);
+    CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/src/main.c")) == 0 && buffer_line_of(&(cur_tab()->doc)->buf, cur_tab()->cursor) == 2);
     /* Home in a list of several: the field's, the selection stays (Enter on
      * the previous document, util.c, not the list's first). */
     push(K_BOL, 0, NULL);
@@ -201,7 +206,7 @@ static void test_quick_open(void)
     /* A click on a row opens its file. */
     struct ui_rect b = qo_geometry();
     push_text("index");
-    push_pointer(b.col + 3, b.row + 1, BTN_LEFT, 1, 1);
+    push_pointer(b.col + 3, b.row + 2, BTN_LEFT, 1, 1);
     key('o', KEYS_CTRL | KEYS_ALT);
     CHECK(qhead == qtail && strcmp(path_of(), at_dir("qo/doc/index.docbook")) == 0);
     /* From the menu: Alt+G, Go > Quick Open (kateui.rc: its first item). */
@@ -438,9 +443,9 @@ static void test_scrollbar(void)
     reset();
     /* The program's defaults (kateconfig.cpp): scrollbar, mini-map, no marks. */
     CHECK(edit_defaults_scrollbar == 1 && edit_defaults_minimap == 1 && edit_defaults_marks == 0);
-    view_scrollbar_default = edit_defaults_scrollbar;
-    view_minimap_default = edit_defaults_minimap;
-    view_marks_default = edit_defaults_marks;
+    tab_defaults.scrollbar = edit_defaults_scrollbar;
+    tab_defaults.minimap = edit_defaults_minimap;
+    tab_defaults.marks = edit_defaults_marks;
     char text[64 * 301] = "";
     for (int i = 0; i < 300; i++) {
         char line[64];
@@ -449,8 +454,8 @@ static void test_scrollbar(void)
     }
     struct tab *t = open_text("scroll.c", text);
     struct doc *d = t->doc;
-    CHECK(t->scrollbar && t->minimap && !t->marks && minimap_cols() == 6);
-    CHECK(text_width(0, t) == COLS - 6 - gutter(t));
+    CHECK(t->scrollbar && t->minimap && !t->marks && scroll_cols(0, t) == 6);
+    CHECK(MAX(view_geometry(0, t).width, 2) == COLS - 6 - gutter(t));
     draw();
     struct scroll_geom g;
     scroll_geometry(0, t, &g);
@@ -462,7 +467,7 @@ static void test_scrollbar(void)
     CHECK(grid[g.y + 10][g.x + 1].bg != C_BG && grid[g.y + 10][g.x + 5].bg == C_BG);
     CHECK(ui_hit_at(g.x + 2, g.y + 4) == HIT_SCROLL);
     /* The line modification markers: modified, then saved. */
-    t->cursor = t->anchor = line_end(d, 101);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 101);
     keys("x");
     draw();
     int mrow = (int)(101 * 26 / 301);
@@ -474,31 +479,31 @@ static void test_scrollbar(void)
     size_t cursor = t->cursor;
     click(g.x + 2, g.y + 13, BTN_LEFT, 1, 1);
     click(g.x + 2, g.y + 13, BTN_LEFT, 0, 0);
-    CHECK(line_of(d, t->top) == (size_t)(13.5 / 26 * 301) - 13 && t->cursor == cursor);
+    CHECK(buffer_line_of(&d->buf, t->top) == (size_t)(13.5 / 26 * 301) - 13 && t->cursor == cursor);
     draw();
     scroll_geometry(0, t, &g);
     CHECK(g.slider_a > 10 && g.slider_a < 15);
     /* Dragging the slider moves the view with it. */
-    size_t before = line_of(d, t->top);
+    size_t before = buffer_line_of(&d->buf, t->top);
     pointer_at(g.x + 2, g.y + g.slider_a, BTN_LEFT, 1, 1, 1, 0, 0);
     pointer_at(g.x + 2, g.y + g.slider_a + 5, 0, 0, 0, 1, 0, 0);
     pointer_at(g.x + 2, g.y + g.slider_a + 5, BTN_LEFT, 0, 0, 0, 0, 0);
-    CHECK(line_of(d, t->top) > before + 50 && capture == CAP_NONE && t->cursor == cursor);
+    CHECK(buffer_line_of(&d->buf, t->top) > before + 50 && capture == CAP_NONE && t->cursor == cursor);
     puts("PASS mini-map (Kate's default, 60 pixels): the document's text in its colours, the visible part "
          "highlighted, modified and saved lines in its margin, a click jumps there, the slider drags the view");
 
     /* Bookmarks: Ctrl+B, Alt+PgDown, Alt+PgUp round; their lines tinted. */
-    t->cursor = t->anchor = line_start(d, 200);
+    t->cursor = t->anchor = buffer_line_start(&d->buf, 200);
     key('b', KEYS_CTRL);
-    t->cursor = t->anchor = line_start(d, 51) + 2;
+    t->cursor = t->anchor = buffer_line_start(&d->buf, 51) + 2;
     key('b', KEYS_CTRL);
-    CHECK(bookmarked(d, 200) && bookmarked(d, 51) && ui_of(d)->bookmarks.n == 2);
+    CHECK(bookmarked(d, 200) && bookmarked(d, 51) && d->ui->bookmarks.n == 2);
     key(K_PGDN, KEYS_ALT);
-    CHECK(t->cursor == line_start(d, 200));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 200));
     key(K_PGDN, KEYS_ALT);
-    CHECK(t->cursor == line_start(d, 51));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 51));
     key(K_PGUP, KEYS_ALT);
-    CHECK(t->cursor == line_start(d, 200));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 200));
     draw();
     int y0, h;
     { struct view_geom geom = view_geometry(0, tab_of(0)); y0 = geom.y; h = geom.rows; }
@@ -513,7 +518,7 @@ static void test_scrollbar(void)
     CHECK(bookmarked(d, 202) && bookmarked(d, 53) && !bookmarked(d, 200));
     key('z', KEYS_CTRL);
     key('z', KEYS_CTRL);
-    CHECK(bookmarked(d, 200) && bookmarked(d, 51) && ui_of(d)->bookmarks.n == 2);
+    CHECK(bookmarked(d, 200) && bookmarked(d, 51) && d->ui->bookmarks.n == 2);
     /* Off by default, Show Scrollbar Marks shows them: bookmarks and Find
      * All's matches. */
     int bmark = (int)((26 - 1) * 200.0 / 300 + 0.5);
@@ -527,37 +532,37 @@ static void test_scrollbar(void)
     key('a', KEYS_CTRL);
     keys("value299");
     key('f', KEYS_ALT); /* Find All */
-    CHECK(ui_of(d)->nhl == 1);
+    CHECK(d->ui->nhl == 1);
     draw();
     scroll_geometry(0, t, &g);
     int frow = (int)((g.doc_rows - 1) * 299.0 / 300 + 0.5);
     CHECK(grid[g.y + frow][g.x + 2].bg == C_TEXT);
     key(27, 0); /* the bar closed, its highlights with it */
-    CHECK(ui_of(d)->nhl == 0);
+    CHECK(d->ui->nhl == 0);
     puts("PASS bookmarks (Ctrl+B, Alt+PgDown, Alt+PgUp round, their lines tinted, moving with the text) and "
          "Show Scrollbar Marks (off by default): bookmarks and Find All's matches on the mini-map");
 
     /* Without the mini-map: the scrollbar's column, its slider and marks. */
     editor_dispatch(EA_MINIMAP, active, 0);
-    CHECK(!t->minimap && scroll_cols(0, t) == 1 && text_width(0, t) == COLS - 1 - gutter(t));
+    CHECK(!t->minimap && scroll_cols(0, t) == 1 && MAX(view_geometry(0, t).width, 2) == COLS - 1 - gutter(t));
     draw();
     scroll_geometry(0, t, &g);
     CHECK(g.x == COLS - 1 && grid[g.y + g.slider_a][g.x].bg == C_SLIDER);
     CHECK(grid[g.y + bmark][g.x].bg == C_BOOKMARK || grid[g.y + bmark][g.x].cp == '-');
     click(g.x, g.y + 20, BTN_LEFT, 1, 1);
     click(g.x, g.y + 20, BTN_LEFT, 0, 0);
-    CHECK(line_of(d, t->top) == (size_t)(20.5 / 26 * 301) - 13);
+    CHECK(buffer_line_of(&d->buf, t->top) == (size_t)(20.5 / 26 * 301) - 13);
     /* The middle button jumps too. */
     click(g.x, g.y + 2, BTN_MIDDLE, 1, 1);
     click(g.x, g.y + 2, BTN_MIDDLE, 0, 0);
-    CHECK(line_of(d, t->top) < 20);
+    CHECK(buffer_line_of(&d->buf, t->top) < 20);
     draw();
     scroll_geometry(0, t, &g);
-    before = line_of(d, t->top);
+    before = buffer_line_of(&d->buf, t->top);
     pointer_at(g.x, g.y + g.slider_a, BTN_LEFT, 1, 1, 1, 0, 0);
     pointer_at(g.x, g.y + g.slider_a + 10, 0, 0, 0, 1, 0, 0);
     pointer_at(g.x, g.y + g.slider_a + 10, BTN_LEFT, 0, 0, 0, 0, 0);
-    CHECK(line_of(d, t->top) >= before + 100);
+    CHECK(buffer_line_of(&d->buf, t->top) >= before + 100);
     editor_dispatch(EA_MINIMAP, active, 0);
     puts("PASS the scrollbar without the mini-map: one column, its slider and marks, a click and the middle "
          "button jump, the slider drags");
@@ -586,15 +591,15 @@ static void test_scrollbar(void)
     click(g.x + 2, g.y, BTN_LEFT, 1, 1);
     click(g.x + 2, g.y, BTN_LEFT, 0, 0);
     /* The first row holds 1000001 / 26 lines: the view at its middle. */
-    CHECK(line_of(d, t->top) == (size_t)(0.5 / 26 * 1000001) - 13 && line_of(d, t->cursor) == 1000000);
+    CHECK(buffer_line_of(&d->buf, t->top) == (size_t)(0.5 / 26 * 1000001) - 13 && buffer_line_of(&d->buf, t->cursor) == 1000000);
     keys("x");
     draw();
     double click_ms = ms() - t0;
-    CHECK(line_of(d, t->cursor) == 1000000 && line_of(d, t->top) > 999000);
+    CHECK(buffer_line_of(&d->buf, t->cursor) == 1000000 && buffer_line_of(&d->buf, t->top) > 999000);
     printf("  1000000 lines with the mini-map: open and draw %.0f ms, Ctrl+End %.0f ms, a click and an edit %.0f ms\n",
            open_ms, end_ms, click_ms);
     CHECK(end_ms < 2000 && click_ms < 2000);
-    view_scrollbar_default = view_minimap_default = 0;
+    tab_defaults.scrollbar = tab_defaults.minimap = 0;
     puts("PASS the mini-map of a million lines: drawn, jumped and edited (the times above)");
 }
 
@@ -608,7 +613,7 @@ static void test_wrapped_scrollbar(void)
     t->scrollbar = t->minimap = 1;
     struct scroll_geom g;
     scroll_geometry(0, t, &g);
-    CHECK(t->wrap && g.total == (size_t)line_rows(t, text_width(0, t), 0) && g.max > 10);
+    CHECK(t->wrap && g.total == (size_t)line_rows(t, MAX(view_geometry(0, t).width, 2), 0) && g.max > 10);
     scroll_to(0, t, 10);
     scroll_geometry(0, t, &g);
     CHECK(t->top == 0 && t->sub == 10 && g.value == 10);
@@ -651,13 +656,13 @@ static void test_auto_brackets(void)
     t->cursor = t->anchor = 0;
     keys("{");
     CHECK(text_is(d, "{abc\n")); /* a letter after it: none */
-    t->cursor = t->anchor = line_end(d, 0);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 0);
     keys(" don't");
     CHECK(text_is(d, "{abc don't\n")); /* text without a language: an apostrophe */
     keys(" \"q");
     CHECK(text_is(d, "{abc don't \"q\"\n"));
     keys("\"");
-    CHECK(text_is(d, "{abc don't \"q\"\n") && t->cursor == line_end(d, 0));
+    CHECK(text_is(d, "{abc don't \"q\"\n") && t->cursor == buffer_line_end(&d->buf, 0));
     /* A selection is enclosed and stays selected. */
     t->anchor = 1;
     t->cursor = 4;
@@ -685,15 +690,15 @@ static void test_remove_spaces(void)
     reset();
     struct tab *t = open_text("spaces.txt", "keep   \nedit\nlast  \n");
     struct doc *d = t->doc;
-    t->cursor = t->anchor = line_end(d, 1);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 1);
     keys("x   ");
     key('s', KEYS_CTRL);
     CHECK(strcmp(file_bytes(at_dir("spaces.txt")), "keep   \neditx\nlast  \n") == 0);
     CHECK(text_is(d, "keep   \neditx\nlast  \n") && !doc_modified(d));
     /* Saved lines stay cleaned; untouched ones keep their spaces. */
-    t->cursor = t->anchor = line_end(d, 2);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 2);
     keys(" \t");
-    t->cursor = t->anchor = line_end(d, 1);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 1);
     keys("  ");
     key('s', KEYS_CTRL);
     CHECK(strcmp(file_bytes(at_dir("spaces.txt")), "keep   \neditx\nlast\n") == 0);
@@ -778,7 +783,7 @@ static void test_menus_views_zoom(void)
     bookmark_set(d, 0, 1);
     bookmark_set(d, 3, 1);
     t = cur_tab();
-    t->cursor = t->anchor = line_start(d, 1);
+    t->cursor = t->anchor = buffer_line_start(&d->buf, 1);
     struct { int menu, action; const char *label, *keys; } where[] = {
         { MENU_EDIT, EA_FIND, "Find...", "Ctrl+F" }, { MENU_EDIT, EA_REPLACE, "Replace...", "Ctrl+R" },
         { SUB_FIND_VARIANTS, EA_NEXT_MATCH, "Find Next", "F3" }, { MENU_EDIT, EA_FIND_FILES, "Find in Files...", "Ctrl+Shift+F" },
@@ -844,7 +849,7 @@ static void test_menus_views_zoom(void)
     for (int i = 0; i < 5; i++) push(K_DOWN, 0, NULL); /* to "4 - "four"" */
     push('\n', 0, NULL);
     key('g', KEYS_ALT);
-    CHECK(qhead == qtail && t->cursor == line_start(d, 3));
+    CHECK(qhead == qtail && t->cursor == buffer_line_start(&d->buf, 3));
     puts("PASS menu grouping: find and replace under Edit, Go to Line, brackets, modified lines and Bookmarks under Go, "
          "View > Split View, Tool Views, Word Wrap, Borders, Code Folding submenus; every action reachable, shortcuts "
          "kept; a submenu cascades");
@@ -977,11 +982,11 @@ static void test_default_tool_view(void)
 static void test_icon_border(void)
 {
     reset();
-    CHECK(edit_defaults_icons == 0 && view_icons_default == 0);
+    CHECK(edit_defaults_icons == 0 && tab_defaults.icons == 0);
     struct tab *t = open_text("icons.txt", "zero\none\ntwo\nthree\nfour\n");
     struct doc *d = t->doc;
     CHECK(!t->icons && gutter(t) == 4);
-    t->cursor = t->anchor = line_start(d, 1);
+    t->cursor = t->anchor = buffer_line_start(&d->buf, 1);
     key(K_F1 + 5, 0); /* F6 */
     CHECK(t->icons && gutter(t) == 4 + ICON_COLS);
     draw();
@@ -991,7 +996,7 @@ static void test_icon_border(void)
     CHECK(grid[y0][0].bg == C_BORDER && grid[y0][1].bg == C_BORDER && grid[y0][4].cp == '1' && grid[y0][6].cp == 'z');
     click(0, y0 + 2, BTN_LEFT, 1, 1);
     click(0, y0 + 2, BTN_LEFT, 0, 0);
-    CHECK(bookmarked(d, 2) && t->cursor == line_start(d, 1) && !has_sel(t)); /* the cursor stays */
+    CHECK(bookmarked(d, 2) && t->cursor == buffer_line_start(&d->buf, 1) && !has_sel(t)); /* the cursor stays */
     draw();
     CHECK(grid[y0 + 2][0].bg == C_BOOKMARK && grid[y0 + 2][1].bg == C_BOOKMARK && grid[y0 + 1][0].bg == C_BORDER);
     click(1, y0 + 2, BTN_LEFT, 1, 1);
@@ -1000,7 +1005,7 @@ static void test_icon_border(void)
     /* Released on another line than pressed: nothing. */
     click(0, y0 + 3, BTN_LEFT, 1, 1);
     click(0, y0 + 4, BTN_LEFT, 0, 0);
-    CHECK(!bookmarked(d, 3) && !bookmarked(d, 4) && ui_of(d)->bookmarks.n == 0);
+    CHECK(!bookmarked(d, 3) && !bookmarked(d, 4) && d->ui->bookmarks.n == 0);
     /* The right button: the mark menu, its Bookmark chosen. */
     push('\n', 0, NULL);
     click(0, y0 + 4, BTN_RIGHT, 1, 1);
@@ -1013,7 +1018,7 @@ static void test_icon_border(void)
     /* A click beside it, on the numbers, is the text's again. */
     click(4, y0 + 3, BTN_LEFT, 1, 1);
     click(4, y0 + 3, BTN_LEFT, 0, 0);
-    CHECK(line_of(d, t->cursor) == 3 && !bookmarked(d, 3));
+    CHECK(buffer_line_of(&d->buf, t->cursor) == 3 && !bookmarked(d, 3));
     key(K_F1 + 5, 0);
     CHECK(!t->icons && gutter(t) == 4);
     draw();
@@ -1033,9 +1038,9 @@ static void test_line_markers(void)
     draw();
     y0 = view_geometry(0, tab_of(0)).y;
     for (int r = 0; r < 10; r++) CHECK(grid[y0 + r][g - 1].cp != 0x258C);
-    t->cursor = t->anchor = line_end(d, 2);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 2);
     keys("x");
-    t->cursor = t->anchor = line_end(d, 7);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 7);
     keys("y");
     draw();
     CHECK(grid[y0 + 2][g - 1].cp == 0x258C && grid[y0 + 2][g - 1].fg == C_MODIFIED && grid[y0 + 2][g - 1].bg == C_BORDER);
@@ -1043,7 +1048,7 @@ static void test_line_markers(void)
     key('s', KEYS_CTRL); /* saved: SavedLines' colour */
     draw();
     CHECK(grid[y0 + 2][g - 1].cp == 0x258C && grid[y0 + 2][g - 1].fg == C_SAVED && grid[y0 + 7][g - 1].fg == C_SAVED);
-    t->cursor = t->anchor = line_end(d, 5);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 5);
     keys("z");
     draw();
     CHECK(grid[y0 + 5][g - 1].fg == C_MODIFIED && grid[y0 + 2][g - 1].fg == C_SAVED);
@@ -1059,12 +1064,12 @@ static void test_line_markers(void)
     char long_line[400];
     memset(long_line, 'w', 300);
     long_line[300] = '\0';
-    t->cursor = t->anchor = line_end(d, 0);
+    t->cursor = t->anchor = buffer_line_end(&d->buf, 0);
     mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = long_line, .len = 300 });
     t->cursor = t->anchor = 0;
     show_cursor(0, t, 0);
     draw();
-    CHECK(line_rows(t, text_width(0, t), 0) == 3 && grid[y0][g - 1].fg == C_MODIFIED && grid[y0 + 1][g - 1].cp == 0x258C &&
+    CHECK(line_rows(t, MAX(view_geometry(0, t).width, 2), 0) == 3 && grid[y0][g - 1].fg == C_MODIFIED && grid[y0 + 1][g - 1].cp == 0x258C &&
           grid[y0 + 2][g - 1].cp == 0x258C && grid[y0 + 3][g - 1].cp != 0x258C);
     /* A document without a file has none (Kate: only with a URL). */
     key('n', KEYS_CTRL);
@@ -1083,27 +1088,27 @@ static void test_line_markers(void)
         const struct ui_command *c = &menu->commands[k];
         if (c->id == EA_PREV_MODIFIED || c->id == EA_NEXT_MODIFIED) CHECK(!c->shortcut[0]);
     }
-    t->cursor = line_start(d, 1);
-    t->anchor = line_start(d, 1) + 1;
+    t->cursor = buffer_line_start(&d->buf, 1);
+    t->anchor = buffer_line_start(&d->buf, 1) + 1;
     editor_dispatch(EA_NEXT_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 2) && !has_sel(t));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 2) && !has_sel(t));
     editor_dispatch(EA_NEXT_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 5));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 5));
     editor_dispatch(EA_NEXT_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 7));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 7));
     editor_dispatch(EA_NEXT_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 7)); /* the last: it stays */
+    CHECK(t->cursor == buffer_line_start(&d->buf, 7)); /* the last: it stays */
     editor_dispatch(EA_PREV_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 5));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 5));
     /* From the Go menu (its 9th item). */
     for (int i = 0; i < 8; i++) push(K_DOWN, 0, NULL);
     push('\n', 0, NULL);
     key('g', KEYS_ALT);
-    CHECK(qhead == qtail && t->cursor == line_start(d, 2));
+    CHECK(qhead == qtail && t->cursor == buffer_line_start(&d->buf, 2));
     editor_dispatch(EA_PREV_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 0)); /* the long line typed into */
+    CHECK(t->cursor == buffer_line_start(&d->buf, 0)); /* the long line typed into */
     editor_dispatch(EA_PREV_MODIFIED, active, 0);
-    CHECK(t->cursor == line_start(d, 0));
+    CHECK(t->cursor == buffer_line_start(&d->buf, 0));
     puts("PASS line modification markers (on by default): ModifiedLines and SavedLines colours right after the line "
          "numbers, on each row of a line, their own column without numbers, none without a file; Go to Previous/Next "
          "Modified Line from the Go menu, no default shortcut, no cycling");
@@ -1121,8 +1126,8 @@ static void hover(int col, int row, int y)
 static void test_scroll_preview(void)
 {
     reset();
-    view_scrollbar_default = edit_defaults_scrollbar;
-    view_minimap_default = edit_defaults_minimap;
+    tab_defaults.scrollbar = edit_defaults_scrollbar;
+    tab_defaults.minimap = edit_defaults_minimap;
     char text[64 * 301] = "";
     for (int i = 0; i < 300; i++) {
         char line[64];
@@ -1205,7 +1210,7 @@ static void test_scroll_preview(void)
     for (int r = 3; r < ROWS - 1; r++) {
         for (int c = 0; c < g.x; c++) CHECK(grid[r][c].bg != C_SEPARATOR);
     }
-    view_scrollbar_default = view_minimap_default = 0;
+    tab_defaults.scrollbar = tab_defaults.minimap = 0;
     reset();
     puts("PASS Scroll Bar Preview (on by default): 250 ms after the pointer comes over the mini-map or the scrollbar, "
          "the lines at its place in their colours, beside it; it follows the pointer, fills to the end, goes on a press "

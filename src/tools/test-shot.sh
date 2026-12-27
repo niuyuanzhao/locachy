@@ -26,7 +26,7 @@ set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=/var/tmp/locachy-shot-test
 rm -rf "$out"
-mkdir -p "$out"
+install -d -o 1000 -g 1000 "$out" # locachy-shot saves as the user, for root too
 cd "$out"
 
 # The base library (tools/base-library.sh), with the Wayland protocols' code;

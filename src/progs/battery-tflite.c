@@ -503,24 +503,20 @@ static int pb_next_tag(struct pb_slice *s, uint32_t *fn, uint32_t *wt)
     return *fn ? 0 : -1;
 }
 
-static int pb_read_bytes(struct pb_slice *s, struct pb_slice *sub)
+/* Read a bounded payload or, with no output view, skip the field. */
+static int pb_read_field(struct pb_slice *s, uint32_t wire, struct pb_slice *out)
 {
     uint64_t n;
-    if (pb_read_varint(s, &n) < 0 || n > s->len - s->pos) return -1;
-    *sub = (struct pb_slice){ s->data + s->pos, (size_t)n, 0 };
+    switch (wire) {
+    case 0: return pb_read_varint(s, &n);
+    case 1: n = 8; break;
+    case 2: if (pb_read_varint(s, &n) < 0) return -1; break;
+    case 5: n = 4; break;
+    default: return -1;
+    }
+    if (n > s->len - s->pos) return -1;
+    if (out) *out = (struct pb_slice){ s->data + s->pos, (size_t)n, 0 };
     s->pos += (size_t)n;
-    return 0;
-}
-
-static int pb_skip_field(struct pb_slice *s, uint32_t wire_type)
-{
-    uint64_t dummy;
-    struct pb_slice sub;
-    if (wire_type == 0) return pb_read_varint(s, &dummy);
-    if (wire_type == 2) return pb_read_bytes(s, &sub);
-    size_t skip = wire_type == 1 ? 8 : wire_type == 5 ? 4 : 0;
-    if (!skip || s->len - s->pos < skip) return -1;
-    s->pos += skip;
     return 0;
 }
 
@@ -542,7 +538,7 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
     while (s.pos < s.len) {
         struct pb_slice sub, item;
         struct pb_entry e = {0};
-        if (pb_next_tag(&s, &fn, &wt) < 0 || fn > PB_LISTS || wt != 2 || pb_read_bytes(&s, &sub) < 0) return -1;
+        if (pb_next_tag(&s, &fn, &wt) < 0 || fn > PB_LISTS || wt != 2 || pb_read_field(&s, wt, &sub) < 0) return -1;
         struct pb_list *l = &p->list[fn - 1];
         if (l->n == PB_MAX_ENTRIES || !base_grow(&l->v, &l->cap, l->n + 1, sizeof *l->v)) return -1;
         int ok = 1;
@@ -555,13 +551,13 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
             while (ok && sub.pos < sub.len) {
                 if (pb_next_tag(&sub, &mfn, &mwt) < 0) { ok = 0; break; }
                 if (mfn == 1 && mwt == 2) {
-                    char *name = pb_read_bytes(&sub, &item) == 0 && !memchr(item.data, '\0', item.len)
+                    char *name = pb_read_field(&sub, mwt, &item) == 0 && !memchr(item.data, '\0', item.len)
                                ? strndup((const char *)item.data, item.len) : NULL;
                     if (!name) { ok = 0; break; }
                     free(e.name);
                     e.name = name;
                 } else if (mfn != 2 || mwt != vwt) {
-                    if (pb_skip_field(&sub, mwt) < 0) ok = 0;
+                    if (pb_read_field(&sub, mwt, NULL) < 0) ok = 0;
                 } else if (mwt == 0) {
                     if (pb_read_varint(&sub, &raw) < 0) ok = 0;
                     else { uint32_t lo = (uint32_t)raw; memcpy(&e.index, &lo, sizeof e.index); }
@@ -570,21 +566,16 @@ static int parse_preproc(struct preproc_cfg *p, const uint8_t *buf, size_t len)
                     ok = fb_read_f32(&view, sub.pos, &e.divisor) == 0;
                     sub.pos += 4;
                 } else {
-                    if (pb_read_bytes(&sub, &item) < 0) { ok = 0; break; }
+                    if (pb_read_field(&sub, mwt, &item) < 0) { ok = 0; break; }
                     while (ok && item.pos < item.len) {
                         uint32_t bfn, bwt;
                         struct pb_slice floats;
                         if (pb_next_tag(&item, &bfn, &bwt) < 0) { ok = 0; break; }
-                        if (bfn == 1 && bwt == 5) {
-                            if (item.len - item.pos < 4) { ok = 0; break; }
-                            floats = (struct pb_slice){ item.data + item.pos, 4, 0 };
-                            item.pos += 4;
-                        } else if (bfn == 1 && bwt == 2) {
-                            if (pb_read_bytes(&item, &floats) < 0 || (floats.len % 4) != 0) { ok = 0; break; }
-                        } else {
-                            if (pb_skip_field(&item, bwt) < 0) ok = 0;
+                        if (bfn != 1 || (bwt != 2 && bwt != 5)) {
+                            if (pb_read_field(&item, bwt, NULL) < 0) ok = 0;
                             continue;
                         }
+                        if (pb_read_field(&item, bwt, &floats) < 0 || floats.len % 4) { ok = 0; break; }
                         size_t add = floats.len / 4;
                         if (add > PB_MAX_BOUNDARIES - e.count ||
                             !base_grow(&e.boundaries, &cap, e.count + add, sizeof *e.boundaries)) { ok = 0; break; }
@@ -664,7 +655,8 @@ int bat_model_predict(const struct bat_model *model, const struct bat_feature *f
     if (!slots) return -1;
     const struct bat_feature **unique = n ? calloc(n, sizeof *unique) : NULL;
     double *exp_values = NULL;
-    size_t exp_cap = 0, count = 0;
+    int exp_cap = 0;
+    size_t count = 0;
     int ret = -1;
     if (n && !unique) goto out;
     for (size_t i = 0; i < g->n_tensors; i++) {
@@ -742,12 +734,7 @@ int bat_model_predict(const struct bat_model *model, const struct bat_feature *f
             }
         } else if (op->kind == OP_SOFTMAX) {
             double beta = (double)op->beta;
-            if (in_dim > exp_cap) {
-                double *grown = realloc(exp_values, in_dim * sizeof *grown);
-                if (!grown) goto out;
-                exp_values = grown;
-                exp_cap = in_dim;
-            }
+            if (!base_grow(&exp_values, &exp_cap, in_dim, sizeof *exp_values)) goto out;
             for (size_t bi = 0; bi < batch; bi++) {
                 const float *xn = x + bi * in_dim;
                 float *yn = y + bi * in_dim;

@@ -23,7 +23,6 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
-#include <openssl/sha.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,29 +213,16 @@ static int token_parse_json(const char *json, char recorded[TPM12_NAME_MAX + 1],
 {
     json_object *root = jobj_parse_object(json);
     if (!root) return -EINVAL;
-    json_object *fields[4];
-    static const struct { const char *key; enum json_type type; } spec[] = {
-        { "type", json_type_string }, { "keyslots", json_type_array },
-        { "blob", json_type_string }, { "tpm_device", json_type_string },
-    };
     int result = -EINVAL;
     recorded[0] = '\0';
-    for (size_t i = 0; i < sizeof spec / sizeof *spec; i++) {
-        if (!json_object_object_get_ex(root, spec[i].key, &fields[i])) {
-            if (i != 3) goto done;
-            fields[i] = NULL;
-        } else if (!json_object_is_type(fields[i], spec[i].type)) goto done;
-    }
-    if (json_object_get_string_len(fields[0]) != (int)sizeof "locachy-tpm12" - 1 ||
-        strcmp(json_object_get_string(fields[0]), "locachy-tpm12")) goto done;
-    if (fields[3]) {
-        const char *name = json_object_get_string(fields[3]);
-        if (!tpm12_name_valid(name) || strlen(name) != (size_t)json_object_get_string_len(fields[3])) goto done;
+    const char *type = jobj_str_strict(root, "type"), *hex = jobj_str_strict(root, "blob");
+    if (!type || strcmp(type, "locachy-tpm12") || !jobj_arr(root, "keyslots") || !hex) goto done;
+    if (json_object_object_get_ex(root, "tpm_device", NULL)) {
+        const char *name = jobj_str_strict(root, "tpm_device");
+        if (!tpm12_name_valid(name)) goto done;
         strcpy(recorded, name);
     }
-    json_object *jblob = fields[2];
-    const char *hex = json_object_get_string(jblob);
-    size_t n = (size_t)json_object_get_string_len(jblob);
+    size_t n = strlen(hex);
     if (n >= 64 && !(n & 1) && n / 2 <= cap && base_hex_decode(hex, blob, n / 2) == 0) {
         *length = n / 2;
         result = 0;
@@ -303,19 +289,15 @@ int cryptsetup_token_open(struct crypt_device *cd, int token, char **buffer, siz
     uint8_t secret[128];
     size_t secret_len = 0;
     r = tpm12_unseal(dev, stored, stored_len, secret, sizeof secret, &secret_len);
-    if (r < 0) {
-        explicit_bzero(secret, sizeof secret);
-        return r;
+    if (!r) {
+        char *out = malloc(secret_len);
+        if (!out) r = -ENOMEM;
+        else {
+            memcpy(out, secret, secret_len);
+            *buffer = out;
+            *buffer_len = secret_len;
+        }
     }
-
-    char *out = malloc(secret_len);
-    if (!out) {
-        explicit_bzero(secret, sizeof secret);
-        return -ENOMEM;
-    }
-    memcpy(out, secret, secret_len);
     explicit_bzero(secret, sizeof secret);
-    *buffer = out;
-    *buffer_len = secret_len;
-    return 0;
+    return r;
 }

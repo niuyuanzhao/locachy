@@ -140,6 +140,16 @@ static void hist_event_set(struct bat_charge_history *h, int64_t start, int64_t 
     }
 }
 
+/* The existing day's total plus the interval's overlap, in 15-minute units. */
+static int64_t hist_project_days(const struct bat_daily_summary *day, enum hist_day_field kind,
+                                 int64_t from, int64_t until)
+{
+    int64_t end = day->day_utc_sec + BAT_CTRL_DAY_SEC;
+    if (from < day->day_utc_sec) from = day->day_utc_sec;
+    if (until > end) until = end;
+    return floor_step(day->duration_sec[kind] + (until > from ? until - from : 0), BAT_CTRL_INTERVAL_SEC);
+}
+
 enum hist_event { HIST_OPEN, HIST_CLOSE, HIST_FLUSH, HIST_CLOCK_STEP };
 enum hist_field_mask {
     HIST_ON_AC = 1u << HIST_FIELD_ON_AC, HIST_FULL = 1u << HIST_FIELD_FULL,
@@ -170,12 +180,8 @@ static void hist_intervals_step(struct bat_charge_history *h, unsigned fields,
                 struct bat_daily_summary *d = sorted_find_or_insert(h->days, &h->day_count,
                     sizeof h->days / sizeof h->days[0], sizeof h->days[0], date);
                 if (!d) continue;
-                int64_t tomorrow = date + BAT_CTRL_DAY_SEC;
-                int64_t s = slot->wall > date ? slot->wall : date;
-                int64_t e = tomorrow > wall ? wall : tomorrow;
-                int64_t *field = &d->duration_sec[kind];
-                int64_t updated = floor_step(*field + (e > s ? e - s : 0), BAT_CTRL_INTERVAL_SEC);
-                *field = updated < 0 ? 0 : updated > BAT_CTRL_DAY_SEC ? BAT_CTRL_DAY_SEC : updated;
+                int64_t total = hist_project_days(d, kind, slot->wall, wall);
+                d->duration_sec[kind] = total < 0 ? 0 : total > BAT_CTRL_DAY_SEC ? BAT_CTRL_DAY_SEC : total;
             }
         }
         if (event == HIST_CLOSE) {
@@ -268,40 +274,26 @@ int bat_ctrl_import_history(struct bat_ctrl *c, const struct bat_history_snapsho
         (in->has_active_session && in->active_start_wall_sec < 0))
         return -1;
 
-    /* Validate completed events: non-negative start and duration, strictly
-     * increasing start times, and reasonable bounds. */
-    for (size_t i = 0; i < in->event_count; i++) {
-        int64_t st = in->events[i].start_wall_sec, dur = in->events[i].duration_sec;
-        if (st < 0 || dur < 0 || dur > BAT_CTRL_RETENTION_SEC * 2 ||
-            (i > 0 && st <= in->events[i - 1].start_wall_sec))
-            return -1;
-    }
-
-    /* Validate daily summaries: UTC midnight aligned, strictly increasing,
-     * each duration in [0, 86400]. */
-    for (size_t i = 0; i < in->day_count; i++) {
-        struct bat_daily_summary d = in->days[i];
-        if (d.day_utc_sec < 0 || (d.day_utc_sec % BAT_CTRL_DAY_SEC) != 0 ||
-            (i > 0 && d.day_utc_sec <= in->days[i - 1].day_utc_sec))
-            return -1;
-        for (int f = 0; f < HIST_FIELDS; f++)
-            if (d.duration_sec[f] < 0 || d.duration_sec[f] > BAT_CTRL_DAY_SEC) return -1;
-    }
-
+    /* Validate and normalize into the temporary history; publish only on success. */
     struct bat_charge_history tmp = {0};
     int64_t cutoff = wall_sec - BAT_CTRL_RETENTION_SEC;
     for (size_t i = 0; i < in->event_count; i++) {
-        int64_t st = floor_step(in->events[i].start_wall_sec, BAT_CTRL_INTERVAL_SEC);
-        int64_t dur = floor_step(in->events[i].duration_sec, BAT_CTRL_INTERVAL_SEC);
+        int64_t st = in->events[i].start_wall_sec, dur = in->events[i].duration_sec;
+        if (st < 0 || dur < 0 || dur > BAT_CTRL_RETENTION_SEC * 2 || st > INT64_MAX - dur ||
+            (i > 0 && st <= in->events[i - 1].start_wall_sec)) return -1;
+        st = floor_step(st, BAT_CTRL_INTERVAL_SEC);
+        dur = floor_step(dur, BAT_CTRL_INTERVAL_SEC);
         if (st + dur >= cutoff) hist_event_set(&tmp, st, dur);
     }
     for (size_t i = 0; i < in->day_count; i++) {
-        struct bat_daily_summary d = in->days[i], *dst;
-        if (d.day_utc_sec < cutoff ||
-            !(dst = sorted_find_or_insert(tmp.days, &tmp.day_count, sizeof tmp.days / sizeof tmp.days[0], sizeof tmp.days[0], d.day_utc_sec)))
-            continue;
-        for (int f = 0; f < HIST_FIELDS; f++)
-            dst->duration_sec[f] = floor_step(d.duration_sec[f], BAT_CTRL_INTERVAL_SEC);
+        struct bat_daily_summary d = in->days[i];
+        if (d.day_utc_sec < 0 || d.day_utc_sec > INT64_MAX - BAT_CTRL_DAY_SEC || d.day_utc_sec % BAT_CTRL_DAY_SEC ||
+            (i > 0 && d.day_utc_sec <= in->days[i - 1].day_utc_sec)) return -1;
+        for (int f = 0; f < HIST_FIELDS; f++) {
+            if (d.duration_sec[f] < 0 || d.duration_sec[f] > BAT_CTRL_DAY_SEC) return -1;
+            d.duration_sec[f] = floor_step(d.duration_sec[f], BAT_CTRL_INTERVAL_SEC);
+        }
+        if (d.day_utc_sec >= cutoff) tmp.days[tmp.day_count++] = d;
     }
 
     /* Upstream Init: drop future incomplete session; restore active session
@@ -750,16 +742,11 @@ int bat_ctrl_features(const struct bat_ctrl *c,
      * today's UTC midnight (unpruned) and any active session overlap. */
     if (hcopy.initialized) hist_fill_days(&hcopy, wall_sec, false);
     int64_t now_floored = floor_step(wall_sec, BAT_CTRL_INTERVAL_SEC);
-    for (size_t i = 0; i < hcopy.day_count; i++) {
-        struct bat_daily_summary *d = &hcopy.days[i];
-        int64_t day_end = d->day_utc_sec + BAT_CTRL_DAY_SEC;
-        int64_t end = now_floored < day_end ? now_floored : day_end;
-        for (int kind = 0; kind < HIST_FIELDS; kind++) {
-            const struct bat_hist_interval *slot = &hcopy.intervals[kind];
-            int64_t start = slot->wall > d->day_utc_sec ? slot->wall : d->day_utc_sec;
-            int64_t add = slot->active && slot->wall <= day_end && end > start ? end - start : 0;
-            int64_t *day = &d->duration_sec[kind];
-            *day = floor_step(*day + add, BAT_CTRL_INTERVAL_SEC);
+    for (enum hist_day_field kind = HIST_FIELD_ON_AC; kind < HIST_FIELDS; kind++) {
+        const struct bat_hist_interval *slot = &hcopy.intervals[kind];
+        for (size_t i = 0; i < hcopy.day_count; i++) {
+            struct bat_daily_summary *day = &hcopy.days[i];
+            day->duration_sec[kind] = hist_project_days(day, kind, slot->active ? slot->wall : now_floored, now_floored);
         }
     }
 

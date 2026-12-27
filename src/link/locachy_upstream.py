@@ -487,13 +487,15 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     return _seal_candidate(name, baseline_dir, state_dir, cfg, local, fetched.items(), recipe, head, lock)
 
 
-def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
-    """Make a validated git candidate the effective recipe (locachy-build
-    --local builds it). Returns the recipe directory."""
-    lock = validate_git_candidate(lock_path, name, baseline_dir, state_dir)
+def _activate_git_lock(name, state_dir, lock):
     locachy_config.write_json_record(_state(name, state_dir) / "active.json", {
         "schema": SCHEMA, "provider": "git", "candidate_id": lock["candidate_id"],
         "packaging_commit": lock["packaging_commit"]}, locked=False, indent=None, compact=True)
+
+
+def activate_git_candidate(lock_path, name, baseline_dir, state_dir):
+    """Make a validated git candidate the effective recipe (locachy-build --local builds it)."""
+    _activate_git_lock(name, state_dir, validate_git_candidate(lock_path, name, baseline_dir, state_dir))
     return Path(lock_path).parent / "recipe"
 
 
@@ -510,9 +512,10 @@ def sync_git_candidate(name, baseline_dir, state_dir, *, net=None, activate=Fals
         except UpstreamError:
             pass
     lock_path = prepare_git_candidate(name, baseline_dir, state_dir, net=net, **origin)
+    lock = validate_git_candidate(lock_path, name, baseline_dir, state_dir)
     if activate:
-        activate_git_candidate(lock_path, name, baseline_dir, state_dir)
-    return lock_path.parent / "recipe", lock_path, validate_git_candidate(lock_path, name, baseline_dir, state_dir)
+        _activate_git_lock(name, state_dir, lock)
+    return lock_path.parent / "recipe", lock_path, lock
 
 
 def stable_source_version(version):

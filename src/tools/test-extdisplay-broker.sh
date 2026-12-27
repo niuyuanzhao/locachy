@@ -81,10 +81,10 @@ LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdis
 gcc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 # The real Linux sender (as make.sh builds it, software video only) pairs by
 # code in the lan group.
-sender_pkgs="libavcodec libavutil libswscale json-c openssl botan-3 avahi-core xkbcommon wayland-client"
+sender_pkgs="libavcodec libavutil libswscale libavfilter egl glesv2 json-c openssl botan-3 avahi-core xkbcommon wayland-client"
 if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $sender_pkgs; then
     if gcc $cflags $(pkg-config --cflags $sender_pkgs) -o "$out/locachy-extdisplay-send" \
-        "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-broker-tls.c" \
+        "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-audio.c" "$src/progs/extdisplay-broker-tls.c" \
         "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-setup.c" \
         $BASE_TEST_LINK $(pkg-config --libs $sender_pkgs) \
         2>"$out/sender-build.log"; then
@@ -93,7 +93,7 @@ if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $sender_pkgs; then
         note FAIL "build: locachy-extdisplay-send does not build: $(head -c 400 "$out/sender-build.log" | tr '\n' ' ')"
     fi
 else
-    echo "SKIP: pairing by code: the Linux sender needs Wayland, xkbcommon, FFmpeg, json-c, OpenSSL and Botan 3"
+    echo "SKIP: pairing by code: the Linux sender needs Wayland, xkbcommon, FFmpeg, libglvnd, json-c, OpenSSL and Botan 3"
 fi
 
 # code
@@ -268,6 +268,10 @@ import subprocess
 import sys
 import threading
 import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["LOCACHY_TEST_LINK"])
+from locachy_config import exchange_paths
 
 W, PORT, MDNS_PORT, ATTEMPT_SECONDS, REFRESH_MS, PAIR_SECONDS = sys.argv[1:7]
 ATTEMPT_SECONDS, REFRESH_MS, PAIR_SECONDS = int(ATTEMPT_SECONDS), int(REFRESH_MS), int(PAIR_SECONDS)
@@ -1003,11 +1007,22 @@ def scenario_view():
             check_stream(b, host)
 
             slot, conn, _ = open_view(stack, b, guest, cable)
-            os.unlink(os.path.join(PEERS, guest[0] + ".json"))
-            line = b.expect("< viewer-ended ")
-            check("forgetting the host ends its view: unpaired", line == f"< viewer-ended {slot} unpaired" and view_closing(conn), line)
+            # Replace the watched directory with a fully populated snapshot;
+            # it must stay watched for later revocations, not just a one-time check.
+            shutil.copytree(PEERS, PEERS + ".next")
+            # Atomically exchange directories so there is no missing-record window.
+            exchange_paths(PEERS, PEERS + ".next")
+            try:
+                check_view(b, conn, "view holds on directory replacement with the same record")
+                os.unlink(os.path.join(PEERS, guest[0] + ".json"))
+                line = b.expect("< viewer-ended ")
+                check("revocation in the replacement directory ends the view", line == f"< viewer-ended {slot} unpaired" and view_closing(conn), line)
+            finally:
+                shutil.rmtree(PEERS + ".next")
             with connect_peer(guest, addr, port, kind="v") as conn:
                 check("a forgotten host's view closes without an answer", tls_closed(conn))
+            with connect_peer(guest, addr, port) as conn:
+                check("a forgotten host's display auth also closes without an answer", tls_closed(conn))
             slot, conn, _ = open_view(stack, b, RECORDS[1], cable)
             b.send("send off")
             line = b.expect("< viewer-ended ")
@@ -1389,7 +1404,7 @@ def scenario_hotplug():
     # path before replug (e.g. a different port or dock).
     if os.path.exists(record):
         with open(record, "r+") as rf:
-            body = rf.read().replace("device -", "device /sys/devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1")
+            body = rf.read() + "device /sys/devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1\n"
             rf.seek(0)
             rf.write(body)
             rf.truncate()
@@ -1465,7 +1480,7 @@ def scenario_hotplug():
         record = W + "/state/" + records[0] if records else ""
         if record and os.path.exists(record):
             with open(record, "r+") as rf:
-                body = rf.read().replace("device -", "device /sys/devices/pci0000:00/0000:00:0d.3/domain1/1-0/1-1")
+                body = rf.read() + "device /sys/devices/pci0000:00/0000:00:0d.3/domain1/1-0/1-1\n"
                 rf.seek(0)
                 rf.write(body)
                 rf.truncate()
@@ -2573,7 +2588,7 @@ if [ "$GROUP" = lan ]; then
     ip link set dev lan0 up
 fi
 rm -rf "$W/state"
-exec python3 -I "$W/driver.py" "$W" "$@"
+LOCACHY_TEST_LINK="$SRC/link" exec python3 -I "$W/driver.py" "$W" "$@"
 SHEOF
     cp "$out/discovery-peer" "$lw/discovery-peer"
     [ ! -x "$out/locachy-extdisplay-send" ] || cp "$out/locachy-extdisplay-send" "$lw/locachy-extdisplay-send"

@@ -57,7 +57,7 @@ static int text_is(struct buffer *b, const char *want)
 static size_t type(struct doc *d, size_t at, const char *s)
 {
     doc_begin(d, at, at);
-    doc_insert(d, at, s, strlen(s));
+    doc_edit(d, at, s, strlen(s));
     doc_end(d, at + strlen(s), at + strlen(s));
     return at + strlen(s);
 }
@@ -66,7 +66,7 @@ static size_t backspace(struct doc *d, size_t at)
 {
     size_t p = buffer_prev_char(&d->buf, at);
     doc_begin(d, at, at);
-    doc_remove(d, p, at - p);
+    doc_edit(d, p, NULL, at - p);
     doc_end(d, p, p);
     return p;
 }
@@ -295,7 +295,7 @@ static void round_trip(const char *name, const void *data, size_t n, int encodin
     uint8_t dg2[DIGEST_SIZE];
     CHECK(file_load(path, -1, 10000, &image) == 0);
     CHECK(image.format.encoding == encoding && image.format.bom == bom && image.format.eol == eol && !(image.flags & FILE_BROKEN));
-    CHECK(file_save(path, image.text, image.length, &image.format, &image.st, final, sizeof final, dg2) == 0);
+    CHECK(file_save(path, image.text, image.length, &image.format, 0, &image.st, final, sizeof final, dg2) == 0);
     char *back = bytes_of(path, &got);
     CHECK(got == n && memcmp(back, data, n) == 0 && memcmp(image.digest, dg2, DIGEST_SIZE) == 0);
     free(back);
@@ -344,6 +344,13 @@ static void test_files(void)
     CHECK(file_load(path, -1, 10000, &image) == 0 && image.st.st_ino == 0 && image.length == 0);
     free(image.text);
     puts("PASS loading: CRLF wins the line ends, broken bytes kept (read-only), NUL bytes as UTF-8, a new file");
+    snprintf(path, sizeof path, "%s/pipe", dir);
+    CHECK(mkfifo(path, 0644) == 0);
+    alarm(5); /* An open with no writers must return, not stall the test. */
+    CHECK(file_load(path, -1, 10000, &image) == EINVAL && !image.text);
+    CHECK(file_digest(path, dg) == EINVAL);
+    alarm(0);
+    puts("PASS opening and checksum reject a FIFO without waiting for a writer");
 
     static const struct {
         const char *bytes;
@@ -361,7 +368,7 @@ static void test_files(void)
         put(path, explicit[i].bytes, explicit[i].len, 0644, 1);
         CHECK(file_load(path, explicit[i].encoding, 10000, &image) == 0);
         CHECK(!image.flags && image.format.encoding == explicit[i].encoding && !image.format.bom);
-        CHECK(file_save(path, image.text, image.length, &image.format, &image.st, final, sizeof final, dg) == 0);
+        CHECK(file_save(path, image.text, image.length, &image.format, 0, &image.st, final, sizeof final, dg) == 0);
         size_t got;
         char *back = bytes_of(path, &got);
         CHECK(got == explicit[i].len && memcmp(back, explicit[i].bytes, got) == 0);
@@ -389,7 +396,19 @@ static void test_files(void)
     CHECK(file_load(path, -1, 32768, &image) == 0 && !(image.flags & FILE_WRAPPED));
     free(image.text);
     free(line);
-    puts("PASS line length limit: wrapped after a space or punctuation in the last tenth, as KTextEditor's loader");
+    enum { PIECES = 64, PIECE = 91 };
+    char early[PIECES * PIECE];
+    memset(early, 'x', sizeof early);
+    for (size_t i = PIECE - 1; i < sizeof early; i += PIECE) early[i] = ' ';
+    put(path, early, sizeof early, 0644, 1);
+    CHECK(file_load(path, ENC_UTF8, 100, &image) == 0 && (image.flags & FILE_WRAPPED));
+    CHECK(image.longest == sizeof early && image.length == sizeof early + PIECES - 1);
+    for (size_t i = 0; i < PIECES; i++) {
+        CHECK(!memcmp(image.text + i * (PIECE + 1), early + i * PIECE, PIECE));
+        CHECK(image.text[i * (PIECE + 1) + PIECE] == (i + 1 < PIECES ? '\n' : '\0'));
+    }
+    free(image.text);
+    puts("PASS line length limit: repeated early breaks, preserved bytes, and exact output length");
 
     /* The user's file in the user's 0700 folder: written as the user, its
      * mode and owner kept; the new file goes in beside it and is renamed. */
@@ -406,13 +425,13 @@ static void test_files(void)
     int ino = inotify_init1(IN_NONBLOCK);
     CHECK(ino >= 0 && inotify_add_watch(ino, home, IN_CREATE | IN_MOVED_FROM | IN_MOVED_TO) >= 0);
     struct file_format plain = { ENC_UTF8, 0, EOL_LF };
-    CHECK(file_save(path, "new\n", 4, &plain, &st, final, sizeof final, dg) == 0);
+    CHECK(file_save(path, "new\n", 4, &plain, 0, &st, final, sizeof final, dg) == 0);
     char ev[4096];
     ssize_t n = read(ino, ev, sizeof ev);
     int created = 0, moved_from = 0, moved_to = 0;
     for (char *p = ev; n > 0 && p < ev + n;) {
         struct inotify_event *e = (struct inotify_event *)p;
-        if (e->len && strncmp(e->name, "notes.txt.", 10) == 0 && strlen(e->name) == 16) {
+        if (e->len && strncmp(e->name, ".save-", 6) == 0) {
             created |= (e->mask & IN_CREATE) != 0;
             moved_from |= (e->mask & IN_MOVED_FROM) != 0;
         }
@@ -430,7 +449,14 @@ static void test_files(void)
     char *back = bytes_of(path, &got);
     CHECK(got == 4 && memcmp(back, "new\n", 4) == 0);
     free(back);
-    puts("PASS saving: NAME.XXXXXX beside the file, then renamed over it; mode 0640 and owner 1000 kept");
+    CHECK(st.st_ino == after.st_ino && st.st_ctim.tv_sec == after.st_ctim.tv_sec && st.st_ctim.tv_nsec == after.st_ctim.tv_nsec);
+    CHECK(file_save(path, "keep\n", 5, &plain, 1, &st, final, sizeof final, dg) == EEXIST);
+    back = bytes_of(path, &got);
+    CHECK(got == 4 && memcmp(back, "new\n", 4) == 0);
+    free(back);
+    CHECK(file_save(dir, "x", 1, &plain, 0, &st, final, sizeof final, dg) == EISDIR);
+    CHECK(file_resolve(path, final, 2) == -1 && errno == ENAMETOOLONG);
+    puts("PASS saving: synced temporary renamed beside the file; attributes retained and exclusive save rejects an existing destination");
 
     /* Written through a symbolic link to its target, the link kept. */
     char link[700], target[700];
@@ -441,13 +467,32 @@ static void test_files(void)
     if (is_root) {
         CHECK(lchown(link, EDIT_USER, EDIT_USER) == 0);
     }
-    CHECK(file_save(link, "via link\n", 9, &plain, &st, final, sizeof final, dg) == 0 && strcmp(final, target) == 0);
+    CHECK(file_save(link, "via link\n", 9, &plain, 0, &st, final, sizeof final, dg) == 0 && strcmp(final, target) == 0);
     struct stat ls;
     CHECK(lstat(link, &ls) == 0 && S_ISLNK(ls.st_mode));
     back = bytes_of(target, &got);
     CHECK(got == 9 && memcmp(back, "via link\n", 9) == 0);
     free(back);
-    puts("PASS a symbolic link is written through to its target and stays a link (QSaveFile)");
+    CHECK(unlink(target) == 0);
+    CHECK(file_save(link, "x", 1, &plain, 1, &st, final, sizeof final, dg) == EEXIST);
+    CHECK(lstat(target, &ls) < 0 && errno == ENOENT);
+    CHECK(file_save(link, "recreated\n", 10, &plain, 0, &st, final, sizeof final, dg) == 0);
+    CHECK(lstat(link, &ls) == 0 && S_ISLNK(ls.st_mode));
+    puts("PASS regular saves follow symbolic links, including dangling ones; exclusive saves do not");
+
+    /* Symlink loop fails with ELOOP; file_save never preserves setuid/setgid bits. */
+    char loop_a[700], loop_b[700], suid_file[700];
+    snprintf(loop_a, sizeof loop_a, "%s/loop-a", home);
+    snprintf(loop_b, sizeof loop_b, "%s/loop-b", home);
+    CHECK(symlink("loop-b", loop_a) == 0 && symlink("loop-a", loop_b) == 0);
+    if (is_root) { CHECK(lchown(loop_a, EDIT_USER, EDIT_USER) == 0 && lchown(loop_b, EDIT_USER, EDIT_USER) == 0); }
+    CHECK(file_save(loop_a, "x\n", 2, &plain, 0, &st, final, sizeof final, dg) == ELOOP);
+    snprintf(suid_file, sizeof suid_file, "%s/suid.txt", home);
+    put(suid_file, "a\n", 2, 06755, 1);
+    CHECK(file_save(suid_file, "b\n", 2, &plain, 0, &st, final, sizeof final, dg) == 0);
+    struct stat suid_after;
+    CHECK(stat(suid_file, &suid_after) == 0 && (suid_after.st_mode & 07000) == 0 && (suid_after.st_mode & 0777) == 0755);
+    puts("PASS file_save: symlink loop returns ELOOP and setuid/setgid bits are stripped");
 
     if (is_root) {
         /* Root's own file, even in the user's folder: neither read nor written. */
@@ -455,7 +500,7 @@ static void test_files(void)
         snprintf(secret, sizeof secret, "%s/root-only", home);
         put(secret, "secret\n", 7, 0600, 0);
         CHECK(file_load(secret, -1, 10000, &image) == EACCES);
-        CHECK(file_save(secret, "pwned\n", 6, &plain, &st, final, sizeof final, dg) == EACCES);
+        CHECK(file_save(secret, "pwned\n", 6, &plain, 0, &st, final, sizeof final, dg) == EACCES);
         back = bytes_of(secret, &got);
         CHECK(got == 7 && memcmp(back, "secret\n", 7) == 0);
         free(back);
@@ -466,7 +511,7 @@ static void test_files(void)
         struct dirent *de;
         int left = 0;
         while (dd && (de = readdir(dd)) != NULL) {
-            left += strncmp(de->d_name, "root-only.", 10) == 0;
+            left += strncmp(de->d_name, ".save-", 6) == 0;
         }
         closedir(dd);
         CHECK(left == 0);
@@ -475,7 +520,7 @@ static void test_files(void)
         snprintf(rdir, sizeof rdir, "%s/rootdir", dir);
         CHECK(mkdir(rdir, 0755) == 0);
         snprintf(rfile, sizeof rfile, "%s/new.txt", rdir);
-        CHECK(file_save(rfile, "x\n", 2, &plain, &st, final, sizeof final, dg) == EACCES && access(rfile, F_OK) != 0);
+        CHECK(file_save(rfile, "x\n", 2, &plain, 0, &st, final, sizeof final, dg) == EACCES && access(rfile, F_OK) != 0);
         /* And the permissions are root's again afterwards. */
         CHECK(access(secret, R_OK | W_OK) == 0);
         puts("PASS as root: a 0600 root file is neither read nor written (EACCES), root's folder refuses a new file");

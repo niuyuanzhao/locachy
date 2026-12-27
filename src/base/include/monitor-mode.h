@@ -15,6 +15,12 @@ const char *drm_connector_type_name(uint32_t type);
  * Returns NULL on success or the reason for failure. */
 const char *drm_read_resources(int fd, struct drm_mode_card_res *res,
                                uint32_t **connectors, uint32_t **crtcs, uint32_t cap);
+enum drm_connector_probe { PROBE_CACHED, PROBE_LEASE, PROBE_FORCE };
+/* 1: connected, caller owns mode and optional encoder arrays; 0: no modes;
+ * -1: failure (errno set); -2: connector name did not match. */
+int drm_read_connector(int fd, uint32_t id, enum drm_connector_probe probe, const char *name,
+                       struct drm_mode_get_connector *connector, struct drm_mode_modeinfo **modes,
+                       uint32_t **encoders);
 /* The property name of DRM object (type DRM_MODE_OBJECT_*) on fd, from the
  * kernel's list of its properties (OBJ_GETPROPERTIES: no connector probe):
  * its id and current value; *id 0 when it has none. 0, or -1 when the list

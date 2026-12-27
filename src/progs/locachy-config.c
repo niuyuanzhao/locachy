@@ -29,12 +29,13 @@
 #define CONFIG_DRM_SYSFS "/sys/class/drm"
 #endif
 
-static void usage(void)
+static int usage(void)
 {
     fprintf(stderr, "usage: locachy-config rc (set NAME VALUE | unset NAME) ...\n"
                     "       locachy-config rc get [--default VALUE] NAME...\n"
                     "       locachy-config container NAME (set NAME VALUE | unset NAME) ...\n"
                     "       locachy-config monitor panel [CONNECTOR]\n");
+    return 2;
 }
 
 /* NAME=VALUE for each asked name that is set (or that --default fills), in
@@ -48,7 +49,7 @@ static int get(int argc, char **argv)
         first = 2;
     }
     int count = argc - first;
-    if (count < 1) { usage(); return 2; }
+    if (count < 1) return usage();
     for (int i = first; i < argc; i++) {
         if (!conf_valid_key(argv[i])) {
             fprintf(stderr, "locachy-config: invalid name: %s\n", argv[i]);
@@ -101,10 +102,7 @@ static int apply(const char *path, int argc, char **argv)
  * what a touch tool needs to scale and turn the touches of its panel. */
 static int monitor_panel_cmd(int argc, char **argv)
 {
-    if (argc > 1) {
-        usage();
-        return 2;
-    }
+    if (argc > 1) return usage();
     const char *connector = NULL;
     char internal[64];
     if (argc == 1) {
@@ -140,12 +138,8 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "monitor") && !strcmp(argv[2], "panel")) {
         return monitor_panel_cmd(argc - 3, argv + 3);
     }
-    if (argc < 4 || !strcmp(argv[1], "--help")) {
-        usage();
-        return 2;
-    }
+    if (argc < 4 || !strcmp(argv[1], "--help")) return usage();
     if (!strcmp(argv[1], "rc")) {
-        if (argc < 4) { usage(); return 2; }
         path = CONFIG_RC_PATH;
         first = 2;
     } else if (!strcmp(argv[1], "container") && argc >= 5 && base_valid_app_name(argv[2], 0)) {
@@ -155,10 +149,7 @@ int main(int argc, char **argv)
         }
         path = container;
         first = 3;
-    } else {
-        usage();
-        return 2;
-    }
+    } else return usage();
     if (apply(path, argc - first, argv + first) < 0) {
         perror("locachy-config");
         return 1;

@@ -39,16 +39,14 @@
 
 ### 回收（`locachy-winmaint reclaim [--force-no-efi]`）
 
-回收全程在线完成，无需重启：
+正常情况下，回收无需重启：
 
-1. 获取互斥锁 `/run/locachy/winmaint.lock`（若虚拟机正在运行或尾部分区仍挂载则拒绝执行）。
-2. 删除维护 Windows 的 UEFI 启动项及指向它的 `BootNext`（使用 `--force-no-efi` 时跳过）。
-3. 对照 `state.json` 严格核验磁盘 GUID 与三个尾部分区的 GUID、类型、名称，并确认它们位于磁盘最尾部。
-4. 使用 `sfdisk --delete` 删除这三个尾部分区。
-5. 若位于主系统盘且紧邻 `locachy-root`，则直接扩容根分区的 GPT 表项（`sfdisk -N`）、通知内核更新分区表（`partx -u`），再尝试在线对运行时发现的 LUKS 映射名执行 `cryptsetup resize --batch-mode`（如启用 LUKS2；映射名不做假设，不一定是 `locachy-crypt`）以及在线 `resize2fs`。当运行中的 LUKS2 无法非交互扩容时，外层 GPT 分区仍会立即扩回盘尾，并写入 `/var/lib/locachy/winmaint/grow-root.pending`，待下次启动 LUKS2 自动按新分区大小打开后，由 `finalize-create` 在线扩回 `ext4`。
-6. 清理 `state.json`、虚拟机私有 OVMF 变量文件、收缩计划，以及受管的 `/etc/locachy/containers/winmaint.conf`（仅当它是受管的 `vm_kind="winmaint"` 条目时）。若 LOCachy 安装在 `/efi` 上，则执行 `locachy-efi --ensure-first`，确保 `LOCachy` 仍位于 `BootOrder` 首位。
+1. 获取 `/run/locachy/winmaint.lock`，核对记录中的磁盘和尾部分区 GUID、起始位置及大小，再独占打开三个分区。若虚拟磁盘仍挂接，或分区已挂载、用作交换空间、被其他设备占用，工具会停止，不改动 GPT 或 UEFI 启动项。
+2. 从 GPT 中移除三个分区；若它们紧邻当前运行系统的根分区，也将根分区扩至盘尾。释放独占打开后，移除内核中的旧分区，并确认根分区达到新大小，再扩展文件系统。如果无法在线扩展正在使用的 LUKS2 映射，`grow-root.pending` 会让 `finalize-create` 在下次启动、LUKS2 按新大小打开后扩展 ext4。
+3. 删除维护 Windows 的 UEFI 启动项及其 `BootNext`。若 LOCachy 安装在 `/efi` 上，也将 LOCachy 恢复到 `BootOrder` 首位。`--force-no-efi` 跳过这两项固件更改。
+4. 清理虚拟机私有的 UEFI 和 TPM 状态、收缩计划和受管应用条目，最后删除 `state.json`。
 
-回收在 UEFI 返回码上是失败即停止的：第 2 步的 `--remove-entry` 非零退出时，在删除任何分区之前就停止；第 6 步的 `--ensure-first` 若返回 0 与 3 以外的退出码（3 表示 `LOCachy` 已重新排到首位），回收即以退出码 1 结束，并说明分区已经回收。`--force-no-efi` 会跳过两个写入 UEFI NVRAM 的步骤（第 2 步，以及第 6 步的 `--ensure-first`）。
+如果写入 GPT 后回收中断，或更新内核分区、固件时失败，工具会保留 `state.json` 并报告原因。若内核还不能移除旧分区，先停止占用者或重启，再运行 `sudo locachy-winmaint reclaim`。重试会先核对记录的磁盘布局，再完成剩余工作。
 
 ## 系统内 QEMU/KVM 安装与更新
 

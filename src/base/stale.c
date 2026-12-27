@@ -22,7 +22,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
-#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,9 +30,6 @@
 #include "file-io.h"
 #include "stale.h"
 
-#ifndef SYS_openat2
-#define SYS_openat2 437 /* include/uapi/asm-generic/unistd.h */
-#endif
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546 /* include/uapi/linux/magic.h */
 #endif
@@ -89,14 +85,7 @@ static int in_memory(int fd)
  * ".." stay in root. Callers pass O_PATH where a device or FIFO may be. */
 static int open_in_root(int root, const char *path, int flags)
 {
-    struct open_how how = { .flags = (unsigned)(flags | O_CLOEXEC), .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
-    long fd = -1;
-    /* EAGAIN: a rename raced the lookup (openat2(2)); look it up again. */
-    for (int tries = 0; tries < 3 && fd < 0; tries++) {
-        fd = syscall(SYS_openat2, root, path, &how, sizeof how);
-        if (fd < 0 && errno != EAGAIN && errno != EINTR) break;
-    }
-    return fd < 0 ? -1 : (int)fd;
+    return base_openat2(root, path, flags, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS);
 }
 
 /* Why a path lookup or read on one process/argument does not abort the scan:
@@ -505,12 +494,6 @@ int base_target_release(const char *path, char *release, size_t size)
     return -1;
 }
 
-/* version= of the boot target file; the last one counts. */
-static void take_version(const char *key, const char *value, void *arg)
-{
-    if (!strcmp(key, "version")) base_copy_z(arg, sizeof ((struct utsname *)0)->version, value);
-}
-
 int stale_kernel(const char *target_file, char *installed, size_t size)
 {
     struct utsname u;
@@ -518,7 +501,8 @@ int stale_kernel(const char *target_file, char *installed, size_t size)
     if (base_target_release(target_file, installed, size) < 0) return -1;
     if (uname(&u) < 0) { installed[0] = '\0'; return -1; }
     if (strcmp(installed, u.release) != 0) return 1;
-    conf_kv_read(target_file, take_version, version);
+    struct conf_field field = { "version", version, sizeof version, 0 };
+    if (conf_kv_read_fields(target_file, &field, 1) < 0) { installed[0] = '\0'; return -1; }
     if (!version[0] || !strcmp(version, u.version)) return 0;
     size_t len = strlen(installed);
     base_copy_z(installed + len, size - len, version);

@@ -238,6 +238,7 @@ int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_list(char *buf, size_t size) { (void)buf; (void)size; abort(); }
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }

@@ -7,7 +7,8 @@ veth, nftables, sudo, PAM with OpenSSH's sshd service and the client's
 (/etc/pam.d/locachy-tailnet-ssh), a static /usr/bin/busybox, and the installed
 locachy-compute with the compute module's Podman and crun. The test creates a
 guest-only sudoers file and rc.conf.
-No physical or emulated network card or real Tailscale account is needed.
+The runner attaches an isolated virtio NIC to exercise physical-driver
+classification; a real Tailscale account is not needed.
 """
 import ctypes
 import hashlib
@@ -18,6 +19,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -37,6 +39,7 @@ NET = Path("/run/netns/locachy-net")
 SERVER4 = "100.64.17.1"
 SERVER6 = "fd7a:115c:a1e0::17"
 LAN4 = "192.0.2.1"
+PHYSICAL_LAN4 = "198.51.100.17"
 NEXT4 = "100.64.17.3"
 HOST = Path("/etc/locachy/tailnet-ssh/ssh_host_ed25519_key")
 ACL = HOST.parent / "authorized_keys"
@@ -176,6 +179,13 @@ def network():
     # Lay down the tailnet path's route, but add no Tailscale address on the
     # server yet. Non-tailnet global addresses on this interface cannot bind.
     in_ip("address", "add", "203.0.113.1/24", "dev", "tailscale0")
+
+    [nic] = [p for p in Path("/sys/class/net").iterdir() if (p / "device/driver").is_symlink()]
+    ip("link", "set", "dev", nic.name, "name", "physical-lan")
+    ip("link", "set", "dev", "physical-lan", "netns", "locachy-net")
+    in_ip("link", "set", "dev", "physical-lan", "up")
+    in_ip("address", "add", f"{PHYSICAL_LAN4}/24", "dev", "physical-lan")
+    check(not Path("/sys/class/net/physical-lan").exists(), "moved physical LAN is absent from host sysfs")
 
 
 def check_local_forward(addr):
@@ -369,6 +379,20 @@ def exercise():
         network()
         eventually(lambda: GROUP.exists(), "enters the late network namespace")
         check(ss_ready(), "no listeners with only a LAN and non-Tailscale addresses")
+        write(RC, SSH_ON + 'ssh_listen="lan"\n')
+        service.send_signal(signal.SIGHUP)
+        eventually(lambda: ss_ready(PHYSICAL_LAN4), "LAN mode listens on the moved physical link but not veth")
+        with subprocess.Popen((CLIENT, "--receive-key", "sshfixture", "--timeout", "10"), stdout=subprocess.PIPE,
+                              text=True) as enrollment:
+            try:
+                ready = select.select([enrollment.stdout], [], [], 5)[0]
+                check(ready and enrollment.stdout.readline().startswith(f"READY\thttp://{PHYSICAL_LAN4}:"),
+                      "LAN key enrollment discovers the same moved physical link")
+            finally:
+                enrollment.terminate()
+        write(RC, SSH_ON)
+        service.send_signal(signal.SIGHUP)
+        eventually(ss_ready, "returning to tailnet mode closes the LAN listener")
         in_ip("address", "add", f"{SERVER4}/24", "dev", "tailscale0")
         in_ip("-6", "address", "add", f"{SERVER6}/64", "dev", "tailscale0", "nodad")
         eventually(lambda: ss_ready(SERVER4, SERVER6), "listens only on exact late tailnet IPv4 and IPv6 addresses")

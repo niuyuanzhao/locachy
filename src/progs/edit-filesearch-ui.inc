@@ -1,6 +1,6 @@
 /* Find in Files adapter. Include after edit-session-ui.inc, before actions.
  * Hooks: filesearch_menu(); filesearch_tick() once per step; while
- * filesearch_active() clamp event timeout to 50ms; filesearch_done() on exit. */
+ * (filesearch_ui.search && !filesearch_ui.search->done) clamp event timeout to 50ms; filesearch_done() on exit. */
 #include "edit-filesearch.h"
 
 /* Kate keeps the fields as edited even when the search form closes. Scope
@@ -25,14 +25,10 @@ static void filesearch_current_folder(int only_empty)
     if (base_path_parent(t->doc->path, filesearch_fields.root, sizeof filesearch_fields.root) < 0)
         filesearch_fields.root[0] = '\0';
 }
-static int filesearch_active(void)
-{
-    return filesearch_ui.search && !filesearch_ui.search->done;
-}
 /* 1 when results or the search's state moved. */
 static int filesearch_tick(void)
 {
-    if (!filesearch_active()) return 0;
+    if (!(filesearch_ui.search && !filesearch_ui.search->done)) return 0;
     struct edit_filesearch *search = filesearch_ui.search;
     int rc = edit_filesearch_read(search);
     if (!search->done) return rc != 0;
@@ -48,10 +44,13 @@ static int edit_modal_wait(void *arg)
 {
     /* Only the language picker presents LSP events; the search can drain in any modal. */
     int lsp = arg && arg == language_picker_arg;
-    struct pollfd worker = { filesearch_active() ? filesearch_ui.search->fd : -1, POLLIN, 0 };
+    struct pollfd worker = { (filesearch_ui.search && !filesearch_ui.search->done) ? filesearch_ui.search->fd : -1, POLLIN, 0 };
     int timeout = lsp ? 25 : worker.fd >= 0 ? 50 : -1;
     int key = worker.fd >= 0 ? key_poll_many(&worker, 1, timeout) : key_poll_timeout(-1, timeout);
-    quit_key(key, keys_modifiers());
+    if (key_meaning(key, keys_modifiers()) == ACT_QUIT) {
+        if (key == K_CLOSE) key_close_kept();
+        quit_requested = 1;
+    }
     filesearch_tick();
     if (lsp) language_tick();
     return key;
@@ -68,7 +67,7 @@ static int filesearch_start_ui(void *arg)
     size_t count = 0;
     if (!sources) { error_box(_("Not enough memory for open-document snapshots.")); return 0; }
     for (int i = 0; i < ndocs; i++) if (docs[i]->path[0]) {
-        sources[count++] = (struct edit_search_source){docs[i]->path, buffer_text(&docs[i]->buf), doc_len(docs[i])};
+        sources[count++] = (struct edit_search_source){docs[i]->path, buffer_text(&docs[i]->buf), buffer_length(&docs[i]->buf)};
     }
     const char *root = f->root;
     /* Kate's startSearch takes an empty folder as QDir(""), the program's
@@ -122,7 +121,7 @@ static void filesearch_open_match(struct edit_filematch *match)
     if (!d) return;
     struct tab *t = show_doc(active, d);
     if (!t) return;
-    t->anchor = MIN(match->start, doc_len(d)); t->cursor = MIN(match->end, doc_len(d));
+    t->anchor = MIN(match->start, buffer_length(&d->buf)); t->cursor = MIN(match->end, buffer_length(&d->buf));
     show_cursor(active, t, 1);
 }
 static void filesearch_replace_checked(void)
@@ -154,7 +153,7 @@ static void filesearch_replace_checked(void)
             error_box(_("The document was closed, changed, wrapped or made read-only. Search again; no overwrite was performed.")); break;
         }
         const char *text = m->from_buffer ? buffer_text(&d->buf) : NULL;
-        size_t length = m->from_buffer ? doc_len(d) : 0;
+        size_t length = m->from_buffer ? buffer_length(&d->buf) : 0;
         struct edit_filesearch_plan plan;
         char error[512];
         int e = edit_filesearch_prepare(search, m->path, filesearch_ui.replace, text, length, &plan, error, sizeof error);
@@ -162,17 +161,17 @@ static void filesearch_replace_checked(void)
         e = edit_filesearch_plan_validate(&plan, text, length);
         if (!e && d) {
             uint8_t normalized[DIGEST_SIZE];
-            file_blob_digest(buffer_text(&d->buf), doc_len(d), normalized);
+            file_blob_digest(buffer_text(&d->buf), buffer_length(&d->buf), normalized);
             if (memcmp(normalized, plan.text_digest, DIGEST_SIZE)) e = ESTALE;
         }
         if (!e && d) {
-            struct replacement r = {0, doc_len(d), plan.text, plan.length};
+            struct replacement r = {0, buffer_length(&d->buf), plan.text, plan.length};
             doc_safe_point(d);
             if (doc_replace_many(d, &r, 1) < 0) e = ENOMEM;
             doc_safe_point(d);
         } else if (!e) {
             struct stat st; char final[PATH_MAX]; uint8_t digest[DIGEST_SIZE];
-            e = file_save(plan.path, plan.text, plan.length, &plan.format, &st, final, sizeof final, digest);
+            e = file_save(plan.path, plan.text, plan.length, &plan.format, 0, &st, final, sizeof final, digest);
         }
         if (e) { snprintf(error, sizeof error, _("Replacement refused for %.*s: %s"), (int)ui_cut(m->path, INT_MAX, 300), m->path, strerror(e)); error_box(error); edit_filesearch_plan_free(&plan); break; }
         changed += plan.replacements;
@@ -245,15 +244,19 @@ static void filesearch_results_ui(void)
         size_t first = filesearch_ui.selected / FS_PAGE * FS_PAGE;
         r.first = first;
         int picked;
-        if (!edit_modal_result(ui_pick_run(&picker, &picked)) || !picked) return;
+        if (!edit_pick_run(&picker, &picked) || !picked) return;
         picker.initial = picked;
         if (picked <= r.rows) {
             size_t i = filesearch_ui.selected = first + (size_t)picked - 1;
-            const char *const actions[] = {_("Open result"), _("Toggle checked"), _("Cancel"), NULL};
-            int act = ui_menu(2, 3, actions);
-            if (act == UI_MENU_QUIT) edit_modal_result(act);
-            else if (act == 0) { filesearch_open_match(&search->matches[i]); return; }
-            else if (act == 1) search->matches[i].checked = !search->matches[i].checked;
+            static const struct ui_command actions[] = {
+                { .id = 1, .projections = UI_CMD_MENU, .name = N_("Open result") },
+                { .id = 2, .projections = UI_CMD_MENU, .name = N_("Toggle checked") },
+                { .id = 3, .projections = UI_CMD_MENU, .name = N_("Cancel") },
+            };
+            int act = edit_menu_run(&(struct ui_command_set){ actions, G_N_ELEMENTS(actions), menu_select, NULL }, 2, 3);
+            if (quit_requested) return;
+            if (act == 1) { filesearch_open_match(&search->matches[i]); return; }
+            if (act == 2) search->matches[i].checked = !search->matches[i].checked;
         } else switch (FS_PAGE + picked - r.rows) {
         case FS_CLOSE: return;
         case FS_PREV: filesearch_ui.selected = first >= FS_PAGE ? first - FS_PAGE : 0; break;
@@ -287,7 +290,7 @@ static int filesearch_form_rebuild(struct ui_field *out, int max, void *arg)
 {
     struct filesearch_form *f = arg;
     const struct filesearch_fields *draft = &filesearch_fields;
-    snprintf(f->results, sizeof f->results, filesearch_active() ? _("Results (%zu) - searching") : _("Results (%zu)"),
+    snprintf(f->results, sizeof f->results, (filesearch_ui.search && !filesearch_ui.search->done) ? _("Results (%zu) - searching") : _("Results (%zu)"),
              filesearch_ui.search ? filesearch_ui.search->count : 0);
     const struct ui_field_spec spec[] = {
         { .id = FSF_FIND, .kind = UI_FIELD_TEXT, .offset = offsetof(struct filesearch_fields, pattern), .size = sizeof draft->pattern,
@@ -312,7 +315,7 @@ static int filesearch_form_rebuild(struct ui_field *out, int max, void *arg)
         { .id = FSF_CLOSE, .kind = UI_FIELD_ACTION, .label = _("Close") },
     };
     memcpy(f->spec, spec, sizeof spec);
-    return (int)ui_form_emit_fields(out, (size_t)max, f->spec, G_N_ELEMENTS(spec), &filesearch_fields, filesearch_active() ? 1 : 0, f);
+    return (int)ui_form_emit_fields(out, (size_t)max, f->spec, G_N_ELEMENTS(spec), &filesearch_fields, (filesearch_ui.search && !filesearch_ui.search->done) ? 1 : 0, f);
 }
 
 static int filesearch_form_action(int id, int key, int mods, int dir, void *arg)
@@ -350,8 +353,7 @@ static void filesearch_menu(void)
         .modes = { _(mode_names[0]), _(mode_names[1]), _(mode_names[2]), _(mode_names[3]) },
     };
 
-    preview_hide();
-    language_hover_set(NULL, 0);
+    edit_modal_begin();
     ime_set_focus(1);
     struct ui_form form = {
         .bar_title = "edit",

@@ -55,9 +55,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <openssl/evp.h>
 
 #include "base.h"
+#include "daemon-helpers.h"
+#include "duress.h"
 #include "config.h"
 #include "exec.h"
 #include "file-io.h"
@@ -117,6 +118,7 @@ enum kind_flags {
     KF_TWO_STEP    = 1 << 5, /* two-step swap (remove, then install) */
     KF_FW_DOMAIN   = 1 << 7, /* its tool holds /run/locachy/firmware.lock: domain "firmware" */
     KF_HOST_PKG    = 1 << 8, /* a pacman transaction on the host: domain "packages" */
+    KF_CHECK_HOST  = 1 << 9, /* match package domain to the app's declared host setting */
 };
 
 /* Slot rules describe values independently of where they occur. Ordered
@@ -260,8 +262,8 @@ static const struct kind kinds[] = {
     { "tpm-prepare", "locachy-tpm", { "prepare", "--passphrase-stdin" }, KF_PKG_DOMAIN | KF_INPUT_REQ, 0, 0, -1, .args = NULL },
     { "tpm-clear", "locachy-tpm", { "clear" }, KF_PKG_DOMAIN, 0, 16, -1, .args = tpm },
     { "secure-boot", "locachy-tpm", { "secure-boot" }, KF_PKG_DOMAIN | KF_INPUT_OPT, 0, 3, -1, .args = NULL, .tail = &secure_opts },
-    { "app-build", "locachy-app", { "build" }, KF_KEY_STOP, 1, 1, -1, .args = app },      /* an app with host not "1" */
-    { "app-host-build", "locachy-app", { "build" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG, 1, 1, -1, .args = app }, /* an app with host="1" */
+    { "app-build", "locachy-app", { "build" }, KF_KEY_STOP | KF_CHECK_HOST, 1, 1, -1, .args = app },      /* an app with host not "1" */
+    { "app-host-build", "locachy-app", { "build" }, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG | KF_CHECK_HOST, 1, 1, -1, .args = app }, /* an app with host="1" */
     { "app-rollback", "locachy-app", { "rollback" }, KF_KEY_STOP, 1, 1, -1, .args = app },
     { "app-remove", "locachy-app", { "remove" }, KF_KEY_STOP, 1, 2, -1, .args = app_data },
     { "fw-refresh", "locachy-firmware", { "fwupd-action", "refresh" }, KF_FW_DOMAIN, 0, 0, -1, .args = NULL },
@@ -345,7 +347,9 @@ static int valid_arg(const struct arg_slot *slot, const char *s)
         for (const unsigned char *p = (const unsigned char *)s; *p; p++) if (*p < 32 || *p == 127) return 0;
         if (r->type == A_PRINT) return !r->prefix || !strchr(s, ' '); /* a URL has no spaces */
         struct stat st;
-        return s[0] == '/' && stat(s, &st) == 0 && (r->type == A_DIR ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+        /* A folder may be a link; an input file may not, as its open refuses one. */
+        return s[0] == '/' && (r->type == A_DIR ? stat(s, &st) == 0 && S_ISDIR(st.st_mode)
+                                               : lstat(s, &st) == 0 && S_ISREG(st.st_mode));
     }
     case A_DEV: case A_DEVS: {
         int count = 0, list = r->type == A_DEVS;
@@ -392,21 +396,21 @@ static int valid_args(const struct kind *k, const char *const *a, int n)
     for (const struct arg_variant *v = &first; v; v = v->alt) {
         if (n < v->min || n > v->max) continue;
         int i = 0, ok = 1;
-        const struct arg_tail *tail = k->tail;
-        for (const struct arg_slot *p = v->args; p && (p->rule || p->choices) && i < n && ok;) {
-            if (p->flag && (strcmp(a[i++], p->flag) || i == n)) { ok = 0; break; }
-            ok = valid_arg(p, a[i++]);
-            if (!p->repeat) p++;
-        }
         unsigned seen = 0;
-        while (ok && tail && i < n) {
-            const struct arg_slot *p = tail->slots;
-            unsigned bit = 1;
-            while (p->flag && strcmp(a[i], p->flag)) { ++p; bit <<= 1; }
-            if (!p->flag || !(tail->allowed & bit) || (seen & bit)) { ok = 0; break; }
-            seen |= bit;
-            i++;
-            if (p->rule || p->choices) ok = i < n && valid_arg(p, a[i++]);
+        const struct arg_tail *tail = k->tail;
+        const struct arg_slot *pos = v->args;
+        while (ok && i < n) {
+            const struct arg_slot *slot = pos && (pos->rule || pos->choices) ? pos : NULL;
+            if (slot) pos += !slot->repeat;
+            else if (tail) {
+                unsigned bit = 1;
+                slot = tail->slots;
+                while (slot->flag && strcmp(a[i], slot->flag)) { ++slot; bit <<= 1; }
+                if (!slot->flag || !(tail->allowed & bit) || (seen & bit)) break;
+                seen |= bit;
+            } else break;
+            if (slot->flag && strcmp(a[i++], slot->flag)) { ok = 0; break; }
+            if (slot->rule || slot->choices) ok = i < n && valid_arg(slot, a[i++]);
         }
         if (ok && i == n && (!tail || !(seen & tail->require_first) || (seen & 1))) return 1;
     }
@@ -439,30 +443,6 @@ static int drain_fd = -1;
 
 #define JOBS_IMAGE_MAX (64LL * 1024 * 1024)
 
-/* Streams in to out (-1: nowhere), hashing what it reads, at most limit bytes:
- * the digest as 64 hex digits into hex, the count into *bytes. 0, or -1. */
-static int sha256_stream(int in, int out, long long limit, long long *bytes, char *hex)
-{
-    EVP_MD_CTX *s = EVP_MD_CTX_new();
-    unsigned char buf[65536], md[EVP_MAX_MD_SIZE];
-    unsigned int mlen = 0;
-    int ok = s && EVP_DigestInit_ex(s, EVP_sha256(), NULL) == 1;
-    *bytes = 0;
-    while (ok) {
-        ssize_t r = read(in, buf, sizeof buf);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { ok = r == 0; break; }
-        *bytes += r;
-        ok = *bytes <= limit && EVP_DigestUpdate(s, buf, (size_t)r) == 1 &&
-             (out < 0 || base_write_all(out, buf, (size_t)r, 0) == 0);
-    }
-    ok = ok && EVP_DigestFinal_ex(s, md, &mlen) == 1 && mlen == 32;
-    EVP_MD_CTX_free(s);
-    if (!ok) return -1;
-    base_hex_encode(md, mlen, hex);
-    return 0;
-}
-
 static const char *const *job_args(const struct job *j, const char **out)
 {
     const char *p = j->args;
@@ -476,12 +456,8 @@ static const char *const *job_args(const struct job *j, const char **out)
 
 static int needs_input(const struct kind *k, const char *const *a, int nargs)
 {
-    if (k->flags & KF_INPUT_REQ) return 1;
-    if (!(k->flags & KF_INPUT_OPT)) return 0;
-    for (int i = 0; i < nargs; i++) {
-        if (strcmp(a[i], "--passphrase-stdin") == 0) return 1;
-    }
-    return 0;
+    return (k->flags & KF_INPUT_REQ) ||
+           ((k->flags & KF_INPUT_OPT) && base_text_index(a, 0, nargs, "--passphrase-stdin") >= 0);
 }
 
 static void job_path(int id, const char *what, char *path, size_t size)
@@ -491,7 +467,23 @@ static void job_path(int id, const char *what, char *path, size_t size)
     else snprintf(path, size, "%s/%d.%s", JOBS_DIR, id, what);
 }
 
-/* ID.state, whole or not at all (the shared locked publication, config.h). */
+/* ID.state: file order and encodings shared by publication and recovery.
+ * Positive widths are strings; optional fields depend on a nonempty string. */
+enum { STATE_INT, STATE_KIND = -1, STATE_PID = -2, STATE_LL = -3, STATE_ARG = -4 };
+#define JOB_OFFSET(member) offsetof(struct job, member)
+#define JOB_WIDTH(member) sizeof ((struct job *)0)->member
+static const struct { const char *key; size_t offset; int size; size_t unless; } state_fields[] = {
+    { "kind", JOB_OFFSET(kind), STATE_KIND, 0 }, { "state", JOB_OFFSET(state), JOB_WIDTH(state), 0 },
+    { "status", JOB_OFFSET(status), STATE_INT, 0 }, { "from", JOB_OFFSET(from), JOB_WIDTH(from), 0 },
+    { "runner", JOB_OFFSET(runner), STATE_PID, 0 }, { "submitted", JOB_OFFSET(submitted), STATE_LL, 0 },
+    { "started", JOB_OFFSET(started), STATE_LL, 0 }, { "ended", JOB_OFFSET(ended), STATE_LL, 0 },
+    { "arg", JOB_OFFSET(args), STATE_ARG, 0 }, { "last", JOB_OFFSET(last), JOB_WIDTH(last), JOB_OFFSET(last) },
+    { "image_size", JOB_OFFSET(image_size), STATE_LL, JOB_OFFSET(image_sha256) },
+    { "image_sha256", JOB_OFFSET(image_sha256), JOB_WIDTH(image_sha256), JOB_OFFSET(image_sha256) },
+};
+#undef JOB_WIDTH
+#undef JOB_OFFSET
+
 static void save(const struct job *j)
 {
     char path[512];
@@ -503,13 +495,20 @@ static void save(const struct job *j)
         say("locachy-jobs: cannot format %s: %s", path, strerror(errno));
         return;
     }
-    fprintf(f, "kind=%s\nstate=%s\nstatus=%d\nfrom=%s\nrunner=%d\nsubmitted=%lld\nstarted=%lld\nended=%lld\n",
-            j->kind->name, j->state, j->status, j->from, (int)j->runner, j->submitted, j->started, j->ended);
-    const char *a[JOBS_ARGS_MAX + 1];
-    job_args(j, a);
-    for (int i = 0; i < j->nargs; i++) fprintf(f, "arg=%s\n", a[i]);
-    if (j->last[0]) fprintf(f, "last=%s\n", j->last);
-    if (j->image_sha256[0]) fprintf(f, "image_size=%lld\nimage_sha256=%s\n", j->image_size, j->image_sha256);
+    for (size_t i = 0; i < sizeof state_fields / sizeof *state_fields; i++) {
+        const char *key = state_fields[i].key, *p = (const char *)j + state_fields[i].offset;
+        if (state_fields[i].unless && !((const char *)j)[state_fields[i].unless]) continue;
+        switch (state_fields[i].size) {
+        case STATE_KIND: fprintf(f, "%s=%s\n", key, j->kind->name); break;
+        case STATE_INT: fprintf(f, "%s=%d\n", key, *(const int *)p); break;
+        case STATE_PID: fprintf(f, "%s=%d\n", key, (int)*(const pid_t *)p); break;
+        case STATE_LL: fprintf(f, "%s=%lld\n", key, *(const long long *)p); break;
+        case STATE_ARG:
+            for (int a = 0; a < j->nargs; a++, p += strlen(p) + 1) fprintf(f, "%s=%s\n", key, p);
+            break;
+        default: fprintf(f, "%s=%s\n", key, p); break;
+        }
+    }
     int ferr = ferror(f);
     if (fclose(f) != 0 || ferr || conf_write_atomic(path, buf, len, 0600) < 0) {
         say("locachy-jobs: cannot write %s: %s", path, strerror(errno));
@@ -518,15 +517,17 @@ static void save(const struct job *j)
 }
 
 struct queue_summary {
-    int ended, running, queued;
+    int ended, running, queued, position;
     struct job *next;
 };
 
 /* Running jobs always precede queued jobs. Count queued IDs below before
  * (or all when before is zero), in dispatch order. */
-static struct queue_summary queue_summary(int before)
+static struct queue_summary queue_summary(int before, unsigned flags)
 {
     struct queue_summary q = {0};
+    if (flags & JOBS_STATE_TERMINAL) { q.position = -1; return q; }
+    if (before && (flags & (JOBS_STATE_QUEUED | JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) != JOBS_STATE_QUEUED) return q;
     for (int i = 0; i < njobs; i++) {
         struct job *j = &jobs[i];
         unsigned f = jobs_state_flags(j->state);
@@ -537,15 +538,8 @@ static struct queue_summary queue_summary(int before)
             q.queued++;
         }
     }
+    q.position = q.running + q.queued;
     return q;
-}
-
-static int queue_position(int id, unsigned flags)
-{
-    if (flags & JOBS_STATE_TERMINAL) return -1;
-    if (!(flags & JOBS_STATE_QUEUED) || (flags & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING))) return 0;
-    struct queue_summary q = queue_summary(id);
-    return q.running + q.queued;
 }
 
 static struct job *job_by_id(int id)
@@ -616,7 +610,7 @@ static void row(const struct job *j, char *out, size_t size)
     unsigned f = jobs_state_flags(j->state);
     if (f & JOBS_STATE_TERMINAL) base_copy_z(last, sizeof last, j->last);
     else log_tail(j, last, sizeof last, 1);
-    int pos = queue_position(j->id, f);
+    int pos = queue_summary(j->id, f).position;
     const struct kind *k = j->kind;
     const char *domain = (k->flags & KF_FW_DOMAIN) ? "firmware" : (k->flags & KF_HOST_PKG) ? "packages" : "system";
     snprintf(out, size, "%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s", j->id, k->name, j->state, j->status, pos,
@@ -646,6 +640,20 @@ static void prune(int count)
 
 enum job_event { JOB_EV_START, JOB_EV_STOP, JOB_EV_CANCEL_QUEUED, JOB_EV_FINISH };
 
+struct job_members { pid_t runner, step, pids[256]; size_t count; };
+
+static int job_member(pid_t pid, void *arg)
+{
+    struct job_members *m = arg;
+    if (pid <= 1 || pid == m->runner || pid == getpid()) return 0;
+    char path[64];
+    struct base_proc_stat stat;
+    snprintf(path, sizeof path, "/proc/%ld/stat", (long)pid);
+    if (base_proc_stat(AT_FDCWD, path, &stat) == 0 && stat.parent == m->runner) m->step = pid;
+    m->pids[m->count++] = pid;
+    return m->count == sizeof m->pids / sizeof *m->pids;
+}
+
 static void job_transition(struct job *j, enum job_event event, int status)
 {
     char path[512];
@@ -664,71 +672,57 @@ static void job_transition(struct job *j, enum job_event event, int status)
         say("locachy-jobs: job %d (%s) stopping", j->id, j->kind->name);
         /* SIGINT to what the job's step runs (so pacman releases its lock); to
          * the step itself only when it runs nothing. */
-        long pids[256], pid;
-        int n = 0, others = 0;
-        pid_t step = 0;
+        struct job_members members = { .runner = j->runner };
         job_path(j->id, "cgroup.procs", path, sizeof path);
-        FILE *in = fopen(path, "re");
-        while (in && n < 256 && fscanf(in, "%ld", &pid) == 1) {
-            if (pid <= 1 || pid == (long)j->runner || pid == (long)getpid()) continue;
-            char spath[64];
-            struct base_proc_stat stat;
-            snprintf(spath, sizeof spath, "/proc/%ld/stat", pid);
-            if (base_proc_stat(AT_FDCWD, spath, &stat) == 0 && (pid_t)stat.parent == j->runner) step = (pid_t)pid;
-            pids[n++] = pid;
-        }
-        if (in) fclose(in);
-        for (int i = 0; i < n; i++) {
-            if (pids[i] != (long)step && kill((pid_t)pids[i], SIGINT) == 0) others++;
-        }
-        if (!others && step > 0) kill(step, SIGINT);
+        if (cgroup_procs_each(AT_FDCWD, path, job_member, &members) < 0 && errno != ENOENT)
+            say("locachy-jobs: cannot read %s: %s", path, strerror(errno));
+        int others = 0;
+        for (size_t i = 0; i < members.count; i++)
+            if (members.pids[i] != members.step && kill(members.pids[i], SIGINT) == 0) others++;
+        if (!others && members.step > 0) kill(members.step, SIGINT);
         else if (!others && j->runner > 0) kill(-j->runner, SIGINT); /* no list: its runner's group */
         say("locachy-jobs: job %d (%s): interrupted %d process%s%s", j->id, j->kind->name, others,
             others == 1 ? "" : "es", others ? "" : " (its step itself)");
         return;
     }
     if (j->input >= 0) { close(j->input); j->input = -1; }
-    if (event == JOB_EV_CANCEL_QUEUED) {
-        job_path(j->id, "input", path, sizeof path); /* its image's copy, if it had one */
-        unlink(path);
-        snprintf(j->state, sizeof j->state, "cancelled");
-        j->ended = (long long)time(NULL);
-        save(j);
-        say("locachy-jobs: job %d (%s) removed from the queue", j->id, j->kind->name);
-        return;
-    }
-    if (status < 0) {
+    int queued_cancel = event == JOB_EV_CANCEL_QUEUED;
+    if (!queued_cancel && status < 0) {
         long long es;
         job_path(j->id, "exit", path, sizeof path);
         status = base_read_ll(path, &es) == 0 && es >= 0 && es <= 255 ? (int)es : -1;
     }
-    const struct kind *k = j->kind;
-    struct stat st;
-    int stopping = (jobs_state_flags(j->state) & JOBS_STATE_STOPPING) != 0;
-    int for_choices = !stopping && status == 4 && (k->flags & KF_KEY_STOP);
-    int for_keys = !stopping && !for_choices && status != 0 && (k->flags & KF_KEY_STOP) &&
-                   (status == 3 || (stat(JOBS_UNTRUSTED_KEYS, &st) == 0 && st.st_size > 0 && (long long)st.st_mtime >= j->started));
-    base_copy_z(j->state, sizeof j->state, stopping ? "cancelled" : status == 0 ? "done" :
-                for_choices ? "choices" : for_keys ? "keys" : "failed");
-    j->status = status;
-    j->runner = 0;
-    j->stop_at = 0;
     j->ended = (long long)time(NULL);
-    if (j->pidfd >= 0) close(j->pidfd);
-    j->pidfd = PIDFD_NOT_ADOPTED;
-    /* What an ended job left in its cgroup ends; the cgroup goes. */
-    job_path(j->id, NULL, path, sizeof path);
-    int cdir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (cdir >= 0) { (void)cgroup_kill_wait(cdir, 1000); close(cdir); }
-    rmdir(path);
-    log_tail(j, j->last, sizeof j->last, 1);
+    if (queued_cancel) base_copy_z(j->state, sizeof j->state, "cancelled");
+    else {
+        const struct kind *k = j->kind;
+        struct stat st;
+        int stopping = (jobs_state_flags(j->state) & JOBS_STATE_STOPPING) != 0;
+        int for_choices = !stopping && status == 4 && (k->flags & KF_KEY_STOP);
+        int for_keys = !stopping && !for_choices && status != 0 && (k->flags & KF_KEY_STOP) &&
+                       (status == 3 || (stat(JOBS_UNTRUSTED_KEYS, &st) == 0 && st.st_size > 0 && (long long)st.st_mtime >= j->started));
+        base_copy_z(j->state, sizeof j->state, stopping ? "cancelled" : status == 0 ? "done" :
+                    for_choices ? "choices" : for_keys ? "keys" : "failed");
+        j->status = status;
+        j->runner = 0;
+        j->stop_at = 0;
+        if (j->pidfd >= 0) close(j->pidfd);
+        j->pidfd = PIDFD_NOT_ADOPTED;
+        /* What an ended job left in its cgroup ends; the cgroup goes. */
+        job_path(j->id, NULL, path, sizeof path);
+        int cdir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (cdir >= 0) { (void)cgroup_kill_wait(cdir, 1000); close(cdir); }
+        rmdir(path);
+        log_tail(j, j->last, sizeof j->last, 1);
+    }
     static const char *const drop[] = { "run", "exit", "input" };
-    for (size_t d = 0; d < sizeof drop / sizeof drop[0]; d++) {
+    for (size_t d = queued_cancel ? 2 : 0; d < sizeof drop / sizeof *drop; d++) {
         job_path(j->id, drop[d], path, sizeof path);
         unlink(path);
     }
     save(j);
-    say("locachy-jobs: job %d (%s) %s, status %d", j->id, j->kind->name, j->state, status);
+    if (queued_cancel) say("locachy-jobs: job %d (%s) removed from the queue", j->id, j->kind->name);
+    else say("locachy-jobs: job %d (%s) %s, status %d", j->id, j->kind->name, j->state, status);
 }
 
 /* --- The runner and queue dispatch --- */
@@ -738,7 +732,7 @@ static void job_transition(struct job *j, enum job_event event, int status)
 static void advance_queue(void)
 {
     for (;;) {
-        struct queue_summary q = queue_summary(0);
+        struct queue_summary q = queue_summary(0, 0);
         if (q.ended > JOBS_KEEP) {
             prune(q.ended);
             continue; /* pruning may move q.next */
@@ -817,7 +811,7 @@ static void advance_queue(void)
                 int ifd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                 int intact = ifd >= 0 && fstat(ifd, &st) == 0 && S_ISREG(st.st_mode) &&
                              (long long)st.st_size == j->image_size &&
-                             sha256_stream(ifd, -1, j->image_size, &bytes, digest) == 0 &&
+                             base_sha256_stream(ifd, -1, j->image_size, &bytes, digest) == 0 &&
                              strcmp(digest, j->image_sha256) == 0;
                 if (ifd >= 0) close(ifd);
                 if (!intact) {
@@ -919,13 +913,16 @@ static void request(struct conn *c)
     }
     char *f[JOBS_ARGS_MAX + 4];
     int n = base_packet_fields(msg, (size_t)len, f, (int)(sizeof f / sizeof *f));
-    struct job *j = NULL;
-    if (n >= 2 && f[1][0] && strspn(f[1], "0123456789") == strlen(f[1]) && strlen(f[1]) <= 9) {
-        j = job_by_id(atoi(f[1]));
-    }
-    if (n == 0 || msg[len - 1] == '\0' || (nfds > 0 && strcmp(f[0], "submit") != 0)) {
+    enum { SUBMIT, DRAIN, LIST, STATUS, LOG, CANCEL };
+    static const char *const commands[] = { "submit", "drain", "list", "status", "log", "cancel" };
+    int op = n > 0 ? base_text_index(commands, 0, sizeof commands / sizeof *commands, f[0]) : -1;
+    if (n == 0 || msg[len - 1] == '\0' || (nfds > 0 && op != SUBMIT)) {
         fields[1] = "malformed request";
-    } else if (strcmp(f[0], "submit") == 0 && n >= 2) {
+        goto send_reply;
+    }
+    struct job *j = n >= 2 && f[1][0] && strspn(f[1], "0123456789") == strlen(f[1]) && strlen(f[1]) <= 9
+                    ? job_by_id(atoi(f[1])) : NULL;
+    if (op == SUBMIT && n >= 2) {
         const struct kind *k = kind_named(f[1]);
         char args_text[ARGS_TEXT];
         if (!k) { fields[1] = "no such kind of job"; goto send_reply; }
@@ -940,7 +937,7 @@ static void request(struct conn *c)
         }
         /* An app's build: the kind (and so the package domain) is the one its
          * configuration says now, never the one a caller would rather have. */
-        if (!strcmp(k->name, "app-build") || !strcmp(k->name, "app-host-build")) {
+        if (k->flags & KF_CHECK_HOST) {
             char cpath[512], lpath[520], ctext[65537];
             struct stat cst;
             snprintf(cpath, sizeof cpath, "%s/%s.conf", JOBS_CONTAINERS, f[2]);
@@ -977,7 +974,7 @@ static void request(struct conn *c)
             if (cfd >= 0) close(cfd);
             close(lfd);
             if (host < 0) { fields[1] = why; goto send_reply; }
-            if (host != !strcmp(k->name, "app-host-build")) {
+            if (host != !!(k->flags & KF_HOST_PKG)) {
                 fields[1] = "the app's host setting changed; open it again";
                 goto send_reply;
             }
@@ -1001,7 +998,7 @@ static void request(struct conn *c)
             fields[1] = "this kind needs exactly its complete RAM-only input pipe, or takes no input";
             goto send_reply;
         }
-        struct queue_summary q = queue_summary(0);
+        struct queue_summary q = queue_summary(0, 0);
         if (q.queued >= JOBS_QUEUED_MAX) { fields[1] = "the queue is full"; goto send_reply; }
         if (njobs == JOBS_MAX) prune(q.ended);
         if (njobs == JOBS_MAX) { fields[1] = "too many jobs"; goto send_reply; }
@@ -1012,7 +1009,7 @@ static void request(struct conn *c)
         if (image >= 0) {
             struct stat ist;
             job_path(next_id, "input", spool, sizeof spool);
-            int in = open(f[2 + image], O_RDONLY | O_CLOEXEC | O_NOFOLLOW), out = -1;
+            int in = open(f[2 + image], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK), out = -1;
             why[0] = '\0';
             if (in < 0 || fstat(in, &ist) < 0 || !S_ISREG(ist.st_mode))
                 snprintf(why, sizeof why, "the image cannot be read: %s", in < 0 ? strerror(errno) : "not a regular file");
@@ -1021,7 +1018,7 @@ static void request(struct conn *c)
             else if ((out = open(spool, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
                 snprintf(why, sizeof why, "the image cannot be taken: %s", strerror(errno));
             else {
-                int ok = sha256_stream(in, out, JOBS_IMAGE_MAX, &image_bytes, digest) == 0 && fsync(out) == 0;
+                int ok = base_sha256_stream(in, out, JOBS_IMAGE_MAX, &image_bytes, digest) == 0 && fsync(out) == 0;
                 if (close(out) < 0) ok = 0;
                 if (!ok) { unlink(spool); snprintf(why, sizeof why, "the image could not be copied or hashed"); }
             }
@@ -1050,13 +1047,13 @@ static void request(struct conn *c)
         advance_queue(); /* may move jobs: by id from here */
         struct job *cur = job_by_id(id);
         unsigned cf = cur ? jobs_state_flags(cur->state) : JOBS_STATE_TERMINAL;
-        int pos = queue_position(id, cf);
+        int pos = queue_summary(id, cf).position;
         snprintf(id_s, sizeof id_s, "%d", id);
         snprintf(pos_s, sizeof pos_s, "%d", pos);
         fields[0] = "ok";
         fields[1] = id_s;
         fields[2] = pos_s;
-    } else if (strcmp(f[0], "drain") == 0 && n == 2) {
+    } else if (op == DRAIN && n == 2) {
         char *end = NULL;
         unsigned long long epoch = strtoull(f[1], &end, 10);
         /* The socket was already checked for UID and cgroup at accept. */
@@ -1081,7 +1078,7 @@ static void request(struct conn *c)
             advance_queue();
             return;
         }
-    } else if (strcmp(f[0], "list") == 0 && n == 1) {
+    } else if (op == LIST && n == 1) {
         /* Allow 16 bytes per number, the field caps, and eight separators. */
         enum { ROW_SIZE = 3 * 16 + 24 + 16 + 32 + ROW_ARGS + ROW_LAST + sizeof "firmware" + 8 };
         _Static_assert(sizeof "ok" + JOBS_MAX * ROW_SIZE <= JOBS_MSG_MAX, "job rows must fit one reply");
@@ -1092,36 +1089,29 @@ static void request(struct conn *c)
             row(&jobs[i], slot, ROW_SIZE);
             fields[i + 1] = slot;
         }
-    } else if ((strcmp(f[0], "status") == 0 || strcmp(f[0], "log") == 0) && n == 2) {
-        if (!j) fields[1] = "no such job";
-        else {
-            if (f[0][0] == 's') row(j, text, sizeof text);
+    } else if (((op == STATUS || op == LOG || op == CANCEL) && n == 2) ||
+               (op == CANCEL && n == 3 && !strcmp(f[2], "confirm"))) {
+        if (!j) { fields[1] = "no such job"; goto send_reply; }
+        fields[0] = "ok";
+        if (op != CANCEL) {
+            if (op == STATUS) row(j, text, sizeof text);
             else log_tail(j, text, sizeof text, 0);
-            fields[0] = "ok";
             fields[1] = text;
-        }
-    } else if (strcmp(f[0], "cancel") == 0 && (n == 2 || (n == 3 && strcmp(f[2], "confirm") == 0))) {
-        if (!j) {
-            fields[1] = "no such job";
         } else {
             unsigned flags = jobs_state_flags(j->state);
-            if (flags & JOBS_STATE_TERMINAL) {
-                fields[0] = "ok";
-                fields[1] = "ended";
-            } else if (flags & JOBS_STATE_QUEUED) {
+            if (flags & JOBS_STATE_TERMINAL) fields[1] = "ended";
+            else if (flags & JOBS_STATE_QUEUED) {
                 job_transition(j, JOB_EV_CANCEL_QUEUED, -1);
                 advance_queue();
-                fields[0] = "ok";
                 fields[1] = "removed";
-            } else if (n != 3) {
+            } else if (n == 3) {
+                job_transition(j, JOB_EV_STOP, -1);
+                fields[1] = "stopping";
+            } else {
                 snprintf(why, sizeof why, "job %d runs: stopping it can leave the system half-changed; cancel %d confirm",
                          j->id, j->id);
                 fields[0] = "confirm";
                 fields[1] = why;
-            } else {
-                job_transition(j, JOB_EV_STOP, -1);
-                fields[0] = "ok";
-                fields[1] = "stopping";
             }
         }
     } else {
@@ -1196,47 +1186,37 @@ int main(int argc, char **argv)
             FILE *in = fopen(path, "re");
             if (!in) continue;
             struct job cur = { .id = id, .pidfd = PIDFD_NOT_ADOPTED, .input = -1 };
-            char kind[24] = ""; /* kind field width of the saved row */
-            enum { STATE_INT, STATE_PID = -1, STATE_LL = -2 };
-            const struct { const char *key; void *out; int size; } fields[] = {
-                { "kind", kind, sizeof kind }, { "state", cur.state, sizeof cur.state },
-                { "status", &cur.status, STATE_INT }, { "from", cur.from, sizeof cur.from },
-                { "runner", &cur.runner, STATE_PID }, { "submitted", &cur.submitted, STATE_LL },
-                { "started", &cur.started, STATE_LL }, { "ended", &cur.ended, STATE_LL },
-                { "last", cur.last, sizeof cur.last }, { "image_size", &cur.image_size, STATE_LL },
-                { "image_sha256", cur.image_sha256, sizeof cur.image_sha256 },
-            };
             size_t used = 0;
-            /* Keep the bounded state-file grammar: split at the first '=' and strip only LF. */
+            /* Split at the first '=' and strip only LF. */
             while (fgets(line, sizeof line, in)) {
                 line[strcspn(line, "\n")] = '\0';
                 char *v = strchr(line, '=');
                 if (!v) continue;
                 *v++ = '\0';
-                if (!strcmp(line, "arg")) {
-                    size_t an = strlen(v) + 1;
-                    if (cur.nargs < JOBS_ARGS_MAX && an <= sizeof cur.args - used) {
-                        memcpy(cur.args + used, v, an);
-                        used += an;
-                        cur.nargs++;
-                    }
-                    continue;
-                }
-                for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-                    if (strcmp(line, fields[i].key)) continue;
-                    void *out = fields[i].out;
-                    switch (fields[i].size) {
+                for (size_t i = 0; i < sizeof state_fields / sizeof *state_fields; i++) {
+                    if (strcmp(line, state_fields[i].key)) continue;
+                    char *out = (char *)&cur + state_fields[i].offset;
+                    switch (state_fields[i].size) {
+                    case STATE_KIND: cur.kind = kind_named(v); break;
                     case STATE_INT: *(int *)out = atoi(v); break;
                     case STATE_PID: *(pid_t *)out = (pid_t)atoi(v); break;
                     case STATE_LL: *(long long *)out = atoll(v); break;
-                    default: base_copy_z(out, (size_t)fields[i].size, v); break;
+                    case STATE_ARG: {
+                        size_t an = strlen(v) + 1;
+                        if (cur.nargs < JOBS_ARGS_MAX && an <= sizeof cur.args - used) {
+                            memcpy(out + used, v, an);
+                            used += an;
+                            cur.nargs++;
+                        }
+                        break;
+                    }
+                    default: base_copy_z(out, (size_t)state_fields[i].size, v); break;
                     }
                     break;
                 }
             }
             fclose(in);
             if (id >= next_id) next_id = id + 1;
-            cur.kind = kind_named(kind);
             if (!cur.kind || !jobs_state_flags(cur.state)) continue;
             int pos = njobs++;
             while (pos > 0 && jobs[pos - 1].id > cur.id) { jobs[pos] = jobs[pos - 1]; pos--; }
@@ -1256,16 +1236,14 @@ int main(int argc, char **argv)
         for (int i = 0; i < njobs; i++) {
             struct job *j = &jobs[i];
             if (!(jobs_state_flags(j->state) & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) || j->pidfd != PIDFD_NOT_ADOPTED) continue;
-            if (j->runner > 0 && lock_held(j)) {
-                j->pidfd = (int)syscall(SYS_pidfd_open, j->runner, 0);
-                if (lock_held(j)) {
-                    say("locachy-jobs: job %d (%s) still runs (runner %d): watched", j->id, j->kind->name, (int)j->runner);
-                    if (jobs_state_flags(j->state) & JOBS_STATE_STOPPING) j->stop_at = uptime() + JOBS_STOP_GRACE;
-                    continue;
-                }
+            if (j->runner > 0 && lock_held(j) &&
+                (j->pidfd = (int)syscall(SYS_pidfd_open, j->runner, 0), lock_held(j))) {
+                say("locachy-jobs: job %d (%s) still runs (runner %d): watched", j->id, j->kind->name, (int)j->runner);
+                if (jobs_state_flags(j->state) & JOBS_STATE_STOPPING) j->stop_at = uptime() + JOBS_STOP_GRACE;
+            } else {
+                say("locachy-jobs: job %d (%s) ended while the service did not run", j->id, j->kind->name);
+                job_transition(j, JOB_EV_FINISH, -1);
             }
-            say("locachy-jobs: job %d (%s) ended while the service did not run", j->id, j->kind->name);
-            job_transition(j, JOB_EV_FINISH, -1);
         }
     }
     int listener = base_unix_listen(JOBS_CONTROL, SOCK_SEQPACKET, 0600);
@@ -1305,7 +1283,7 @@ int main(int argc, char **argv)
                         break;
                     }
             if (stop) {
-                struct queue_summary q = queue_summary(0);
+                struct queue_summary q = queue_summary(0, 0);
                 int pending = njobs - q.ended;
                 prune(q.ended);
                 say("locachy-jobs: ending; %d job%s not ended", pending, pending == 1 ? "" : "s");
@@ -1341,23 +1319,18 @@ int main(int argc, char **argv)
         if (p[1].revents & POLLIN) {
             int s = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK), accepted = 0;
             if (s >= 0 && nconns < MAX_CONNS) {
-                const uid_t uid = JOBS_UID;
-                const struct base_unix_policy policy = { .uids = &uid, .nuids = 1, .proc_root = JOBS_PROC,
-                                                         .flags = BASE_UNIX_ALLOW_NO_PIDFD };
                 struct base_unix_peer peer;
                 struct conn *nc = &conns[nconns];
-                int ok = base_unix_peer(s, &policy, &peer) == 0;
-                const char *why = ok ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno);
+                accepted = base_unix_host_peer(s, JOBS_UID, JOBS_PROC, &peer) != BASE_PEER_UNKNOWN;
                 snprintf(nc->from, sizeof nc->from, "%.*s", (int)sizeof nc->from - 1, peer.comm[0] ? peer.comm : "?");
                 for (char *cp = nc->from; *cp; cp++) if ((unsigned char)*cp < 32 || *cp == 127 || *cp == '=') *cp = '_';
-                enum base_cgroup_peer_kind pkind = base_cgroup_peer_kind(peer.cgroup);
                 nc->pid = peer.id.pid;
-                if (!ok && nc->pid > 0 && peer.id.uid != uid)
+                if (!accepted && nc->pid > 0 && peer.id.uid != JOBS_UID)
                     say("locachy-jobs: pid %d (uid %u) refused: not root", (int)nc->pid, (unsigned)peer.id.uid);
-                else if (!ok || pkind == BASE_PEER_CONTAINER || pkind == BASE_PEER_UNKNOWN)
-                    say("locachy-jobs: pid %d (%s) refused: %s%s", (int)nc->pid, nc->from, ok ? "0::" : "", why);
+                else if (!accepted)
+                    say("locachy-jobs: pid %d (%s) refused: %s%s", (int)nc->pid, nc->from, peer.cgroup[0] ? "0::" : "",
+                        peer.cgroup[0] ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno));
                 base_unix_peer_close(&peer);
-                accepted = ok && (pkind == BASE_PEER_HOST || pkind == BASE_PEER_WINDOW);
             }
             if (accepted) conns[nconns++].fd = s;
             else if (s >= 0) close(s);

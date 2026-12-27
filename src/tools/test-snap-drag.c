@@ -1,5 +1,6 @@
 /* Real pointer drag in a disposable compositor, no uinput:
- * test-snap-drag X0 Y0 X1 Y1 LAYOUT_WIDTH LAYOUT_HEIGHT. Coordinates are
+ * test-snap-drag X0 Y0 X1 Y1 LAYOUT_WIDTH LAYOUT_HEIGHT VIA_X VIA_Y, or
+ * test-snap-drag --stream X0 Y0 LAYOUT_WIDTH LAYOUT_HEIGHT. Coordinates are
  * relative to the layout bounding box (including negative-position outputs).
  * One virtual pointer remains alive from press through release. */
 #define _GNU_SOURCE
@@ -37,8 +38,8 @@ static uint32_t now_ms(void)
 int main(int argc, char **argv)
 {
     int stream = argc == 6 && strcmp(argv[1], "--stream") == 0;
-    if (!stream && argc != 7) {
-        fprintf(stderr, "usage: test-snap-drag X0 Y0 X1 Y1 LAYOUT_WIDTH LAYOUT_HEIGHT\n");
+    if (!stream && argc != 9) {
+        fprintf(stderr, "usage: test-snap-drag X0 Y0 X1 Y1 LAYOUT_WIDTH LAYOUT_HEIGHT VIA_X VIA_Y\n");
         return 2;
     }
     int x = atoi(argv[stream ? 2 : 1]), y = atoi(argv[stream ? 3 : 2]);
@@ -102,9 +103,13 @@ int main(int argc, char **argv)
         usleep(20000);
     }
     /* An exact-target geometry check may deliberately cross a held inner
-     * edge. Wait out its hold, then move to the requested final coordinate.
+     * edge. Wait out its hold, cross to VIA, then move to the requested final
+     * coordinate, which may be past the end of the edge the outputs share.
      * Continuous hold behavior is tested separately by --stream. */
     usleep(800000);
+    zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(), (uint32_t)atoi(argv[7]), (uint32_t)atoi(argv[8]), width, height);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    wl_display_roundtrip(display);
     zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(), tx, ty, width, height);
     zwlr_virtual_pointer_v1_frame(pointer);
     wl_display_roundtrip(display);

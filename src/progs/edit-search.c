@@ -31,23 +31,14 @@ void search_free(struct search *s)
 /* The output of buildReplacement, with its case conversion. */
 enum { KEEP, UPPER, UPPER_FIRST, LOWER, LOWER_FIRST };
 struct out {
-    char *s;
-    size_t n, size;
+    struct conf_buf bytes;
     int conv;
     int failed; /* a piece could not be added: the text is incomplete */
 };
 
 static void out_raw(struct out *o, const char *p, size_t n)
 {
-    if (o->failed) return;
-    if (o->n + n + 8 > o->size) {
-        size_t size = (o->n + n + 8) * 2;
-        char *s = realloc(o->s, size);
-        if (!s) { o->failed = 1; return; }
-        o->s = s; o->size = size;
-    }
-    memcpy(o->s + o->n, p, n);
-    o->n += n;
+    if (!o->failed && conf_buf_add(&o->bytes, p, n) < 0) o->failed = 1;
 }
 
 /* A piece of text, converted as the last \U \u \L \l \E says (\u and \l
@@ -78,8 +69,7 @@ static void out_text(struct out *o, const char *p, size_t n)
 char *search_replacement(struct search *s, struct buffer *b, const char *in, int counter, size_t *out_len)
 {
     int goodies = s != NULL;
-    struct out out = { NULL, 0, 0, KEEP, 0 }, *o = &out;
-    out_raw(o, "", 0);
+    struct out out = {0}, *o = &out;
     if (goodies && !((s->mode == SEARCH_REGEX || s->mode == SEARCH_ESCAPES) && strchr(in, '\\'))) {
         out_raw(o, in, strlen(in));
     } else {
@@ -166,9 +156,9 @@ char *search_replacement(struct search *s, struct buffer *b, const char *in, int
             }
         }
     }
-    if (o->failed || !o->s) { free(o->s); return NULL; }
-    o->s[o->n] = '\0'; *out_len = o->n;
-    return o->s;
+    if (o->failed) { free(o->bytes.data); return NULL; }
+    *out_len = o->bytes.len;
+    return o->bytes.data ? o->bytes.data : strdup("");
 }
 
 int search_valid(const char *pattern, int mode)
@@ -295,23 +285,16 @@ int search_find(struct search *s, struct buffer *b, size_t at, int backwards, si
     at = at < lo ? lo : at > hi ? hi : at;
     int found = 0;
     size_t line = buffer_line_of(b, at);
-    if (s->multiline) {
-        found = backwards ? last_in(s, text, hi, lo, at, 0) : match_in(s, text, hi, at, hi + 1, 0);
-    } else {
-        for (size_t l = line; l < b->lines;) {
-            size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
-            if (ls > hi || (backwards && le < lo)) break;
-            size_t stop = le < hi ? le : hi;
-            if (backwards) {
-                size_t first = ls < lo ? lo : ls, limit = l == line ? at : stop;
-                found = first <= limit && last_in(s, text + ls, stop - ls, first - ls, limit - ls, ls);
-            } else {
-                size_t from = l == line && at > ls ? at : ls;
-                found = from <= stop && match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls);
-            }
-            if (found || (backwards && !l)) break;
-            l = backwards ? l - 1 : l + 1;
-        }
+    for (size_t l = line; l < b->lines;) {
+        size_t ls = s->multiline ? 0 : buffer_line_start(b, l), le = s->multiline ? hi : buffer_line_end(b, l);
+        if (ls > hi || (backwards && le < lo)) break;
+        size_t stop = le < hi ? le : hi, from = backwards ? (ls < lo ? lo : ls) : (l == line && at > ls ? at : ls);
+        size_t limit = backwards && l == line ? at : stop;
+        if (from <= limit)
+            found = backwards ? last_in(s, text + ls, stop - ls, from - ls, limit - ls, ls) :
+                                match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls);
+        if (found || s->multiline || (backwards && !l)) break;
+        l = backwards ? l - 1 : l + 1;
     }
     if (found) { *start = s->group_start[0]; *end = s->group_end[0]; }
     return found;

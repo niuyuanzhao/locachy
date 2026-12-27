@@ -355,7 +355,8 @@ class Rank(unittest.TestCase):
         self.rank({"stdin": "Server = https://cdn.alhp.dev/$repo/os/$arch/\n"})
         alhp_in = next(s for c, _, s in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.ALHP_TEST in c)
         self.assertEqual(alhp_in, "https://cdn.alhp.dev/\nhttps://mirror.nju.edu.cn/alhp/\n")
-        self.assertEqual((self.d / r.ALHP_UPSTREAM_COPY).read_text(), self.UPSTREAM)
+        self.assertEqual((self.d / r.ALHP_UPSTREAM_COPY).read_text(),
+                         "".join(line + "\n" for line in r.servers(self.UPSTREAM)))
         # No usable AUR reply: the last fetched list, and why.
         for reply, reason in (("", "invalid AUR RPC reply"),
                               ('{"results": []}', "the AUR returned no recipe")):
@@ -370,6 +371,44 @@ class Rank(unittest.TestCase):
         self.assertNotIn("ALHP_MIRRORS", (SOURCE / "link/locachy-repos").read_text())
         self.assertEqual(r.mirror_list_names(), ["alhp-mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist",
                                                  "cachyos-v4-mirrorlist", "mirrorlist"])
+
+    def test_alhp_upstream_republishes_only_checked_server_urls(self):
+        mixed = ("# Mirrored repositories\nInclude = /etc/untrusted.conf\nSigLevel = Never\n"
+                 "Server = http://wrong.example/\nServer = https:///no-host\n"
+                 "Server = https://bad.example/path#fragment\n"
+                 "Server = https://bad.example/path?key=value\n"
+                 "  Server\t= https://[2001:db8::1]:8443/$repo/os/$arch/\r\n")
+        with mock.patch.object(r, "fetch_text", side_effect=[self.AUR, mixed]):
+            self.assertEqual(r.alhp_upstream(), "Server = https://[2001:db8::1]:8443/$repo/os/$arch/\n")
+        with mock.patch.object(r, "fetch_text", side_effect=[self.AUR, "SigLevel = Never\n"]):
+            with self.assertRaisesRegex(RuntimeError, "no valid HTTPS mirrors"):
+                r.alhp_upstream()
+
+    def test_cachyos_candidates_reject_newline_and_directive_injection(self):
+        urls = ("https://ok.example/repo", "https://bad.example/\nSigLevel = Never",
+                "https://bad.example/repo#comment", "https:///no-host", "https://bad^host.example/")
+        reply = json.dumps({"mirrors": [None] + [{"url": url, "delay_seconds": 0} for url in urls]})
+        with mock.patch.object(r, "fetch_text", return_value=reply):
+            self.assertEqual(r.cachyos_candidates(), {"https://ok.example/repo/": 0})
+
+    def test_ranked_list_drops_directives_but_keeps_timing_notes(self):
+        path = self.d / "ranked"
+        good = "# 4 MB/s\nServer = https://good.example/$repo/$arch\n"
+        with mock.patch("sys.stdout"):
+            self.assertTrue(r.install_list(str(path), "Include = /etc/untrusted.conf\nSigLevel = Never\n" + good, "Arch"))
+        self.assertEqual(path.read_text().split("\n", 1)[1], good)
+
+    def test_installer_stages_only_checked_local_mirrors(self):
+        import locachy_install_keys as keys
+
+        target = self.d / "sanitized"
+        (self.d / "mirrorlist").write_text("Include = /etc/untrusted.conf\n  Server = https://arch.example/$repo/\n")
+        (self.d / "cachyos-mirrorlist").write_text("SigLevel = Never\nServer = https://c.example/$arch/$repo\n")
+        (self.d / "cachyos-v3-mirrorlist").unlink()
+        keys.stage_mirrors(r, target, "x86-64-v3", "x86-64-v3", local=self.d)
+        self.assertEqual((target / "mirrorlist").read_text(), "Server = https://arch.example/$repo/\n")
+        self.assertEqual((target / "cachyos-mirrorlist").read_text(), "Server = https://c.example/$arch/$repo\n")
+        self.assertEqual((target / "cachyos-v3-mirrorlist").read_text(), "Server = https://c.example/x86_64_v3/$repo\n")
 
     def test_country_from_geoip_unless_tor_or_clash_tun_is_on(self):
         geoip = {"curl": "<Response><CountryCode>DE</CountryCode></Response>"}

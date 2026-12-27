@@ -1,42 +1,49 @@
 /* locachy-duress set without the primary user: it refuses before asking,
  * says why, and never sets a duress password whose collision with the login
  * password was not checked. No root, terminal, disk or passwd entry: geteuid,
- * getpwuid and base/duress.c are doubles; progs/locachy-duress.c is the real
+ * base_user and base/duress.c are doubles; progs/locachy-duress.c is the real
  * code. With a user that has an entry, it goes on to ask (no terminal here:
  * it says so) and still sets nothing.
  * test-duress-user (no arguments). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <pwd.h>
+#include <errno.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "file-io.h"
+
 static uid_t fixture_geteuid(void) { return 0; }
-static struct passwd *fixture_getpwuid(uid_t uid);
+static int fixture_base_user(uid_t uid, struct base_user *out);
 #define geteuid fixture_geteuid
-#define getpwuid fixture_getpwuid
+#define base_user(uid, out) fixture_base_user((uid), (out))
 #define main duress_main
 #include "../progs/locachy-duress.c"
 #undef main
-#undef getpwuid
+#undef base_user
 #undef geteuid
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 static int user_present, asked_uid = -1, login_checks, sets;
-static struct passwd *fixture_getpwuid(uid_t uid)
+static int fixture_base_user(uid_t uid, struct base_user *out)
 {
-    static struct passwd entry;
     asked_uid = (int)uid;
-    if (!user_present) return NULL;
-    entry.pw_name = (char *)"example";
-    entry.pw_uid = uid;
-    return &entry;
+    if (!user_present) {
+        errno = ENOENT;
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    out->uid = uid;
+    out->gid = uid;
+    strcpy(out->name, "example");
+    strcpy(out->home, "/home/example");
+    return 0;
 }
 
 int duress_configured(void) { return 0; }

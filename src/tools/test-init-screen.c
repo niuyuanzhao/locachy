@@ -1,7 +1,7 @@
 /* Direct-screen hotplug handover, switching between home and tasks (a
- * swipe), several screens each showing its own program (MON-03), and the
- * shared display held for another computer (display-hold), also with this
- * computer's keyboard and mouse and no screen (hold 3), without DRM,
+ * swipe), several screens each showing its own program (MON-03), the
+ * shared display held for another computer (display-hold), and this computer
+ * shown there on a screen of its own (view-screen), without DRM,
  * physical inputs, or PID 1. Socketpairs carry the control
  * messages, the release acknowledgements answered at once; screen and input
  * operations are doubles recording their ordering and their leases. Frozen
@@ -44,11 +44,15 @@
 #define control_send_fields test_control_send_fields
 #define base_brightness_key test_base_brightness_key
 #define base_audio_key test_base_audio_key
+#define input_match_fd test_input_match_fd
+#define base_native_find test_base_native_find
 #define main init_main
 #include "../init/init.c"
 #undef main
+#undef base_native_find
 #include <assert.h>
 #include <stdarg.h>
+#include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 
@@ -173,11 +177,40 @@ int screen_drop_master(uint32_t lessee)
     }
     return 0;
 }
+/* kbd_count keyboards: files of their own, as the pointer devices below. */
 int keys_lend(int *fds, int max)
 {
     int n = 0;
-    for (; n < kbd_count && n < max; n++) fds[n] = open("/dev/null", O_RDONLY);
+    for (; n < kbd_count && n < max; n++) {
+        char path[300];
+        snprintf(path, sizeof path, "%s/kbd%d", dir, n);
+        fds[n] = open(path, O_RDONLY | O_CREAT, 0600);
+    }
     return n;
+}
+/* The keyboard and the pointer device that are the viewer's: "kbd1", "event2". */
+static const char *viewer_files[2];
+int input_match_fd(const struct input_match_list *list, int fd)
+{
+    static const struct input_id id = BASE_VIEW_INPUT_ID;
+    if (list->count != 1 || list->rules[0].vendor != id.vendor || list->rules[0].product != id.product) return 0;
+    for (int i = 0; i < 2; i++) {
+        char path[300];
+        struct stat a, b;
+        snprintf(path, sizeof path, "%s/%s", dir, viewer_files[i] ? viewer_files[i] : "none");
+        if (fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return 1;
+    }
+    return 0;
+}
+/* The gaming session's program, whatever this build's catalog has. */
+const struct base_native_program *base_native_find(const char *program); /* the library's */
+const struct base_native_program *test_base_native_find(const char *program)
+{
+    static const struct base_native_program session = {
+        .program = "gaming-session", .title = "Gaming", .binary = "/usr/local/lib/locachy/gaming-session",
+        .argument = "--window", .single = 1, .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT, .window_id = "gamescope",
+    };
+    return program && !strcmp(program, session.program) ? &session : base_native_find(program);
 }
 void keys_take_back(const int *fds, int n)
 {
@@ -240,7 +273,16 @@ int control_send_fields(int fd, const char *const *fields)
 static int silent_release, input_fail;
 int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
 {
-    (void)size;
+    if (strcmp(msg, "take-view") == 0) { /* its fields are noted */
+        char text[128];
+        size_t len = 0;
+        assert(n >= 2 && size < sizeof text && fds[0] == view.memfd && fds[1] == view.event);
+        for (; len < size; len++) text[len] = msg[len] ? msg[len] : ' ';
+        snprintf(text + len, sizeof text - len, " fds %d", n);
+        step('V');
+        note(fd, text);
+        return 0;
+    }
     if (strcmp(msg, "release") == 0) {
         releases++;
         step('r');
@@ -272,8 +314,17 @@ int apps_request(const char *action, const char *name, const char *target, char 
     snprintf(why, size, "%s", app_action_result == 0 ? "accepted" : "none");
     return app_action_result;
 }
+static int seat_window_runs, seat_window_opens, seat_window_refused; /* a gaming session's window on the shared display */
+int apps_window_runs(unsigned flags) { assert(flags == BASE_NATIVE_SEAT); return seat_window_runs; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
-{ (void)program; (void)target; snprintf(why, size, "none"); return -1; }
+{
+    snprintf(why, size, "none");
+    if (strcmp(program, "gaming-session") || seat_window_refused) return -1;
+    assert(!*target);
+    seat_window_opens++;
+    seat_window_runs = 1;
+    return 0;
+}
 static int app_display, app_watch_changes, app_watch_opens, app_watch_fail;
 void apps_display_ready(void) {}
 void apps_tick(void) {}
@@ -362,6 +413,11 @@ static void reset(int screens, int keyboards, int devices)
         power_fds[i] = -1;
     }
     power_subscribed = display_holds = holds_ready = view_active = 0;
+    base_close(view.memfd);
+    base_close(view.event);
+    view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
+    viewer_files[0] = viewer_files[1] = NULL;
+    seat_window_runs = seat_window_opens = seat_window_refused = 0;
     memset(tasks, 0, sizeof tasks);
     memset(&home, 0, sizeof home);
     memset(&locker, 0, sizeof locker);
@@ -1583,9 +1639,9 @@ static void desktop_session(void)
     tell_close(seat, seat->desktop_wait);
     assert(!display_front && !seat->display_retained && desktop_watch == -1);
     assert(home.screens == 1 && other->screens == 2 && places[1].task == &tasks[0]);
-    assert(sync_display(0) == 1 && !shared_display_task() && shared_display_stopping());
+    assert(sync_display(0) == 1 && !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     finish_stopping(seat);
-    assert(!seat->pid && tasks[1].depth == 0 && !shared_display_stopping());
+    assert(!seat->pid && tasks[1].depth == 0 && !shared_display_task(DISPLAY_STOPPING));
     puts("PASS busy, frozen, stale and raced Close rejected; only empty Close ends the seat and restores other outputs");
 
     reset(1, 0, 0);
@@ -1604,9 +1660,9 @@ static void desktop_session(void)
     assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
     seat->pid = spawn_sleeper();
     assert(sync_display(0) == 1 && !display_front && home.screens && !seat->screens &&
-           !shared_display_task() && shared_display_stopping());
+           !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     finish_stopping(seat);
-    assert(!seat->pid && !shared_display_stopping());
+    assert(!seat->pid && !shared_display_task(DISPLAY_STOPPING));
     puts("PASS ordinary readiness returns Home and bar loss clears the pin without killing live apps");
 
     reset(1, 0, 0);
@@ -1623,7 +1679,7 @@ static void desktop_session(void)
     struct pollfd child = { .fd = seat->ctl, .events = POLLIN };
     assert(poll(&child, 1, 2000) == 1);
     message(seat);
-    assert(!display_front && !shared_display_task() && home.screens && desktop_watch == -1);
+    assert(!display_front && !shared_display_task(DISPLAY_LIVE) && home.screens && desktop_watch == -1);
     assert(strstr(log_, "home:ended "));
     desktop_argv[0] = old;
     puts("PASS cold desktop start waits for readiness, and exec/watch failure returns Home without a pin");
@@ -1818,7 +1874,7 @@ static void exclusive_seat_test(void)
     /* Opening a non-labwc locachy-seat takes all screens exclusively as display_front. */
     char *gargv[] = { "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL };
     assert(do_open(0, gargv) == 0);
-    assert(display_front == &tasks[0] && game->screens == 3 && !home.screens && !shared_display_task());
+    assert(display_front == &tasks[0] && game->screens == 3 && !home.screens && !shared_display_task(DISPLAY_LIVE));
 
     /* SEAT role authorizes MASTER, while SHARED-only IPC verbs are rejected. */
     log_[0] = '\0';
@@ -2133,7 +2189,7 @@ static void exclusive_seat_defer_test(void)
 /* The next line a client of power.sock has: NULL for none, "" for the end. */
 static void hears(int client, const char *want)
 {
-    char got[64] = "";
+    char got[128] = "";
     ssize_t n = recv(client, got, sizeof got - 1, MSG_DONTWAIT);
     if (!want) assert(n < 0 && errno == EAGAIN);
     else assert(n == (ssize_t)strlen(want) && !strcmp(got, want));
@@ -2231,9 +2287,9 @@ static void display_hold_test(void)
     sh->pid = spawn_sleeper();
     leaves(b, 1);
     assert(!display_holds && display_sync_due && sync_display(0) == 1 &&
-           !shared_display_task() && shared_display_stopping());
+           !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     finish_stopping(sh);
-    assert(!shared_display_stopping() && tasks[1].depth == 0);
+    assert(!shared_display_task(DISPLAY_STOPPING) && tasks[1].depth == 0);
     puts("PASS the display's close button leaves it to its holders, and it stops with the last of them");
 
     /* None yet: started behind home, never put in front. */
@@ -2243,21 +2299,21 @@ static void display_hold_test(void)
     desktop_argv[1] = "/proc/self/exe";
     a = power_client(0, "display-hold");
     hears(a, "ok");
-    assert(sync_display(0) == 1 && shared_display_task() && !display_front && home.screens == 1);
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_LIVE) && !display_front && home.screens == 1);
     assert(strstr(log_, "background 0\n"));
-    sh = &shared_display_task()->f[0];
+    sh = &shared_display_task(DISPLAY_LIVE)->f[0];
     assert(sync_display(0) == 0 && !sh->screens);
     struct pollfd child = { .fd = sh->ctl, .events = POLLIN };
     assert(poll(&child, 1, 2000) == 1);
     message(sh); /* it ended: its holders are told, and no other is started for them */
     hears(a, "stopped");
     hears(a, "");
-    assert(!shared_display_task() && !display_holds && home.screens == 1);
+    assert(!shared_display_task(DISPLAY_LIVE) && !display_holds && home.screens == 1);
     close(a);
     desktop_argv[1] = "/does-not-exist/labwc";
     a = power_client(0, "display-hold");
     hears(a, "ok");
-    assert(sync_display(0) == 0 && !shared_display_task());
+    assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE));
     hears(a, "stopped");
     hears(a, "");
     close(a);
@@ -2265,30 +2321,23 @@ static void display_hold_test(void)
     desktop_argv[1] = compositor;
     puts("PASS a hold starts the display behind home; one that ends or cannot start ends its holds with the reason");
 
-    /* For now an exclusive session wins. */
+    /* Behind an exclusive session it is held as behind home. */
     reset(1, 0, 0);
     struct frame *game = task(0, "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session");
     game->seat = 1;
     sh = desktop_fixture(1);
     sh->display_ready = 1;
-    a = power_client(0, "display-hold");
-    hears(a, "ok");
-    assert(sync_display(0) == 0);
-    hears(a, "ready");
-    hears(a, "unlocked");
     app_display = APPS_DISPLAY_FROZEN;
     assert(do_open(-1, (char *[]){ "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL }) == 0);
-    assert(exclusive_seat_front() && sync_display(0) == 1 && sh->frozen && !display_holds);
-    hears(a, "gaming");
-    hears(a, "");
-    close(a);
+    assert(exclusive_seat_front() && sync_display(0) == 0 && sh->frozen);
     a = power_client(0, "display-hold");
     hears(a, "ok");
-    assert(sync_display(0) == 0 && sh->frozen);
-    hears(a, "gaming");
-    hears(a, "");
-    close(a);
-    puts("PASS an exclusive session ends the holds, says so, and suspends the display as ever");
+    assert(sync_display(0) == 0 && !sh->frozen && exclusive_seat_front() && game->screens == 1);
+    hears(a, "ready");
+    hears(a, "unlocked");
+    leaves(a, 0);
+    assert(sync_display(0) == 1 && sh->frozen);
+    puts("PASS a hold begins behind an exclusive session, which stays; without it the display is suspended as ever");
 }
 
 /* Input at another computer that shows this desktop (labwc-control's reports)
@@ -2372,247 +2421,496 @@ static int killed(const struct frame *f)
 }
 
 static char *panel_argv[] = { "extdisplay", "--send", NULL };
-static const char *const hold_desktop[] = { "hold", "3", NULL }, *const hold_background[] = { "hold", "2", NULL };
+static char *term_argv[] = { "term", NULL };
+static char *gaming_argv[] = { "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL };
 
-/* On each screen home, but on the first the program that sends the desktop
- * (slot 0), its pointer asked for; the shared display behind it (slot 1); and
- * a view that holds it (power.sock, slot 0), ready. Returns the view. */
-static int sending(int screens, struct frame **panel, struct frame **sh)
+/* On each screen home, but on the first the program that links the computers
+ * (slot 0), its pointer asked for; the shared display behind it (slot 1); a
+ * task that waits (slot 2); and a hold of the display (power.sock, slot 0),
+ * ready. Returns the holder. */
+static int sending(int screens, struct frame **panel, struct frame **sh, struct frame **term)
 {
     reset(screens, 1, 2);
-    input_fail = 0;
     *panel = task(0, "extdisplay --send");
     *sh = desktop_fixture(1);
+    *term = task(2, "term");
     (*sh)->frozen = 0;
     (*sh)->display_ready = 1;
     assert(do_open(0, panel_argv) == 0 && places[0].task == &tasks[0]);
+    tell(*panel, (const char *const[]){ "hold", "2", NULL });
     tell(*panel, (const char *const[]){ "pointer?", NULL });
-    int view = power_client(0, "display-hold");
-    hears(view, "ok");
+    int holder = power_client(0, "display-hold");
+    hears(holder, "ok");
     assert(sync_display(0) == 0 && !arrange_pending);
-    hears(view, "ready");
-    hears(view, "unlocked");
+    hears(holder, "ready");
+    hears(holder, "unlocked");
     order[0] = log_[0] = said[0] = 0;
-    return view;
+    return holder;
 }
 
-/* The keyboard and the pointers are the panel's, the desktop has nothing. */
-static int at_panel(const struct frame *panel, const struct frame *sh)
+/* A screen's memory of w by h, sealed as it must be; and how it can be wrong. */
+enum wrong { RIGHT, UNSEALED, SHORT, OTHER_SIZE, NO_EVENT, ONE_FD };
+static void view_screen(int client, int slot, const char *numbers, unsigned w, unsigned h, enum wrong wrong)
 {
-    return !sh->screens && !sh->nkbd && !desk_lent() && panel->screens == 1 && panel->nkbd == 1 && panel->npointer == 2;
+    struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = w + (wrong == OTHER_SIZE), .height = h, .stride = w * 4 + 16 };
+    size_t size = VIEW_SCREEN_PIXELS + (size_t)head.stride * h - (wrong == SHORT);
+    char line[80];
+    int fds[2] = { wrong == UNSEALED ? memfd_create("view", MFD_CLOEXEC | MFD_ALLOW_SEALING) : base_memfd_sealed("view", size, NULL),
+                   wrong == NO_EVENT ? open("/dev/null", O_RDWR | O_CLOEXEC) : eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+    assert(fds[0] >= 0 && fds[1] >= 0 && (wrong != UNSEALED || ftruncate(fds[0], (off_t)size) == 0));
+    assert(pwrite(fds[0], &head, sizeof head, 0) == sizeof head);
+    int len = snprintf(line, sizeof line, "view-screen %s", numbers);
+    assert(base_packet_send(client, line, (size_t)len, fds, wrong == ONE_FD ? 1 : 2, 0) == 0);
+    power_command(slot);
+    close(fds[0]);
+    close(fds[1]);
 }
 
-/* They are the desktop's, and the panel has its screen still. */
-static int at_desktop(const struct frame *panel, const struct frame *sh)
+/* The view's screen is f's, with the keyboard and the mouse, and this
+ * computer's own screen the panel's still, by the lease it had. */
+static int in_view(const struct frame *f, const struct frame *panel, uint32_t lessee)
 {
-    return sh->screens == PLACE_INPUT && sh->nkbd == 1 && !sh->lessee && desk_lent() == sh && typed_to() == sh &&
-           panel->screens == 1 && lessee_of[0] && lessee_of[0] == panel->lessee && !panel->nkbd && !panel->npointer;
+    return f->screens == VIEW_BIT && f->nkbd == 1 && !f->frozen && focused() == f && (f->shared_display || showing(VIEW_PLACE) == f) &&
+           panel->screens == 1 && panel->lessee == lessee && lessee_of[0] == lessee && !panel->nkbd && !panel->npointer;
 }
 
-/* This computer's keyboard and mouse in a desktop that only another computer
- * shows, asked for by the program on the screen (hold 3). */
-static void desktop_input_test(void)
+/* This computer shown on another one: a screen more, where the session is. */
+static void view_screen_test(void)
 {
-    char *lock_program = lock_argv[0];
-    struct frame *panel, *sh;
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    const uint32_t lessee = panel->lessee;
 
-    /* Asked for before the display runs. */
-    int view = sending(1, &panel, &sh);
-    leaves(view, 0);
-    sh->display_ready = 0;
-    tell(panel, hold_desktop);
-    view = power_client(0, "display-hold");
-    hears(view, "ok");
-    assert(sync_display(0) == 0 && panel->holding == BASE_HOLD_DESKTOP && at_panel(panel, sh) && !strstr(log_, ":hold"));
-    keyboard_action(K_HOME);
-    assert(!places[0].task && panel->holding == BASE_HOLD_BACKGROUND && strstr(log_, "extdisplay --send:hold 2\n"));
-    assert(do_open(0, panel_argv) == 0);
-    tell(panel, (const char *const[]){ "pointer?", NULL });
-    assert(at_panel(panel, sh));
-    tell(panel, hold_desktop);
+    /* What is no screen changes nothing. */
+    static const struct { const char *numbers; enum wrong wrong; const char *answer; } bad[] = {
+        { "3024 1964", RIGHT, "not W H SCALE_MILLI [extend] with two descriptors" },
+        { "3024 1964 2000 1", RIGHT, "not W H SCALE_MILLI [extend] with two descriptors" },
+        { "3024 1964 2000 extended", RIGHT, "not W H SCALE_MILLI [extend] with two descriptors" },
+        { "-3024 1964 2000", RIGHT, "not W H SCALE_MILLI [extend] with two descriptors" },
+        { "3024 1964 2000", ONE_FD, "not W H SCALE_MILLI [extend] with two descriptors" },
+        { "63 1964 2000", RIGHT, "a size or scale out of range" },
+        { "8192 8192 2000", RIGHT, "a size or scale out of range" },
+        { "3024 1964 9000", RIGHT, "a size or scale out of range" },
+        { "3024 1965 2000", RIGHT, "its header, size or seals are wrong" },
+        { "3024 1964 2000", UNSEALED, "its header, size or seals are wrong" },
+        { "3024 1964 2000", SHORT, "its header, size or seals are wrong" },
+        { "3024 1964 2000", OTHER_SIZE, "its header, size or seals are wrong" },
+        { "3024 1964 2000", NO_EVENT, "the second descriptor is no eventfd" },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char answer[128];
+        snprintf(answer, sizeof answer, "error view-screen: %s", bad[i].answer);
+        view_screen(holder, 0, bad[i].numbers, 3024, 1964, bad[i].wrong);
+        hears(holder, answer);
+    }
+    int early = power_client(1, "display-hold");
+    hears(early, "ok");
+    view_screen(early, 1, "3024 1964 2000", 3024, 1964, RIGHT); /* it has not heard that the display runs */
+    hears(early, "error view-screen: without a display hold that is ready");
+    leaves(early, 1);
+    says(holder, 0, "view-screen off");
+    hears(holder, NULL);
+    assert(view.client < 0 && !order[0] && panel->screens == 1 && panel->nkbd == 1 && focus_place == 0);
+    puts("PASS a view's screen is taken from a ready hold only, with a size in range, sealed memory of that size and an eventfd");
+
+    /* It appears: home there, with the keyboard and the mouse; the panel keeps its lease. */
+    view_screen(holder, 0, "3024 1964 2000", 3024, 1964, RIGHT);
+    hears(holder, "front host");
+    hears(holder, NULL);
+    assert(strstr(log_, "home:screens VIEW 0 0 1512 982\n") && strstr(log_, "home:take-view 3024 1964 2000 VIEW 0 fds 3\n"));
+    tell(&home, (const char *const[]){ "pointer?", NULL });
+    assert(in_view(&home, panel, lessee) && home.npointer == 2 && !strpbrk(order, "rLTBSR"));
+    assert(!strstr(log_, "pointer-left")); /* it goes on from there when it comes back */
+    puts("PASS a view's screen shows home, focused; the program that links the computers keeps this one's");
+
+    /* A direct program there, and another size: the same program goes on, on other memory. */
     order[0] = log_[0] = 0;
-    tell(sh, (const char *const[]){ "display-ready", NULL });
-    assert(at_panel(panel, sh) && sync_display(0) == 0 && arrange_pending);
-    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && at_desktop(panel, sh) && !arrange_pending);
-    assert(strstr(order, "I") && !strpbrk(order, "rLTBSR")); /* no screen moved, no page was drawn */
-    const char *lost = strstr(log_, "extdisplay --send:keys 0\n"), *got = strstr(log_, "locachy-seat:keys 1\n");
-    assert(lost && got && lost < got && strstr(log_, "locachy-seat:input 0\n") && strstr(log_, "extdisplay --send:hold 3\n"));
-    assert(strstr(log_, "extdisplay --send:pointer-remove 0\n") && !strstr(log_, "pointer-left"));
+    tell(&home, (const char *const[]){ "open", "term", NULL });
+    assert(places[VIEW_PLACE].task == &tasks[2] && in_view(term, panel, lessee) && !home.screens && home.frozen);
+    hears(holder, NULL);
+    order[0] = log_[0] = 0;
+    view_screen(holder, 0, "2560 1440 1000", 2560, 1440, RIGHT);
+    hears(holder, "front host");
+    assert(in_view(term, panel, lessee) && !strcmp(home_waits, "term"));
+    assert(strchr(order, 'r') < strchr(order, 'V') && strstr(log_, "term:take-view 2560 1440 1000 VIEW 0 fds 3\n"));
+    /* The outputs here change meanwhile: nothing of that is seen there. */
+    order[0] = log_[0] = 0;
+    display_changed("test", 0);
+    display_refresh_at = 0;
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && strchr(order, 'R') && !strchr(order, 'V'));
+    assert(term->screens == VIEW_BIT && panel->screens == 1 && focused() == term);
+    puts("PASS a direct program runs in the view, takes another size of it, and does not hear of this computer's outputs");
+
+    /* Home, as anywhere; at home there on to the panel, and back. A keyboard's
+     * key comes once (typed, in the main loop). */
+    keyboard_action(K_HOME);
+    assert(home.screens == VIEW_BIT && home.nkbd == 1 && term->frozen && strstr(log_, "home:back term\n"));
+    keyboard_action(K_HOME);
+    assert(focus_place == 0 && panel->nkbd == 1 && !home.nkbd && home.screens == VIEW_BIT && places[0].task == &tasks[0]);
+    keyboard_action(K_HOME);
+    assert(focus_place == VIEW_PLACE && home.nkbd == 1 && !panel->nkbd && panel->screens == 1);
+    tell(panel, (const char *const[]){ "home", NULL }); /* touched on its bar, or Enter there */
+    assert(focus_place == VIEW_PLACE && places[0].task == &tasks[0]);
+    do_switch(VIEW_PLACE, 1);
+    assert(display_front == &tasks[1]); /* the ring there: home, the desktop, term; never the panel */
+    do_switch(VIEW_PLACE, 1);
+    assert(!display_front && places[VIEW_PLACE].task == &tasks[2] && term->screens == VIEW_BIT);
+    do_switch(VIEW_PLACE, 1);
+    assert(home.screens == VIEW_BIT && places[0].task == &tasks[0]);
+    while (recv(holder, said, sizeof said, MSG_DONTWAIT) > 0) {}
+    puts("PASS home and switching work in the view; the home key leads from home there to the panel and back");
+
+    /* The panel is opened from home there: it is where it was. */
+    tell(&home, (const char *const[]){ "open", "extdisplay", "--send", NULL });
+    assert(places[0].task == &tasks[0] && focus_place == 0 && panel->nkbd == 1 && home.screens == VIEW_BIT);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(view.client < 0 && view.memfd < 0 && !home.screens && home.frozen && panel->screens == 1 && panel->nkbd == 1);
+    hears(holder, NULL);
+    leaves(holder, 0);
+    puts("PASS the view ends: this computer is the panel's, with the keyboard");
+}
+
+/* What was open here before is there while the view is, and here again after it. */
+static void view_moves_test(void)
+{
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    go_home(0);
+    assert(do_open(0, term_argv) == 0 && term->screens == 1 && !panel->screens && !panel->frozen);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(term->screens == VIEW_BIT && places[0].task == NULL && showing(0) == panel && panel->screens == 1 && focused() == term);
+    leaves(holder, 0); /* the engine has died */
+    assert(arrange_pending && handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1);
+    assert(places[0].task == &tasks[2] && term->screens == 1 && term->nkbd == 1 && !panel->screens && !panel->frozen && focus_place == 0);
+    puts("PASS the task in use moves to the view and the panel behind it comes here; both go back when the sender dies");
+
+    /* The panel in front when it ends stays there; what was opened in the view waits. */
+    holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
+    said[0] = 0;
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(places[0].task == &tasks[0] && panel->nkbd == 1 && term->frozen && place_find(PLACE_TASK, &tasks[2]) < 0 && strstr(said, "term waits"));
+    leaves(holder, 0);
+    puts("PASS the panel keeps its screen when the view ends; what was open there waits, as home shows it");
+
+    /* Two screens here: a program that was not in use stays on its own, and home is in the view alone. */
+    holder = sending(2, &panel, &sh, &term);
+    assert(do_open(1, term_argv) == 0 && term->screens == 2 && focus_place == 1);
+    drawn_text[0] = 0;
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(term->screens == VIEW_BIT && panel->screens == 1 && !lessee_of[1] && strstr(drawn_text, "LOCachy: shown on another computer\n"));
+    keyboard_action(K_HOME);
+    assert(home.screens == VIEW_BIT && !lessee_of[1]);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(home.screens == 2 && panel->screens == 1);
+    assert(do_open(1, term_argv) == 0);
+    pressed(panel, 0);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(home.screens == VIEW_BIT && term->screens == 2 && panel->screens == 1 && focused() == &home);
+    nouts = 1; /* the screen term is on is unplugged: it waits, as the other is the panel's */
+    display_changed("test", 0);
+    display_refresh_at = 0;
+    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && nplaces == 1 && focus_place == VIEW_PLACE);
+    assert(home.screens == VIEW_BIT && panel->screens == 1 && !term->screens && places[0].task == &tasks[0]);
+    leaves(holder, 0);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    puts("PASS with several screens each keeps its program beside the view, home is in the view, and a hotplug leaves that alone");
+}
+
+/* The shared display in front in the view: the input devices, no screen here. */
+static void view_desktop_test(void)
+{
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    const uint32_t lessee = panel->lessee;
+    holding = panel->cgroup; /* it shows the other computer's picture: in the way of a desktop here, not there */
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    hears(holder, "front host");
+    order[0] = log_[0] = 0;
+    tell(&home, (const char *const[]){ "desktop-open", NULL });
+    assert(display_front == &tasks[1] && in_view(sh, panel, lessee) && !sh->lessee && !home.screens && home.frozen);
+    assert(strstr(log_, "locachy-seat:input 0\n") && strstr(log_, "locachy-seat:keys 1\n") && strchr(order, 'I') && !strpbrk(order, "LTB"));
+    hears(holder, "front desktop");
+    assert(sync_display(0) == 0 && sh->desktop_wait); /* empty: its bar says so, and can close it */
+    tell_close(sh, sh->desktop_wait);
+    assert(!display_front && home.screens == VIEW_BIT && tasks[1].depth == 1);
+    hears(holder, "front host");
+    holding = NULL;
+    puts("PASS the desktop is in front in the view by its input devices alone, beside another computer's picture here");
+
+    assert(do_open(-1, desktop_argv) == 0);
+    hears(holder, "front desktop");
     log_[0] = 0;
     tell(sh, (const char *const[]){ "master", NULL });
-    assert(!strstr(log_, "master")); /* it has no screen to ask a master for */
-    assert(sync_display(0) == 0 && handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE) == 1 && at_desktop(panel, sh));
-    puts("PASS keyboard and mouse asked for the desktop go there once a view's display runs; the screen stays the panel's");
-
-    /* The way home: process 1 reads the key, the desktop's own bindings run as well. */
-    order[0] = log_[0] = 0;
-    keyboard_action(K_HOME);
-    assert(at_panel(panel, sh) && panel->holding == BASE_HOLD_BACKGROUND && strstr(log_, "extdisplay --send:hold 2\n"));
-    assert(strchr(order, 'r') && !strpbrk(order, "LTBS"));
-    tell(sh, (const char *const[]){ "home", NULL });
-    assert(at_panel(panel, sh) && places[0].task == &tasks[0]);
-    keyboard_action(K_HOME);
-    assert(!places[0].task && home.screens == 1 && home.nkbd == 1 && !panel->screens && !panel->frozen);
-    /* Its bar has grabbed the keyboard: only its seat's message comes. */
-    assert(do_open(0, panel_argv) == 0);
-    tell(panel, (const char *const[]){ "pointer?", NULL });
-    assert(at_panel(panel, sh));
-    tell(panel, hold_desktop);
-    assert(at_desktop(panel, sh));
-    tell(sh, (const char *const[]){ "home", NULL });
-    assert(at_panel(panel, sh) && panel->holding == BASE_HOLD_BACKGROUND);
-    /* The panel's own home button, touched while the desktop has the keys. */
-    tell(panel, hold_desktop);
-    assert(at_desktop(panel, sh));
-    tell(panel, (const char *const[]){ "home", NULL });
-    assert(!places[0].task && home.nkbd == 1 && !sh->screens && panel->holding == BASE_HOLD_BACKGROUND);
-    puts("PASS from the desktop home is the panel, once whoever saw the key; from the panel it is home");
-
-    /* Keys the desktop binds itself, and the lock, which is process 1's. */
-    view = sending(1, &panel, &sh);
-    tell(panel, hold_desktop);
+    assert(!strstr(log_, "master")); /* it has no screen to be one for */
+    active_at = 0;
+    tell(sh, (const char *const[]){ "input-activity", NULL });
+    assert(active_at > 0);
+    lock_after = 2;
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_lock_at() >= 0 && idle_lock_at() < base_monotonic_ms()); /* the compositor times nothing without the screens */
+    lock_after = 600;
+    /* Its keys are its own, home among them; its bindings come by its seat. */
     said[0] = 0;
+    keyboard_action(K_HOME);
     keyboard_action(K_ACT_SEARCH);
-    keyboard_action(K_ACT_TABLET);
-    assert(at_desktop(panel, sh) && places[0].task == &tasks[0] && !strstr(said, "search") && !tablet.active);
+    assert(display_front == &tasks[1] && !strstr(said, "search"));
+    /* A touch here goes to the panel, and the desktop has no key of that; home from the viewer's keyboard still works. */
+    order[0] = 0;
+    pressed(panel, 0);
+    assert(focus_place == 0 && !sh->screens && !sh->nkbd && panel->nkbd == 1 && display_front == &tasks[1] && strchr(order, 'r'));
+    hears(holder, NULL);
+    tell(sh, (const char *const[]){ "home", NULL });
+    assert(!display_front && home.screens == VIEW_BIT && panel->nkbd == 1 && focus_place == 0);
+    hears(holder, "front host");
+    keyboard_action(K_HOME);
+    assert(focus_place == VIEW_PLACE && home.nkbd == 1);
+    puts("PASS the desktop in the view has its own keys; pressed on the panel it gives the input back, and goes home from the viewer too");
+
+    /* The seat does not take the message: again at the next look. */
+    input_fail = 1;
+    assert(do_open(-1, desktop_argv) == 0 && !sh->screens && display_pending);
+    input_fail = 0;
+    news = NULL;
+    assert(handoff_step(display_refresh_at, HANDOFF_NONE) == 1 && sh->screens == VIEW_BIT && sh->nkbd == 1);
+    /* The view ends with the desktop in front: it goes on behind the panel; without one it has this screen. */
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(!display_front && !sh->screens && panel->nkbd == 1);
+    go_home(0);
+    assert(do_open(-1, desktop_argv) == 0 && sh->screens == 1);
+    order[0] = 0;
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(display_front == &tasks[1] && sh->screens == VIEW_BIT && panel->screens == 1 && strchr(order, 'r') < strchr(order, 'T'));
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(display_front == &tasks[1] && sh->screens == 1 && !panel->screens);
+    leaves(holder, 0);
+    puts("PASS a desktop in front moves to the view and back; opened there it stays behind the panel");
+
+    /* The display ends: the view with it. */
+    holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    hears(holder, "front host");
+    assert(do_open(-1, desktop_argv) == 0);
+    hears(holder, "front desktop");
+    gone(sh);
+    hears(holder, "stopped");
+    hears(holder, "");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(view.client < 0 && panel->screens == 1 && panel->nkbd == 1 && !home.screens);
+    close(holder);
+    puts("PASS the shared display's end is the view's");
+}
+
+/* extdisplay_send_screens="extend": the view is one more screen of the desktop. */
+static void view_extend_test(void)
+{
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000 extend", 1920, 1080, RIGHT);
+    hears(holder, "front host");
+    assert(view.extend && home.screens == VIEW_BIT && panel->screens == 1); /* the desktop alone is on several */
+    order[0] = 0;
+    assert(do_open(-1, desktop_argv) == 0 && sh->screens == 1 && sh->nkbd == 1 && focused() == sh && !panel->screens && !panel->frozen);
+    assert(strchr(order, 'r') < strchr(order, 'T') && !strchr(order, 'I')); /* its input comes with this screen */
+    hears(holder, "front desktop");
+    order[0] = 0;
+    view_screen(holder, 0, "2560 1440 1000 extend", 2560, 1440, RIGHT);
+    hears(holder, "front desktop");
+    assert(sh->screens == 1 && !strpbrk(order, "rTI"));
+    pressed(sh, 0);
+    tell(sh, (const char *const[]){ "home", NULL });
+    hears(holder, "front host");
+    assert(!display_front && home.screens == VIEW_BIT && home.nkbd == 1 && focus_place == VIEW_PLACE && panel->screens == 1 && !panel->nkbd);
+
+    holding = panel->cgroup; /* another computer's picture is here: the desktop is not put over it */
+    assert(do_open(-1, desktop_argv) == 0 && sh->screens == VIEW_BIT && panel->screens == 1);
+    hears(holder, "front desktop");
+    holding = NULL;
+    tell(panel, (const char *const[]){ "hold", "2", NULL });
+    assert(arrange_pending && handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && sh->screens == 1 && !panel->screens);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(view.client < 0 && display_front == &tasks[1] && sh->screens == 1 && sh->nkbd == 1 && !panel->screens);
+    leaves(holder, 0);
+    puts("PASS with the view as one more screen the desktop is here too, not over another computer's picture, and stays when the view ends");
+}
+
+/* Locked, nothing is on it; the lock is here, and what was there is again after it. */
+static void view_lock_test(void)
+{
+    char *lock_program = lock_argv[0];
+    struct frame *panel, *sh, *term;
     lock_argv[0] = "/proc/self/exe";
+    int holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    hears(holder, "front host");
+    assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
     order[0] = log_[0] = 0;
     keyboard_action(K_ACT_LOCK);
-    assert(locked && locker.pid > 0 && locker.screens == 1 && locker.nkbd == 1);
-    assert(!sh->screens && !sh->nkbd && !panel->screens && !panel->nkbd && !killed(sh));
-    assert(strrchr(order, 'r') && strrchr(order, 'r') < strchr(order, 'T')); /* back before the lock has anything */
-    assert(panel->holding == BASE_HOLD_DESKTOP && !strstr(log_, ":hold"));
-    hears(view, "locked");
-    said[0] = 0;
-    tell(sh, (const char *const[]){ "lock", NULL }); /* the desktop's own binding, a moment later */
-    tell(sh, (const char *const[]){ "home", NULL });
-    assert(locked && locker.nkbd == 1 && !strstr(said, "locking"));
+    hears(holder, "locked");
+    assert(locked && locker.screens == 1 && locker.nkbd == 1 && !term->screens && term->frozen && !panel->screens && !showing(VIEW_PLACE));
+    assert(!strchr(order, 'V'));
+    view_screen(holder, 0, "2560 1440 1000", 2560, 1440, RIGHT); /* the window there is resized meanwhile */
+    hears(holder, "front host");
+    assert(!strchr(order, 'V') && locker.nkbd == 1);
+    key_action_from(K_HOME, 1);
+    assert(locked && places[VIEW_PLACE].task == &tasks[2]);
     unlocked();
-    tell(panel, (const char *const[]){ "pointer?", NULL });
-    assert(at_desktop(panel, sh));
-    hears(view, "unlocked");
-    puts("PASS search and tablet mode are the desktop's; the lock takes the input back first, and unlocking gives it again");
+    hears(holder, "unlocked");
+    hears(holder, NULL);
+    assert(term->screens == VIEW_BIT && term->nkbd == 1 && panel->screens == 1 && focused() == term);
+    assert(strstr(log_, "term:take-view 2560 1440 1000 VIEW"));
+    puts("PASS locked, the view shows nothing and the lock is here with the keyboard; unlocked, all is as it was, in the new size");
 
-    /* Sleep waits for it, and a compositor that keeps it does not see the password. */
+    /* What does not give it back does not see what is typed, nor draws there next. */
+    assert(do_open(-1, desktop_argv) == 0);
+    hears(holder, "front desktop");
     silent_release = 1;
     auto_lock = 1;
     assert(pending_sleep_step(base_monotonic_ms(), SLEEP_REQUEST) == 0 && locked && pending_sleep == SLEEP_REQUEST);
-    assert(sh->screens == PLACE_INPUT && !locker.screens && handoff_deadline >= 0);
+    assert(sh->screens == VIEW_BIT && !locker.screens && handoff_deadline >= 0);
     assert(pending_sleep_step(base_monotonic_ms(), SLEEP_NONE) == 0 && pending_sleep == SLEEP_REQUEST);
     pending_sleep = SLEEP_NONE;
     pending_lock_deadline = -1;
     said[0] = 0;
-    assert(!killed(sh));
     handoff_step(handoff_deadline + 1, HANDOFF_NONE);
-    assert(killed(sh) && !killed(panel) && strstr(said, "to take the input back"));
+    assert(killed(sh) && !killed(panel) && !killed(term) && strstr(said, "to take the view's screen back"));
     assert(!sh->screens && locker.screens == 1 && locker.nkbd == 1);
     silent_release = 0;
     unlocked();
-    puts("PASS sleep waits until the input is back; a desktop that does not give it back ends before the lock gets the keyboard");
+    leaves(holder, 0);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    puts("PASS sleep waits until the input is back, and a compositor that keeps it ends before the lock gets the keyboard");
 
-    /* The view ends, in the panel's hands or not. */
-    view = sending(1, &panel, &sh);
-    int second = power_client(1, "display-hold");
-    hears(second, "ok");
-    assert(sync_display(0) == 0);
-    tell(panel, hold_desktop);
-    leaves(view, 0);
-    assert(at_desktop(panel, sh) && !arrange_pending);
-    log_[0] = 0;
-    leaves(second, 1);
-    assert(arrange_pending && strstr(log_, "extdisplay --send:hold 2\n"));
-    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && at_panel(panel, sh));
-    view = power_client(0, "display-hold");
-    hears(view, "ok");
-    assert(sync_display(0) == 0 && !arrange_pending && at_panel(panel, sh)); /* the next view is asked for anew */
-    tell(panel, hold_desktop);
-    assert(at_desktop(panel, sh));
-    log_[0] = 0;
-    tell(panel, hold_background);
-    assert(at_panel(panel, sh) && strstr(log_, "extdisplay --send:hold 2\n"));
-    tell(panel, hold_desktop);
-    gone(panel);
-    assert(!tasks[0].depth && !sh->screens && home.screens == 1 && home.nkbd == 1);
-    puts("PASS the input comes back with the last view, when the panel asks, and when the panel ends");
-
-    /* The display ends; another program is given all of it. */
-    view = sending(1, &panel, &sh);
-    tell(panel, hold_desktop);
-    log_[0] = 0;
-    gone(sh);
-    assert(!shared_display_task() && strstr(log_, "extdisplay --send:hold 2\n"));
-    assert(panel->screens == 1 && panel->nkbd == 1 && panel->npointer == 2 && !arrange_pending);
-    hears(view, "stopped");
-    hears(view, "");
-    close(view);
-    view = sending(1, &panel, &sh);
-    tell(panel, hold_desktop);
-    struct frame *game = task(2, "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session");
-    game->seat = 1;
-    log_[0] = 0;
-    assert(do_open(-1, (char *[]){ "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL }) == 0);
-    assert(exclusive_seat_front() && game->screens == 1 && !sh->screens && !sh->nkbd);
-    app_display = APPS_DISPLAY_FROZEN;
-    assert(sync_display(0) == 1 && strstr(log_, "extdisplay --send:hold 2\n"));
-    hears(view, "gaming");
-    hears(view, "");
-    close(view);
-    go_home(-1);
-    assert(panel->screens == 1 && panel->nkbd == 1 && !desk_lent());
-    puts("PASS the display's end and an exclusive session end it, and the panel hears of both");
-
-    /* The same display in front: with the screens, and back to the input alone. */
-    view = sending(1, &panel, &sh);
-    tell(panel, hold_desktop);
-    order[0] = log_[0] = 0;
-    assert(do_open(-1, desktop_argv) == 0 && display_front == &tasks[1]);
-    assert(sh->screens == 1 && sh->nkbd == 1 && !panel->screens && !panel->frozen && !desk_lent());
-    assert(strstr(log_, "locachy-seat:take 2\n") && strchr(order, 'r') < strchr(order, 'T'));
-    tell(sh, (const char *const[]){ "master", NULL });
-    assert(strstr(log_, "locachy-seat:mastered 0\n"));
-    tell(sh, (const char *const[]){ "home", NULL });
-    tell(panel, (const char *const[]){ "pointer?", NULL });
-    assert(!display_front && at_desktop(panel, sh));
-    puts("PASS the desktop is opened with its screens over the panel, and has the input alone behind it again");
-
-    /* The seat cannot be told. */
-    tell(panel, hold_background);
-    input_fail = 1;
-    log_[0] = 0;
-    tell(panel, hold_desktop);
-    assert(at_panel(panel, sh) && panel->holding == BASE_HOLD_BACKGROUND && strstr(log_, "extdisplay --send:hold 2\n"));
-    input_fail = 0;
-
-    /* Several screens: the focused one decides, and an output that comes is set up. */
-    view = sending(2, &panel, &sh);
-    struct frame *term = task(2, "term");
-    tell(term, hold_desktop);
-    assert(!term->holding); /* no program for links */
-    tell(panel, hold_desktop);
-    assert(at_desktop(panel, sh) && home.screens == 2);
-    pressed(&home, 1);
-    assert(!sh->screens && home.nkbd == 1 && panel->holding == BASE_HOLD_DESKTOP);
-    pressed(panel, 0);
-    assert(at_desktop(panel, sh) && !home.nkbd);
-    assert(do_open(1, (char *[]){ "term", NULL }) == 0 && focus_place == 1 && !sh->screens && term->nkbd == 1);
-    pressed(panel, 0);
-    assert(at_desktop(panel, sh));
-    tell(term, (const char *const[]){ "home", NULL });
-    assert(!places[1].task && at_desktop(panel, sh)); /* that screen's way home */
-    active_at = 0;
-    tell(sh, (const char *const[]){ "input-activity", NULL });
-    assert(active_at > 0);
-    int before = refreshed, released = releases;
-    order[0] = log_[0] = 0;
-    display_changed("test", 0);
-    display_refresh_at = 0;
-    assert(handoff_step(base_monotonic_ms(), HANDOFF_NONE) == 1 && refreshed == before + 1);
-    tell(panel, (const char *const[]){ "pointer?", NULL });
-    assert(at_desktop(panel, sh) && home.screens == 2);
-    assert(releases == released + 2 && !strstr(log_, "locachy-seat:input") && !strstr(log_, "locachy-seat:keys"));
-    leaves(view, 0);
+    holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
+    silent_release = 1;
+    order[0] = 0;
+    keyboard_action(K_HOME);
+    assert(term->release_deadline > 0 && !home.screens && !strchr(order, 'V'));
+    handoff_step(handoff_deadline, HANDOFF_NONE);
+    assert(term->frozen && !killed(term) && home.screens == VIEW_BIT && strchr(order, 'V'));
+    silent_release = 0;
+    leaves(holder, 0);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     lock_argv[0] = lock_program;
-    puts("PASS with several screens the input follows the focused one; a change of the outputs gives it back afterwards");
+    puts("PASS the view's memory goes on only once the last program has given it back or is frozen");
+}
+
+/* A gaming session: in a view one window of the shared display. */
+static void view_gaming_test(void)
+{
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "3840 2160 1000", 3840, 2160, RIGHT);
+    hears(holder, "front host");
+    seat_suspend_pending = 1; /* an application that cannot run beside it is still ending */
+    assert(do_open(-1, gaming_argv) == 0 && pending_seat_argc == 2 && !seat_window_opens);
+    assert(sync_display(0) == 0 && !seat_window_opens);
+    seat_suspend_pending = 0;
+    assert(sync_display(0) == 1 && seat_window_opens == 1 && display_front == &tasks[1] && sh->screens == VIEW_BIT && sh->stay_on_display);
+    assert(!exclusive_seat_front() && panel->screens == 1 && display_holds == 1);
+    hears(holder, "front gaming");
+    /* A controller is no input the compositor knows of. */
+    auto_lock = 1;
+    lock_after = blank_after = 2;
+    active_at = blank_active_at = base_monotonic_ms() - 2500;
+    assert(view_in_use() && idle_lock_at() < 0 && idle_blank_at() < 0);
+    seat_window_runs = 0; /* it has ended */
+    assert(!view_in_use() && idle_lock_at() >= 0 && sync_display(0) == 0);
+    lock_after = 600;
+    blank_after = 0;
+    hears(holder, "front desktop");
+    puts("PASS a gaming session opened in a view is a window of the shared display, once what it excludes has ended; the view stays");
+
+    seat_window_runs = 1;
+    tell(sh, (const char *const[]){ "home", NULL });
+    hears(holder, "front host");
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    leaves(holder, 0);
+    go_home(0);
+    log_[0] = 0;
+    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 2 && display_front == &tasks[1] && sh->screens == 1);
+    puts("PASS its window outlives the view: opened again it is raised, on this computer's screens");
+
+    holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "3840 2160 1000", 3840, 2160, RIGHT);
+    hears(holder, "front host");
+    seat_window_refused = 1;
+    log_[0] = 0;
+    assert(do_open(-1, gaming_argv) < 0 && !display_front && home.screens == VIEW_BIT);
+    assert(strstr(log_, "home:ended /usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session -1\n"));
+    assert(do_open(-1, (char *[]){ "/usr/local/bin/locachy-seat", "/usr/bin/cage", NULL }) < 0 && !exclusive_seat_front());
+    hears(holder, NULL);
+    leaves(holder, 0);
+    puts("PASS one that cannot be a window is refused in a view, and takes nothing from it");
+
+    /* An exclusive session that was here first: it stays, with this computer's
+     * keyboard and mouse; home is in the view, with the viewer's. */
+    holder = sending(1, &panel, &sh, &term);
+    kbd_count = 2;
+    ndev = 3;
+    viewer_files[0] = "kbd1";
+    viewer_files[1] = "event2";
+    struct frame *game = task(3, "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session");
+    game->seat = 1;
+    assert(do_open(-1, gaming_argv) == 0 && exclusive_seat_front() && game->screens == 1 && !panel->screens);
+    order[0] = log_[0] = 0;
+    view_screen(holder, 0, "3840 2160 1000", 3840, 2160, RIGHT);
+    hears(holder, "front host");
+    tell(&home, (const char *const[]){ "pointer?", NULL });
+    assert(game->screens == 1 && !game->frozen && exclusive_seat_front() && home.screens == VIEW_BIT && home.nkbd == 1 && home.npointer == 1);
+    assert(input_match_fd(&(struct input_match_list){ .rules = { { 6, 0x4C43, 0x5649 } }, .count = 1 }, home.kbd[0]) &&
+           !strcmp(home.pointer_paths[0], "/dev/input/event2") && !strpbrk(order, "rTB"));
+    assert(do_open(VIEW_PLACE, term_argv) == 0 && term->screens == VIEW_BIT && game->screens == 1);
+    keyboard_action(K_HOME); /* here: the game's */
+    assert(term->screens == VIEW_BIT);
+    key_action_from(K_HOME, 1);
+    assert(home.screens == VIEW_BIT && game->screens == 1);
+    assert(sync_display(0) == 0 && !sh->frozen);
+    leaves(holder, 0);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(game->screens == 1 && !home.screens && focus_place == 0);
+    puts("PASS an exclusive session stays on this computer's screens with its devices; the view has home and the viewer's");
+}
+
+/* The viewer's own keyboard and pointer are the view's, wherever this computer's are. */
+static void viewer_devices_test(void)
+{
+    struct frame *panel, *sh, *term;
+    int holder = sending(1, &panel, &sh, &term);
+    kbd_count = 2;
+    ndev = 3;
+    viewer_files[0] = "kbd1";
+    viewer_files[1] = "event2";
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    tell(&home, (const char *const[]){ "pointer?", NULL });
+    assert(home.nkbd == 2 && home.npointer == 3 && !panel->nkbd && !panel->npointer);
+    log_[0] = 0;
+    pressed(panel, 0);
+    assert(panel->nkbd == 1 && panel->npointer == 2 && home.nkbd == 1 && home.npointer == 1);
+    assert(strstr(log_, "home:keys 1\n") && strstr(log_, "extdisplay --send:keys 1\n") && !strstr(log_, "pointer-left"));
+    key_action_from(K_DEL, 1);
+    assert(!restart_asked && focus_place == 0);
+    assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
+    pressed(panel, 0);
+    key_action_from(K_HOME, 1);
+    assert(home.screens == VIEW_BIT && home.nkbd == 1 && focus_place == 0 && panel->nkbd == 1);
+    key_action_from(K_HOME, 1); /* at home there: nobody here is taken along */
+    assert(focus_place == 0 && home.screens == VIEW_BIT);
+    focus_on(VIEW_PLACE);
+    assert(do_open(-1, desktop_argv) == 0 && sh->screens == VIEW_BIT && sh->nkbd == 1); /* its bar reads this computer's alone */
+    leaves(holder, 0);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    puts("PASS the viewer's devices work in the view alone, also while this computer's are at the panel, and move none of these");
 }
 
 /* The two modes of the program that links to other computers share one broker:
@@ -2670,7 +2968,7 @@ static void one_link_test(void)
     panel->pid = child;
     assert(do_open(0, panel_argv) == 0 && base->stop_deadline > 0 && upper->stop_deadline > 0);
     assert(do_open(0, a) == 0);
-    struct task *next = task_find("./extdisplay", NULL);
+    struct task *next = task_find("./extdisplay", NULL, NULL);
     assert(next && next != old && next == places[0].task && !old->key[0] && !old->open_key[0]);
     home_wait(a);
     assert(waitpid(first, &base->status, 0) == first);
@@ -2710,7 +3008,7 @@ static void shared_display_stop_test(void)
     tell(sh, (const char *const[]){ "released", NULL });
     silent_release = 0;
     assert(display_sync_due && !sh->screens && sh->release_deadline <= 0 && home.screens == 1);
-    assert(sync_display(0) == 1 && sh->stop_deadline > 0 && !shared_display_task() && shared_display_stopping());
+    assert(sync_display(0) == 1 && sh->stop_deadline > 0 && !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     assert(!links_stop(NULL, "lid closed")); /* lid close does not wait on a stopping shared display */
     assert(waitpid(sh->pid, &status, 0) == sh->pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
     /* A stopping desktop is skipped by task switching and killed at its deadline if stuck. */
@@ -2723,7 +3021,7 @@ static void shared_display_stop_test(void)
     sh->reaped = 1;
     sh->status = status;
     gone(sh);
-    assert(tasks[0].depth == 0 && !shared_display_stopping());
+    assert(tasks[0].depth == 0 && !shared_display_task(DISPLAY_STOPPING));
     puts("PASS shared display releases screens before SIGTERM, skips switching, and escalates to cgroup.kill at deadline");
 
     /* 2. A display-hold arriving during stop is preserved across gone() and starts the next display. */
@@ -2732,16 +3030,16 @@ static void shared_display_stop_test(void)
     desktop_argv[1] = "/proc/self/exe";
     sh = desktop_fixture(0);
     sh->pid = spawn_sleeper();
-    assert(sync_display(0) == 1 && shared_display_stopping());
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     int hold = power_client(0, "display-hold");
     hears(hold, "ok");
-    assert(sync_display(0) == 0 && !shared_display_task() && shared_display_stopping());
+    assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     hears(hold, NULL);
     finish_stopping(sh);
-    assert(!shared_display_stopping() && display_holds == 1);
+    assert(!shared_display_task(DISPLAY_STOPPING) && display_holds == 1);
     hears(hold, NULL); /* our own stop must not drop a hold that arrived meanwhile */
-    assert(sync_display(0) == 1 && shared_display_task() && !display_front && strstr(log_, "background 0\n"));
-    struct frame *next = &shared_display_task()->f[0];
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_LIVE) && !display_front && strstr(log_, "background 0\n"));
+    struct frame *next = &shared_display_task(DISPLAY_LIVE)->f[0];
     struct pollfd child = { .fd = next->ctl, .events = POLLIN };
     assert(poll(&child, 1, 2000) == 1);
     message(next);
@@ -2755,7 +3053,7 @@ static void shared_display_stop_test(void)
     desktop_argv[1] = "/proc/self/exe";
     sh = desktop_fixture(0);
     sh->pid = spawn_sleeper();
-    assert(sync_display(0) == 1 && shared_display_stopping());
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     log_[0] = 0;
     tell(&home, (const char *const[]){ "desktop-open", NULL });
     assert(pending_seat_argc == 2 && (pending_seat_flags & PENDING_SEAT_RETAIN) && desktop_watch == -1 && !app_watch_opens);
@@ -2777,14 +3075,14 @@ static void shared_display_stop_test(void)
     desktop_argv[1] = "/proc/self/exe";
     sh = desktop_fixture(0);
     sh->pid = spawn_sleeper();
-    assert(sync_display(0) == 1 && shared_display_stopping());
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     app_action_result = 0;
     app_display = APPS_DISPLAY_ACTIVE;
     seat_suspend_calls = 0;
     tell(&home, (const char *const[]){ "app", "open", "alpha", NULL });
     assert(pending_seat_argc == 2 && (pending_seat_flags & PENDING_SEAT_STAY) && !display_front);
     /* Active apps alone do not start a second display while stopping. */
-    assert(sync_display(0) == 0 && !shared_display_task());
+    assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE));
     finish_stopping(sh);
     assert(sync_display(0) == 1 && pending_seat_argc == 0 && display_front != NULL && display_front->f[0].stay_on_display);
     next = &display_front->f[0];
@@ -2796,7 +3094,7 @@ static void shared_display_stop_test(void)
     reset(1, 0, 0);
     sh = desktop_fixture(0);
     sh->pid = spawn_sleeper();
-    assert(sync_display(0) == 1 && shared_display_stopping());
+    assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     tell(&home, (const char *const[]){ "desktop-open", NULL });
     assert(pending_seat_argc == 2);
     seat_suspend_calls = 0;
@@ -2840,7 +3138,13 @@ int main(int argc, char **argv)
     exclusive_seat_defer_test();
     display_hold_test();
     view_input_test();
-    desktop_input_test();
+    view_screen_test();
+    view_moves_test();
+    view_desktop_test();
+    view_extend_test();
+    view_lock_test();
+    view_gaming_test();
+    viewer_devices_test();
     one_link_test();
     shared_display_stop_test();
     app_dispatch_roles_test();

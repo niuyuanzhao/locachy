@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "periph.h"
+#include "tls.h"
+#include <poll.h>
 
 #include <linux/input.h>
 
@@ -210,8 +212,23 @@ static void test_status(void)
 }
 #endif
 
+static void test_tls_backpressure(void)
+{
+    struct base_tls_io io = { .fd = -1, .ssl = &io, .write_wait = POLLOUT };
+    /* A full send buffer on both sides must not stop either from reading.
+     * Cross-direction TLS retries still take priority. */
+    assert(base_tls_io_poll(&io, 1, 1, NULL) == (POLLIN | POLLOUT));
+    io.write_wait = POLLIN;
+    assert(base_tls_io_poll(&io, 1, 1, NULL) == POLLIN);
+    io.write_wait = 0;
+    io.read_wait = POLLOUT;
+    assert(base_tls_io_poll(&io, 1, 1, NULL) == POLLOUT);
+    puts("PASS: TLS can read through write backpressure and prioritizes cross-direction retries");
+}
+
 int main(void)
 {
+    test_tls_backpressure();
     test_wire();
     test_camera();
     test_pad_allowlist();

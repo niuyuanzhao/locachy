@@ -139,6 +139,9 @@ void base_child_terminate(struct base_child *c);
  * uninterruptible child survives the bounded wait, the caller must arrange
  * later reaping of c->pid (c->reaped remains false). */
 void base_child_close(struct base_child *c);
+/* The same without waiting, for a program that draws: killed at once, and
+ * reaped by a thread of its own if it has not ended. c is done afterwards. */
+void base_child_dispose(struct base_child *c);
 /* Same exit convention as base_run_io; pre-exec failures return -1 and errno. */
 int base_child_run(const struct base_child_spec *s);
 

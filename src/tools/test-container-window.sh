@@ -13,7 +13,7 @@ set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 name=${1:?usage: test-container-window.sh NAME [ARGUMENT...]}
 shift
-out=/var/tmp/locachy-window-test
+out=/var/cache/locachy-window-test # not /tmp or /var/tmp: a container has its own
 real=/var/lib/locachy/containers/$name
 conf=/etc/locachy/containers/$name.conf
 [ -f "$conf" ] && [ -f "$real/built" ] || { echo "$name is not built"; exit 1; }

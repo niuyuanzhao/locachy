@@ -128,7 +128,13 @@ sync_tb_filter() {
 
 # Interface dev of the host to locachy-net; fails saying so if it stays on host.
 move_interface() {
-    local dev=$1 path=/sys/class/net/$1 index phy pattern err=
+    local dev=$1 path index phy pattern err= safe_dev
+    if [[ ! "$dev" =~ ^[A-Za-z0-9_.:-]+$ ]] || [ "${#dev}" -gt 15 ] || [ "$dev" = . ] || [ "$dev" = .. ] || [[ "$dev" == *..* ]]; then
+        safe_dev=$(printf '%s' "$dev" | tr -cd 'A-Za-z0-9_.:-')
+        locachy_kmsg network-client 4 "refusing unsafe interface name: ${safe_dev:-<invalid>}"
+        return 1
+    fi
+    path=/sys/class/net/$dev
     [ -e "$path" ] && [ "$dev" != lo ] || return 0
     index=$(ip -o link show dev "$dev" 2>/dev/null | sed -n 's/^\([0-9]*\): .*/\1/p')
     [ -n "$index" ] || return 0
@@ -154,7 +160,8 @@ move_interface() {
         return 0
     fi
     ip link set dev "$dev" down 2>/dev/null || :
-    locachy_kmsg network-client 3 "$dev stays on the host, down: it cannot go to $NS (${err//$'\n'/ })"
+    err=$(printf '%s' "${err//$'\n'/ }" | tr -cd '\040-\176')
+    locachy_kmsg network-client 3 "$dev stays on the host, down: it cannot go to $NS ($err)"
     return 1
 }
 
@@ -353,6 +360,23 @@ locachy_ensure_regular_file --truncate /etc/resolv.conf || {
     exit 1
 }
 ip netns list | grep -qw "^$NS" || ip netns add "$NS"
+# Network hardening sysctls inside locachy-net before any interface enters it.
+ip netns exec "$NS" sysctl -q -w \
+    net.ipv4.conf.all.rp_filter=2 \
+    net.ipv4.conf.default.rp_filter=2 \
+    net.ipv4.conf.all.accept_source_route=0 \
+    net.ipv4.conf.default.accept_source_route=0 \
+    net.ipv4.conf.all.accept_redirects=0 \
+    net.ipv4.conf.default.accept_redirects=0 \
+    net.ipv4.conf.all.send_redirects=0 \
+    net.ipv4.conf.default.send_redirects=0 \
+    net.ipv6.conf.all.accept_source_route=0 \
+    net.ipv6.conf.default.accept_source_route=0 \
+    net.ipv6.conf.all.accept_redirects=0 \
+    net.ipv6.conf.default.accept_redirects=0 \
+    net.ipv6.conf.all.use_tempaddr=2 \
+    net.ipv6.conf.default.use_tempaddr=2 2>/dev/null || \
+    locachy_kmsg network-client 4 "some network hardening sysctls could not be applied in $NS"
 # ip netns exec bind-mounts this resolver, never the host's empty resolver.
 locachy_ensure_regular_file /etc/netns/"$NS"/resolv.conf || {
     echo "network-client: refusing to use non-regular /etc/netns/$NS/resolv.conf" >&2
@@ -400,6 +424,14 @@ table inet locachy-filter {
 }
 EOF
 sync_tb_filter || :
+# Re-sync tailnet-ssh-client's LAN SSH and enrollment sets after recreating
+# table inet locachy-filter (when the supervisor is already running).
+ssh_pidfile="${LOCACHY_SSH_RUN:-/run/locachy/tailnet-ssh}/supervisor.pid"
+if [ -f "$ssh_pidfile" ] && [ ! -L "$ssh_pidfile" ] && IFS= read -r ssh_pid <"$ssh_pidfile" 2>/dev/null &&
+   [[ "$ssh_pid" =~ ^[1-9][0-9]*$ ]] && [ "$ssh_pid" -gt 1 ] &&
+   grep -q "tailnet-ssh-client" "/proc/$ssh_pid/cmdline" 2>/dev/null; then
+    kill -HUP "$ssh_pid" 2>/dev/null || :
+fi
 # Full-system network policy is reconciled by the common helper before any
 # interface is exposed. The helper installs its transition block first and
 # leaves it in place on failure; no service is allowed to go direct.

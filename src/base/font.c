@@ -34,8 +34,11 @@ struct content_font {
 
 static int pixels_up(FT_Pos value) { return (int)((value + 63) / 64); }
 
+#endif
+
 int content_font_set_size_px(struct content_font *font, int size_px)
 {
+#ifdef CONFIG_FREETYPE
     if (!font) return -1;
     size_px = base_clamp(size_px, CONTENT_FONT_MIN_PX, CONTENT_FONT_MAX_PX);
     if (font->size_px == size_px) return 0;
@@ -81,10 +84,15 @@ int content_font_set_size_px(struct content_font *font, int size_px)
     font->cell_h = height > 0 ? height : 1;
     font->baseline = ascent + (font->cell_h - ascent - descent) / 2;
     return 0;
+#else
+    (void)font; (void)size_px;
+    return -1;
+#endif
 }
 
 struct content_font *content_font_new(const char *path, int size_px)
 {
+#ifdef CONFIG_FREETYPE
     struct content_font *font = calloc(1, sizeof *font);
     if (!font) return NULL;
     if (FT_Init_FreeType(&font->library)) {
@@ -122,24 +130,44 @@ struct content_font *content_font_new(const char *path, int size_px)
     }
     if (content_font_set_size_px(font, size_px)) { content_font_free(font); return NULL; }
     return font;
+#else
+    (void)path; (void)size_px;
+    return NULL;
+#endif
 }
 
 void content_font_free(struct content_font *font)
 {
+#ifdef CONFIG_FREETYPE
     if (!font) return;
     for (int i = 0; i < 4; i++) font_set_free(font->sets[i]);
     if (font->own) FT_Done_Face(font->own);
     FT_Done_FreeType(font->library);
     free(font->pixels);
     free(font);
+#else
+    (void)font;
+#endif
 }
 
 void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline)
 {
-    if (cell_w) *cell_w = font ? font->cell_w : 0;
-    if (cell_h) *cell_h = font ? font->cell_h : 0;
-    if (baseline) *baseline = font ? font->baseline : 0;
+#ifdef CONFIG_FREETYPE
+    if (font) {
+        if (cell_w) *cell_w = font->cell_w;
+        if (cell_h) *cell_h = font->cell_h;
+        if (baseline) *baseline = font->baseline;
+        return;
+    }
+#else
+    (void)font;
+#endif
+    if (cell_w) *cell_w = 0;
+    if (cell_h) *cell_h = 0;
+    if (baseline) *baseline = 0;
 }
+
+#ifdef CONFIG_FREETYPE
 
 static FT_Face style_face(const struct content_font *font, unsigned style)
 {
@@ -174,10 +202,13 @@ static FT_Face glyph_face(const struct content_font *font, FT_Face selected,
 static int64_t max64(int64_t a, int64_t b) { return a > b ? a : b; }
 static int64_t min64(int64_t a, int64_t b) { return a < b ? a : b; }
 
+#endif
+
 void content_font_draw(struct content_font *font, int x, int y, const char *utf8,
                        int clip_x, int clip_y, int clip_w, int clip_h,
                        uint32_t fg, uint32_t bg, unsigned style)
 {
+#ifdef CONFIG_FREETYPE
     if (!font || !utf8 || clip_w <= 0 || clip_h <= 0) return;
     int cells = base_utf8_cells(utf8, BASE_UTF8_STRICT), screen_w = 0, screen_h = 0;
     if (!cells) return;
@@ -247,29 +278,9 @@ void content_font_draw(struct content_font *font, int x, int y, const char *utf8
                 font->pixels[(size_t)(py - top) * (size_t)width + (size_t)px] = fg_rgb;
     }
     screen_blit((int)left, (int)top, width, height, font->pixels, width);
-}
-
 #else
-
-struct content_font { int unavailable; };
-struct content_font *content_font_new(const char *path, int size_px)
-{ (void)path; (void)size_px; return NULL; }
-void content_font_free(struct content_font *font) { (void)font; }
-int content_font_set_size_px(struct content_font *font, int size_px)
-{ (void)font; (void)size_px; return -1; }
-void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline)
-{
-    (void)font;
-    if (cell_w) *cell_w = 0;
-    if (cell_h) *cell_h = 0;
-    if (baseline) *baseline = 0;
-}
-void content_font_draw(struct content_font *font, int x, int y, const char *utf8,
-                       int clip_x, int clip_y, int clip_w, int clip_h,
-                       uint32_t fg, uint32_t bg, unsigned style)
-{
     (void)font; (void)x; (void)y; (void)utf8;
     (void)clip_x; (void)clip_y; (void)clip_w; (void)clip_h;
     (void)fg; (void)bg; (void)style;
-}
 #endif
+}

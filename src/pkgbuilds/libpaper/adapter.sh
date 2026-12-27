@@ -6,5 +6,5 @@ _locachy_alias prepare && _locachy_append_sources || return
 epoch=$((_locachy_upstream_epoch + 1))
 prepare() {
     _locachy_upstream_prepare || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/libpaper-$pkgver" -Np1 -i "$srcdir/lifecycle.patch"
+    _locachy_apply_patches "$srcdir/libpaper-$pkgver" lifecycle.patch
 }

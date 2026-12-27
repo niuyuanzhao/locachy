@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-25 04:11+0000\n"
+"POT-Creation-Date: 2026-12-27 16:37+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -202,6 +202,14 @@ msgstr ""
 
 #: base/control-center-items.c
 msgid "Open the desktop window overview (shared Wayland display)."
+msgstr ""
+
+#: base/control-center-items.c
+msgid "Capture a screenshot."
+msgstr ""
+
+#: base/control-center-items.c base/control-center.c
+msgid "Screenshot"
 msgstr ""
 
 #: base/control-center-items.c
@@ -488,17 +496,16 @@ msgstr ""
 msgid "Extended display"
 msgstr ""
 
+#: base/native.c progs/settings.c
+msgid "Gaming"
+msgstr ""
+
 #: base/osk.c
 msgid "Dock"
 msgstr ""
 
 #: base/osk.c
 msgid "Float"
-msgstr ""
-
-#. TRANSLATORS: status bar: keep short.
-#: base/osk.c base/panel.c
-msgid "Kbd"
 msgstr ""
 
 #. TRANSLATORS: top bar button: Do Not Disturb with unread count; keep very short.
@@ -543,6 +550,11 @@ msgstr ""
 #: base/panel.c
 msgctxt "panel"
 msgid "Ctrl"
+msgstr ""
+
+#. TRANSLATORS: status bar: keep short.
+#: base/panel.c
+msgid "Kbd"
 msgstr ""
 
 #: base/panel.c
@@ -597,10 +609,6 @@ msgstr ""
 msgid "home"
 msgstr ""
 
-#: base/screen.c progs/lock.c
-msgid "locked"
-msgstr ""
-
 #: base/screen.c progs/settings.c
 msgid "settings"
 msgstr ""
@@ -622,6 +630,7 @@ msgid "Bat: --"
 msgstr ""
 
 #: base/status.c
+#, c-format
 msgid "Vol: --"
 msgstr ""
 
@@ -630,6 +639,7 @@ msgid "Bat --"
 msgstr ""
 
 #: base/status.c
+#, c-format
 msgid "Vol --"
 msgstr ""
 
@@ -715,6 +725,21 @@ msgstr ""
 
 #: base/status.c
 #, c-format
+msgid "Mic %d%%"
+msgstr ""
+
+#: base/status.c
+#, c-format
+msgid "Mic --"
+msgstr ""
+
+#: base/status.c
+#, c-format
+msgid "Mic muted"
+msgstr ""
+
+#: base/status.c
+#, c-format
 msgid "Vol: %d%%"
 msgstr ""
 
@@ -731,21 +756,6 @@ msgstr ""
 #: base/status.c
 #, c-format
 msgid "Vol muted"
-msgstr ""
-
-#: base/status.c
-#, c-format
-msgid "Mic %d%%"
-msgstr ""
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-#, c-format
-msgid "Mic muted"
-msgstr ""
-
-#: base/status.c
-msgid "Mic --"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
@@ -864,11 +874,24 @@ msgid_plural "Copied %d lines: %.*s ..."
 msgstr[0] ""
 msgstr[1] ""
 
+#: base/textsel.c
+msgid "Clear selection"
+msgstr ""
+
+#: base/textsel.c base/ui-form.c base/ui.c progs/edit-actions.inc progs/files.c
+#: progs/shot.c progs/term.c progs/view.c
+msgid "Copy"
+msgstr ""
+
+#: base/textsel.c
+msgid "Copy line"
+msgstr ""
+
 #: base/ui-app.c progs/installer.c progs/packages.c progs/rescue.c
 msgid "F1: help"
 msgstr ""
 
-#: base/ui-app.c progs/installer.c
+#: base/ui-app.c
 #, c-format
 msgid "Cannot read %s: %s"
 msgstr ""
@@ -888,11 +911,11 @@ msgstr ""
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr ""
 
-#: base/ui-form.c progs/files.c
+#: base/ui-form.c progs/extdisplay.c progs/files.c
 msgid "Y: yes"
 msgstr ""
 
-#: base/ui-form.c progs/files.c
+#: base/ui-form.c progs/extdisplay.c progs/files.c
 msgid "N: no"
 msgstr ""
 
@@ -946,11 +969,6 @@ msgstr ""
 msgid "Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"
 msgstr ""
 
-#: base/ui-form.c progs/edit-actions.inc progs/files.c progs/shot.c
-#: progs/view.c
-msgid "Copy"
-msgstr ""
-
 #: base/ui-form.c
 msgid "Up/Down/PgUp/PgDn   Ctrl+C: copy   Esc: back"
 msgstr ""
@@ -972,6 +990,15 @@ msgstr ""
 #: base/ui-form.c
 #, c-format
 msgid "%s (%d options): %s"
+msgstr ""
+
+#: base/ui-form.c
+msgid ""
+"Waiting for you: source signing keys to trust. None is trusted by itself."
+msgstr ""
+
+#: base/ui-form.c
+msgid "trusted now"
 msgstr ""
 
 #: base/ui-form.c
@@ -1011,6 +1038,22 @@ msgstr ""
 
 #: base/ui-form.c
 msgid "All providers chosen. Select [ Continue ] or press Esc to review."
+msgstr ""
+
+#: base/ui-form.c
+msgid "Provider choice cancelled."
+msgstr ""
+
+#: base/ui.c progs/edit-actions.inc progs/files.c
+msgid "Cut"
+msgstr ""
+
+#: base/ui.c progs/edit-actions.inc progs/files.c progs/term.c
+msgid "Paste"
+msgstr ""
+
+#: base/ui.c progs/edit-actions.inc
+msgid "Select All"
 msgstr ""
 
 #: base/ui.c
@@ -1486,6 +1529,10 @@ msgid "Another name:"
 msgstr ""
 
 #: progs/archive.c
+msgid "Too many files were selected."
+msgstr ""
+
+#: progs/archive.c
 msgid "archive"
 msgstr ""
 
@@ -1615,12 +1662,21 @@ msgid "Any key: back"
 msgstr ""
 
 #: progs/archive.c
+msgid "Extraction incomplete."
+msgstr ""
+
+#: progs/archive.c
 #, c-format
 msgid "Loading %s..."
 msgstr ""
 
 #: progs/archive.c
 msgid "no password: not opened."
+msgstr ""
+
+#: progs/archive.c
+msgid ""
+"The archive listing is incomplete: too large, invalid, or out of memory."
 msgstr ""
 
 #: progs/archive.c
@@ -1802,15 +1858,15 @@ msgid "Extract to: o chooses the selected folder."
 msgstr ""
 
 #: progs/archive.c
+msgid "Create in: o chooses the selected folder."
+msgstr ""
+
+#: progs/archive.c
 msgid "Destination:"
 msgstr ""
 
 #: progs/archive.c
 msgid "Subfolder:"
-msgstr ""
-
-#: progs/archive.c
-msgid "Create in: o chooses the selected folder."
 msgstr ""
 
 #: progs/archive.c progs/lock.c
@@ -1827,6 +1883,10 @@ msgstr ""
 
 #: progs/archive.c
 msgid "Volume size (MB):"
+msgstr ""
+
+#: progs/archive.c
+msgid "Invalid volume size."
 msgstr ""
 
 #: progs/archive.c
@@ -1892,6 +1952,11 @@ msgstr ""
 
 #: progs/archive.c
 #, c-format
+msgid "Extraction incomplete: some files were extracted to %s."
+msgstr ""
+
+#: progs/archive.c
+#, c-format
 msgid "Extracted to %s (%d warning)."
 msgid_plural "Extracted to %s (%d warnings)."
 msgstr[0] ""
@@ -1927,16 +1992,16 @@ msgid "Create"
 msgstr ""
 
 #: progs/archive.c
+msgid "The archive could not be made."
+msgstr ""
+
+#: progs/archive.c
 #, c-format
 msgid "Compressing into %s..."
 msgstr ""
 
 #: progs/archive.c
 msgid "Archive made with warnings."
-msgstr ""
-
-#: progs/archive.c
-msgid "The archive could not be made."
 msgstr ""
 
 #: progs/archive.c
@@ -2420,6 +2485,226 @@ msgstr ""
 msgid "Tools"
 msgstr ""
 
+#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
+msgid "Open..."
+msgstr ""
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Save As..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Save All"
+msgstr ""
+
+#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
+msgid "Reload"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Close All"
+msgstr ""
+
+#: progs/edit-actions.inc progs/extdisplay.c progs/view.c
+msgid "Quit"
+msgstr ""
+
+#: progs/edit-actions.inc progs/files.c progs/shot.c progs/view.c
+msgid "Undo"
+msgstr ""
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Redo"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Paste Selection"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Overwrite Mode"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Read Only Mode"
+msgstr ""
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Find..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Find Variants"
+msgstr ""
+
+#: progs/edit-actions.inc progs/edit.c
+msgid "Replace..."
+msgstr ""
+
+#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
+msgid "Find in Files..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Find in Files Results..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Deselect"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Block Selection Mode"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Toggle Comment"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Comment"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Uncomment"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Add Caret above Cursor"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Add Caret below Cursor"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Add Cursors to Line Ends"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Find and Select Next Occurrence"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Find and Select All Occurrences"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Mark Currently Selected Occurrence as Skipped"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Remove Cursors from Empty Lines"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Remove Additional Cursors"
+msgstr ""
+
+#: progs/edit-actions.inc progs/edit-quickopen.inc
+msgid "Quick Open"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Last Used Views"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Last Used Views (Reverse)"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Go to Line..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Previous Document"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Next Document"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Next Tab"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Previous Tab"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Go to Previous Modified Line"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Go to Next Modified Line"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Go to Matching Bracket"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Select to Matching Bracket"
+msgstr ""
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Bookmarks"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Split View"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Tool Views"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Enlarge Font"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Shrink Font"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Reset Font Size"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Word Wrap"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Borders"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Code Folding"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Language Server..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Reopen with Encoding..."
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Indent"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Unindent"
+msgstr ""
+
+#: progs/edit-actions.inc
+msgid "Manage Sessions..."
+msgstr ""
+
 #: progs/edit-actions.inc progs/view.c
 msgid "Find Next"
 msgstr ""
@@ -2534,238 +2819,6 @@ msgstr ""
 
 #: progs/edit-actions.inc
 msgid "Unfold All Recursively"
-msgstr ""
-
-#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
-msgid "Open..."
-msgstr ""
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Save As..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Save All"
-msgstr ""
-
-#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
-msgid "Reload"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Close All"
-msgstr ""
-
-#: progs/edit-actions.inc progs/extdisplay.c progs/view.c
-msgid "Quit"
-msgstr ""
-
-#: progs/edit-actions.inc progs/files.c progs/shot.c progs/view.c
-msgid "Undo"
-msgstr ""
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Redo"
-msgstr ""
-
-#: progs/edit-actions.inc progs/files.c
-msgid "Cut"
-msgstr ""
-
-#: progs/edit-actions.inc progs/files.c
-msgid "Paste"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Paste Selection"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Overwrite Mode"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Read Only Mode"
-msgstr ""
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Find..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Find Variants"
-msgstr ""
-
-#: progs/edit-actions.inc progs/edit.c
-msgid "Replace..."
-msgstr ""
-
-#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
-msgid "Find in Files..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Find in Files Results..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Select All"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Deselect"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Block Selection Mode"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Toggle Comment"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Comment"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Uncomment"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Add Caret above Cursor"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Add Caret below Cursor"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Add Cursors to Line Ends"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Find and Select Next Occurrence"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Find and Select All Occurrences"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Mark Currently Selected Occurrence as Skipped"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Remove Cursors from Empty Lines"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Remove Additional Cursors"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Quick Open"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Last Used Views"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Last Used Views (Reverse)"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Go to Line..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Previous Document"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Next Document"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Next Tab"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Previous Tab"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Go to Previous Modified Line"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Go to Next Modified Line"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Go to Matching Bracket"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Select to Matching Bracket"
-msgstr ""
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Bookmarks"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Split View"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Tool Views"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Enlarge Font"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Shrink Font"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Reset Font Size"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Word Wrap"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Borders"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Code Folding"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Language Server..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Reopen with Encoding..."
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Indent"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Unindent"
-msgstr ""
-
-#: progs/edit-actions.inc
-msgid "Manage Sessions..."
 msgstr ""
 
 #: progs/edit-actions.inc
@@ -3018,17 +3071,17 @@ msgstr[1] ""
 msgid "Start a Find in Files search first."
 msgstr ""
 
-#: progs/edit-filesearch-ui.inc progs/packages.c progs/settings-compute.inc
-#: progs/shot.c
-msgid "Cancel"
-msgstr ""
-
 #: progs/edit-filesearch-ui.inc
 msgid "Open result"
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
 msgid "Toggle checked"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc progs/packages.c progs/settings-compute.inc
+#: progs/shot.c
+msgid "Cancel"
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
@@ -3210,6 +3263,10 @@ msgid "Format on Typing"
 msgstr ""
 
 #: progs/edit-language.inc
+msgid "it is not a JSON object"
+msgstr ""
+
+#: progs/edit-language.inc
 #, c-format
 msgid ""
 "Language catalog %s is not an object with \"languages\" and \"servers\"; no "
@@ -3227,8 +3284,12 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid ""
-"%s is not a JSON object; its language settings are not used. Fix or move it."
+msgid "Cannot use language settings from %s: %s. Fix or move it."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Language settings were written to %s, but could not be read back: %s"
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3333,11 +3394,6 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot edit %s: not a local file."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
 msgid "Cannot edit %s: %s."
 msgstr ""
 
@@ -3347,12 +3403,12 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot edit %s: unavailable or read-only."
+msgid "Stale edit for %s; no changes applied."
 msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Stale edit for %s; no changes applied."
+msgid "Cannot edit %s: unavailable or read-only."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3367,10 +3423,6 @@ msgstr ""
 #: progs/edit-language.inc
 #, c-format
 msgid "Cannot delete %s: %s."
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "the folder is not empty"
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3444,6 +3496,14 @@ msgid "Cannot create %s: it is open with unsaved changes."
 msgstr ""
 
 #: progs/edit-language.inc
+msgid "the new name was linked, but the original could not be removed"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "this drive cannot rename without overwriting another file"
+msgstr ""
+
+#: progs/edit-language.inc
 #, c-format
 msgid "Cannot rename %s: the new name of %s is too long."
 msgstr ""
@@ -3499,6 +3559,21 @@ msgid "The user did not apply the edit."
 msgstr ""
 
 #: progs/edit-language.inc
+#, c-format
+msgid "Cannot resolve workspace change %u: %s."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid ""
+"Workspace change %u no longer names the file shown; request the edit again."
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "the folder is not empty"
+msgstr ""
+
+#: progs/edit-language.inc
 msgid "Workspace edit failed; all changed documents were rolled back."
 msgstr ""
 
@@ -3520,6 +3595,11 @@ msgstr ""
 #: progs/edit-language.inc
 #, c-format
 msgid " %s is kept as %s."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid " Temporary folder %s could not be removed: %s."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3624,11 +3704,31 @@ msgid "process exited"
 msgstr ""
 
 #: progs/edit-language.inc
+msgid "No language server is attached to this document."
+msgstr ""
+
+#: progs/edit-language.inc
 msgid "New symbol name:"
 msgstr ""
 
 #: progs/edit-language.inc
 msgid "Project symbol:"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "No diagnostics."
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Diagnostics"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Language server command (argv, no shell):"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Invalid command"
 msgstr ""
 
 #: progs/edit-language.inc
@@ -3687,24 +3787,16 @@ msgstr ""
 msgid "Restart All Servers"
 msgstr ""
 
-#: progs/edit-language.inc
-msgid "Language Server"
+#: progs/edit-lsp.c
+msgid "NUL in JSON-RPC body"
 msgstr ""
 
-#: progs/edit-language.inc
-msgid "No diagnostics."
+#: progs/edit-lsp.c
+msgid "JSON must be valid UTF-8"
 msgstr ""
 
-#: progs/edit-language.inc
-msgid "Diagnostics"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Language server command (argv, no shell):"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Invalid command"
+#: progs/edit-lsp.c
+msgid "Duplicate JSON object key"
 msgstr ""
 
 #: progs/edit-lsp.c
@@ -3792,15 +3884,15 @@ msgid "Invalid UTF-8 request range"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "Resolve requires an object payload"
-msgstr ""
-
-#: progs/edit-lsp.c
 msgid "Command is required"
 msgstr ""
 
 #: progs/edit-lsp.c
 msgid "Command arguments must be an array"
+msgstr ""
+
+#: progs/edit-lsp.c
+msgid "Resolve requires an object payload"
 msgstr ""
 
 #: progs/edit-lsp.c
@@ -3844,10 +3936,6 @@ msgid "Invalid or oversized Content-Length"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "NUL in JSON-RPC body"
-msgstr ""
-
-#: progs/edit-lsp.c
 msgid "Malformed JSON-RPC body"
 msgstr ""
 
@@ -3880,7 +3968,8 @@ msgid "Language server stdout closed"
 msgstr ""
 
 #: progs/edit-quickopen.inc
-msgid "Quick Open: not enough memory to list the project's files."
+#, c-format
+msgid "Quick Open: could not list the project's files: %s"
 msgstr ""
 
 #: progs/edit-quickopen.inc
@@ -4262,6 +4351,18 @@ msgstr ""
 
 #: progs/edit.c
 #, c-format
+msgid "Skipped %d project entry that could not be inspected."
+msgid_plural "Skipped %d project entries that could not be inspected."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/edit.c
+#, c-format
+msgid "Cannot read the project: %s"
+msgstr ""
+
+#: progs/edit.c
+#, c-format
 msgid "Projects: %s"
 msgstr ""
 
@@ -4408,6 +4509,68 @@ msgid ""
 msgstr ""
 
 #: progs/edit.c
+msgid ""
+"This document contains invalid encoded bytes or lines wrapped while "
+"loading.\n"
+"The saved copy may differ from the original. Reopen with the correct "
+"encoding or raise the line limit for an intact copy. Continue?"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Save Copy"
+msgstr ""
+
+#. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
+#: progs/edit.c
+msgid "Save As: choose the folder (o), then type the name."
+msgstr ""
+
+#: progs/edit.c
+msgid "File name:"
+msgstr ""
+
+#: progs/edit.c
+msgid "This document is already being saved. Choose another name."
+msgstr ""
+
+#: progs/edit.c
+#, c-format
+msgid ""
+"The file %s is already open in another document.\n"
+"\n"
+"Saving this document there would leave two documents for the same file, "
+"saving one of them would overwrite the changes of the other one.\n"
+"\n"
+"Close the other document and save?"
+msgstr ""
+
+#: progs/edit.c
+msgid "Close Other && Save"
+msgstr ""
+
+#: progs/edit.c
+msgid "File Already Open"
+msgstr ""
+
+#: progs/edit.c
+#, c-format
+msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
+msgstr ""
+
+#: progs/edit.c
+msgid "&Overwrite"
+msgstr ""
+
+#: progs/edit.c
+msgid "Overwrite File?"
+msgstr ""
+
+#: progs/edit.c
+#, c-format
+msgid "Could not check %s before saving: %s"
+msgstr ""
+
+#: progs/edit.c
 #, c-format
 msgid ""
 "The file '%s' was deleted or moved on disk.\n"
@@ -4462,56 +4625,7 @@ msgid ""
 msgstr ""
 
 #: progs/edit.c
-msgid ""
-"This document contains invalid encoded bytes or lines wrapped while "
-"loading.\n"
-"The saved copy may differ from the original. Reopen with the correct "
-"encoding or raise the line limit for an intact copy. Continue?"
-msgstr ""
-
-#: progs/edit.c
-msgid "&Save Copy"
-msgstr ""
-
-#. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
-#: progs/edit.c
-msgid "Save As: choose the folder (o), then type the name."
-msgstr ""
-
-#: progs/edit.c
-msgid "File name:"
-msgstr ""
-
-#: progs/edit.c
-#, c-format
-msgid ""
-"The file %s is already open in another document.\n"
-"\n"
-"Saving this document there would leave two documents for the same file, "
-"saving one of them would overwrite the changes of the other one.\n"
-"\n"
-"Close the other document and save?"
-msgstr ""
-
-#: progs/edit.c
-msgid "Close Other && Save"
-msgstr ""
-
-#: progs/edit.c
-msgid "File Already Open"
-msgstr ""
-
-#: progs/edit.c
-#, c-format
-msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
-msgstr ""
-
-#: progs/edit.c
-msgid "&Overwrite"
-msgstr ""
-
-#: progs/edit.c
-msgid "Overwrite File?"
+msgid "Not enough memory to save all documents."
 msgstr ""
 
 #: progs/edit.c
@@ -4611,6 +4725,10 @@ msgstr ""
 
 #: progs/edit.c
 msgid "Edit keys"
+msgstr ""
+
+#: progs/extdisplay-audio.c
+msgid "Viewing computer"
 msgstr ""
 
 #. TRANSLATORS: Leave the --request option name unchanged.
@@ -4802,11 +4920,13 @@ msgid "Connect the selected link, or show this screen on the selected computer"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "While it is shown there: the keyboard and mouse go to the desktop"
+msgid "While it is shown there: the keyboard and mouse go to what is shown"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "On the desktop: back to this panel; here: home, and the sending goes on"
+msgid ""
+"There: home, and from home back to this panel; here: home, and the sending "
+"goes on"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4985,6 +5105,10 @@ msgid "not known yet (at most %u a second)"
 msgstr ""
 
 #: progs/extdisplay.c
+msgid " (copied by the CPU)"
+msgstr ""
+
+#: progs/extdisplay.c
 #, c-format
 msgid "%.1f Mb/s"
 msgstr ""
@@ -5000,6 +5124,15 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Waiting until the other mode has ended here"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Stop sending and quit?"
+msgstr ""
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen. Quitting ends that."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5221,7 +5354,7 @@ msgid "The keyboard and mouse work here."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "The keyboard and mouse work on the desktop."
+msgid "The keyboard and mouse work there."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5337,11 +5470,11 @@ msgid "Esc don't   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Super+Esc back to this panel"
+msgid "Super+Esc at home there: back to this panel"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Enter to the desktop   P pair by code   F1 help   Ctrl+Q quit"
+msgid "Enter to that screen   P pair by code   F1 help   Ctrl+Q quit"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5399,22 +5532,9 @@ msgid "Rescan cable interfaces and listen on the network again"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "The keyboard and mouse cannot go to the desktop."
-msgstr ""
-
-#: progs/extdisplay.c
 msgid ""
 "The program that sends the picture is not installed. It comes with the "
 "desktop: Settings, Software & Updates."
-msgstr ""
-
-#: progs/extdisplay.c
-#, c-format
-msgid "%s shows this computer's screen. Quitting ends that."
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Stop sending and quit?"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5473,6 +5593,10 @@ msgstr ""
 msgid "Type / Location"
 msgstr ""
 
+#: progs/files.c
+msgid "Trash"
+msgstr ""
+
 #: progs/files.c progs/settings.c
 msgid "sign in again"
 msgstr ""
@@ -5519,6 +5643,11 @@ msgstr ""
 
 #: progs/files.c
 #, c-format
+msgid "Cannot use the user's file permissions: %s."
+msgstr ""
+
+#: progs/files.c
+#, c-format
 msgid "Copying %s: %s of %s. Esc: stop."
 msgstr ""
 
@@ -5547,6 +5676,17 @@ msgstr ""
 msgid ""
 "This drive cannot move within itself without overwrite protection: nothing "
 "was moved."
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid "The source %s was kept; a copy remains at %s: %s."
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid ""
+"A complete copy is at %2$s; removing the source %1$s did not finish: %3$s."
 msgstr ""
 
 #: progs/files.c progs/firmware.c
@@ -5650,6 +5790,17 @@ msgid_plural "the %d items"
 msgstr[0] ""
 msgstr[1] ""
 
+#. TRANSLATORS: first %s is a file name or "the N items", second %s is the system error.
+#: progs/files.c
+#, c-format
+msgid "Cannot move %s to Trash: %s."
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid "Could not finish moving %s; its copy and record are in Trash: %s."
+msgstr ""
+
 #. TRANSLATORS: %s is a file name or "the N items"; Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
@@ -5660,12 +5811,6 @@ msgstr ""
 #: progs/files.c
 #, c-format
 msgid "Moved %d of %s to Trash (Ctrl+Z to undo); the others could not be: %s."
-msgstr ""
-
-#. TRANSLATORS: first %s is a file name or "the N items", second %s is the system error.
-#: progs/files.c
-#, c-format
-msgid "Cannot move %s to Trash: %s."
 msgstr ""
 
 #. TRANSLATORS: r is the key; keep it.
@@ -5754,10 +5899,6 @@ msgid "%d item | %s free"
 msgid_plural "%d items | %s free"
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/files.c
-msgid "Trash"
-msgstr ""
 
 #: progs/files.c
 msgid "Location"
@@ -6047,6 +6188,10 @@ msgstr ""
 
 #: progs/files.c
 msgid "Extracted."
+msgstr ""
+
+#: progs/files.c
+msgid "Extraction incomplete; the original archives were kept."
 msgstr ""
 
 #: progs/files.c
@@ -6533,6 +6678,17 @@ msgstr ""
 
 #. TRANSLATORS: Ctrl+V is the key; keep it.
 #: progs/files.c
+msgid ""
+"Available only in this window: not all selected items are in shared folders. "
+"Press Ctrl+V to paste."
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid "Available only in this window: %s"
+msgstr ""
+
+#: progs/files.c
 #, c-format
 msgid "Cut %d item; Ctrl+V puts it in the folder shown."
 msgid_plural "Cut %d items; Ctrl+V puts them in the folder shown."
@@ -6549,6 +6705,12 @@ msgstr[1] ""
 #. TRANSLATORS: Delete is the key; keep it.
 #: progs/files.c
 msgid "Nothing is pasted into the Trash: Delete moves items there."
+msgstr ""
+
+#: progs/files.c
+msgid ""
+"The clipboard file list is too large or contains an inaccessible or non-"
+"shared path."
 msgstr ""
 
 #: progs/files.c
@@ -6680,7 +6842,6 @@ msgstr ""
 msgid "%s is there already: not restored"
 msgstr ""
 
-#. TRANSLATORS: first %s is a path, second %s is the system error.
 #: progs/files.c
 #, c-format
 msgid "cannot restore %s: %s"
@@ -6747,7 +6908,15 @@ msgid "Wallpaper: %s; the shared display shows it when it is next shown."
 msgstr ""
 
 #: progs/files.c
+msgid "The Trash is emptied, but for what could not be deleted."
+msgstr ""
+
+#: progs/files.c
 msgid "The Trash is empty."
+msgstr ""
+
+#: progs/files.c
+msgid "Could not read the Trash."
 msgstr ""
 
 #: progs/files.c
@@ -6756,10 +6925,6 @@ msgid "Empty the Trash: delete its %d item permanently?"
 msgid_plural "Empty the Trash: delete its %d items permanently?"
 msgstr[0] ""
 msgstr[1] ""
-
-#: progs/files.c
-msgid "The Trash is emptied, but for what could not be deleted."
-msgstr ""
 
 #: progs/files.c
 #, c-format
@@ -7157,10 +7322,6 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "Failed to probe SPI programmers (press c for custom -p)"
-msgstr ""
-
-#: progs/firmware.c
-msgid "none detected (press c for custom -p)"
 msgstr ""
 
 #: progs/firmware.c
@@ -9034,9 +9195,35 @@ msgid ""
 "LOCachy is installed (%s). Take the installation medium out, then reboot."
 msgstr ""
 
-#: progs/installer.c progs/packages.c
+#: progs/installer.c
 msgid ""
-"Waiting for you: source signing keys to trust. None is trusted by itself."
+"The installation failed. Nothing more is written; the output below says why."
+msgstr ""
+
+#: progs/installer.c
+msgid ""
+"Deal with the cause (t: a terminal); then c continues where the installation "
+"stopped."
+msgstr ""
+
+#: progs/installer.c
+msgid "Nothing was written to a disk: b goes back to the choices."
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "LOCachy source: %s"
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "%s %8s   fetched %d, installed %d of %d"
+msgstr ""
+
+#: progs/installer.c
+msgid ""
+"Waiting for you: AUR dependency providers to choose. None is guessed by "
+"itself."
 msgstr ""
 
 #: progs/installer.c progs/packages.c
@@ -9047,27 +9234,6 @@ msgstr ""
 #: progs/installer.c
 #, c-format
 msgid "... and %d more (see the output for fingerprints)"
-msgstr ""
-
-#: progs/installer.c
-msgid ""
-"Waiting for you: AUR dependency providers to choose. None is guessed by "
-"itself."
-msgstr ""
-
-#: progs/installer.c
-msgid "All providers chosen: c continues where the installation stopped."
-msgstr ""
-
-#: progs/installer.c
-msgid ""
-"The installation failed. Nothing more is written; the output below says why."
-msgstr ""
-
-#: progs/installer.c
-msgid ""
-"Deal with the cause (t: a terminal); then c continues where the installation "
-"stopped."
 msgstr ""
 
 #: progs/installer.c
@@ -9092,17 +9258,7 @@ msgid ""
 msgstr ""
 
 #: progs/installer.c
-msgid "Nothing was written to a disk: b goes back to the choices."
-msgstr ""
-
-#: progs/installer.c
-#, c-format
-msgid "LOCachy source: %s"
-msgstr ""
-
-#: progs/installer.c
-#, c-format
-msgid "%s %8s   fetched %d, installed %d of %d"
+msgid "All providers chosen: c continues where the installation stopped."
 msgstr ""
 
 #: progs/installer.c
@@ -9305,14 +9461,6 @@ msgstr ""
 msgid "AUR providers saved; c continues."
 msgstr ""
 
-#: progs/installer.c progs/packages.c
-msgid "Provider choice cancelled."
-msgstr ""
-
-#: progs/installer.c
-msgid "The whole output is selected: Ctrl+C copies it."
-msgstr ""
-
 #: progs/installer.c
 msgid "There is no output to copy yet."
 msgstr ""
@@ -9320,6 +9468,10 @@ msgstr ""
 #. TRANSLATORS: s is the s key; keep it.
 #: progs/installer.c
 msgid "Choose the remaining AUR provider(s) first (s)."
+msgstr ""
+
+#: progs/installer.c
+msgid "The whole output is selected: Ctrl+C copies it."
 msgstr ""
 
 #: progs/installer.c
@@ -9344,6 +9496,10 @@ msgstr ""
 
 #: progs/lock.c
 msgid "cannot start (PAM)"
+msgstr ""
+
+#: progs/lock.c
+msgid "locked"
 msgstr ""
 
 #: progs/lock.c
@@ -10076,26 +10232,6 @@ msgid "not installed"
 msgstr ""
 
 #: progs/packages.c
-msgid "trusted now"
-msgstr ""
-
-#: progs/packages.c
-msgid "All of them are trusted now: g continues where it stopped."
-msgstr ""
-
-#: progs/packages.c
-msgid ""
-"Check each with its upstream project; then run this in a terminal (sudo asks "
-"for your password):"
-msgstr ""
-
-#: progs/packages.c
-msgid ""
-"Ctrl+C copies the command; once they are trusted, g continues where it "
-"stopped."
-msgstr ""
-
-#: progs/packages.c
 #, c-format
 msgid "install %-36.100s declared, not installed"
 msgstr ""
@@ -10350,10 +10486,6 @@ msgid "Show the output or the details"
 msgstr ""
 
 #: progs/packages.c
-msgid "Packages keys"
-msgstr ""
-
-#: progs/packages.c
 msgid "plan unavailable (locachy-pkg failed)"
 msgstr ""
 
@@ -10413,6 +10545,22 @@ msgid "Cannot format the trust command: %s"
 msgstr ""
 
 #: progs/packages.c
+msgid ""
+"Check each with its upstream project; then run this in a terminal (sudo asks "
+"for your password):"
+msgstr ""
+
+#: progs/packages.c
+msgid "All of them are trusted now: g continues where it stopped."
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"Ctrl+C copies the command; once they are trusted, g continues where it "
+"stopped."
+msgstr ""
+
+#: progs/packages.c
 #, c-format
 msgid ""
 "Multiple AUR packages can satisfy a dependency. Choose one for each below "
@@ -10424,15 +10572,13 @@ msgstr ""
 msgid "... and %d more (press p to choose all)"
 msgstr ""
 
-#. TRANSLATORS: g is the g key; keep it.
-#: progs/packages.c
-msgid "All providers chosen: g continues."
-msgstr ""
-
-#. TRANSLATORS: p is the p key; keep it.
 #: progs/packages.c
 msgid ""
 "Click a row or press p to choose and save provider(s) (or run in a terminal):"
+msgstr ""
+
+#: progs/packages.c
+msgid "All providers chosen: g continues."
 msgstr ""
 
 #: progs/packages.c progs/settings-compute.inc progs/settings.c
@@ -10979,6 +11125,10 @@ msgid "The new container"
 msgstr ""
 
 #: progs/packages.c
+msgid "Quit without saving changes?"
+msgstr ""
+
+#: progs/packages.c
 msgid ""
 "Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   "
 "Esc: back, not saved"
@@ -10988,10 +11138,6 @@ msgstr ""
 #: progs/packages.c
 #, c-format
 msgid "Saved to %s; g continues."
-msgstr ""
-
-#: progs/packages.c
-msgid "The whole pane is selected: Ctrl+C copies it."
 msgstr ""
 
 #. TRANSLATORS: p is the p key; keep it.
@@ -11103,6 +11249,14 @@ msgstr ""
 
 #: progs/packages.c
 msgid "Install what the manifest names and remove what it does not?"
+msgstr ""
+
+#: progs/packages.c
+msgid "Packages keys"
+msgstr ""
+
+#: progs/packages.c
+msgid "The whole pane is selected: Ctrl+C copies it."
 msgstr ""
 
 #: progs/packages.c
@@ -11619,17 +11773,17 @@ msgid "Target terminal is open. Exit it to return to Rescue."
 msgstr ""
 
 #: progs/rescue.c
-msgid ""
-"Select status or output text with the pointer; a copies SSH, f copies the "
-"fingerprint."
-msgstr ""
-
-#: progs/rescue.c
 msgid "desktop window layout"
 msgstr ""
 
 #: progs/rescue.c
 msgid "Rescue keys"
+msgstr ""
+
+#: progs/rescue.c
+msgid ""
+"Select status or output text with the pointer; a copies SSH, f copies the "
+"fingerprint."
 msgstr ""
 
 #: progs/search.c
@@ -11857,6 +12011,39 @@ msgstr ""
 
 #: progs/settings-compute.inc
 msgid "Compute storage is not mounted."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Invalid sshd port: %.32s (use 1-65535)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "The port must be a number from 1 to 65535."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Compute HTTPS API port (1..65535): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "sshd port (1-65535): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "sshd port unchanged."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid ""
+"Compute HTTPS API port set to %ld (served from the API's next start); "
+"updating firewall..."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "sshd port set to %d."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12123,6 +12310,18 @@ msgid "Invalid name: letters, digits, . _ - only."
 msgstr ""
 
 #: progs/settings-compute.inc
+#, c-format
+msgid "Base rootfs image:  < %.48s >  (%d available, d: download)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%llu core (%s)"
+msgid_plural "%llu cores (%s)"
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings-compute.inc
 msgid "not listed by storage"
 msgstr ""
 
@@ -12175,18 +12374,6 @@ msgstr ""
 #, c-format
 msgid "Volume '%.32s' is not mounted yet — press m to mount it before saving."
 msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Base rootfs image:  < %.48s >  (%d available, d: download)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%llu core (%s)"
-msgid_plural "%llu cores (%s)"
-msgstr[0] ""
-msgstr[1] ""
 
 #: progs/settings-compute.inc
 msgid "Invalid container name."
@@ -12623,7 +12810,12 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Default working container set to '%.40s'."
+msgid "Start VM failed: %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Started VM '%.32s'."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12644,16 +12836,6 @@ msgstr ""
 #: progs/settings-compute.inc
 #, c-format
 msgid "Image '%.32s' [%s] (imported %.20s, from %.60s)."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Start VM failed: %.120s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Started VM '%.32s'."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -12781,21 +12963,6 @@ msgid "Paired compute client %.40s."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Compute HTTPS API port (1..65535): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "The port must be a number from 1 to 65535."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid ""
-"Compute HTTPS API port set to %ld (served from the API's next start); "
-"updating firewall..."
-msgstr ""
-
-#: progs/settings-compute.inc
 msgid "Compute Node status unavailable."
 msgstr ""
 
@@ -12904,6 +13071,11 @@ msgstr ""
 #: progs/settings-compute.inc
 #, c-format
 msgid "Stop VM '%.32s' (s) before removing it."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Default working container set to '%.40s'."
 msgstr ""
 
 #: progs/settings-compute.inc progs/settings.c
@@ -13405,6 +13577,10 @@ msgid "%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
+msgid "Copied system summary to clipboard."
+msgstr ""
+
+#: progs/settings-hwinfo.inc
 msgid "System Overview"
 msgstr ""
 
@@ -13502,10 +13678,6 @@ msgid "Firmware & DMI"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "Copied system summary to clipboard."
-msgstr ""
-
-#: progs/settings-hwinfo.inc
 #, c-format
 msgid "Live curve: %.28s / %.36s = %.1f %s  (min %.1f, max %.1f %s)"
 msgstr ""
@@ -13585,7 +13757,15 @@ msgid "Could not apply charging limits"
 msgstr ""
 
 #: progs/settings-power.inc
+msgid "Charging control paused for sleep"
+msgstr ""
+
+#: progs/settings-power.inc
 msgid "Charging status unavailable"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Charging allowed at the restored current"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -13596,6 +13776,11 @@ msgstr ""
 #: progs/settings-power.inc
 #, c-format
 msgid "%s: %s (limit %d%%)"
+msgstr ""
+
+#: progs/settings-power.inc
+#, c-format
+msgid "%s: %s (requested %d%%, not confirmed)"
 msgstr ""
 
 #. TRANSLATORS: r is the r key; keep it.
@@ -13812,6 +13997,35 @@ msgid "not reported"
 msgstr ""
 
 #: progs/settings-power.inc
+msgid "Battery longevity"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Standard charging"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Charging profile"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Charge start threshold"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Charge stop threshold"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "not set for manual charging"
+msgstr ""
+
+#: progs/settings-power.inc
+#, c-format
+msgid "%d%% saved for manual charging"
+msgstr ""
+
+#: progs/settings-power.inc
 #, c-format
 msgid " (%dh %02dm remaining)"
 msgstr ""
@@ -13907,6 +14121,16 @@ msgstr ""
 #: progs/settings-power.inc
 #, c-format
 msgid "start %d%%, stop %d%%"
+msgstr ""
+
+#: progs/settings-power.inc
+#, c-format
+msgid "stop %d%%"
+msgstr ""
+
+#: progs/settings-power.inc
+#, c-format
+msgid "requested %d%%, not confirmed"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -14151,6 +14375,11 @@ msgstr ""
 
 #: progs/settings-theme.inc
 msgid "Colors saved and applied. Reopen foot windows for the new colors."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Could not list VM configurations: %.100s"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -14505,6 +14734,10 @@ msgid "Tip: Left/Right toggles options, Enter edits or saves, Esc cancels."
 msgstr ""
 
 #: progs/settings-vm.inc
+msgid "Create the Maintenance Windows partition first."
+msgstr ""
+
+#: progs/settings-vm.inc
 #, c-format
 msgid "Stop VM '%.40s' (press s) before removing it."
 msgstr ""
@@ -14523,10 +14756,6 @@ msgstr ""
 #: progs/settings-vm.inc
 #, c-format
 msgid "Removing VM app '%.40s'..."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Create the Maintenance Windows partition first."
 msgstr ""
 
 #: progs/settings-vm.inc progs/settings.c
@@ -14704,22 +14933,22 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"While this computer is shown elsewhere, its own screens are off; they come "
-"back when that ends."
+"While this computer is shown elsewhere, its own screens show the panel and "
+"its speakers are silent."
 msgstr ""
 
 #: progs/settings.c
-msgid "off: the picture is only there"
+msgid "the panel: picture and sound only there"
 msgstr ""
 
 #: progs/settings.c
 msgid ""
-"While this computer is shown elsewhere, that is one more screen beside its "
-"own."
+"While this computer is shown elsewhere, its desktop and sound are here too; "
+"there is one more screen of it."
 msgstr ""
 
 #: progs/settings.c
-msgid "on: one more screen there"
+msgid "the desktop too: one more screen there"
 msgstr ""
 
 #: progs/settings.c
@@ -14752,10 +14981,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Start the shared Wayland desktop after boot."
-msgstr ""
-
-#: progs/settings.c
-msgid "Gaming"
 msgstr ""
 
 #: progs/settings.c
@@ -15675,6 +15900,34 @@ msgstr ""
 msgid "Punctuation width key"
 msgstr ""
 
+#: progs/settings.c
+msgid "No lock key."
+msgstr ""
+
+#: progs/settings.c
+msgid "No lock key: auto-lock still locks."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s: none, saved; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s: saved; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s: none, saved and applied."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s: saved and applied."
+msgstr ""
+
 #. TRANSLATORS: %s is a row's label (Lock key); Ctrl, Alt, Super and Esc are key names; keep them.
 #: progs/settings.c
 #, c-format
@@ -15731,6 +15984,7 @@ msgstr ""
 msgid "(a file of its own)"
 msgstr ""
 
+#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid ""
 "Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: "
@@ -16041,6 +16295,15 @@ msgid "Making the boot image (locachy-boot)..."
 msgstr ""
 
 #: progs/settings.c
+msgid "Boot image made: the next start uses it."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not make the boot image; see %s."
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "High threat level: only the password unlocks. Set the threat level to low "
 "first."
@@ -16142,24 +16405,6 @@ msgid "Stop command completed."
 msgstr ""
 
 #: progs/settings.c
-msgid "sshd port (1-65535): "
-msgstr ""
-
-#: progs/settings.c
-msgid "sshd port unchanged."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Invalid sshd port: %.32s (use 1-65535)."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "sshd port set to %d."
-msgstr ""
-
-#: progs/settings.c
 msgid ""
 "Enter again: regenerate sshd host key (clients must remove the old "
 "known_hosts entry)."
@@ -16215,14 +16460,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "No authorized public keys yet."
-msgstr ""
-
-#: progs/settings.c
-msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
-msgstr ""
-
-#: progs/settings.c
-msgid "No key added."
 msgstr ""
 
 #: progs/settings.c
@@ -16352,6 +16589,14 @@ msgid "Imported SSH public key (%.48s)."
 msgstr ""
 
 #: progs/settings.c
+msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
+msgstr ""
+
+#: progs/settings.c
+msgid "No key added."
+msgstr ""
+
+#: progs/settings.c
 msgid "Receive SSH public key"
 msgstr ""
 
@@ -16407,48 +16652,6 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/settings.c
-msgid "Enter again: cancel the armed offline shrink plan."
-msgstr ""
-
-#: progs/settings.c
-msgid "Cancelling the armed shrink plan..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not cancel the shrink plan: %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Finishing Maintenance Windows setup on %.40s..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Creating Maintenance Windows partition (%d GiB)..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not create Maintenance Windows: %s"
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter again: reclaim the Windows partition (the second Enter removes it)"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not reclaim Maintenance Windows: %s"
-msgstr ""
-
-#: progs/settings.c
-msgid "Reclaiming Maintenance Windows partition..."
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "Could not heal UEFI boot order: %s"
 msgstr ""
@@ -16493,6 +16696,48 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Restarting into Windows..."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter again: reclaim the Windows partition (the second Enter removes it)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not reclaim Maintenance Windows: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Reclaiming Maintenance Windows partition..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter again: cancel the armed offline shrink plan."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not cancel the shrink plan: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Cancelling the armed shrink plan..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not create Maintenance Windows: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Finishing Maintenance Windows setup on %.40s..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Creating Maintenance Windows partition (%d GiB)..."
 msgstr ""
 
 #: progs/settings.c
@@ -16756,15 +17001,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Wait: the repositories' job is still running."
-msgstr ""
-
-#: progs/settings.c
-msgid "Boot image made: the next start uses it."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not make the boot image; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -17135,12 +17371,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
-"the boot lock on first."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
 "Secure Boot keys enrolled. At the next start the passphrase is asked once; "
 "the TPM is bound to the new keys then."
 msgstr ""
@@ -17328,11 +17558,20 @@ msgid "This machine has no tablet mode"
 msgstr ""
 
 #: progs/settings.c
+msgid "This machine has no tablet mode."
+msgstr ""
+
+#: progs/settings.c
 msgid "Automatic rotation"
 msgstr ""
 
 #: progs/settings.c
 msgid "No built-in devices are declared"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"No built-in devices are declared in the machine profile (internal_input)."
 msgstr ""
 
 #: progs/settings.c
@@ -17470,6 +17709,19 @@ msgid "Bluetooth devices"
 msgstr ""
 
 #: progs/settings.c
+msgid "Enter: open bluetui"
+msgstr ""
+
+#: progs/settings.c
+msgid "service off"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Bluetooth tools are not installed: the Bluetooth tools line installs them."
+msgstr ""
+
+#: progs/settings.c
 msgid "Bluetooth devices: bluetui closed."
 msgstr ""
 
@@ -17478,15 +17730,11 @@ msgid "Bluetooth devices: bluetui did not finish."
 msgstr ""
 
 #: progs/settings.c
+msgid "Bluetooth service is off: switch it on above before opening devices."
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: open bluetui"
-msgstr ""
-
-#: progs/settings.c
-msgid "service off"
 msgstr ""
 
 #: progs/settings.c
@@ -18288,6 +18536,12 @@ msgid "Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
+"the boot lock on first."
+msgstr ""
+
+#: progs/settings.c
 msgid "TPM disk auto-unlock"
 msgstr ""
 
@@ -19076,15 +19330,17 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "ranking: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "rebuilding: %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "(Enter: rebuild & verify)"
-msgstr ""
-
-#: progs/settings.c
-msgid "not verified here yet"
+#, c-format
+msgid "ranked %s"
 msgstr ""
 
 #: progs/settings.c
@@ -19093,8 +19349,11 @@ msgid "verified %s"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "ranking: %s"
+msgid "not ranked here yet"
+msgstr ""
+
+#: progs/settings.c
+msgid "not verified here yet"
 msgstr ""
 
 #: progs/settings.c
@@ -19102,12 +19361,7 @@ msgid "(Enter: rank them again)"
 msgstr ""
 
 #: progs/settings.c
-msgid "not ranked here yet"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "ranked %s"
+msgid "(Enter: rebuild & verify)"
 msgstr ""
 
 #: progs/settings.c
@@ -19154,23 +19408,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Enter: request full charge"
-msgstr ""
-
-#: progs/settings.c
-msgid "Charge start threshold"
-msgstr ""
-
-#: progs/settings.c
-msgid "Charge stop threshold"
-msgstr ""
-
-#: progs/settings.c
-msgid "not set for manual charging"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%d%% saved for manual charging"
 msgstr ""
 
 #: progs/settings.c
@@ -19321,6 +19558,11 @@ msgid "%s: not in %.200s%s%.160s."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "Optional components: %s."
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "No camera: face recognition needs one (an infrared one, as for Windows "
 "Hello)."
@@ -19429,6 +19671,11 @@ msgstr ""
 msgid ""
 "Tor through bridges: all the network goes through Tor, Tor through the "
 "bridges."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change %.60s (invalid UUID)."
 msgstr ""
 
 #: progs/settings.c
@@ -19572,11 +19819,6 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Optional components: %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
 msgid "NVIDIA driver: %s. Press Enter to apply."
 msgstr ""
 
@@ -19646,10 +19888,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "SSH server (sshd) set to Tailscale only (blocked while Tor is on)."
-msgstr ""
-
-#: progs/settings.c
-msgid "This machine has no tablet mode."
 msgstr ""
 
 #: progs/settings.c
@@ -19741,11 +19979,6 @@ msgid "Windows 11 ISO download language set to %s."
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"No built-in devices are declared in the machine profile (internal_input)."
-msgstr ""
-
-#: progs/settings.c
 msgid "Enter: choose the time zone."
 msgstr ""
 
@@ -19794,48 +20027,11 @@ msgid "Delete again: remove it, with what only it needs."
 msgstr ""
 
 #: progs/settings.c
-msgid "No lock key."
-msgstr ""
-
-#: progs/settings.c
-msgid "No lock key: auto-lock still locks."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: none, saved; not in effect: %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: saved; not in effect: %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: none, saved and applied."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: saved and applied."
-msgstr ""
-
-#: progs/settings.c
 msgid "Left/Right: change   Enter or Esc: done"
 msgstr ""
 
 #: progs/settings.c
 msgid "Left/Right: choose   Enter: do it   Esc: leave it"
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Bluetooth tools are not installed: the Bluetooth tools line installs them."
-msgstr ""
-
-#: progs/settings.c
-msgid "Bluetooth service is off: switch it on above before opening devices."
 msgstr ""
 
 #: progs/settings.c
@@ -20246,6 +20442,10 @@ msgstr ""
 msgid "Cannot queue paste"
 msgstr ""
 
+#: progs/term.c
+msgid "Select line"
+msgstr ""
+
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Color: %s"
@@ -20378,6 +20578,10 @@ msgid ""
 "Discard, Esc: Cancel"
 msgstr ""
 
+#: progs/view-pdf-ui.inc
+msgid "The target changed; choose the name again to confirm it."
+msgstr ""
+
 #. TRANSLATORS: the first %.200s is the file path; the second is the reason.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -20386,8 +20590,12 @@ msgid ""
 "location."
 msgstr ""
 
-#. TRANSLATORS: %.200s is the file name.
-#: progs/view-pdf-ui.inc progs/view.c
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "Cannot save %.200s: %.200s"
+msgstr ""
+
+#: progs/view-pdf-ui.inc
 #, c-format
 msgid "Saved %.200s."
 msgstr ""
@@ -20411,12 +20619,6 @@ msgstr ""
 msgid "%.200s cannot be a file's name here."
 msgstr ""
 
-#. TRANSLATORS: %.200s is the file path; %s is the system error message.
-#: progs/view-pdf-ui.inc
-#, c-format
-msgid "File not saved: %.200s: %s."
-msgstr ""
-
 #. TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -20433,15 +20635,15 @@ msgstr ""
 msgid "Image [%d x %d] saved to PNG file."
 msgstr ""
 
-#. TRANSLATORS: %.200s is the file path.
-#: progs/view-pdf-ui.inc
-#, c-format
-msgid "The path %.200s is too long."
-msgstr ""
-
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Exporting to %.200s ..."
+msgstr ""
+
+#. TRANSLATORS: %.200s is the file path; %s is the system error message.
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "File not saved: %.200s: %s."
 msgstr ""
 
 #: progs/view-pdf-ui.inc
@@ -20563,10 +20765,15 @@ msgstr ""
 msgid "Gray"
 msgstr ""
 
-#. TRANSLATORS: %s is the system error message (strerror).
+#: progs/view.c
+msgid "Out of memory drawing the document."
+msgstr ""
+
 #: progs/view.c
 #, c-format
-msgid "Cannot start the document renderer: %s."
+msgid ""
+"Cannot display the document layout: %s. Try a smaller zoom or turn off "
+"Continuous."
 msgstr ""
 
 #: progs/view.c
@@ -20586,10 +20793,20 @@ msgstr ""
 msgid "The document renderer stopped; it was started again."
 msgstr ""
 
+#. TRANSLATORS: %s is the system error message (strerror).
+#: progs/view.c
+#, c-format
+msgid "Cannot start the document renderer: %s."
+msgstr ""
+
 #. TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer.
 #: progs/view.c
 #, c-format
 msgid "Could not open %.200s. Reason: %.200s"
+msgstr ""
+
+#: progs/view.c
+msgid "Out of memory."
 msgstr ""
 
 #: progs/view.c
@@ -20711,6 +20928,10 @@ msgstr ""
 msgid "it has no pages"
 msgstr ""
 
+#: progs/view.c
+msgid "the document exceeds the page limit"
+msgstr ""
+
 #. TRANSLATORS: %.200s is the file name; %d is the page count.
 #: progs/view.c
 #, c-format
@@ -20718,6 +20939,10 @@ msgid "Could not open %.200s. Reason: no memory for %d page"
 msgid_plural "Could not open %.200s. Reason: no memory for %d pages"
 msgstr[0] ""
 msgstr[1] ""
+
+#: progs/view.c
+msgid "Markdown formatting is unavailable. Opened as plain text."
+msgstr ""
 
 #. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
 #: progs/view.c
@@ -20729,10 +20954,24 @@ msgstr ""
 msgid "invalid page size"
 msgstr ""
 
+#: progs/view.c
+msgid "the visible images exceed the raster cache limit"
+msgstr ""
+
 #. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
 #: progs/view.c
 #, c-format
 msgid "Cannot find the margins of page %d: %.200s"
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Cannot search page %d: %.200s"
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Cannot collect the selected text: %s."
 msgstr ""
 
 #: progs/view.c
@@ -20749,14 +20988,6 @@ msgstr ""
 msgid "This document has no embedded files."
 msgstr ""
 
-#: progs/view.c
-msgid "The document list is too large."
-msgstr ""
-
-#: progs/view.c
-msgid "Out of memory."
-msgstr ""
-
 #. TRANSLATORS: the first %s is the embedded file's name; the second is its size in bytes.
 #: progs/view.c
 #, c-format
@@ -20767,33 +20998,16 @@ msgstr ""
 msgid "Fonts"
 msgstr ""
 
-#: progs/view.c
-#, c-format
-msgid "Cannot export: %.200s"
-msgstr ""
-
-#. TRANSLATORS: %.200s is the file name.
-#: progs/view.c
-#, c-format
-msgid "Exported to %.200s."
-msgstr ""
-
-#. TRANSLATORS: %.200s is the file path; %s is the system error message.
-#: progs/view.c
-#, c-format
-msgid "Cannot write %.200s: %s."
-msgstr ""
-
-#. TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer.
-#: progs/view.c
-#, c-format
-msgid "Cannot save %.200s: %.200s"
-msgstr ""
-
-#. TRANSLATORS: %.200s is the reason from the renderer.
+#. TRANSLATORS: %.200s is the reason the renderer kept the old layout.
 #: progs/view.c
 #, c-format
 msgid "Cannot lay the document out again: %.200s"
+msgstr ""
+
+#. TRANSLATORS: %.200s is why the new layout is unusable.
+#: progs/view.c
+#, c-format
+msgid "Cannot lay the document out again: %.200s. The document was closed."
 msgstr ""
 
 #: progs/view.c
@@ -20807,6 +21021,16 @@ msgstr[1] ""
 #: progs/view.c
 #, c-format
 msgid "Cannot follow the link %.200s."
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Cannot anchor the bookmark on page %d: %.200s"
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Only the first %d entries are listed."
 msgstr ""
 
 #. TRANSLATORS: %.80s is the rejected value; %.200s is the reason from the renderer.
@@ -20827,6 +21051,10 @@ msgstr ""
 
 #: progs/view.c
 msgid "No matches found"
+msgstr ""
+
+#: progs/view.c
+msgid "Some pages could not be searched"
 msgstr ""
 
 #: progs/view.c
@@ -21083,11 +21311,39 @@ msgstr ""
 msgid "%.100s is not a value in the range."
 msgstr ""
 
+#: progs/view.c
+#, c-format
+msgid "Refused link with unsupported scheme: %.200s."
+msgstr ""
+
 #. TRANSLATORS: %.200s is the external URL or target.
 #. TRANSLATORS: %.200s is the folder path.
 #: progs/view.c
 #, c-format
 msgid "Cannot open %.200s."
+msgstr ""
+
+#: progs/view.c
+msgid "Select zooming area. Right-click to zoom out."
+msgstr ""
+
+#: progs/view.c
+msgid "Draw a rectangle around the text/graphics to copy."
+msgstr ""
+
+#: progs/view.c
+msgid "Select text"
+msgstr ""
+
+#. TRANSLATORS: Esc is the Escape key; keep it.
+#: progs/view.c
+msgid ""
+"Draw a rectangle around the table, then click near edges to divide up; press "
+"Esc to clear."
+msgstr ""
+
+#: progs/view.c
+msgid "Click to see the magnified view."
 msgstr ""
 
 #: progs/view.c
@@ -21327,6 +21583,10 @@ msgid "Only a PDF's changes can be saved."
 msgstr ""
 
 #: progs/view.c
+msgid "This document has no forms."
+msgstr ""
+
+#: progs/view.c
 msgid "Choose a document to open."
 msgstr ""
 
@@ -21338,6 +21598,10 @@ msgstr ""
 #: progs/view.c
 #, c-format
 msgid "Opening %.200s in the file manager."
+msgstr ""
+
+#: progs/view.c
+msgid "Wait for the document to finish reflowing before adding a bookmark."
 msgstr ""
 
 #. TRANSLATORS: %d is the page number (default bookmark title).
@@ -21374,32 +21638,21 @@ msgid "Go to page (1 to %d):"
 msgstr ""
 
 #: progs/view.c
-msgid "Select text"
+msgid "Image copying is unavailable: PNG support is not built in."
 msgstr ""
 
-#: progs/view.c
-msgid "Select zooming area. Right-click to zoom out."
-msgstr ""
-
-#: progs/view.c
-msgid "Draw a rectangle around the text/graphics to copy."
-msgstr ""
-
-#. TRANSLATORS: Esc is the Escape key; keep it.
-#: progs/view.c
-msgid ""
-"Draw a rectangle around the table, then click near edges to divide up; press "
-"Esc to clear."
-msgstr ""
-
-#: progs/view.c
-msgid "Click to see the magnified view."
-msgstr ""
-
-#. TRANSLATORS: the two %d values are the image width and height in pixels.
 #: progs/view.c
 #, c-format
-msgid "The clipboard takes text only: the image [%d x %d] was not copied."
+msgid "Could not capture the image: %s"
+msgstr ""
+
+#: progs/view.c
+msgid "Image copied to the clipboard."
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Image not copied: %s"
 msgstr ""
 
 #. TRANSLATORS: o is the key in the file manager; keep it.
@@ -21442,10 +21695,6 @@ msgstr ""
 
 #: progs/view.c
 msgid "There is nothing to undo."
-msgstr ""
-
-#: progs/view.c
-msgid "This document has no forms."
 msgstr ""
 
 #: progs/view.c
@@ -21655,11 +21904,23 @@ msgid "Thumbs"
 msgstr ""
 
 #: progs/view.c
-msgid "Information"
+msgid "No bookmarks"
+msgstr ""
+
+#: progs/view.c
+msgid "No annotations"
+msgstr ""
+
+#: progs/view.c
+msgid "No signatures"
 msgstr ""
 
 #: progs/view.c
 msgid "Signatures"
+msgstr ""
+
+#: progs/view.c
+msgid "Information"
 msgstr ""
 
 #. TRANSLATORS: an image's size in pixels and its megapixels.
@@ -21709,14 +21970,6 @@ msgid "Not a PDF"
 msgstr ""
 
 #: progs/view.c
-msgid "No bookmarks"
-msgstr ""
-
-#: progs/view.c
-msgid "No signatures"
-msgstr ""
-
-#: progs/view.c
 msgid "Reading the signatures..."
 msgstr ""
 
@@ -21725,5 +21978,28 @@ msgid "Looking for annotations..."
 msgstr ""
 
 #: progs/view.c
-msgid "No annotations"
+msgid "The document list is too large."
+msgstr ""
+
+#: progs/view.c
+msgid "The renderer result exceeds the viewer's limits."
+msgstr ""
+
+#: progs/view.c
+msgid "The renderer returned invalid data."
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Cannot export: %.200s"
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Exported to %.200s."
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "Cannot write %.200s: %s."
 msgstr ""

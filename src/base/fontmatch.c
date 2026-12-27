@@ -46,7 +46,6 @@ struct glyph_entry {
     FT_UInt glyph_id;
     int px;
     uint32_t stamp;
-    uint8_t *alpha_buf;
     struct font_glyph glyph;
 };
 
@@ -82,7 +81,7 @@ void font_set_free(struct font_set *set)
     if (!set) return;
     if (set->glyphs) {
         for (int i = 0; i < GLYPH_CACHE; i++) {
-            free(set->glyphs[i].alpha_buf);
+            free((void *)set->glyphs[i].glyph.alpha);
         }
         free(set->glyphs);
     }
@@ -256,20 +255,15 @@ const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_
     FT_Bitmap *bm = &slot->bitmap;
     uint8_t *buf = NULL;
     if (normalize_bitmap(set->library, bm, &buf) != 0) return NULL;
-    free(victim->alpha_buf);
-    victim->face = face;
-    victim->glyph_id = glyph;
-    victim->px = eff_px;
-    victim->stamp = ++set->glyph_clock;
-    victim->alpha_buf = buf;
-    victim->glyph.width = buf ? (uint16_t)bm->width : 0;
-    victim->glyph.rows = buf ? (uint16_t)bm->rows : 0;
-    victim->glyph.left = base_clamp(slot->bitmap_left, INT16_MIN, INT16_MAX);
-    victim->glyph.top = base_clamp(slot->bitmap_top, INT16_MIN, INT16_MAX);
+    free((void *)victim->glyph.alpha);
     FT_Pos advance = slot->advance.x / 64 + (slot->advance.x % 64 > 0);
-    victim->glyph.advance_x = advance < INT16_MIN ? INT16_MIN : advance > INT16_MAX ? INT16_MAX : advance;
-    victim->glyph.has_advance = slot->advance.x != 0 ? 1 : 0;
-    victim->glyph.alpha = buf;
+    *victim = (struct glyph_entry){ .face = face, .glyph_id = glyph, .px = eff_px, .stamp = ++set->glyph_clock,
+        .glyph = { .width = buf ? (uint16_t)bm->width : 0, .rows = buf ? (uint16_t)bm->rows : 0,
+            .left = base_clamp(slot->bitmap_left, INT16_MIN, INT16_MAX),
+            .top = base_clamp(slot->bitmap_top, INT16_MIN, INT16_MAX),
+            .advance_x = advance < INT16_MIN ? INT16_MIN : advance > INT16_MAX ? INT16_MAX : advance,
+            .has_advance = slot->advance.x != 0, .alpha = buf },
+    };
     return &victim->glyph;
 }
 
@@ -308,8 +302,11 @@ int font_mono_reload(void)
     return 0;
 }
 
+#endif
+
 int font_lang_present(const char *lang)
 {
+#ifdef CONFIG_FREETYPE
     FcConfig *config = FcInitLoadConfigAndFonts();
     if (!config) return -1;
     FcPattern *pattern = FcPatternCreate();
@@ -327,14 +324,8 @@ int font_lang_present(const char *lang)
     if (pattern) FcPatternDestroy(pattern);
     FcConfigDestroy(config);
     return present;
-}
-
 #else
-
-int font_lang_present(const char *lang)
-{
     (void)lang;
     return -1;
-}
-
 #endif
+}

@@ -19,10 +19,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -93,6 +93,8 @@ static int opens_disk(const char *pw)
 
 int main(int argc, char **argv)
 {
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        fprintf(stderr, "locachy-duress: cannot disable process dumps: %s\n", strerror(errno));
     if (argc != 2) {
         fprintf(stderr, "usage: locachy-duress status | set | clear\n");
         return 2;
@@ -126,16 +128,14 @@ int main(int argc, char **argv)
      * passwd entry of uid DURESS_USER_UID (made by locachy-setup), as lock and
      * settings look it up. Without it the login password cannot be ruled out,
      * so nothing is asked and nothing is set (fail closed). */
-    struct passwd *pw = getpwuid(DURESS_USER_UID);
-    char user[256];
-    if (!pw || !pw->pw_name || !pw->pw_name[0] || strlen(pw->pw_name) >= sizeof user) {
+    struct base_user user;
+    if (base_user(DURESS_USER_UID, &user) < 0 || !user.name[0]) {
         fprintf(stderr, "locachy-duress: there is no primary user (uid %d) whose login password a duress password "
                         "must differ from; create it with locachy-setup first. Not set.\n", DURESS_USER_UID);
         return 1;
     }
-    snprintf(user, sizeof user, "%s", pw->pw_name);
     char first[256], second[256];
-    int result = 1;
+    int result = 1, login;
     if (read_hidden("Duress password: ", first, sizeof first) < 0 ||
         read_hidden("Again: ", second, sizeof second) < 0) {
         fprintf(stderr, "locachy-duress: no terminal to ask on\n");
@@ -143,8 +143,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "They differ. Not set.\n");
     } else if (strlen(first) < DURESS_MIN_LENGTH) {
         fprintf(stderr, "Shorter than %d characters. Not set.\n", DURESS_MIN_LENGTH);
-    } else if (duress_login_check(user, first) != 0) {
-        fprintf(stderr, "That is the login password (or it cannot be checked): it would unlock, never wipe. Not set.\n");
+    } else if ((login = duress_login_check(user.name, first)) != 0) {
+        fputs(login < 0 ? "locachy-duress: cannot verify against the login password. Not set.\n" :
+                         "That is the login password: it would unlock, never wipe. Not set.\n", stderr);
     } else {
         int disk = opens_disk(first);
         if (disk > 0) {

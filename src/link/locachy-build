@@ -87,18 +87,16 @@ need_builder() { [ -n "$key_uid" ] || { getent passwd "$user" >/dev/null && [ -d
 
 # End keyboxd daemons and clean stale locks before/after keyring access.
 keyring_open() {
-    if [ -n "$key_uid" ]; then
-        as_builder install -d -m 0700 .gnupg
-    else
-        as_builder install -d -m 0700 "$home/.gnupg"
-    fi
+    local gnupg=$home/.gnupg
+    [ -z "$key_uid" ] || gnupg=.gnupg
+    as_builder install -d -m 0700 "$gnupg"
     keyring_close
     find "$home/.gnupg" -maxdepth 2 -type f \( -name '*.lock' -o -name '.#lk*' \) -delete
 }
 keyring_close() {
     as_builder gpgconf --kill all >/dev/null 2>&1 || true
     if [ -n "${1:-}" ]; then
-        gpgconf --homedir "$1" --kill all 2>/dev/null || true
+        as_builder gpgconf --homedir "$1" --kill all 2>/dev/null || true
         rm -rf -- "$1"
     fi
 }
@@ -113,12 +111,9 @@ ask_trust() {
     *) echo "$key: not trusted"; status=1; return 1 ;;
     esac
 }
-# $key is trusted: no longer one a build stopped for.
-trusted_now() { [ ! -f "$bdir/untrusted-keys" ] || sed -i "/ $key\$/d" "$bdir/untrusted-keys"; }
-
 ring_has_fingerprint() {
     full_fingerprint "$1" || return 1
-    gpg --homedir "$keyring" --batch --with-colons --fingerprint "$1" 2>/dev/null |
+    as_builder gpg --homedir "$keyring" --batch --with-colons --fingerprint "$1" 2>/dev/null |
         awk -F: -v key="$1" '$1 == "fpr" && $10 == key { found = 1 } END { exit !found }'
 }
 
@@ -131,6 +126,11 @@ sources_out=
 aur_runner=() # --check-keys runs the lookup as the build user in locachy-net
 check_keys() {
     local name key needed upstream signed
+    # The local recipe's SRCINFO needs the same fingerprint checks as the AUR report.
+    if [ "$#" -gt 0 ]; then
+        check_keys < <(awk -v name="$1" '$1 == "validpgpkeys" {print name, $3}' "$2" | sort -u)
+        return
+    fi
     while read -r name key needed upstream signed; do
         [ -n "$key" ] || continue
         full_fingerprint "$key" || die "$name: invalid source PGP fingerprint $key (validpgpkeys takes full fingerprints)"
@@ -252,7 +252,7 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
     if [ "$install_deps" = 1 ]; then
         for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
             case $f in *-debug-*) continue ;; esac
-            [ ! -f "$f" ] || pacman -U --noconfirm --ask 4 --asdeps "$f"
+            [ ! -f "$f" ] || [ -L "$f" ] || pacman -U --noscriptlet --noconfirm --ask 4 --asdeps "$f"
         done
     fi
 }
@@ -263,7 +263,8 @@ aur_install() { # [PIKAUR-ARGS...] -- PKG...: each PKG not installed yet, in ord
     shift
     for pkg in "$@"; do
         [ -n "$pkg" ] || continue
-        pacman -T "$pkg" >/dev/null 2>&1 && continue
+        valid_name "$pkg" || die "not a package name: $pkg"
+        pacman -T -- "$pkg" >/dev/null 2>&1 && continue
         "$tool" -S --aur --noconfirm "${args[@]}" "${builds_as[@]}" "$pkg"
     done
 }
@@ -280,26 +281,35 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     builds_as=(--user-id "$uid" --group-id "$gid" --home-dir "$home" --build-gpgdir "$home/.gnupg")
     tool= built=("$out")
     [ -z "$prepare" ] || built=()
+    recipe_srcinfo() { as_builder bash -c 'cd -- "$1" && exec makepkg --printsrcinfo' bash "$1"; }
+    copy_aur_outputs() { # optional strict mode: an explicitly requested build must yield packages
+        local files=("$home"/.cache/pikaur/pkg/*.pkg.tar.zst) f
+        if [ "${1:-}" = --required ]; then cp -f -- "${files[@]}" "$handover/"; return; fi
+        for f in "${files[@]}"; do [ ! -f "$f" ] || cp -f -- "$f" "$handover/" || return; done
+    }
     build_one() { # PKG [DEST] [MAKEPKG-ARGS...]
-        local pkg=$1 dest=${2:-$handover} d f info repo_deps aur_deps src="$home/bootstrap/$1"
+        local pkg=$1 dest=${2:-$handover} d f info repo_deps aur_deps src
+        valid_name "$pkg" || die "not a package name: $pkg"
+        src="$home/bootstrap/$pkg"
         shift $(( $# >= 2 ? 2 : 1 ))
         echo "== locachy-build: $pkg ($(date +%T))"
-        rm -rf "$src"
+        rm -rf -- "$src"
         as_builder mkdir -p "$home/bootstrap"
-        as_builder git clone -q --depth=1 "https://aur.archlinux.org/$pkg.git" "$src"
-        info=$(as_builder bash -c "cd '$src' && makepkg --printsrcinfo")
-        check_keys < <(awk -v name="$pkg" '$1 == "validpgpkeys" {print name, $3}' <<<"$info" | sort -u)
+        as_builder git clone -q --depth=1 -- "https://aur.archlinux.org/$pkg.git" "$src"
+        info=$(recipe_srcinfo "$src")
+        check_keys "$pkg" /dev/stdin <<<"$info"
         [ "$untrusted" = 0 ] || exit 3
         # makepkg --nocheck below: what only its check() needs stays out.
         missing_deps <(grep -v '^[[:space:]]*checkdepends' <<<"$info") || die "$pkg: cannot read what its build installs"
-        [ "${#repo_deps[@]}" -eq 0 ] || pacman --noconfirm -S --needed --asdeps "${repo_deps[@]}"
+        [ "${#repo_deps[@]}" -eq 0 ] || pacman --noconfirm -S --needed --noscriptlet --asdeps -- "${repo_deps[@]}"
         for d in "${aur_deps[@]}"; do
             d=${d%%[<>=]*}
+            valid_name "$d" || die "not a package name: $d"
             [ -n "$(tx_run newest-built "$d" "$dest" "${built[@]}")" ] || build_one "$d" "$dest" "$@"
             f=$(tx_run newest-built "$d" "$dest" "${built[@]}")
-            [ -n "$f" ] && pacman -U ${prepare:+--noscriptlet} --noconfirm --asdeps "$f"
+            [ -n "$f" ] && pacman -U --noscriptlet --noconfirm --asdeps "$f"
         done
-        as_builder env PKGDEST="$dest" bash -c 'cd "$1" && shift && exec makepkg -f --noconfirm --nocheck "$@"' bash "$src" "$@"
+        as_builder env PKGDEST="$dest" bash -c 'cd -- "$1" && shift && exec makepkg -f --noconfirm --nocheck "$@"' bash "$src" "$@"
     }
     probe_aur_tool() { # [--ensure [MAKEPKG-ARGS...]]: tool, a runnable pikaur (--ensure: made by makepkg if need be)
         local t tool_out f
@@ -396,7 +406,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
                 cp -a -- "$recipe." "$src"
                 chown -hR "$user:$user" "$src"
                 # Only the build user sources a recipe, as in its build.
-                as_builder bash -c 'cd "$1" && makepkg --printsrcinfo' bash "$src" >"$src.srcinfo"
+                recipe_srcinfo "$src" >"$src.srcinfo"
                 missing_deps "$src.srcinfo"
                 rm -rf "$src" "$src.srcinfo"
                 # Only what the repositories have is downloaded.
@@ -437,7 +447,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # Even --printsrcinfo sources PKGBUILD: only the build user runs it,
         # in the isolated root. No host-side shell evaluation of recipes.
         # A metadata error is a build failure, not a scheduler status.
-        as_builder bash -c 'cd "$1" && makepkg --printsrcinfo' bash "$src" > /run/locachy-local.srcinfo || exit 1
+        recipe_srcinfo "$src" >/run/locachy-local.srcinfo || exit 1
         missing_deps /run/locachy-local.srcinfo || die "$name: cannot read what its build installs"
         if [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ] && [ "${#aur_deps[@]}" -gt 0 ]; then
             printf 'locachy-build: %s: serial dependency resolution required: %s\n' "$name" "${aur_deps[*]}"
@@ -465,15 +475,13 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             run_aur_capture keys "the AUR did not answer for: ${aur_deps[*]}" keys "${aur_deps[@]}"
             check_keys <<<"$keys"
         fi
-        check_keys < <(awk -v name="$name" '$1 == "validpgpkeys" {print name, $3}' /run/locachy-local.srcinfo | sort -u)
+        check_keys "$name" /run/locachy-local.srcinfo
         [ "$untrusted" = 0 ] || exit 3
         if [ "${#aur_deps[@]}" -gt 0 ]; then
             probe_aur_tool --ensure
             reset_pikaur_home
             aur_install -- "${aur_deps[@]}"
-            for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
-                [ ! -f "$f" ] || cp -f "$f" "$handover/"
-            done
+            copy_aur_outputs
         fi
         makepkg_cfg_args=()
         if [ -n "$build_jobserver" ]; then
@@ -587,7 +595,7 @@ MAKE
         done <<<"$asked"
         [ "${#rest[@]}" -eq 0 ] ||
             "$tool" -Sw --aur --noconfirm "${builds_as[@]}" "${rebuild[@]}" "${aur_makepkg_args[@]}" "${rest[@]}"
-        cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
+        copy_aur_outputs --required
     else
         for pkg in "$@"; do
             build_one "$pkg" "$handover" "${makepkg_cfg_args[@]}"
@@ -647,10 +655,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         mkdir -p "$root$2"
         mount --bind "${@:3}" "$1" "$root$2"
     }
-    # Hide host hooks (and package hooks in prepared roots).
+    # Hide host and package hooks in every disposable build root.
     hide_hooks() {
         local hooks
-        for hooks in etc/pacman.d/hooks ${prepare:+usr/share/libalpm/hooks}; do
+        for hooks in etc/pacman.d/hooks usr/share/libalpm/hooks; do
             mkdir -p "$root/$hooks"
             mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
         done
@@ -690,6 +698,9 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$root/home"
     mount -t tmpfs -o mode=0700,nosuid,nodev hidden "$root/root" # root's home, for pikaur run as root
     mkdir -p "$root$home"
+    # Keep the persistent trust anchor read-only to builds: copy into
+    # a per-build tmpfs so gpg/keyboxd locks work without persisting
+    # any untrusted PKGBUILD mutation back to host $home/.gnupg.
     if [ "$with_home" = 1 ]; then
         home_source=$home
         if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
@@ -700,6 +711,14 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             home_source=$run/home/root
         fi
         bind_in "$home_source" "$home"
+        if [ -z "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
+            mkdir -p "$root$home/.gnupg"
+            mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=32m gnupg "$root$home/.gnupg"
+            if [ -d "$home/.gnupg" ] && [ ! -L "$home/.gnupg" ]; then
+                cp -a -- "$home/.gnupg/." "$root$home/.gnupg/"
+            fi
+            chown -hR "$user:$user" "$root$home/.gnupg"
+        fi
     fi
     bind_in "$run/out" "$handover"
     bind_in "$out" "$out" -o ro
@@ -744,9 +763,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
               LOCACHY_BUILD_PRUNED_MANIFEST=/run/locachy-build-proof/pruned-unmanaged.txt
               ${build_base:+LOCACHY_BUILD_BASE_READY=1})
     fi
+    build_ns=("${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc")
     # A build cannot leave descendants running to rewrite its hand-over.
     # This also keeps package scripts away from the host process tree.
-    "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
+    "${build_ns[@]}" \
         setpriv --bounding-set=-mknod,-sys_rawio,-sys_module,-sys_boot -- \
         chroot "$root" "${env[@]}" /usr/local/bin/locachy-build "$@"
     if [ -n "$prepare" ]; then
@@ -764,7 +784,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
             hide_hooks
             mapfile -t artifacts <"$run/sealed/artifacts.list"
             [ "${#artifacts[@]}" -gt 0 ] || die "no prepared artifacts"
-            "${net[@]}" unshare --pid --fork --kill-child --mount-proc="$root/proc" \
+            "${build_ns[@]}" \
                 chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
                 pacman -U --noscriptlet --noconfirm --ask 4 "${assume_own[@]}" --asdeps "${artifacts[@]}"
             prune_unmanaged "$root" "$run/out/pruned-unmanaged.txt" "$pruned_manifest"
@@ -913,7 +933,7 @@ if [ "${1:-}" = --check-keys ]; then
     run_aur_capture keys "$failed" keys "${lookup[@]}" "${providers_opt[@]}" "$@"
     check_keys <<<"$keys"
     if [ "$untrusted" = 0 ]; then
-        rm -f "$bdir/untrusted-keys" # what the last one stopped for: none now
+        tx_run clear-untrusted "$bdir/untrusted-keys" # what the last one stopped for: none now
         exit 0
     fi
     # Listed as a build that stopped lists them: --trust-key takes each one
@@ -933,9 +953,17 @@ if [ "${1:-}" = --trust-key ]; then
     # The build user's keyring is this run's alone, as a build's.
     builder_lock 1
     keyring_open
-    keyring=
-    trap 'keyring_close "$keyring"' EXIT
+    keyring= root_tmp=
+    trap 'keyring_close "$keyring"; [ -z "$root_tmp" ] || rm -rf -- "$root_tmp"' EXIT
+    root_tmp=$(mktemp -d /tmp/locachy-trust-root.XXXXXX)
+    key_asc=$root_tmp/recipe.asc
     keyring=$(mktemp -d -t locachy-trust-key.XXXXXX)
+    if [ -n "$key_uid" ]; then
+        chown "$key_uid:$key_gid" "$keyring"
+    else
+        chown "$user:$user" "$keyring"
+    fi
+    chmod 0700 "$keyring"
     status=0
     for key in "$@"; do
         key=${key^^}
@@ -947,19 +975,18 @@ if [ "${1:-}" = --trust-key ]; then
                 ask_trust "Trust this key for this board's kernel?" || continue
                 tx_run board-key --accept "$key" || { status=1; continue; }
                 echo "$key: trusted"
-                trusted_now
+                tx_run clear-untrusted "$bdir/untrusted-keys" "$key"
                 continue
             fi
         fi
         known=
         ! as_builder gpg --batch --list-keys "$key" >/dev/null 2>&1 || known=1
         from= skipped_nouid=
-        key_asc=$keyring/recipe.asc
         servers=(hkps://keys.openpgp.org hkps://keyserver.ubuntu.com)
         for source in 'recipe keys/pgp' "${servers[@]}" 'upstream keys/pgp'; do
             case $source in
             hkps://*)
-                recv_out=$(LC_ALL=C "${net[@]}" timeout 60 gpg --homedir "$keyring" --batch \
+                recv_out=$(LC_ALL=C "${net[@]}" timeout 60 "${builder[@]}" gpg --homedir "$keyring" --batch \
                     --keyserver "$source" --recv-keys "$key" 2>&1) || continue
                 source=${source#hkps://}
                 if grep -qE 'contains no user ID|w/o user IDs:' <<<"$recv_out" && ! ring_has_fingerprint "$key"; then
@@ -972,7 +999,7 @@ if [ "${1:-}" = --trust-key ]; then
                 elif [ -n "$from" ]; then break
                 fi
                 python3 -I "$aur_helper" key-file "${lookup[@]}" "$key" "$records" "$recipes" "$bdir/untrusted-keys" >"$key_asc" 2>/dev/null &&
-                    [ -s "$key_asc" ] && gpg --homedir "$keyring" --batch --quiet --import <"$key_asc" >/dev/null 2>&1 &&
+                    [ -s "$key_asc" ] && as_builder gpg --homedir "$keyring" --batch --quiet --import <"$key_asc" >/dev/null 2>&1 &&
                     ring_has_fingerprint "$key" || continue ;;
             esac
             from="${from:+$from, }$source"
@@ -996,10 +1023,10 @@ if [ "${1:-}" = --trust-key ]; then
             # For an approved key, its own signatures bind what is new.
             if [ -z "$known" ]; then
                 echo "$key, from $from:"
-                gpg --homedir "$keyring" --batch --list-options show-unusable-subkeys --fingerprint "$key"
+                as_builder gpg --homedir "$keyring" --batch --list-options show-unusable-subkeys --fingerprint "$key"
                 ask_trust 'Trust this key to sign the sources LOCachy builds?' || continue
             fi
-            gpg --homedir "$keyring" --batch --export "$key" | as_builder gpg --batch --quiet --import
+            as_builder gpg --homedir "$keyring" --batch --export "$key" | as_builder gpg --batch --quiet --import
             if [ -n "$known" ]; then
                 echo "$key: trusted already; brought up to date from $from"
             else
@@ -1007,7 +1034,7 @@ if [ "${1:-}" = --trust-key ]; then
                 echo "$key: trusted"
             fi
         fi
-        trusted_now
+        tx_run clear-untrusted "$bdir/untrusted-keys" "$key"
     done
     exit "$status"
 fi
@@ -1063,7 +1090,11 @@ run) [ -z "$prepare" ] || die "--prepare needs --local or --aur without -i" ;;
                 { [ -f "$recipes/$1/PKGBUILD" ] || [ -f "$recipes/$1/upstream.json" ]; } || die "no local recipe or tracked overlay $recipes/$1"
         fi
         set -- "--$request" "$1" ;;
-    '') request=aur ;;
+    '')
+        for name in "$@"; do
+            valid_name "$name" || die "not a package name: $name"
+        done
+        request=aur ;;
     esac ;;
 esac
 # A directory typed by hand may end in a slash.
@@ -1171,7 +1202,7 @@ elif [ "$request" != regress ]; then
         tx_run write-untrusted "$bdir/untrusted-keys" "$run/out/untrusted-keys" ""
         status=3
     elif [ "$status" = 0 ]; then
-        rm -f "$bdir/untrusted-keys"
+        tx_run clear-untrusted "$bdir/untrusted-keys"
     fi
 fi
 case $request:$status:${prepare:+pinned} in
@@ -1210,10 +1241,9 @@ local:0:)
     archive_list=$(tx_run --installed cache-build "$run" "$out" "$records/$2.build.json" "${outputs[@]}") ||
         { rm -rf "$run"; die "local build record was not saved"; }
     mapfile -t artifacts <<<"$archive_list" ;;
-aur:*|run:*)
-    for f in "$run"/out/*.pkg.tar.zst; do
-        [ ! -f "$f" ] || [ -L "$f" ] || install -m 0644 -o root -g root "$f" "$out/"
-    done ;;
+aur:0:)
+    tx_run --installed promote-aur "$run" "$out" "$@" ;;
+aur:*|run:*) ;;
 esac
 rm -rf "$run"
 [ "$status" = 0 ] && [ -z "$prepare" ] && [ "$request" != run ] || exit "$status"

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "base.h"
+#include "exec.h"
 #include "json-helpers.h"
 
 struct json_object *jobj_parse_strict(const char *text, size_t length, int depth, int exact)
@@ -65,6 +66,15 @@ int jobj_int_range(struct json_object *obj, const char *key, int64_t min, int64_
     return 0;
 }
 
+void jobj_cleanse_keys(struct json_object *obj, const char *const *keys, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        struct json_object *v = jobj_get(obj, keys[i]);
+        if (json_object_is_type(v, json_type_string))
+            explicit_bzero((void *)json_object_get_string(v), (size_t)json_object_get_string_len(v));
+    }
+}
+
 int64_t jobj_int64(struct json_object *obj, const char *key, int64_t def)
 {
     struct json_object *v = jobj_get(obj, key);
@@ -81,6 +91,50 @@ struct json_object *jobj_arr(struct json_object *obj, const char *key)
 {
     struct json_object *v = jobj_get(obj, key);
     return v && json_object_is_type(v, json_type_array) ? v : NULL;
+}
+
+int jobj_arr_len(struct json_object *arr)
+{
+    if (!arr || !json_object_is_type(arr, json_type_array)) return 0;
+    size_t n = json_object_array_length(arr);
+    return n > INT_MAX ? INT_MAX : (int)n;
+}
+
+const char *jobj_arr_str(struct json_object *arr, int i)
+{
+    const char *s = i >= 0 && i < jobj_arr_len(arr) ?
+        jobj_str_strict(json_object_array_get_idx(arr, (size_t)i), NULL) : NULL;
+    return s ? s : "";
+}
+
+int jobj_arr_has(struct json_object *arr, const char *text)
+{
+    for (int i = 0, n = jobj_arr_len(arr); text && i < n; i++) {
+        const char *s = jobj_arr_str(arr, i);
+        if (*s && strcmp(s, text) == 0) return 1;
+    }
+    return 0;
+}
+
+int jobj_arr_copy_strs(struct json_object *arr, void *rows, size_t stride, int max,
+                       int words_only, const char *const *fallback)
+{
+    int n = 0;
+    for (int i = 0, len = jobj_arr_len(arr); i < len && n < max; i++) {
+        const char *s = jobj_arr_str(arr, i);
+        if (*s && (!words_only || (strlen(s) < stride && !strpbrk(s, " \t\r\n"))))
+            base_copy_z((char *)rows + (size_t)n++ * stride, stride, s);
+    }
+    if (!n && fallback)
+        for (; n < max && fallback[n]; n++)
+            base_copy_z((char *)rows + (size_t)n * stride, stride, fallback[n]);
+    return n;
+}
+
+struct json_object *base_run_json(char *const argv[], char *buf, size_t size, int timeout_ms)
+{
+    if (!buf || !size || base_run_capture(argv, buf, size, NULL, 0, timeout_ms) != 0) return NULL;
+    return jobj_parse_object(buf);
 }
 
 int jobj_decode_fields(struct json_object *obj, const struct json_field *fields, size_t n)

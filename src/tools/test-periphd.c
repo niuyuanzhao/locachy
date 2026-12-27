@@ -643,10 +643,18 @@ int main(int argc, char **argv)
 
     record(&a, b_id, b.fingerprint, "\"extdisplay\"", 0);
     record(&b, a_id, a.fingerprint, "\"hid\",\"camera\"", 1);
+    char saved_peers[PATH_CAP];
+    path(saved_peers, b.root, "saved-peers");
+    check(rename(b.peers, saved_peers) == 0, "start importer without a pairing directory");
     start(&a, 1);
     start(&b, 1);
+    check(await_text(b.state, "state=\"idle\""), "local control stays up without a revocation watch");
+    expect_cli(&b, (const char *const[]){ "status", NULL }, text, sizeof text, 0, "local control works without a watch");
+    absent(b.port, "a daemon with valid host identity does not listen without a revocation watch");
+    check(rename(saved_peers, b.peers) == 0, "restore importer pairing records without reload");
     int port = await_port(&a);
     check(port > 0 && await_port(&b) > 0, "both rootless TLS listeners publish their ephemeral ports");
+    puts("PASS incoming sharing is disabled at startup without a pairing watch");
     control_slots(&b);
     puts("PASS control requests wait without spinning while every request slot is held");
     char endpoint[32];
@@ -838,6 +846,24 @@ int main(int argc, char **argv)
 
     expect_cli(&b, cam, text, sizeof text, 0, "attach camera after HID policy reload");
     check(sscanf(text, "%u %c", &slot, &tail) == 1 && slot > 0 && slot <= UINT16_MAX, "read reattached camera slot");
+    snprintf(filename, sizeof filename, "periph-cam-%u.meta", slot);
+    path(meta, b.root, filename);
+    await_camera(meta);
+    path(saved_peers, a.root, "saved-peers");
+    check(rename(a.peers, saved_peers) == 0, "move the watched pairing directory");
+    check(await_text(a.state, "state=\"idle\"") && await_text(b.state, "state=\"idle\""),
+          "watch loss ends the live export and its import");
+    absent(meta, "watch loss removes the camera sidecar");
+    absent(a.port, "watch loss withdraws the listener");
+    expect_cli(&b, list, text, sizeof text, 1, "incoming connections refused without a revocation watch");
+    check(rename(saved_peers, a.peers) == 0, "restore pairing records without reload");
+    port = await_port(&a);
+    check(port > 0, "only a restored watch brings back the listener");
+    snprintf(endpoint, sizeof endpoint, "127.0.0.1:%d", port);
+    puts("PASS pairing watch loss closes live exports; restoring records reopens sharing without reload");
+
+    expect_cli(&b, cam, text, sizeof text, 0, "attach camera after the revocation watch returns");
+    check(sscanf(text, "%u %c", &slot, &tail) == 1 && slot > 0 && slot <= UINT16_MAX, "read restored camera slot");
     snprintf(filename, sizeof filename, "periph-cam-%u.meta", slot);
     path(meta, b.root, filename);
     await_camera(meta);

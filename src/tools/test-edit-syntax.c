@@ -98,7 +98,7 @@ static void check_sample(const struct sample *s)
         size_t off = (size_t)(at - s->text);
         const char *got = syntax_capture_at(sx, &b, off);
         uint32_t colour;
-        CHECK(syntax_paint(sx, &b, off, off + 1, &colour, NULL) == 1);
+        CHECK(syntax_paint(sx, &b, off, off + 1, &colour, NULL, NULL) == 1);
         if (strcmp(got, c[i]) != 0 || colour != want[i]) {
             printf("FAIL %s: \"%s\" is @%s (#%06X), not @%s (#%06X)\n", s->lang, w[i], got, colour, c[i], want[i]);
             exit(1);
@@ -155,7 +155,7 @@ int main(int argc, char **argv)
     CHECK(strcmp(syntax_capture_at(sx, &b, 30), "comment") == 0);
     /* An edit, parsed again from the tree (ts_tree_edit). */
     buffer_splice(&b, 0, 0, "\"s\";", 4);
-    syntax_edit(sx, 0, 0, 4, 0, 0, 0, 0, 0, 4);
+    syntax_edit(sx, &(struct syntax_edit){0, 0, 4, 0, 0, 0, 0, 0, 4});
     CHECK(syntax_pending(sx) && syntax_parse(sx, &b, 0) == 1 && strcmp(syntax_capture_at(sx, &b, 8), "constant") == 0);
     puts("PASS predicates (#match?), the innermost node and the last pattern win, an incremental edit");
     syntax_free(sx);
@@ -183,7 +183,7 @@ int main(int argc, char **argv)
     double total = ms() - t0;
     CHECK(r == 1);
     uint32_t colour;
-    syntax_paint(sx, &b, buffer_length(&b) - unit, buffer_length(&b) - unit + 1, &colour, NULL);
+    syntax_paint(sx, &b, buffer_length(&b) - unit, buffer_length(&b) - unit + 1, &colour, NULL, NULL);
     printf("  7 MiB of C (%zu lines): parsed in %.0f ms as %d slices, the longest %.1f ms; RSS %ld -> %ld KiB\n", n,
            total, slices, worst, before, rss_kib("VmRSS:"));
     CHECK(worst < 250 && colour == 0xFFFFFF);

@@ -45,9 +45,9 @@ static const struct { const char *name; unsigned bit; } mime_names[] = {
 };
 #define NMIMES (sizeof mime_names / sizeof mime_names[0])
 
-static unsigned mime_bit(const char *mime)
+static unsigned mime_bit(const char *mime, int text_rank)
 {
-    if (clipboard_text_mime_rank(mime) >= 0) return M_TEXT;
+    if (text_rank >= 0) return M_TEXT;
     for (size_t i = 0; mime && i < NMIMES; i++) {
         if (!strcmp(mime, mime_names[i].name)) return mime_names[i].bit;
     }
@@ -65,10 +65,10 @@ struct offer_types {
 
 static void offer_type(struct offer_types *t, const char *mime)
 {
-    int rank = clipboard_text_mime_rank(mime);
     if (!t || !mime) return;
+    int rank = clipboard_text_mime_rank(mime);
     if (rank < 0) {
-        t->kinds |= mime_bit(mime);
+        t->kinds |= mime_bit(mime, rank);
     } else if ((!(t->kinds & M_TEXT) || rank < t->rank) && strlen(mime) < sizeof t->text) {
         t->kinds |= M_TEXT;
         t->rank = rank;
@@ -211,15 +211,6 @@ static void offer_replace(int primary, void *slot, void *next)
     memcpy(slot, &next, sizeof next);
 }
 
-static void selection_observed(int which, void *offer)
-{
-    if (which == CLIPBOARD_PRIMARY) offer_replace(1, &ds.primary_offer, offer);
-    else offer_replace(0, &ds.offer, offer);
-    ds.observed[which] = wl_backend_keyboard_focused();
-    ds.observed_focus[which] = wl_backend_keyboard_focus_generation();
-    ds.observed_revision[which]++;
-}
-
 /* --- What we offer --- */
 
 static struct blob *offered_blob(const struct offered *o, unsigned bit)
@@ -230,7 +221,7 @@ static struct blob *offered_blob(const struct offered *o, unsigned bit)
 static void source_send(void *data, void *src, const char *mime, int32_t fd)
 {
     struct offered *o = data;
-    unsigned bit = mime_bit(mime);
+    unsigned bit = mime_bit(mime, clipboard_text_mime_rank(mime));
     if (o->source == src && (bit & o->kind)) {
         struct selection_probe *probe = ds.probe;
         struct stat st;
@@ -278,6 +269,25 @@ static int source_event(const void *impl, void *target, uint32_t opcode, const s
     return 0;
 }
 
+static int publish_source(struct offered *o)
+{
+    if (!o->source || wl_proxy_add_dispatcher(o->source, source_event, NULL, o) < 0) return -1;
+    size_t text = 0, other = 0;
+    for (;;) {
+        const char *mime;
+        if ((o->kind & M_TEXT) && clipboard_text_mimes[text]) mime = clipboard_text_mimes[text++];
+        else {
+            /* The portal key precedes the URI list, as in GTK. */
+            while (other < NMIMES && !(o->kind & mime_names[other].bit)) other++;
+            if (other == NMIMES) break;
+            mime = mime_names[other++].name;
+        }
+        if (o->primary) zwp_primary_selection_source_v1_offer(o->source, mime);
+        else wl_data_source_offer(o->source, mime);
+    }
+    return 0;
+}
+
 static int offer_event(const void *impl, void *target, uint32_t opcode, const struct wl_message *msg,
                        union wl_argument *a)
 {
@@ -295,7 +305,13 @@ static int device_event(const void *impl, void *target, uint32_t opcode, const s
         struct offer_types *types = calloc(1, sizeof *types);
         if (wl_proxy_add_dispatcher((struct wl_proxy *)a[0].o, offer_event, NULL, types) < 0) free(types);
     } else if (opcode == (primary ? 1u : 5u)) {
-        selection_observed(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, a[0].o);
+        int which = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR;
+        void *offer = a[0].o;
+        if (which == CLIPBOARD_PRIMARY) offer_replace(1, &ds.primary_offer, offer);
+        else offer_replace(0, &ds.offer, offer);
+        ds.observed[which] = wl_backend_keyboard_focused();
+        ds.observed_focus[which] = wl_backend_keyboard_focus_generation();
+        ds.observed_revision[which]++;
     } else if (!primary && opcode == 1) {
         /* This client is not a drop target, including for its own drag. */
         struct wl_data_offer *id = (struct wl_data_offer *)a[4].o;
@@ -364,8 +380,6 @@ void wl_data_close(void)
     memset(&ds, 0, sizeof ds);
 }
 
-int wl_data_active(void) { return ds.display && ds.device; }
-
 int wl_data_poll(struct pollfd *out, size_t max)
 {
     size_t n = 0;
@@ -401,14 +415,11 @@ void wl_data_dispatch(const struct pollfd *fds, size_t count)
 int wl_data_timeout(void)
 {
     if (ds.nwrites == 0) return -1;
-    int64_t now = base_monotonic_ms(), soonest = INT64_MAX;
-    for (size_t i = 0; i < ds.nwrites; i++) {
+    int64_t soonest = ds.writes[0].until;
+    for (size_t i = 1; i < ds.nwrites; i++)
         if (ds.writes[i].until < soonest) soonest = ds.writes[i].until;
-    }
-    return soonest <= now ? 0 : soonest - now > INT_MAX ? INT_MAX : (int)(soonest - now);
+    return base_deadline_left_ms(&(struct base_deadline){ CLOCK_MONOTONIC, soonest });
 }
-
-static unsigned kind_of(const char *mime) { return mime ? mime_bit(mime) : M_TEXT; }
 
 static void sync_done(void *data, struct wl_callback *cb, uint32_t serial)
 {
@@ -519,16 +530,7 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         kind = o->kind;
         o->source = o->primary ? (void *)zwp_primary_selection_device_manager_v1_create_source(ds.primary_manager) :
                                  wl_data_device_manager_create_data_source(ds.manager);
-        if (!o->source || wl_proxy_add_dispatcher(o->source, source_event, NULL, o) < 0) goto out;
-        for (size_t i = 0; (kind & M_TEXT) && clipboard_text_mimes[i]; i++) {
-            if (o->primary) zwp_primary_selection_source_v1_offer(o->source, clipboard_text_mimes[i]);
-            else wl_data_source_offer(o->source, clipboard_text_mimes[i]);
-        }
-        for (size_t i = 0; i < NMIMES; i++) {
-            if (!(mime_names[i].bit & kind)) continue;
-            if (o->primary) zwp_primary_selection_source_v1_offer(o->source, mime_names[i].name);
-            else wl_data_source_offer(o->source, mime_names[i].name);
-        }
+        if (publish_source(o) < 0) goto out;
     }
     struct selection_probe probe = { .source = o };
     if (o) ds.probe = &probe;
@@ -547,12 +549,9 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         if (!o->source) {
             /* A clipboard manager already read our offer and took over before
              * the roundtrip finished. The selection succeeded; we no longer own it. */
-            if (probe.served && selection_mime(selection_offer(which), kind)) {
-                if (ds.own[which]) offered_clear(ds.own[which]);
-                o = NULL;
-                status = CLIPBOARD_OK;
-            }
-            goto out;
+            if (!probe.served || !selection_mime(selection_offer(which), kind)) goto out;
+            o = NULL;
+            goto confirmed;
         }
         void *offer = selection_offer(which);
         const char *name = selection_mime(offer, o->kind);
@@ -570,7 +569,6 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
                 } else if (!o->source && (probe.matched || probe.served) &&
                            selection_mime(selection_offer(which), kind)) {
                     /* Taken over by a clipboard manager after reading our offer. */
-                    if (ds.own[which]) offered_clear(ds.own[which]);
                     o = NULL;
                 } else {
                     status = CLIPBOARD_FAILED;
@@ -581,17 +579,13 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
         close(fds[0]);
         if (status != CLIPBOARD_OK) goto out;
         if (!selection_ready(which, focus)) { status = CLIPBOARD_FAILED; goto out; }
-        /* The compositor cancelled the old source when it accepted the new one. */
-        if (o) {
-            if (ds.own[which]) offered_clear(ds.own[which]);
-            ds.own[which] = o;
-            o = NULL;
-        }
-    } else if (!selection_offer(which)) {
-        if (ds.own[which]) offered_clear(ds.own[which]);
-        status = CLIPBOARD_OK;
-    }
+    } else if (selection_offer(which)) goto out;
 
+confirmed:
+    if (ds.own[which]) offered_clear(ds.own[which]);
+    ds.own[which] = o;
+    o = NULL;
+    status = CLIPBOARD_OK;
 out:
     ds.probe = NULL;
     if (o) offered_clear(o);
@@ -599,23 +593,42 @@ out:
     return status;
 }
 
+void wl_data_pointer_pressed(void)
+{
+    if (!ds.drag_active || ds.drag_dropped) return;
+    offered_clear(&ds.drag);
+    ds.drag_finished = 0;
+}
+#endif
+
 int wl_data_clipboard_set(int primary, const char *mime, const void *data, size_t size)
 {
-    unsigned kind = kind_of(mime);
+#ifdef CONFIG_WAYLAND
+    unsigned kind = mime_bit(mime, mime ? clipboard_text_mime_rank(mime) : 0);
     if (!kind || (size && !data) || (primary && (kind & (M_GNOME | M_URI)))) return CLIPBOARD_FAILED;
     return selection_change(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, kind, data, size);
+#else
+    (void)primary; (void)mime; (void)data; (void)size;
+    return CLIPBOARD_FAILED;
+#endif
 }
 
 int wl_data_clipboard_clear(int primary)
 {
+#ifdef CONFIG_WAYLAND
     return selection_change(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, 0, NULL, 0);
+#else
+    (void)primary;
+    return CLIPBOARD_FAILED;
+#endif
 }
 
 int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *out_size)
 {
     *out_fd = -1;
     *out_size = 0;
-    unsigned want = kind_of(mime);
+#ifdef CONFIG_WAYLAND
+    unsigned want = mime_bit(mime, mime ? clipboard_text_mime_rank(mime) : 0);
     int which = primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR;
     if (!ds.display || !want || (primary ? !ds.primary_device : !ds.device)) return CLIPBOARD_FAILED;
     if (want & (M_URI | M_GNOME)) {
@@ -639,13 +652,14 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     const char *name = selection_mime(offer, want);
     if (!name) return CLIPBOARD_NO_TEXT;
     int p[2];
-    if (pipe2(p, O_CLOEXEC) < 0) return CLIPBOARD_FAILED;
+    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0) return CLIPBOARD_FAILED;
     selection_receive(which, offer, name, p[1]);
     close(p[1]);
     wl_display_flush(ds.display);
     /* Another client's bytes through a pipe it writes itself: bounded by the
      * host service's deadline and size limit, never waiting for our own loop. */
     size_t cap = 0, len = 0;
+    const size_t max_buf = CLIPBOARD_DEFAULT_LIMIT + 1;
     char *buf = NULL;
     int64_t until = base_monotonic_ms() + CLIPBOARD_TIMEOUT_MS;
     int status = CLIPBOARD_OK;
@@ -656,8 +670,9 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { status = r == 0 ? CLIPBOARD_BUSY : CLIPBOARD_FAILED; break; }
         if (len == cap) {
-            size_t next = cap ? cap * 2 : 65536;
-            char *grown = next <= CLIPBOARD_DEFAULT_LIMIT + 1 ? realloc(buf, next) : NULL;
+            if (cap >= max_buf) { status = CLIPBOARD_FAILED; break; }
+            size_t next = cap ? (cap > max_buf / 2 ? max_buf : cap * 2) : 65536;
+            char *grown = realloc(buf, next);
             if (!grown) { status = CLIPBOARD_FAILED; break; }
             buf = grown;
             cap = next;
@@ -681,30 +696,45 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     }
     free(buf);
     return status;
+#else
+    (void)primary; (void)mime;
+    return CLIPBOARD_FAILED;
+#endif
 }
 
 int wl_data_clipboard_has_files(void)
 {
+#ifdef CONFIG_WAYLAND
     unsigned want = M_URI | M_GNOME;
     struct offered *o = ds.own[CLIPBOARD_REGULAR];
     return o ? (o->kind & want) != 0 : selection_mime(ds.offer, want) != NULL;
+#else
+    return 0;
+#endif
 }
 
-uint64_t wl_data_clipboard_revision(void) { return ds.observed_revision[CLIPBOARD_REGULAR]; }
-
-uint32_t wl_data_press_serial(void) { return wl_backend_press_serial(); }
-
-void wl_data_pointer_pressed(void)
+uint64_t wl_data_clipboard_revision(void)
 {
-    if (ds.drag_active && !ds.drag_dropped) {
-        offered_clear(&ds.drag);
-        ds.drag_finished = 0;
-    }
+#ifdef CONFIG_WAYLAND
+    return ds.observed_revision[CLIPBOARD_REGULAR];
+#else
+    return 0;
+#endif
+}
+
+uint32_t wl_data_press_serial(void)
+{
+#ifdef CONFIG_WAYLAND
+    return wl_backend_press_serial();
+#else
+    return 0;
+#endif
 }
 
 int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t press_serial,
                        void (*ended)(int finished, void *data), void *data)
 {
+#ifdef CONFIG_WAYLAND
     if (!ds.display || !ds.manager || !ds.device || !ds.surface || ds.drag_active) return -1;
     if (!press_serial || !uris || size == 0) return -1;
     /* The end of a drag with a key must be known: version 3 tells it. */
@@ -723,13 +753,10 @@ int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t 
         return -1;
     }
     ds.drag = (struct offered){ .source = src, .blob = b, .key = k, .kind = M_URI | (k ? M_KEY : 0) };
-    if (wl_proxy_add_dispatcher((struct wl_proxy *)src, source_event, NULL, &ds.drag) < 0) {
+    if (publish_source(&ds.drag) < 0) {
         offered_clear(&ds.drag);
         return -1;
     }
-    /* The key first, as GTK offers it: a receiver that knows it prefers it. */
-    for (size_t i = 0; i < NMIMES; i++)
-        if (ds.drag.kind & mime_names[i].bit) wl_data_source_offer(src, mime_names[i].name);
     /* Copy only: the files stay where they are whatever the target does. */
     if (wl_proxy_get_version((struct wl_proxy *)src) >= 3) {
         wl_data_source_set_actions(src, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
@@ -741,22 +768,26 @@ int wl_data_drag_start(const char *uris, size_t size, const char *key, uint32_t 
     wl_data_device_start_drag(ds.device, src, ds.surface, NULL, press_serial);
     wl_display_flush(ds.display);
     return 0;
+#else
+    (void)uris; (void)size; (void)key; (void)press_serial; (void)ended; (void)data;
+    return -1;
+#endif
 }
 
-int wl_data_drag_active(void) { return ds.drag_active; }
-
+int wl_data_drag_active(void)
+{
+#ifdef CONFIG_WAYLAND
+    return ds.drag_active;
 #else
-
-/* Direct/musl stubs */
-int wl_data_active(void) { return 0; }
-int wl_data_clipboard_get(int p, const char *m, int *f, size_t *s) { (void)p;(void)m;*f=-1;*s=0; return CLIPBOARD_FAILED; }
-int wl_data_clipboard_set(int p, const char *m, const void *d, size_t s) { (void)p;(void)m;(void)d;(void)s; return CLIPBOARD_FAILED; }
-int wl_data_clipboard_clear(int p) { (void)p; return CLIPBOARD_FAILED; }
-int wl_data_clipboard_has_files(void) { return 0; }
-uint64_t wl_data_clipboard_revision(void) { return 0; }
-uint32_t wl_data_press_serial(void) { return 0; }
-int wl_data_drag_start(const char *u, size_t s, const char *k, uint32_t ser, void (*e)(int, void *), void *d)
-{ (void)u;(void)s;(void)k;(void)ser;(void)e;(void)d; return -1; }
-int wl_data_drag_active(void) { return 0; }
-
+    return 0;
 #endif
+}
+
+int wl_data_active(void)
+{
+#ifdef CONFIG_WAYLAND
+    return ds.display && ds.device;
+#else
+    return 0;
+#endif
+}

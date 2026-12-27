@@ -61,7 +61,8 @@ typedef struct {
  * NOT authenticated signer identity. */
 #define VIEW_PDF_SIGNATURE_UNAVAILABLE (-1)
 #define VIEW_PDF_SIGNATURE_FAILED (-2)
-typedef struct {
+typedef struct view_pdf_signature {
+    struct view_pdf_signature *same; /* internal: repeated references to one widget */
     view_pdf_id id; /* page == -1 for non-visible signature fields. */
     char *field, *name, *reason, *location, *date, *error;
     int signed_value, digest_status, certificate_status;
@@ -71,7 +72,7 @@ typedef struct {
      * >0 = invalidated this many saved revisions ago, -2 = unavailable. */
     int change_status;
 } view_pdf_signature;
-typedef struct { view_pdf_signature *items; int count; } view_pdf_signatures;
+typedef struct { view_pdf_signature *items; int count, more; } view_pdf_signatures;
 
 typedef struct {
     int dirty, can_undo, can_redo, position, steps;
@@ -102,21 +103,17 @@ union view_pdf_edit_args {
  * option labels, invalid toggles, failed JS validation, and multi-select with JS. */
 view_pdf_id view_pdf_edit(view_pdf *pdf, enum view_pdf_edit_kind kind, view_pdf_id id, union view_pdf_edit_args args);
 void view_pdf_journal_step(view_pdf *pdf, int redo);
+int view_pdf_signature_count(view_pdf *pdf, int *has_signed);
 view_pdf_signatures view_pdf_list_signatures(view_pdf *pdf);
 void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list);
 
-enum { VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION = 1u << 0 };
-/* Save and Save As share this API. Must run as real/effective uid VIEW_USER (root
- * refused); no privilege changes. Existing targets must be writable regular
- * files; symlink targets are resolved. A sibling mkstemp, fsync, compare-before-
- * rename and atomic rename keep the original intact on pre-commit failures.
- * Existing mode is retained, new files are 0600, directory is fsynced where
- * supported. No post-rename error is reported as an uncommitted failure.
- * Encryption is KEEP, never silently removed. Standard snapshots retain undo
- * history; repaired/redacted PDFs cannot be snapshotted and fail explicitly.
- * Modified signed input requires explicit invalidation consent even for
- * incremental saves: certification/allowed-change policy cannot be promised.
- * An untouched signed document can be copied without consent.
- * No signing, crypto, printing, flattening, or UI is implemented here. */
-void view_pdf_save(view_pdf *pdf, const char *path, unsigned flags);
+/* Write a snapshot to the caller's empty, read/write staging file, never
+ * to a path. The caller owns the descriptor and publishes on success.
+ * Encryption is kept and the journal remains available. Repaired/redacted
+ * PDFs that cannot be snapshotted fail explicitly. Flags are PDF_WRITE's
+ * mode bits; signed input requires consent for changes in the snapshot. */
+void view_pdf_save(view_pdf *pdf, int fd, unsigned flags);
+
+/* Return 0 only for an empty, read/write regular file positioned at zero. */
+int view_save_fd_check(int fd);
 #endif

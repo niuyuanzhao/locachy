@@ -44,6 +44,20 @@ int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32
     return 1;
 }
 
+const struct wl_binding *wl_bind_table(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version,
+                                       const struct wl_binding *table, size_t count, unsigned want)
+{
+    for (size_t i = 0; i < count; i++) {
+        const struct wl_binding *b = &table[i];
+        if ((b->bit && !(want & b->bit)) || version < b->min ||
+            !wl_bind_once(r, name, iface, version, b->type, b->max, b->slot, b->listener, NULL)) continue;
+        void *proxy;
+        memcpy(&proxy, b->slot, sizeof proxy);
+        if (proxy) return b;
+    }
+    return NULL;
+}
+
 void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy, wl_dispatcher_func_t dispatch)
 {
     void *node = calloc(1, size), *old;
@@ -62,7 +76,9 @@ void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *pr
 uint32_t argb_blend(uint32_t dst, uint32_t src)
 {
     uint32_t a = src >> 24;
-    return a == 255 ? src : a ? 0xFF000000u | theme_mix(dst, src, (int)a) : dst;
+    if (!a || a == 255) return a ? src : dst;
+    uint32_t premul = (a << 24) | theme_mix(0, src, (int)a);
+    return base_argb_over(dst | 0xFF000000u, premul);
 }
 
 struct wl_display *wl_display_connect_wait(void)
@@ -153,28 +169,33 @@ void wl_draw_text_over(uint32_t *px, int W, int H, int x, int y, const char *s, 
     free(mask);
 }
 
-static void buffer_destroy_on_release(void *data, struct wl_buffer *b)
+static void shm_buf_release(void *data, struct wl_buffer *buffer)
 {
-    (void)data;
-    wl_buffer_destroy(b);
+    struct wl_shm_buf *slot = data;
+    if (!slot) { wl_buffer_destroy(buffer); return; } /* one-shot buffer */
+    slot->busy = 0;
+    if (slot->on_release) slot->on_release();
 }
 
-static const struct wl_buffer_listener one_shot_listener = { .release = buffer_destroy_on_release };
+static const struct wl_buffer_listener shm_buf_listener = { .release = shm_buf_release };
+
+int wl_shm_format_bytes(uint32_t format)
+{
+    return format == WL_SHM_FORMAT_RGB888 || format == WL_SHM_FORMAT_BGR888 ? 3 : 4;
+}
 
 struct wl_buffer *wl_shm_alloc_buffer(struct wl_shm *shm, int w, int h, uint32_t format, const char *label,
                                       int auto_release, uint32_t **out_px)
 {
     if (out_px) *out_px = NULL;
     if (!shm || w < 1 || h < 1 || (uint64_t)w * h * 4 > INT32_MAX) { errno = EINVAL; return NULL; }
-    int stride = w * 4;
+    int stride = w * wl_shm_format_bytes(format);
     size_t size = (size_t)stride * (size_t)h;
     int fd = base_memfd_sealed(label && label[0] ? label : "locachy-shm", size, NULL);
     if (fd < 0) return NULL;
     uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) {
-        int error = errno;
-        close(fd);
-        errno = error;
+        base_close(fd);
         return NULL;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
@@ -184,7 +205,7 @@ struct wl_buffer *wl_shm_alloc_buffer(struct wl_shm *shm, int w, int h, uint32_t
     close(fd);
     if (!buffer || !out_px) munmap(px, size);
     if (!buffer) { errno = error ? error : ENOMEM; return NULL; }
-    if (auto_release && wl_buffer_add_listener(buffer, &one_shot_listener, NULL) < 0) {
+    if (auto_release && wl_buffer_add_listener(buffer, &shm_buf_listener, NULL) < 0) {
         wl_buffer_destroy(buffer);
         if (out_px) munmap(px, size);
         errno = EIO;
@@ -193,16 +214,6 @@ struct wl_buffer *wl_shm_alloc_buffer(struct wl_shm *shm, int w, int h, uint32_t
     if (out_px) *out_px = px;
     return buffer;
 }
-
-static void shm_buf_release(void *data, struct wl_buffer *wl_buffer)
-{
-    struct wl_shm_buf *s = data;
-    (void)wl_buffer;
-    s->busy = 0;
-    if (s->on_release) s->on_release();
-}
-
-static const struct wl_buffer_listener shm_buf_listener = { .release = shm_buf_release };
 
 static void shm_buf_free(struct wl_shm_buf *s)
 {

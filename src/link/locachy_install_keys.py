@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,41 @@ def cachyos_mirror_bases(repos):
     return sorted(candidates, key=lambda url: (candidates[url], url)) or [CACHYOS_FALLBACK_MIRROR]
 
 
+def stage_mirrors(repos, mirrors, level, cpu, *, local=Path("/etc/pacman.d")):
+    """Stage only Server directives and a valid existing ranking header."""
+    info = lsys.arch_info(level=level)
+    mirrors.mkdir(exist_ok=True)
+    names = {name for _, name in repos.stack(level, cpu, info["repo_sections"])}
+    base_urls, cachyos_bases = [], None
+    for name in sorted(names, key=lambda name: (name != "mirrorlist", name != "cachyos-mirrorlist", name)):
+        schemes = ("https", "http") if name == "mirrorlist" and not info["has_cachyos"] else ("https",)
+        formerly = lsys.read_text_or(local / name)
+        urls = lsys.filter_pacman_mirrorlist(formerly, schemes=schemes)
+        first = formerly.partition("\n")[0]
+        # The ranking writer's first-line format (locachy-repos install_list).
+        marker = first + "\n" if urls and re.fullmatch(
+            r"# (?:Arch(?: Linux ARM)?|CachyOS(?: v[34])?|ALHP), ranked by locachy-repos [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}", first) else ""
+        if not urls and name == "mirrorlist":
+            raise ValueError("the live system has no valid Arch mirrors")
+        if not urls and name == "alhp-mirrorlist":
+            print("Installation: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
+            urls = lsys.filter_pacman_mirrorlist(repos.alhp_upstream())
+        elif not urls:
+            arch = "$arch" if name == "cachyos-mirrorlist" else "x86_64_" + name.split("-")[1]
+            urls = [url.replace("/$arch/", f"/{arch}/") for url in base_urls if "/$arch/" in url]
+            if not urls:
+                if cachyos_bases is None:
+                    print(f"Installation: no usable local {name}; discovering CachyOS mirrors.", file=sys.stderr)
+                    cachyos_bases = cachyos_mirror_bases(repos)
+                urls = [lsys.valid_mirror_url(f"{url}{arch}/$repo") for url in cachyos_bases]
+        if name == "cachyos-mirrorlist":
+            base_urls = urls
+        if not urls:
+            raise ValueError(f"no valid mirrors for {name}")
+        text = marker + "".join(f"Server = {url}\n" for url in urls)
+        locachy_config.write_dropin(mirrors / name, text.replace("$arch_v3", "x86_64_v3").replace("$arch_v4", "x86_64_v4"))
+
+
 def query_view(source, directory, level, cpu, sections):
     """Fresh metadata in the same repository order as make-root, never -Sy on the live DB."""
     info = lsys.arch_info(level=level)
@@ -169,33 +205,7 @@ def query_view(source, directory, level, cpu, sections):
     link_dir = Path(source) / "link"
     repos = lsys.load_helper("locachy-repos", extra_dirs=(link_dir,))
     mirrors = directory / "mirrors"
-    mirrors.mkdir()
-    cachyos_bases = None
-    # The distribution's own list first: without it nothing is fetched for the others.
-    for name in sorted(repos.mirror_list_names(level), key=lambda name: name != "mirrorlist"):
-        path = Path("/etc/pacman.d") / name
-        if path.is_file() and any(s.startswith("Server") for s in path.read_text().splitlines()):
-            text = path.read_text().replace("$arch_v3", "x86_64_v3").replace("$arch_v4", "x86_64_v4")
-        elif name == "mirrorlist":
-            raise ValueError("the live system has no Arch mirror list")
-        elif name == "alhp-mirrorlist":
-            if level == info["default_level"]:
-                continue
-            print("Installation key preflight: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
-            text = repos.alhp_upstream()
-        else:
-            arch, servers = "$arch", []
-            if name != "cachyos-mirrorlist":
-                arch = "x86_64_v3" if "v3" in name else "x86_64_v4"
-                servers = [line.replace("/$arch/", f"/{arch}/")
-                           for line in (mirrors / "cachyos-mirrorlist").read_text().splitlines()
-                           if line.startswith("Server") and "/$arch/" in line]
-            if not servers:
-                if cachyos_bases is None:
-                    cachyos_bases = cachyos_mirror_bases(repos)
-                servers = [f"Server = {url}{arch}/$repo" for url in cachyos_bases]
-            text = "\n".join(servers) + "\n"
-        (mirrors / name).write_text(text)
+    stage_mirrors(repos, mirrors, level, cpu)
     config = directory / "pacman.conf"
     conf_text = repos.config(level, cpu, str(mirrors),
                              {"repo_" + s: "1" if s in sections else "0" for s in info["repo_sections"]})
@@ -351,19 +361,19 @@ def preserve(target):
             locachy_config.update(dest, missing, plain=True)
 
 
-USAGE = ("usage: locachy_install_keys.py preserve TARGET\n"
-         "       locachy_install_keys.py board-layer TARGET KERNEL\n"
-         "       locachy_install_keys.py bootstrap-keyring DIRECTORY LEVEL")
+COMMANDS = {
+    "preserve": ("TARGET", preserve),
+    "board-layer": ("TARGET KERNEL", carry_board_layer),
+    "bootstrap-keyring": ("DIRECTORY LEVEL", lambda directory, level: print(prepare_preflight_keyring(Path(directory), level))),
+    "stage-mirrors": ("DIRECTORY LEVEL CPU", lambda directory, level, cpu: stage_mirrors(
+        lsys.load_helper("locachy-repos", __file__), Path(directory), level, cpu)),
+}
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "preserve":
-        preserve(Path(sys.argv[2]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "board-layer":
-        carry_board_layer(*sys.argv[2:])
-    elif len(sys.argv) == 4 and sys.argv[1] == "bootstrap-keyring":
-        try:
-            print(prepare_preflight_keyring(Path(sys.argv[2]), sys.argv[3]))
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            raise SystemExit(f"locachy_install_keys.py: {error}")
-    else:
-        raise SystemExit(USAGE)
+    command, given = (sys.argv + [""])[1], sys.argv[2:]
+    if command not in COMMANDS or len(given) != len(COMMANDS[command][0].split()):
+        raise SystemExit("\n".join(f"usage: locachy_install_keys.py {name} {operands}" for name, (operands, _) in COMMANDS.items()))
+    try:
+        COMMANDS[command][1](*given)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"locachy_install_keys.py: {error}")

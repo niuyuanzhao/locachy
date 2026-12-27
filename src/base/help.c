@@ -99,7 +99,7 @@ int ui_command_help(const struct ui_command_set *set, const char *title)
         const struct ui_command *c = &set->commands[i];
         if (!(c->projections & UI_CMD_HELP) || !c->shortcut) continue;
         unsigned state = c->state ? c->state(c->id, set->arg) : 0;
-        if (state & (UI_CMD_HIDDEN | UI_CMD_DISABLED | UI_CMD_SEPARATOR)) continue;
+        if (state & (UI_CMD_HIDDEN | UI_CMD_DISABLED)) continue;
         const char *label = c->label && !c->description ? c->label(c->id, set->arg) : NULL;
         lines[n++] = (struct ui_help_line){ c->shortcut, c->description ? c->description : label ? label : c->name ? c->name : "" };
     }

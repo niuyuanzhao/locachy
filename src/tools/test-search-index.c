@@ -28,6 +28,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#define main searchd_main
+#include "../progs/locachy-searchd.c"
+#undef main
+#endif
+
 static int g_failures = 0;
 static char g_tmpdir[256];
 
@@ -503,6 +509,90 @@ static void test_ghost_filter_and_unwatched_prune(void)
     (void)rmdir(fs_root);
 }
 
+#ifdef __linux__
+static void test_pipelined_queries(void)
+{
+    char db[PATH_MAX], directory[PATH_MAX], path[PATH_MAX];
+    struct search_index *idx = NULL;
+    snprintf(db, sizeof db, "%s/pipeline.db", g_tmpdir);
+    CHECK(search_index_open(db, &idx) == SEARCH_OK);
+    if (!idx) return;
+    int64_t gen = search_index_next_gen(idx);
+    /* Long valid result paths make a small batch of replies exceed the
+     * single-reply bound; use real files so ghost pruning cannot mask it. */
+    size_t prefix = (size_t)snprintf(directory, sizeof directory, "%s", g_tmpdir);
+    size_t end = prefix;
+    for (int level = 0; level < 8; level++) {
+        directory[end++] = '/';
+        memset(directory + end, 'd', 240);
+        end += 240;
+        directory[end] = '\0';
+        CHECK(mkdir(directory, 0700) == 0);
+    }
+    int64_t parent = search_index_upsert_dir(idx, 0, directory, 0, gen);
+    CHECK(parent > 0);
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
+    for (int i = 0; i < SEARCH_MAX_RESULTS; i++) {
+        char name[24];
+        snprintf(name, sizeof name, "pipeline-%03d.txt", i);
+        memcpy(path, directory, end);
+        path[end] = '/';
+        strcpy(path + end + 1, name);
+        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        CHECK(fd >= 0);
+        if (fd >= 0) close(fd);
+        CHECK(search_index_upsert_file(idx, parent, name, 0, i, SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED) > 0);
+    }
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
+    const char requests[] = "Q names pipeline\nQ names pipeline\nQ names pipeline\nQ names pipeline\nQ names pipeline\n";
+    enum { REPLIES = 5 };
+    int fds[2];
+    int made = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) == 0;
+    CHECK(made);
+    if (made) {
+        CHECK(send(fds[1], requests, sizeof requests - 1, MSG_NOSIGNAL) == (ssize_t)sizeof requests - 1);
+        CHECK(shutdown(fds[1], SHUT_WR) == 0);
+        struct daemon_state ds = { .idx = idx };
+        struct client_conn c = { .fd = fds[0], .deadline_ms = base_monotonic_ms() + SEARCH_CLIENT_IDLE_MS };
+        int replies = 0, rows = 0, status = 0;
+        char begin[2] = {0};
+        size_t col = 0;
+        for (int step = 0; replies < REPLIES && step < 128; step++) {
+            status = client_step(&ds, &c, c.outlen ? POLLOUT : POLLIN);
+            if (status < 0) break;
+            char buffer[8192];
+            ssize_t n;
+            while ((n = recv(fds[1], buffer, sizeof buffer, MSG_DONTWAIT)) > 0) for (ssize_t i = 0; i < n; i++) {
+                if (buffer[i] == '\n') {
+                    rows += col > 2 && begin[0] == 'R' && begin[1] == ' ';
+                    if (col == 1 && begin[0] == 'E') {
+                        CHECK(rows == SEARCH_MAX_RESULTS);
+                        rows = 0;
+                        replies++;
+                    }
+                    col = 0;
+                } else {
+                    if (col < sizeof begin) begin[col] = buffer[i];
+                    col++;
+                }
+            }
+        }
+        CHECK(status == 0 && replies == REPLIES && rows == 0);
+        if (status == 0 && replies == REPLIES) puts("PASS pipelined search queries each receive the full bounded reply");
+        free(c.outbuf);
+        close(fds[0]); close(fds[1]);
+    }
+    search_index_close(idx);
+    remove_db_files(db);
+    for (int i = 0; i < SEARCH_MAX_RESULTS; i++) {
+        memcpy(path, directory, end);
+        snprintf(path + end, sizeof path - end, "/pipeline-%03d.txt", i);
+        unlink(path);
+    }
+    for (; end > prefix; end -= 241) { directory[end] = '\0'; rmdir(directory); }
+}
+#endif
+
 int main(void)
 {
     const char *ext;
@@ -517,6 +607,9 @@ int main(void)
     test_queries_and_escaping();
     test_generation_sweep_and_cap();
     test_ghost_filter_and_unwatched_prune();
+#ifdef __linux__
+    test_pipelined_queries();
+#endif
     (void)rmdir(g_tmpdir);
 
     if (g_failures > 0) {

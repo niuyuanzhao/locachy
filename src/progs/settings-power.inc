@@ -40,7 +40,7 @@ static char bat_model_what[16];
 int rc_bat_start = -1, rc_bat_end = -1;
 
 static const struct bat_device *power_thresh_bat;
-static int power_charge_supported;
+static int power_charge_supported, power_start_control, power_end_control;
 
 static void power_refresh_charge_status(void)
 {
@@ -61,16 +61,22 @@ static int power_charge_slot_for(const struct bat_device *b)
 static void power_refresh_devices(void)
 {
     npower_devs = bat_scan(power_devs, BAT_MAX_DEVICES, &power_ac);
-    const struct bat_device *hardware = NULL, *software = NULL, *pack = NULL;
+    const struct bat_device *pack = NULL;
+    power_thresh_bat = NULL;
     int packs = 0;
+    power_start_control = power_end_control = 0;
     for (int i = 0; i < npower_devs; i++) {
         const struct bat_device *b = &power_devs[i];
         if (b->is_peripheral || b->is_offline_pack) continue;
         pack = b; packs++;
-        if (b->has_start_thresh || b->has_end_thresh) { if (!hardware) hardware = b; }
-        else if (!software && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) software = b;
+        if (bat_manual_charge_support(b)) continue;
+        if (b->has_start_thresh || b->control.backend == POWER_CHARGE_BEHAVIOUR ||
+            b->control.backend == POWER_CHARGE_EC_IDLE || b->control.backend == POWER_CHARGE_CURRENT) power_start_control = 1;
+        int end = b->has_end_thresh || b->control.backend >= POWER_CHARGE_BEHAVIOUR;
+        if (!power_thresh_bat || end > power_end_control ||
+            (end == power_end_control && b->control.backend < power_thresh_bat->control.backend)) power_thresh_bat = b;
+        power_end_control |= end;
     }
-    power_thresh_bat = hardware ? hardware : software;
     /* Use the daemon's eligibility policy (battery-history.h). */
     power_charge_supported = packs == 1 && bat_charge_support(pack) == NULL;
     power_refresh_charge_status();
@@ -86,18 +92,17 @@ static int power_thresh_count(void)
     if (!power_loaded) power_refresh_devices();
     const struct bat_device *b = power_thresh_bat;
     if (!b) return 0;
-    int count = !!b->has_start_thresh + !!b->has_end_thresh;
-    return count ? count : 2;
+    return power_start_control + power_end_control;
 }
 
 static int power_thresh_is_end(const struct bat_device *b, int which)
 {
-    return !b || which == 1 || (b->has_end_thresh && !b->has_start_thresh);
+    return !b || which == 1 || !power_start_control;
 }
 
 static const char *power_full_unavailable(void)
 {
-    if (!power_charge_supported) return _("Charging control unsupported");
+    if (!power_end_control) return _("Charging control unsupported");
     if (power_ac.system != POWER_AC_ONLINE) return _("Plug in AC power first");
     return NULL;
 }
@@ -133,23 +138,28 @@ static void power_charge_notes(void)
         { "model-missing", N_("Model not downloaded") }, { "model-invalid", N_("Model verification failed") },
         { "inactive", N_("Adaptive standby") }, { "unsupported", N_("Charging control unsupported") },
         { "error", N_("Could not apply charging limits") },
+        { "suspended", N_("Charging control paused for sleep") },
     };
     int any_sw = 0, nslots = 0;
     for (int i = 0; i < npower_devs; i++) {
         const struct bat_device *b = &power_devs[i];
         if (b->is_peripheral || b->is_offline_pack) continue;
-        if (bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) any_sw = 1;
+        if (b->control.backend >= POWER_CHARGE_BEHAVIOUR) any_sw = 1;
         int si = power_charge_slot_for(b);
         if (si < 0) continue;
         nslots++;
         const struct bat_charge_slot_status *s = &power_charge.slots[si];
         const char *state = _(base_label_lookup(state_tbl, sizeof state_tbl / sizeof *state_tbl, s->state, N_("Charging status unavailable")));
+        if (b->control.backend == POWER_CHARGE_CURRENT && (!strcmp(s->state, "full") || !strcmp(s->state, "top-up")))
+            state = _("Charging allowed at the restored current");
         char line[128];
         if (s->actual_end > 0 && s->requested_end > 0 && s->actual_end != s->requested_end)
             snprintf(line, sizeof line, _("%s: %s (limit %d%%, requested %d%%)"), b->name, state,
                      s->actual_end, s->requested_end);
         else if (s->actual_end > 0)
             snprintf(line, sizeof line, _("%s: %s (limit %d%%)"), b->name, state, s->actual_end);
+        else if (s->requested_end > 0)
+            snprintf(line, sizeof line, _("%s: %s (requested %d%%, not confirmed)"), b->name, state, s->requested_end);
         else
             snprintf(line, sizeof line, "%s: %s", b->name, state);
         add_entry(E_NOTE, line);
@@ -168,7 +178,7 @@ static void power_charge_notes(void)
             }
         }
     }
-    if (!nslots && power_charge_supported) add_entry(E_NOTE, _("Charging status unavailable"));
+    if (!nslots && power_thresh_bat) add_entry(E_NOTE, _("Charging status unavailable"));
     if (any_sw) add_entry(E_NOTE, _("Software limit: applies while running; charging resumes in sleep or off."));
 }
 
@@ -268,7 +278,9 @@ enum power_model_state { MODEL_UNKNOWN, MODEL_MISSING, MODEL_RESIDUAL, MODEL_REA
 static enum power_model_state power_model_status(void)
 {
     char buf[4096];
-    struct json_object *root = status_json(LOCACHY_BATTERY_MODEL, buf, sizeof buf, 5000);
+    char *const argv[] = { LOCACHY_BATTERY_MODEL, "status", "--json", NULL };
+    struct json_object *root = access(argv[0], X_OK) == 0 &&
+        settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 5000, RUN_MERGED) == 0 ? jobj_parse_object(buf) : NULL;
     const char *state = jobj_str(root, "state", "");
     enum power_model_state status = !strcmp(state, "ready") ? MODEL_READY :
                                     !strcmp(state, "missing") ? MODEL_MISSING :
@@ -338,12 +350,21 @@ static void adjust_power_threshold(int which, int dir)
         { set_notice(_("Manual thresholds are saved but not applied while charging is managed.")); return; }
     const struct bat_device *b = power_thresh_bat;
     if (!b) return;
-    int is_sw = bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR, is_end = power_thresh_is_end(b, which);
+    if (b->control.backend == POWER_CHARGE_PROFILE) {
+        int next = dir < 0 ? 80 : 100;
+        if ((rc_bat_end < 100) != (next < 100) || rc_bat_end < 0) {
+            if (rc_save_int("battery_charge_end", next) < 0) return;
+            rc_bat_end = next;
+            power_notify_charge(_("Waiting for battery service"));
+        }
+        return;
+    }
+    int is_sw = b->control.backend >= POWER_CHARGE_BEHAVIOUR, is_end = power_thresh_is_end(b, which);
     int end = rc_bat_end >= 0 ? rc_bat_end : (is_sw ? 100 : b->end_thresh);
-    int start = rc_bat_start >= 0 ? rc_bat_start : (is_sw ? bat_default_start(end) : b->start_thresh);
+    int start = rc_bat_start >= 0 ? rc_bat_start : (is_sw || !b->has_start_thresh ? bat_default_start(end) : b->start_thresh);
     int current = is_end ? end : start;
-    int lo = is_end ? (is_sw && rc_bat_start < 0 ? 20 : ((is_sw || b->has_start_thresh) && start + 5 > 20 ? start + 5 : 20)) : 0;
-    int hi = is_end ? 100 : ((is_sw || b->has_end_thresh) ? end - 5 : 95);
+    int lo = is_end ? (power_start_control && (b->has_start_thresh || rc_bat_start >= 0) && start + 5 > 20 ? start + 5 : 20) : 0;
+    int hi = is_end ? 100 : end - 5;
     if (lo > hi) return;
     int next = base_clamp(current + dir * 5, lo, hi);
     if (next == current || rc_save_int(is_end ? "battery_charge_end" : "battery_charge_start", next) < 0) return;
@@ -537,11 +558,39 @@ static void power_effective_limits(const struct bat_device *b, enum power_limit_
     if (ctx != POWER_LIMIT_MANUAL) {
         int slot = power_charge_slot_for(b);
         int actual = slot >= 0 ? power_charge.slots[slot].actual_end : 0;
-        if (actual > 0 && (ctx != POWER_LIMIT_ESTIMATE || actual < 100)) hi = actual;
-        else if (ctx == POWER_LIMIT_ESTIMATE && power_charge_managed()) hi = 100;
+        if (actual > 0) hi = actual;
+        else if (ctx == POWER_LIMIT_ESTIMATE) hi = 100;
     }
     if (start) *start = rc_bat_start >= 0 && rc_bat_start < hi ? rc_bat_start : bat_default_start(hi);
     *end = hi;
+}
+
+static const char *power_profile_label(int long_life)
+{
+    return long_life ? _("Battery longevity") : _("Standard charging");
+}
+
+static const char *power_thresh_label(const struct bat_device *b, int end)
+{
+    if (b && b->control.backend == POWER_CHARGE_PROFILE) return _("Charging profile");
+    return end ? _("Charge stop threshold") : _("Charge start threshold");
+}
+
+static void power_thresh_value(const struct bat_device *b, int end, char *out, size_t size)
+{
+    int saved = end ? rc_bat_end : rc_bat_start;
+    if (b && b->control.backend == POWER_CHARGE_PROFILE) {
+        if (saved >= 0) base_copy_z(out, size, power_profile_label(saved < 100));
+        else base_copy_z(out, size, _("not set for manual charging"));
+    } else if (power_charge_managed()) {
+        if (saved < 0) base_copy_z(out, size, _("not set for manual charging"));
+        else snprintf(out, size, _("%d%% saved for manual charging"), saved);
+    } else {
+        int start = b ? b->start_thresh : 95, stop = b ? b->end_thresh : 100;
+        if (b && !b->has_end_thresh && !b->has_start_thresh) power_effective_limits(b, POWER_LIMIT_MANUAL, &start, &stop);
+        else if (b && !b->has_start_thresh) start = rc_bat_start >= 0 ? rc_bat_start : bat_default_start(stop);
+        snprintf(out, size, "%d%%", end ? stop : start);
+    }
 }
 
 static void power_build_details(struct power_details *d, const struct bat_device *b)
@@ -553,7 +602,8 @@ static void power_build_details(struct power_details *d, const struct bat_device
         else if (strcmp(b->status, "Charging") == 0 && b->energy_full_wh > b->energy_now_wh) {
             double target_wh = b->energy_full_wh;
             int cap_pct = b->has_end_thresh && b->end_thresh > 0 && b->end_thresh < 100 ? b->end_thresh : -1;
-            if (cap_pct < 0 && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR)
+            if (cap_pct < 0 && (bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR ||
+                                bat_charge_control_kind(b) == BAT_CTL_SW_CURRENT_LIMIT))
                 power_effective_limits(b, POWER_LIMIT_ESTIMATE, NULL, &cap_pct);
             if (cap_pct > 0 && cap_pct < 100) {
                 double capped = b->energy_full_wh * (cap_pct / 100.0);
@@ -601,10 +651,26 @@ static void power_build_details(struct power_details *d, const struct bat_device
     if (power_ac.online && power_ac.voltage_v > 0 && power_ac.current_a > 0)
         power_kv_add(d, _("AC adapter"), 1, THEME_SUCCESS, _("Online (%.1f V, %.2f A)"), power_ac.voltage_v, power_ac.current_a);
     else power_kv_add(d, _("AC adapter"), 1, power_ac.online ? THEME_SUCCESS : THEME_FG, "%s", power_ac.online ? _("Online") : _("Offline"));
-    if (b->has_start_thresh || b->has_end_thresh) {
-        power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("start %d%%, stop %d%%"),
-                     b->start_thresh, b->has_end_thresh ? b->end_thresh : 100);
-    } else if (bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR) {
+    if (b->has_start_thresh && b->has_end_thresh) {
+        power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("start %d%%, stop %d%%"), b->start_thresh, b->end_thresh);
+    } else if (b->has_end_thresh) {
+        power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("stop %d%%"), b->end_thresh);
+    } else if (b->control.backend == POWER_CHARGE_PROFILE) {
+        struct power_charge_value value;
+        int ok = power_charge_read(b->name, &b->control, &value) == 0;
+        const char *hold = power_charge_mode(b->control.backend, 1);
+        const char *normal = power_charge_mode(b->control.backend, 0);
+        const char *profile = !ok ? "" : !strcmp(value.mode, hold) ? power_profile_label(1) :
+                              !strcmp(value.mode, normal) ? power_profile_label(0) : value.mode;
+        power_kv_add(d, _("Charging profile"), ok, THEME_FG, "%s", profile);
+    } else if (b->control.backend == POWER_CHARGE_EC_IDLE || b->control.backend == POWER_CHARGE_CURRENT) {
+        int slot = power_charge_slot_for(b);
+        const struct bat_charge_slot_status *s = slot >= 0 ? &power_charge.slots[slot] : NULL;
+        int requested = s ? s->requested_end : -1;
+        if (s && s->actual_end > 0) power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("stop %d%%"), s->actual_end);
+        else if (requested > 0) power_kv_add(d, _("Charge limits"), 1, THEME_DIM, _("requested %d%%, not confirmed"), requested);
+        else power_kv_add(d, _("Charge limits"), 0, THEME_DIM, "%s", "");
+    } else if (b->control.backend == POWER_CHARGE_BEHAVIOUR) {
         int eff_start, eff_end;
         power_effective_limits(b, POWER_LIMIT_REPORT, &eff_start, &eff_end);
         const char *mode = b->charge_behaviour == BAT_BEHAV_INHIBIT ? _("inhibited") : _("auto");
@@ -810,8 +876,11 @@ static void power_curves_body(struct ui_rect area, int focused, void *arg)
             ui_kv_draw(&(struct ui_kv_row){ .value = titles[i], .kind = UI_KV_HEADING }, (struct ui_rect){ col, det_top, width, 1 }, FG, BG, NULL);
             for (int r = 0, j = bounds[i] + power_detail_scroll; r < det_rows - 1 && j < bounds[i + 1]; r++, j++) {
                 ui_draw_fit(col, det_top + r + 1, d.rows[j].k, kw, 1, DIM, BG);
-                ui_draw_fit(col + kw + 1, det_top + r + 1, d.rows[j].v, width - kw - 1, 0, d.rows[j].role == THEME_ACCENT_TEXT ? theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB) :
-                            theme_rgb(d.rows[j].role, settings_legacy_role[d.rows[j].role]), BG);
+                enum theme_role role = d.rows[j].role;
+                uint32_t fg = role == THEME_ACCENT_TEXT ? theme_ansi(13, SETTINGS_CHART_HANDOFF_RGB) :
+                              theme_rgb(role, settings_legacy_role[role]);
+                ui_kv_draw(&(struct ui_kv_row){ .value = d.rows[j].v, .indent = kw + 1 },
+                           (struct ui_rect){ col, det_top + r + 1, width, 1 }, fg, BG, NULL);
             }
         }
     }
@@ -901,10 +970,10 @@ static void power_curves_page(void)
     power_refresh_devices();
     if (power_sel_dev >= npower_devs) power_sel_dev = 0;
     power_load_selected_history(POWER_HISTORY_ONLY);
-    const struct ui_app_button back = { 0, _("Esc: back"), 0 };
+    const struct ui_app_button back = { 27, _("Esc: back"), 0 };
     struct ui_app app = { .bar_title = _("settings — Power & Battery"), .content_top = 2, .reserve_notice = 1,
         .esc_back = 1, .timeout_ms = 5000, .draw_body = power_curves_body, .notice = notice,
         .buttons = &back, .nbuttons = 1, .on_input = power_curves_input, .on_wake = power_curves_wake,
-        .on_event = settings_subpage_back };
+        .button_back = 27 };
     if (settings_app_run(&app) != UI_APP_QUIT && !closing) notice[0] = '\0';
 }

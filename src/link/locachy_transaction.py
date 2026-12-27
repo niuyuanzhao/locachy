@@ -240,11 +240,33 @@ def print_source_key_report(keys, tool, *, pkgbuilds=None):
 def write_untrusted_keys(path, keys, *, quiet=False):
     """Persist the two-field notice for clients, separate from the TSV report."""
     ordered = sorted(set(keys))
-    locachy_config.atomic_write_bytes(path, ("\n".join(ordered) + "\n").encode("utf-8"), mode=0o644)
+    path = Path(path).absolute()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    locachy_config.transaction(path, lambda _old: ("\n".join(ordered) + "\n").encode("utf-8"),
+                               mode=0o644, preserve_mode=False)
     if not quiet:
         for line in ordered:
             print("Source key to trust: " + line, flush=True)
         print(format_trust_command("locachy-build", (line.split()[1] for line in ordered)), flush=True)
+
+
+def clear_untrusted_keys(path, fingerprint=None):
+    """Clear the previous notice, or remove one approved key under its lock."""
+    path = Path(path).absolute()
+    if fingerprint is None:
+        locachy_config.remove(path)
+        return
+    if not FINGERPRINT.fullmatch(fingerprint):
+        raise ValueError("expected a full source key fingerprint")
+    suffix = b" " + fingerprint.upper().encode("ascii")
+
+    def filter_notice(old):
+        if old is None:
+            return locachy_config.UNCHANGED
+        new = b"".join(line for line in old.splitlines(keepends=True) if not line.rstrip(b"\n").endswith(suffix))
+        return locachy_config.UNCHANGED if old == new else new
+
+    locachy_config.transaction(path, filter_notice)
 
 
 def refuse_board_key(key, tool, *, notice=None):
@@ -319,6 +341,26 @@ def package_outputs(directories, *, newest=False, strict=True, names=()):
     return found
 
 
+_copy_regular_file = partial(locachy_stack.place_file, mode=0o600, preserve_times=False)
+_TARGET_MANIFESTS = {"target-packages.txt": "target_packages_sha256",
+                     "target-base-packages.txt": "target_base_sha256",
+                     "pruned-unmanaged.txt": "pruned_unmanaged_sha256"}
+
+
+def _promote_aur(run_dir, cache_dir, names):
+    """Copy only built outputs in the closure of requested AUR names to cache_dir."""
+    run, cache = Path(run_dir), Path(cache_dir)
+    built = package_outputs([run / "out"], newest=True, strict=False)
+    for package in sorted(_built_closure(built, names)):
+        archive = built[package][0]
+        if archive.is_symlink() or not archive.is_file():
+            continue
+        dst = cache / archive.name
+        locachy_stack.place_file(archive, dst)
+        if os.geteuid() == 0:
+            os.chown(dst, 0, 0)
+
+
 def validate_builds(plan, run, base_manifest):
     """Publish joint test evidence for the exact co-installed artifacts."""
     plan, run, base_manifest = map(Path, (plan, run, base_manifest))
@@ -346,22 +388,21 @@ def validate_builds(plan, run, base_manifest):
                                  "got name={actual_name!r}, id={actual_id!r}, passed={passed!r}; trusted source {sha256}")
                                .format(name=name, expected=expected, actual_name=gate.get("name"), actual_id=gate.get("id"),
                                        passed=gate.get("passed"), sha256=data["test_source"]["sha256"]))
-        shutil.copyfile(run / 'out' / 'target-packages.txt', directory / 'target-packages.txt')
-        shutil.copyfile(base_manifest, directory / 'target-base-packages.txt')
-        pruned_src = run / 'out' / 'pruned-unmanaged.txt'
-        pruned_dst = directory / 'pruned-unmanaged.txt'
-        if pruned_src.is_file() and not pruned_src.is_symlink():
-            shutil.copyfile(pruned_src, pruned_dst)
-        else:
-            pruned_dst.unlink(missing_ok=True)
+        for filename in _TARGET_MANIFESTS:
+            source = base_manifest if filename == 'target-base-packages.txt' else run / 'out' / filename
+            if filename == 'pruned-unmanaged.txt':
+                if source.is_symlink():
+                    raise TransactionError(f"{name}: refusing symlinked pruned-unmanaged manifest")
+                if not source.is_file():
+                    (directory / filename).unlink(missing_ok=True)
+                    continue
+            _copy_regular_file(source, directory / filename)
         lsys.remove_path(directory / 'gate')
-        shutil.copytree(run / 'gate' / name, directory / 'gate')
+        shutil.copytree(run / 'gate' / name, directory / 'gate', symlinks=False)
         gate.update(artifact_sha256=item['sha256'], artifacts=artifacts,
                     test_hash=data['test_source']['sha256'], source_sha256=data['test_source']['sha256'])
-        item.update(tests=gate, target_packages_sha256=tx.file_hash(directory / 'target-packages.txt'),
-                    target_base_sha256=tx.file_hash(directory / 'target-base-packages.txt'))
-        if pruned_dst.is_file():
-            item['pruned_unmanaged_sha256'] = tx.file_hash(pruned_dst)
+        item.update(tests=gate, **{field: tx.file_hash(path) for filename, field in _TARGET_MANIFESTS.items()
+                                 if (path := directory / filename).is_file() or filename != 'pruned-unmanaged.txt'})
         tx.write_json(directory / 'result.json', item)
 
 
@@ -462,7 +503,7 @@ def prepared_names(data):
     return sorted(data.get("recipes", {}).keys() | data.get("aur", {}).keys())
 
 
-def build_inputs(plan_path, *, name=None, print_fields=None):
+def build_inputs(plan_path, print_fields=None, *, name=None):
     """Project the pinned plan for the builder without evaluating any recipe."""
     plan = read_plan(plan_path)
     recipes, aur = plan.get("recipes", {}), plan.get("aur", {})
@@ -664,8 +705,7 @@ def read_build_evidence(directory, name, plan, *, filename="build.json", rebound
         raise TransactionError(f"invalid prepared package name: {name}")
     prepared = Path(directory) / "prepared" / name
     # Build evidence and archives are siblings in the sealed package directory.
-    dirfd = os.open(prepared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
+    with lsys.owned_fd(os.open(prepared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)) as dirfd:
         result = read_transaction_record(filename, dir_fd=dirfd, policy=locachy_config.RecordPolicy(
             MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0))
         if result.get("name") != name or result.get("source_host_sha256") != plan["host_sha256"]:
@@ -706,8 +746,6 @@ def read_build_evidence(directory, name, plan, *, filename="build.json", rebound
             if item is not result and not item.get("version"):
                 raise TransactionError(f"{name}: extra AUR artifact hash or version is invalid")
         return result
-    finally:
-        os.close(dirfd)
 
 
 def prepared_result(directory, name, data):
@@ -716,11 +754,10 @@ def prepared_result(directory, name, data):
     if not isinstance(tests, dict) or tests.get("passed") is not True:
         raise TransactionError(f"{name}: candidate tests did not pass")
     prepared = Path(directory) / "prepared" / name
-    for filename, field, label in (("target-packages.txt", "target_packages_sha256", "target dependency"),
-                                   ("target-base-packages.txt", "target_base_sha256", "target dependency"),
-                                   ("pruned-unmanaged.txt", "pruned_unmanaged_sha256", "pruned-unmanaged")):
+    for filename, field in _TARGET_MANIFESTS.items():
         path, expected = prepared / filename, result.get(field)
         optional = filename == "pruned-unmanaged.txt"
+        label = "pruned-unmanaged" if optional else "target dependency"
         if optional and expected is None:
             if path.exists() or path.is_symlink():
                 raise TransactionError(f"{name}: unexpected pruned-unmanaged manifest")
@@ -1040,7 +1077,7 @@ def build_batch(build_tool, directory, digest, workspace):
                         break
             notice = workspace.parent / 'untrusted-keys'
             if not failed:
-                notice.unlink(missing_ok=True)
+                clear_untrusted_keys(notice)
                 load_snapshot(reference, host_hash())
                 if run_stage('contracts') or cancelled:
                     return 130 if cancelled else 1
@@ -1310,10 +1347,11 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
             # CachyOS's notice client concatenates a custom --dbpath after
             # realpath removed its slash; the normal compiled-in path is valid.
             pacman = ["pacman", "--config", str(config), *overwrite_kept_modules(), *lsys.assume_installed_args()]
-            private = private_db / "local"
-            preview = _invoke(run, net(with_local(
-                [*pacman, "-Sup", "--print-format", "LOCACHY-PACKAGE %n %v", *targets], real_local, private)),
-                capture_output=True, text=True)
+            def invoke_pacman(*args, **kwargs):
+                return _invoke(run, net(with_local([*pacman, *args], real_local, private_db / "local")), **kwargs)
+
+            preview = invoke_pacman("-Sup", "--print-format", "LOCACHY-PACKAGE %n %v", *targets,
+                                    capture_output=True, text=True)
             if not hasattr(preview, "stdout") or preview.stdout is None:
                 raise TransactionError("package manager returned no pinned transaction preview")
             selected_names = preview_manifest(preview.stdout)
@@ -1321,19 +1359,19 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
             keyrings = sorted(selected_names.keys() & set(locachy_stack.keyring_packages(db_path)))
             if keyrings and len(keyrings) < len(selected_names):
                 print(f"===> install: keyring packages first ({' '.join(keyrings)})", flush=True)
-                _invoke(run, net(with_local([*pacman, "-S", "--needed", "--noconfirm", "--ask", "4", *keyrings],
-                                            real_local, private)))
+                invoke_pacman("-S", "--needed", "--noconfirm", "--ask", "4", *keyrings)
             started = time.monotonic()
             label, status = "install: pacman transaction and hooks", "failed"
             print(f"===> {label}", flush=True)
             try:
-                _invoke(run, net(with_local([*pacman, "-Su", "--noconfirm", "--ask", "4", *targets], real_local, private)))
+                invoke_pacman("-Su", "--noconfirm", "--ask", "4", *targets)
                 status = "done"
             finally:
                 print(f"===> {label}: {status} ({time.monotonic() - started:.1f} s)", flush=True)
             verify_recorded(selected_names, real_local)
-            publish_sync(state / "sync", Path(db_path) / "sync")
-            locachy_stack.record(Path(db_path) / "sync", record)
+            host_sync = Path(db_path) / "sync"
+            publish_sync(state / "sync", host_sync)
+            locachy_stack.record(host_sync, record)
         return True
     finally:
         shutil.rmtree(workspace)
@@ -1379,7 +1417,7 @@ def _builds_on_base(plan_path, base_path, *, current=None, sealed=None):
     """List compatible dependencies for an AUR build, or stage all builds for validation."""
     root, plan = Path(plan_path).parent, read_plan(plan_path)
     base, aur = file_hash(base_path), plan.get("aur", {})
-    builds, copied, dependency_paths = {}, {}, {}
+    builds, copied = {}, {}
     rebound = current is not None and root == Path("/run/locachy-update")
     for name in sorted(plan.get("recipes", {})) + sorted(aur):
         directory = root / "prepared" / name
@@ -1393,14 +1431,13 @@ def _builds_on_base(plan_path, base_path, *, current=None, sealed=None):
                 continue
             reason = "build differs from the common target" if current is None else "candidate was not built on the pinned repository base"
             raise RuntimeError(f"{name}: {reason}")
-        if sealed is None:
-            dependency_paths.update((x["artifact"], None) for x in [*item.get("extra_artifacts", []), item])
-        else:
+        builds[name] = item
+        if sealed is not None:
             _stage_artifact(sealed, copied, item, source_dir=directory)
-            builds[name] = item
     if sealed is None:
-        for path in dependency_paths:
-            print(path)
+        paths = dict.fromkeys(artifact["artifact"] for item in builds.values()
+                              for artifact in [*item.get("extra_artifacts", []), item])
+        sys.stdout.writelines(f"{path}\n" for path in paths)
         return
     for name in sorted(aur):
         for extra in builds[name].get("extra_artifacts", []):
@@ -1614,21 +1651,20 @@ def _aur_elf_info(hp):
 
 
 def _aur_elf_resolve_cmd(base_root, ei_class, e_machine, gp, host_arch=None):
-    if host_arch is None:
-        host_arch = os.uname().machine
+    host_arch = os.uname().machine if host_arch is None else host_arch
     prefix = [] if os.path.realpath(base_root) == "/" else ["chroot", base_root]
-    loaders = {"x86_64": {(2, 62): "ld-linux-x86-64.so.2", (1, 3): "ld-linux.so.2"},
-               "aarch64": {(2, 183): "ld-linux-aarch64.so.1"}}
-    if host_arch in loaders:
-        loader = loaders[host_arch].get((ei_class, e_machine))
-        if loader is None:
-            return None
-        loader = "/usr/lib/" + loader
-        if os.path.exists(os.path.join(base_root, loader.lstrip("/"))):
-            return [*prefix, loader, "--list", gp]
-        if ei_class == 1:
-            return None
-    return [*prefix, "ldd", gp]
+    native_machine = {"x86_64": 62, "aarch64": 183}.get(host_arch)
+    if native_machine is None:
+        return [*prefix, "ldd", gp]
+    if (ei_class, e_machine) == (2, native_machine):
+        loader = lsys.ARCH_TABLE[host_arch]["ld_so"]
+    elif host_arch == "x86_64" and (ei_class, e_machine) == (1, 3):
+        loader = "/usr/lib/ld-linux.so.2"
+    else:
+        return None
+    if os.path.exists(os.path.join(base_root, loader.lstrip("/"))):
+        return [*prefix, loader, "--list", gp]
+    return [*prefix, "ldd", gp] if ei_class == 2 else None
 
 
 def _check_pkg_elfs(root, pkg, builds_path=None):
@@ -1642,14 +1678,8 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
 
     soname_re = re.compile(r"([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?")
     trace_re = re.compile(r"(?:(\S+)\s+=>\s+/[^:]*|(?:\S+\s+=>\s+)?(?:/[^:]*|\S+))\s+\(0x[0-9a-fA-F]+\)")
-    missing_re = re.compile(r"(\S+)\s+=>\s+not found")
-    missing_err_re = re.compile(r".*error while loading shared libraries: ([^:\s]+): cannot open shared object file: No such file or directory")
-    parse_loader = lambda result: (lambda traces: (lambda details: (lambda misses: (
-        details, {m[1] for m in misses if m}, bool(misses) and all(misses), {m[1] for _, m in traces if m and m[1]},
-    ))([missing_re.fullmatch(line) or missing_err_re.fullmatch(line) for line in details]))(
-        [line for line, match in traces if not match]
-    ))([(line, trace_re.fullmatch(line)) for raw in (result.stdout + "\n" + result.stderr).splitlines()
-        if (line := raw.strip()) and not line.startswith("ldd: warning: you do not have execution permission for ")])
+    missing_re = re.compile(r"(\S+)\s+=>\s+not found|.*error while loading shared libraries: "
+                            r"([^:\s]+): cannot open shared object file: No such file or directory")
 
     def inspect_linkage(base_root, guest_path=None):
         """Read the dependency names and SONAME of an ELF, or the root's cached SONAMEs."""
@@ -1665,11 +1695,15 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
         return set(re.findall(r"Shared library: \[([^\n]+)\]", res.stdout)), soname[1] if soname else None
 
     def probe_elf(base_root, path, ei_class, e_machine):
-        cmd = _aur_elf_resolve_cmd(base_root, ei_class, e_machine, path, host_arch)
-        if cmd is None:
+        if (cmd := _aur_elf_resolve_cmd(base_root, ei_class, e_machine, path, host_arch)) is None:
             return None
         result = lsys.run_english(cmd)
-        return result.returncode, parse_loader(result)
+        traces = [(line, trace_re.fullmatch(line)) for raw in (result.stdout + "\n" + result.stderr).splitlines()
+                  if (line := raw.strip()) and not line.startswith("ldd: warning: you do not have execution permission for ")]
+        details = [line for line, match in traces if not match]
+        resolved = {match[1] for _, match in traces if match and match[1]}
+        misses = [missing_re.fullmatch(line) for line in details]
+        return result.returncode, (details, {m[1] or m[2] for m in misses if m}, bool(misses) and all(misses), resolved)
 
     avail_sonames = lambda br, p, ns, c: c | {n for n in ns if n == os.path.basename(n) and in_root(br, sib := os.path.join(os.path.dirname(p), n)) and os.path.isfile(sib)}
     provided_soname = lambda entry, ei_class=None: (
@@ -1794,8 +1828,8 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
                                   not re.fullmatch(r"error: package '[^']+' was not found", line.strip())]
                         if errors or (query.returncode and not query.stderr.strip()):
                             raise RuntimeError("; ".join(errors) or f"pacman -Si exited {query.returncode}")
-                        opt_provides[names] = " ".join(re.findall(
-                            r"^Provides[^\S\n]*:[ \t]*(.*(?:\n[ \t]+\S[^\n]*)*)", query.stdout, re.M)).split()
+                        opt_provides[names] = [p for fields in locachy_stack.parse_repo_info(query.stdout)
+                                               for p in fields.get("Provides", "").split()]
                     declared.extend(opt_provides.get(names, ()))
                     if missing_all <= {sn for dep in declared if (sn := provided_soname(dep, ei_class))}:
                         proof = "uninstalled optdepend backend"
@@ -1814,6 +1848,19 @@ def _check_pkg_elfs(root, pkg, builds_path=None):
     return 0
 
 
+def _check_coinstall_deps(root):
+    assumed = set(map(locachy_stack.dep_name, lsys.arch_info()["assume_installed"]))
+    deps = {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
+            for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
+            if (dep := line.strip()) and locachy_stack.dep_name(dep) not in assumed}
+    if not deps:
+        return 0
+    result = subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)
+    if result.returncode:
+        sys.stderr.write((result.stdout or "") + (result.stderr or ""))
+    return result.returncode
+
+
 def _cli(argv=None):
     parser = argparse.ArgumentParser(prog="locachy_transaction.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1822,9 +1869,10 @@ def _cli(argv=None):
         "validate-builds": (validate_builds, "plan", "run", "base_manifest"),
         "seal-build": (seal_build, "run", "plan", "name", kind),
         "cache-build": (cache_build, "run", "cache", "record", ("names", {"nargs": "*"})),
+        "promote-aur": (_promote_aur, "run", "cache", ("names", {"nargs": "+"})),
         "build-slots": (lambda workspace: (lambda c, a, _f: print(max(1, min(c, a // 1024 ** 3))))(*build_resources(workspace)), "workspace"),
         "build-batch": (build_batch, "build_tool", "plan", "digest", "workspace"),
-        "build-inputs": (lambda plan, fields: build_inputs(plan, print_fields=fields), "plan", ("fields", {"nargs": "+"})),
+        "build-inputs": (build_inputs, "plan", ("fields", {"nargs": "+"})),
         "recipe-dir": (lambda plan, name: print(build_inputs(plan, name=name)["recipe_dir"]), "plan", "name"),
         "stage-local-recipe": (_stage_local_recipe, "run", "recipes", "records", "name", ("plan", {"nargs": "?"})),
         "write-aur-gate": (lambda name, receipt: write_json(receipt, dict(name=name, id=AUR_SMOKE_GATE, passed=True)),
@@ -1834,16 +1882,17 @@ def _cli(argv=None):
         "verify-aur-patch": (lambda plan, name, patch: print(path) if (path := _verify_aur_patch(
                              name, build_inputs(plan, name=name), patch)) else None, "plan", "name", "patch"),
         "seal-staging": (_seal_staging, "run", kind, "name"),
-        "stage-validation": (lambda plan, run, manifest: _builds_on_base(Path(plan) / "plan.json", Path(manifest),
+        "stage-validation": (lambda plan, run, manifest: _builds_on_base(Path(plan) / "plan.json", manifest,
                               sealed=Path(run) / "sealed"), "plan", "run", "manifest"),
         "verify-regression": (_verify_regression, "plan", "sha256"),
         "cached-files": (_cached_files, "cache", "root", ("names", {"nargs": "+"})),
         "missing-pkg-deps": (_missing_pkg_deps, "built_dir", ("names", {"nargs": "+"}),
                              ("--extra", {"action": "append", "default": []})),
-        "newest-built": (lambda name, dirs: (tuple(print(p) for p, _ in package_outputs(
-                         dirs, newest=True, strict=False, names=[name]).values()), 0)[1], "name", ("dirs", {"nargs": "+"})),
+        "newest-built": (lambda name, dirs: sys.stdout.writelines(f"{path}\n" for path, _ in package_outputs(
+                         dirs, newest=True, strict=False, names=[name]).values()), "name", ("dirs", {"nargs": "+"})),
         "write-untrusted": (lambda dest, src, quiet: write_untrusted_keys(dest, Path(src).read_text().splitlines(),
                             quiet=bool(quiet)), "dest", "src", ("quiet", {"nargs": "?", "default": ""})),
+        "clear-untrusted": (clear_untrusted_keys, "path", ("fingerprint", {"nargs": "?"})),
         "board-key": (board_key, "fingerprint", ("--accept", {"action": "store_true"})),
         "unmanaged-in-root": (_unmanaged_in_root, "root", "plan", "--keep-extra"),
         "keyring-packages": (lambda names: sys.stdout.writelines(
@@ -1851,29 +1900,16 @@ def _cli(argv=None):
                              ("names", {"nargs": "+"})),
         "kept-modules": (lambda: sys.stdout.writelines(f"{arg}\n" for arg in overwrite_kept_modules()),),
         "local-deps": (_local_deps, "root", ("names", {"nargs": "*"})),
-        "check-coinstall-deps": (lambda root: (
-            (deps := {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
-                      for line in locachy_stack.parse_desc_file(desc).get("DEPENDS", ())
-                      if (dep := line.strip()) and locachy_stack.dep_name(dep) not in
-                      map(locachy_stack.dep_name, lsys.arch_info()["assume_installed"])}),
-            0 if not deps else (
-                (p := subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)),
-                sys.stderr.write((p.stdout or "") + (p.stderr or "")) if p.returncode else None,
-                p.returncode,
-            )[2],
-        )[1], "root"),
+        "check-coinstall-deps": (_check_coinstall_deps, "root"),
         "check-pkg-elfs": (_check_pkg_elfs, "root", "pkg", ("builds_json", {"nargs": "?"})),
     }
-    specs = {}
-    for name, (func, *fields) in commands.items():
-        options = tuple((field,) if isinstance(field, str) else field for field in fields)
-        specs[name] = dict(args=options, func=func, defaults={
-            "argument_names": tuple(option[0].lstrip("-").replace("-", "_") for option in options)
-        })
+    specs = {name: dict(func=func, args=tuple((field,) if isinstance(field, str) else field for field in fields))
+             for name, (func, *fields) in commands.items()}
     lsys.add_subcommands(sub, specs)
     args = parser.parse_args(argv)
-    return lsys.run_cli("locachy-build", lambda ns: ns.func(*(getattr(ns, name) for name in ns.argument_names)), args, exc_types=(
-        OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError))
+    values = (getattr(args, flags[0].lstrip("-").replace("-", "_")) for flags in specs[args.cmd]["args"])
+    return lsys.run_cli("locachy-build", args.func, *values,
+                        exc_types=(OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Static contract checks for the gamescope gaming session module and wrapper."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -99,6 +100,64 @@ class GamingSessionStatic(unittest.TestCase):
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lower)
+
+    def test_window_usage(self):
+        for args in (("100",), ("100", "x"), ("0", "600"), ("100", "600", "60")):
+            out = subprocess.run(["bash", str(SOURCE / "link/gaming-session"), "--window", *args],
+                                 capture_output=True, text=True, timeout=20)
+            with self.subTest(args=args):
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertIn("usage: gaming-session [--window [WIDTH HEIGHT]]", out.stderr)
+
+    def test_window_starts_gamescope_as_a_window_of_the_shared_display(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        start = text.index('    if [ -n "$window" ]; then\n        # gamescope takes the mouse')
+        block = text[start:text.index("    gs_pid=$!", start)]
+        probe = "window=$1 gs_env=()\n" + block + "\nwait\n"
+        keys = ("WAYLAND_DISPLAY", "GAMESCOPE_ARGS", "TOUCH_MODE", "GAMESCOPE_SCRIPT_PATH")
+        for window in ("", "--backend wayland -f --force-composition -W 3024 -H 1964"):
+            with self.subTest(window=window), tempfile.TemporaryDirectory() as tmp:
+                stub = Path(tmp) / "setsid"
+                stub.write_text('#!/bin/sh\necho "started $*"\nenv\n', encoding="utf-8")
+                stub.chmod(0o755)
+                out = subprocess.run(["bash", "-eu", "-c", probe, "probe", window],
+                                     env={"PATH": f"{tmp}:/usr/bin:/bin", "XDG_RUNTIME_DIR": tmp},
+                                     capture_output=True, text=True, timeout=5)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                lines = out.stdout.splitlines()
+                self.assertEqual(lines[0], "started /usr/lib/steamos/gamescope-session")
+                got = dict(line.split("=", 1) for line in lines[1:] if line.split("=", 1)[0] in keys)
+                scripts = Path(tmp) / "gamescope-scripts"
+                if not window:
+                    self.assertEqual(got, {})
+                    self.assertFalse(scripts.exists())
+                    continue
+                self.assertEqual(got["WAYLAND_DISPLAY"], "wayland-0")
+                self.assertEqual(got["GAMESCOPE_ARGS"], window)
+                self.assertEqual(got["TOUCH_MODE"], "1")
+                # GAMESCOPE_SCRIPT_PATH replaces gamescope's own folders: they stay in it.
+                self.assertEqual(got["GAMESCOPE_SCRIPT_PATH"].split(":"),
+                                 ["/usr/share/gamescope/scripts", "/etc/gamescope/scripts", str(scripts)])
+                self.assertIn("touch_click_mode.value = 1", (scripts / "window-mouse.lua").read_text(encoding="utf-8"))
+
+    def test_window_has_no_seat(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        start = text.index("    env_args=(\n")
+        block = text[start:text.index("    if [ -d /run/locachy ]", start)]
+        probe = (
+            "lang=C.UTF-8 run=/run/user/1000 pulse_server= wlr_drm= env_args=()\n"
+            "xkb_layout=jp xkb_model= xkb_variant= xkb_options= seat_sock=$1 seat_backend=$2\n"
+            "f() {\n" + block + "\n}\nf\n"
+            "printf '%s\\n' \"${env_args[@]}\"\n"
+        )
+        for seat in (("", ""), ("/run/locachy/seat-1.sock", "seatd")):
+            out = subprocess.run(["bash", "-eu", "-c", probe, "probe", *seat], capture_output=True, text=True, timeout=5)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            lines = out.stdout.splitlines()
+            self.assertIn("XKB_DEFAULT_LAYOUT=jp", lines)
+            for key, value in zip(("SEATD_SOCK", "LIBSEAT_BACKEND"), seat):
+                with self.subTest(seat=seat, key=key):
+                    self.assertEqual([line for line in lines if line.startswith(key)], [f"{key}={value}"] if value else [])
 
     def test_stop_pid_signals_leader_before_group_kill_and_logs_exit_after_cleanup(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
@@ -350,6 +409,7 @@ class GamingSessionStatic(unittest.TestCase):
                 f"DISPLAY=:1\n"
                 f"GAMESCOPE_WAYLAND_DISPLAY=gamescope-0\n"
                 f"STEAM_NOTE=hello world $(touch {pwn})\n"
+                f"WAYLAND_DISPLAY=wayland-0\n"
                 f"UID=0\n"
                 f"123BAD=nope\n"
                 f"NOT_AN_ASSIGNMENT\n",
@@ -361,14 +421,15 @@ class GamingSessionStatic(unittest.TestCase):
             end = body.index("\nrun_as_user()", start)
             probe = body[start:end] + (
                 f'\nload_gamescope_env "{env_file}"\n'
-                'printf "%s\\n%s\\n%s\\n" "$DISPLAY" "$GAMESCOPE_WAYLAND_DISPLAY" "$STEAM_NOTE"\n'
+                'printf "%s\\n" "$DISPLAY" "$GAMESCOPE_WAYLAND_DISPLAY" "$STEAM_NOTE" "${WAYLAND_DISPLAY-none}"\n'
             )
-            out = subprocess.run(["bash", "-eu", "-c", probe], capture_output=True, text=True)
+            environ = {key: value for key, value in os.environ.items() if key != "WAYLAND_DISPLAY"}
+            out = subprocess.run(["bash", "-eu", "-c", probe], env=environ, capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertFalse(pwn.exists(), "load_gamescope_env executed command substitution")
             self.assertEqual(
                 out.stdout.splitlines(),
-                [":1", "gamescope-0", f"hello world $(touch {pwn})"],
+                [":1", "gamescope-0", f"hello world $(touch {pwn})", "none"],
             )
 
     def test_stop_pid_leader_term_and_group_kill_runtime(self):

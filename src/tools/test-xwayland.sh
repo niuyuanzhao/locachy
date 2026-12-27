@@ -30,7 +30,7 @@ for f in /usr/local/lib/locachy/labwc-control /usr/local/lib/locachy/app-init /e
     [ -e "$f" ] || { echo "FAIL $f is not installed (make.sh)"; exit 1; }
 done
 getent passwd 1000 >/dev/null || { echo "FAIL there is no user with uid 1000"; exit 1; }
-out=/var/tmp/locachy-xwayland-test
+out=/var/cache/locachy-xwayland-test # not /tmp or /var/tmp: a container has its own
 rm -rf "$out"
 mkdir -p "$out"
 chmod 0755 "$out"
@@ -137,6 +137,7 @@ mount --bind /usr/bin/true /usr/bin/udevadm
 mount --bind $out/labwc /etc/locachy/labwc
 mkdir -p $out/containers $out/conf
 mount -t tmpfs -o mode=0755 tmpfs $out/containers # throwaway overlays
+for name in x11test x11none x11off x11clip x11slow; do mkdir -p $out/containers/$name/upper; done # built, empty
 for name in x11test x11none x11clip x11slow; do printf "x11=\"1\"\n" >$out/conf/$name.conf; done
 app() { LOCACHY_CONT_BASE=$out/containers LOCACHY_CONT_CONF=$out/conf LOCACHY_APP_RUNTIME=/run/locachy/apps LOCACHY_CLIPBOARD_TOOL=$out/clipboard \
     bash $src/link/locachy-app "$@" </dev/null; }

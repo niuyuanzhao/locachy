@@ -82,36 +82,16 @@ done: {
     free(copies);
     if (rc < 0) { errno = error; return -1; }
     if (from < 0) return 0;
-#ifdef SYS_close_range
     for (unsigned first = (unsigned)from;;) {
         unsigned next = protected >= 0 && (unsigned)protected >= first ? (unsigned)protected : UINT_MAX;
         for (size_t i = 0; i < n; i++) {
             unsigned dst = (unsigned)map[i].dst;
             if (dst >= first && dst < next) next = dst;
         }
-        if (next > first && syscall(SYS_close_range, first, next == UINT_MAX ? next : next - 1, 0) < 0) {
-            if (errno != ENOSYS && errno != EINVAL) return -1;
-            break;
-        }
+        if (next > first && syscall(SYS_close_range, first, next == UINT_MAX ? next : next - 1, 0) < 0) return -1;
         if (next == UINT_MAX) return 0;
         first = next + 1;
     }
-#endif
-    DIR *d = opendir("/proc/self/fd");
-    if (!d) return -1;
-    int derr = 0, scan = dirfd(d);
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(d);
-        if (!e) { derr = errno; break; }
-        char *end;
-        long fd = strtol(e->d_name, &end, 10);
-        if (end == e->d_name || *end || fd < from || fd > INT_MAX || fd == scan || fd == protected) continue;
-        if (!map_has_dst(map, n, (int)fd)) close((int)fd);
-    }
-    closedir(d);
-    if (derr) { errno = derr; return -1; }
-    return 0;
 }
 }
 
@@ -490,6 +470,35 @@ void base_child_close(struct base_child *c)
     }
     c->phase = BC_DONE;
     errno = error;
+}
+
+static void *child_reap(void *pid)
+{
+    (void)wait_until((pid_t)(intptr_t)pid, NULL, NULL);
+    return NULL;
+}
+
+void base_child_dispose(struct base_child *c)
+{
+    child_end_io(c);
+    if (c->pid > 0 && !c->reaped) {
+        child_signal(c->pid, c->spec.flags, SIGKILL);
+        /* Killed, it can still be held up in the kernel by a slow drive. The
+         * program's signals stay with its own thread. */
+        pid_t done = waitpid(c->pid, NULL, WNOHANG);
+        if (done == 0 || (done < 0 && errno == EINTR)) {
+            sigset_t all, old;
+            pthread_t thread;
+            sigfillset(&all);
+            pthread_sigmask(SIG_SETMASK, &all, &old);
+            int error = pthread_create(&thread, NULL, child_reap, (void *)(intptr_t)c->pid);
+            pthread_sigmask(SIG_SETMASK, &old, NULL);
+            if (!error) pthread_detach(thread);
+            else say("exec: process %d stays unreaped until this program ends: %s", (int)c->pid, strerror(error));
+        }
+    }
+    c->pid = 0;
+    c->phase = BC_DONE;
 }
 
 int base_child_run(const struct base_child_spec *s)

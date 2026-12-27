@@ -81,6 +81,7 @@ static int fake_settings_run_io(char *const argv[], const void *input, size_t in
 #undef base_periph_status
 #undef control_send_fields
 #undef control_fd
+int control_fd(void); /* internal.h named the double */
 #undef base_tablet_state
 #undef conf_read_fields
 #undef rc_read_fields
@@ -101,7 +102,18 @@ static int fake_settings_run_io(char *const argv[], const void *input, size_t in
  * network's MAC): the library's own copy would start real processes. */
 #include "../base/exec.c"
 #include "i18n-stub.h"
+#define jobs_status fixture_jobs_status
 #include "jobs-double.h"
+#include "settings-rows-fixture.h"
+#undef jobs_status
+
+int jobs_status(int id, struct jobs_row *row, char *why, size_t size)
+{
+    int result = fixture_jobs_status(id, row, why, size);
+    if (result == 0 && id == security_job && !strcmp(jobs_double_last, "security-policy refresh"))
+        base_copy_z(row->args, sizeof row->args, "refresh");
+    return result;
+}
 
 static void fixture_unique_rows(void)
 {
@@ -123,6 +135,14 @@ static void fixture_unique_rows(void)
         assert(counts[idx] == visible);
     }
     category = saved;
+    build_entries();
+}
+
+/* / with text: it looks at every category's rows. */
+static void fixture_search(const char *text)
+{
+    for (int i = 0; i < SR_COUNT + nruntime; i++) fixture_load(i);
+    snprintf(search, sizeof search, "%s", text);
     build_entries();
 }
 
@@ -1029,7 +1049,7 @@ static int fixture_tablet_state(const char *path, int *capable, int *on)
 
 static int fixture_rc_fields(struct conf_field *fields, size_t count)
 {
-    struct conf_fields ctx = { fields, count };
+    struct conf_fields ctx = { .fields = fields, .count = count };
     for (size_t i = 0; i < count; i++) fields[i].found = 0;
     return rc_read(take_field, &ctx);
 }
@@ -1600,7 +1620,7 @@ static void test_touchpad_clicks(void)
     static const char tap_yes[] = "      <tap>yes</tap>\n", tap_no[] = "      <tap>no</tap>\n";
     static const char none[] = "      <clickMethod>none</clickMethod>\n";
     char text[2048], expected[2048], from[1400], to[1400];
-    int pads = -1;
+    int pads = -1, changed;
     on_rc("touchpad_clicks", "press", NULL);
     assert(clicks == CLICKS_PRESS);
     on_rc("touchpad_clicks", "pointing", NULL);
@@ -1613,7 +1633,7 @@ static void test_touchpad_clicks(void)
     input_device("event6", "TPPS/2 IBM TrackPoint", "21", "0011", "0002", "000a");
     input_device("event7", "SYNA0103:00 06CB:CE53 Touchpad", "1", "0018", "06cb", "ce53");
     mkp("sys/class/input/input5");
-    assert(apply_clicks(&pads) == 0 && pads == 0); /* as at boot: tap and press, nothing written */
+    assert(apply_clicks(&pads, &changed) == 0 && pads == 0 && !changed); /* as at boot: tap and press, nothing written */
     quirks_text(text, sizeof text);
     assert(!text[0]);
     file_text("local-overrides.quirks", theirs);
@@ -1623,26 +1643,26 @@ static void test_touchpad_clicks(void)
     snprintf(expected, sizeof expected, "%s\n%s", theirs, CLICKPAD_TEXT);
     clicks_step(+1, "touchpad_clicks=pointing;", "Touchpads only point; separate buttons still click", restart,
                 expected, tap_no, none);
-    assert(apply_clicks(&pads) == 0 && pads == 1); /* at boot: the same file */
+    assert(apply_clicks(&pads, &changed) == 0 && pads == 1 && !changed); /* at boot: the same file */
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
     /* At boot before the touchpad's driver: its section stays. */
     snprintf(from, sizeof from, "%s/sys/class/input/event5", root);
     snprintf(to, sizeof to, "%s/sys/class/input-event5-later", root);
     assert(rename(from, to) == 0);
-    assert(apply_clicks(&pads) == 0 && pads == 1);
+    assert(apply_clicks(&pads, &changed) == 0 && pads == 1 && !changed);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
     /* Another clickpad (Bluetooth, leading/trailing spaces and characters
      * libinput's parser could not take as-is): leading spaces are trimmed. */
     input_device("event8", "  Odd #1 = [pad]  ", "4", "0005", "05ac", "0265");
-    assert(apply_clicks(&pads) == 0 && pads == 2);
+    assert(apply_clicks(&pads, &changed) == 0 && pads == 2 && changed);
     snprintf(expected, sizeof expected, "%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
     /* A clickpad with zero vendor/product omits MatchVendor and MatchProduct. */
     input_device("event9", "  ZeroID Pad  ", "4", "0018", "0000", "0000");
-    assert(apply_clicks(&pads) == 0 && pads == 3);
+    assert(apply_clicks(&pads, &changed) == 0 && pads == 3 && changed);
     snprintf(expected, sizeof expected, "%s\n%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT, ZERO_ID_TEXT);
     quirks_text(text, sizeof text);
     assert(!strcmp(text, expected));
@@ -1667,7 +1687,7 @@ static void test_touchpad_clicks(void)
     snprintf(from8, sizeof from8, "%s/sys/class/input/event8", root);
     snprintf(to8, sizeof to8, "%s/sys/class/input-event8-later", root);
     assert(rename(from8, to8) == 0);
-    assert(apply_clicks(NULL) == 0); /* not pointing only: nothing kept of the second */
+    assert(apply_clicks(NULL, NULL) == 0); /* not pointing only: nothing kept of the second */
     fail_open = 1;
     rc_log[0] = '\0';
     fixture_commit(-1);
@@ -1685,7 +1705,7 @@ static void test_touchpad_clicks(void)
                 expected, tap_no, none);
     assert(strstr(notice, "No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
     char hint[256];
-    row_hint_text(SR_CLICKS, hint, sizeof hint);
+    row_hint_text(setting_row_at(SR_CLICKS), hint, sizeof hint);
     assert(strstr(hint, "No standard touchpad detected; HID mouse-emulated touchpads handle tapping in hardware."));
     int page_before = settings_page;
     settings_page = 1;
@@ -1696,7 +1716,7 @@ static void test_touchpad_clicks(void)
     settings_page = page_before;
     clicks = CLICKS_TAP;
     tp_scroll = LABWC_TP_SCROLL_AUTO;
-    assert(apply_clicks(NULL) == 0 && apply_circular() == 0);
+    assert(apply_clicks(NULL, NULL) == 0 && apply_circular() == 0);
     quirks_text(text, sizeof text);
     assert(!strstr(text, "[LOCachy"));
     snprintf(from, sizeof from, "%s/local-overrides.quirks", root);
@@ -1722,7 +1742,7 @@ static void test_winmaint_status(void)
     assert(strstr(line, "tail partitions on /dev/nvme0n1 (Enter: finish)"));
     jobs_double_last[0] = '\0';
     winmaint_job = 0;
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(winmaint_job != 0 && strstr(jobs_double_last, "winmaint-create --size-gib 48 --disk /dev/nvme0n1") &&
            strstr(notice, "Finishing Maintenance Windows setup on /dev/nvme0n1"));
     winmaint_job = 0;
@@ -1743,10 +1763,10 @@ static void test_winmaint_status(void)
     assert(strstr(line, "shrink plan armed (reboot to finish; Enter, twice: cancel)"));
     jobs_double_last[0] = '\0';
     winmaint_job = 0;
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && !jobs_double_last[0] &&
            strstr(notice, "cancel the armed offline shrink plan"));
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     winmaint_job = 0;
     fake_winmaint_status = NULL;
@@ -1755,7 +1775,7 @@ static void test_winmaint_status(void)
     puts("PASS winmaint status: unfinalized tail triplet, shrink-plan cancel, and last shrink error");
 }
 
-/* key_get for choose_key: keys[] with the modifiers held at each and the
+/* key_get for change_key: keys[] with the modifiers held at each and the
  * name keys_last_name gives it (NULL: none), as keys.c has them; the notice
  * as each key is asked for (what the one before it got). */
 static int name_any;
@@ -1820,7 +1840,7 @@ static void test_ime_keys(void)
     press(K_ACT_IME_RAW, 0, "Muhenkan");             /* direct input's */
     press(K_ACT_LOCK, KEYS_META, "Super+L");         /* the lock's */
     press(K_NAMED, 0, "Hiragana_Katakana");          /* bound to nothing */
-    choose_key(_(ime_key_labels[1]), ime_key_names[1], ime_keys[1], sizeof ime_keys[1], 1, 1, 1);
+    change_key(_(ime_key_labels[1]), ime_key_names[1], ime_keys[1], sizeof ime_keys[1], 1, 1, 1, NULL, 0);
     assert(keypos == nkeys && !name_any);
     assert(strstr(notices[0], "Chinese input key: press it, alone if it types nothing (Henkan_Mode)"));
     assert(strstr(notices[1], "A key that types nothing (Henkan_Mode), or Ctrl, Alt or Super"));
@@ -1833,12 +1853,12 @@ static void test_ime_keys(void)
     nkeys = keypos = 0;
     press(K_NAMED, 0, "Hiragana_Katakana");
     press(K_ACT_IME_RAW, 0, "Muhenkan");             /* its own */
-    choose_key(_(ime_key_labels[2]), ime_key_names[2], ime_keys[2], sizeof ime_keys[2], 1, 1, 1);
+    change_key(_(ime_key_labels[2]), ime_key_names[2], ime_keys[2], sizeof ime_keys[2], 1, 1, 1, NULL, 0);
     assert(strstr(notices[1], "another of rc.conf's") && !strcmp(ime_keys[2], "Muhenkan"));
     nkeys = keypos = 0;
     press(K_NAMED, 0, "Henkan_Mode");
     press(27, 0, NULL);
-    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0);
+    change_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0, NULL, 0);
     assert(strstr(notices[1], "Ctrl, Alt or Super with a letter, digit, Space, Enter or Tab") &&
            !strstr(notices[1], "types nothing"));
     assert(!strcmp(notice, "Lock key left as it is.") && !strcmp(lock_key, "Super+L") && !name_any);
@@ -2194,8 +2214,7 @@ static void test_power_and_hwinfo(void)
     assert(rc_battery_critical == 6 && strstr(rc_log, "battery_critical=6;"));
 
     /* Search '/' finds both battery curves and SMART */
-    snprintf(search, sizeof search, "%s", "SMART");
-    build_entries();
+    fixture_search("SMART");
     assert(first_setting() == SR_HWINFO);
     search[0] = '\0';
 
@@ -2402,7 +2421,7 @@ static void test_power_and_hwinfo(void)
     assert(canvas_has("Panasonic Corporation CF-FV1RDAVS") && canvas_has("Hardware & system information"));
     assert(canvas_has("LOCachy (fbe2cb1)")); /* the source applied, as locachy-pkg records it */
     clip_buf[0] = '\0';
-    copy_system_summary_action();
+    hw_collect_summary(1);
     assert(strstr(clip_buf, "CF-FV1RDAVS") && strstr(clip_buf, "i7-1185G7"));
 
     /* Draw the collected rows using the hardware page renderer. */
@@ -3300,10 +3319,19 @@ static void test_duress(void)
     fixture_commit(+1);
     security_job_ends(armed, 0);
     assert(duress_on && !security_job);
+    jobs_double_ended = 0;
     run_term_spec(&duress_set_tool);
-    assert(duress_term_calls == 3 && boot_job && strstr(notice, "it carries the password"));
-    poll_settings_jobs(&boot_job);
-    assert(!boot_job);
+    assert(duress_term_calls == 3 && security_job && !boot_job &&
+           !strcmp(jobs_double_last, "security-policy refresh") && strstr(notice, "it carries the password"));
+    run_term_spec(&duress_set_tool);
+    assert(duress_term_calls == 3 && strstr(notice, "boot image is still being made"));
+    security_job_ends(armed, 0);
+    assert(duress_on && !security_job && strstr(notice, "Boot image made"));
+    struct jobs_row failed_refresh = { .args = "refresh" };
+    rc_policy = armed; /* a failed job changes nothing there */
+    security_job_done(&failed_refresh, "/job.log", -1);
+    rc_policy = NULL;
+    assert(!strcmp(notice, "Could not make the boot image; see /job.log."));
     /* Delete once asks again; twice: the job removes the password, duress and sudo's line. */
     ui_repeat_clear(&settings_repeat);
     selected = SR_DURESS;
@@ -4179,12 +4207,12 @@ static void test_power_profile_zram_search(void)
            canvas_has("Alt+Space") && canvas_has("Global Search") &&
            canvas_has("Search index service") && canvas_has("Document content indexing"));
 
-    /* Rebind key_search through choose_key: rejects taken lock key, accepts Ctrl+Alt+S. */
+    /* Rebind key_search through change_key: rejects taken lock key, accepts Ctrl+Alt+S. */
     rc_log[0] = '\0';
     nkeys = keypos = 0;
     press(K_ACT_LOCK, KEYS_META, "Super+L");
     press('s' & 0x1F, KEYS_CTRL | KEYS_ALT, "Ctrl+Alt+S");
-    choose_key(_("Global search key"), "key_search", search_key, sizeof search_key, 0, 1, 0);
+    change_key(_("Global search key"), "key_search", search_key, sizeof search_key, 0, 1, 0, NULL, 0);
     hups_before++;
     assert(keypos == nkeys && !strcmp(search_key, "Ctrl+Alt+S") &&
            !strcmp(rc_log, "key_search=Ctrl+Alt+S;") && hups == hups_before);
@@ -4201,7 +4229,7 @@ static void test_power_profile_zram_search(void)
     press('s' & 0x1F, KEYS_CTRL | KEYS_ALT, "Ctrl+Alt+S");
 #endif
     press(27, 0, NULL);
-    choose_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0);
+    change_key(_("Lock key"), "key_lock", lock_key, sizeof lock_key, 0, 1, 0, NULL, 0);
     assert(keypos == nkeys && strstr(notices[1], "another of rc.conf's") && !strcmp(lock_key, "Super+L"));
 
     /* Empty key_search omits the SEARCH-KEY binding line. */
@@ -4263,7 +4291,7 @@ static void test_power_profile_zram_search(void)
     /* 4. Fast partial row repaint does not grow ui_hits (nhits stays constant),
      *    and language cache invalidation resets cached translated state. */
     show_category(CAT_POWER, 1);
-    in_ui_loop = 1;
+    fixture_live = 0;
     static_text_dirty = opt_cache_dirty = rule_labels_dirty = 0;
     keyboards_dirty = entries_dirty = 0;
     full_redraw = 1;
@@ -4277,7 +4305,7 @@ static void test_power_profile_zram_search(void)
         ui_app_draw(&settings_ui);
         assert(nhits == hits_after_full);
     }
-    in_ui_loop = 0;
+    fixture_live = 1;
 
     hw_cache[HWCAT_PCI].valid = 1;
     power_handoff_loaded = 1;
@@ -4319,7 +4347,7 @@ static void test_display_rotation(void)
     load_monitors();
     int h1 = monitor_index("HEADLESS-1");
     int h2 = monitor_index("HEADLESS-2");
-    assert(h1 >= 0 && h2 >= 0 && monitors[h1].transform == -1 && monitors[h1].panel_transform == -1);
+    assert(h1 >= 0 && h2 >= 0 && monitors[h1].transform == -1);
     int rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
     int scale1 = fixture_row(SR_MONITOR_SCALE, h1);
     assert(entry_of(rot1) == entry_of(scale1) + 1);
@@ -4340,7 +4368,7 @@ static void test_display_rotation(void)
     load_monitors();
     h1 = monitor_index("HEADLESS-1");
     h2 = monitor_index("HEADLESS-2");
-    assert(monitors[h1].transform == -1 && monitors[h1].panel_transform == 3);
+    assert(monitors[h1].transform == -1);
     rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
     setting_render(rot1, line, sizeof line);
     assert(strstr(line, "< Automatic (90° clockwise) >"));
@@ -4404,6 +4432,18 @@ static void test_display_rotation(void)
     rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
     setting_render(rot1, line, sizeof line);
     assert(strstr(line, "< 90° counterclockwise >"));
+    /* An interlaced mode, as older releases copied it from sysfs: the preferred one here too, as
+     * monitor_conf gives every reader of the file. */
+    connector("HEADLESS-1", "connected\n", "1280x720\n1280x720i\n");
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720i,1.25,transform=90\nHEADLESS-2=right,1920x1080,1\n");
+    load_monitors();
+    h1 = monitor_index("HEADLESS-1");
+    struct monitor_conf read_back;
+    assert(monitor_conf("HEADLESS-1", &read_back) == 1 && !read_back.width && monitors[h1].mode_sel == 0);
+    assert(monitors[h1].scale == 1.25 && monitors[h1].transform == 1);
+    connector("HEADLESS-1", "connected\n", "1280x720\n");
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25,transform=90\nHEADLESS-2=right,1920x1080,1\n");
+    load_monitors();
     category = category_before;
 
     puts("PASS display rotation: Automatic shows effective monitor_transform (including runtime turn), all choices cycle and save/remove "
@@ -4909,7 +4949,7 @@ int main(int argc, char **argv)
     prepare();
     jobs_double_hook = submit_hook;
     if (generated) {
-        int place = place_index(argv[4]);
+        int place = monitor_place_from_name(argv[4]);
         assert(place <= MONITOR_BELOW && !strcmp(places[place], argv[4]));
         snprintf(snapshot, sizeof snapshot, "%s", argv[4]);
         enter_direction(place);
@@ -5076,7 +5116,7 @@ int main(int argc, char **argv)
      * wheel moves; a double click is Enter only where Enter acts. */
     refresh_keyboards();
     int scale_slot = nmonitors - 1;
-    while (scale_slot >= 0 && !m_is_connected(&monitors[scale_slot])) scale_slot--;
+    while (scale_slot >= 0 && !monitors[scale_slot].connected) scale_slot--;
     assert(scale_slot >= 0);
     int scale_item = fixture_row(SR_MONITOR_SCALE, scale_slot);
     assert(scale_item > 0);
@@ -5174,12 +5214,10 @@ int main(int argc, char **argv)
     page_move(-100);
     assert(selected == SR_LANG);
     /* / : every category's settings with the text, under "Category: Group". */
-    snprintf(search, sizeof search, "%s", "bluetooth");
-    build_entries();
+    fixture_search("bluetooth");
     assert(first_setting() == SR_BT && entry_of(SR_BT_DEVICES) >= 0 && entry_of(SR_TS) < 0);
     assert(entries[0].idx == E_TITLE && strstr(entries[0].text, "Connected Devices: Bluetooth"));
-    snprintf(search, sizeof search, "%s", "MAC on");
-    build_entries();
+    fixture_search("MAC on");
     assert(first_setting() == (nnets ? fixture_row(SR_NW, 0) : SR_MAC_DEFAULT)); /* a saved network's, else new networks' */
     search[0] = '\0';
     selected = SR_FC_CAMERA;
@@ -5391,7 +5429,7 @@ int main(int argc, char **argv)
     test_rows = 10;
     settings_page = 1;
     int last = nmonitors - 1;
-    while (last >= 0 && !m_is_connected(&monitors[last])) last--;
+    while (last >= 0 && !monitors[last].connected) last--;
     assert(last >= 0);
     selected = fixture_row(SR_MONITOR_SCALE, last);
     draw();
@@ -5503,6 +5541,7 @@ int main(int argc, char **argv)
     puts("PASS installed and on are two rows; on only once installed; each change one network transition "
          "(settings writes no rc.conf line), off goes direct, removing switches off first");
     nnets = 1;
+    snprintf(nets[0].uuid, sizeof nets[0].uuid, "11111111-2222-3333-4444-555555555555");
     snprintf(nets[0].name, sizeof nets[0].name, "Home");
     selected = fixture_row(SR_NW, 0);
     fixture_commit(+1);
@@ -5767,11 +5806,11 @@ int main(int argc, char **argv)
     assert(setting_opens(setting_row_at(SR_FC_CAMERA)));
     file_text("howdy.ini", "[video]\ndevice_path=/dev/missing\n");
     face_choice_loaded = 0;
-    load_face_camera();
+    load_face_camera(0);
     assert(!face_choice[0]);
     file_text("howdy.ini", "[video]\ndevice_path=/dev/video128\n");
     face_choice_loaded = 0;
-    load_face_camera();
+    load_face_camera(0);
     assert(!strcmp(face_choice, "/dev/video128") && camera_commands > 0);
     test_face_camera();
     assert(face_term_calls == 1 && strstr(face_term_args, "test /dev/video128 --user ") &&
@@ -5905,30 +5944,31 @@ int main(int argc, char **argv)
     /* Line editing in prompts: cursor movement, Delete and Ctrl+U; Ctrl+A
      * selects it all (what is typed replaces it), Home is the start. */
     char edited[64] = "abc";
-    size_t epos = strlen(edited);
-    int eall = 0;
-    ui_line_edit_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key('X', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key(K_BOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key(K_DEL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    struct ui_edit_spec edit_spec = { .flags = UI_EDIT_RANGE };
+    struct ui_edit edit;
+    ui_edit_init(&edit, &edit_spec, edited, sizeof edited, NULL);
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_LEFT, .mods = 0, .action = key_action(K_LEFT, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = 'X', .mods = 0, .action = key_action('X', 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_BOL, .mods = 0, .action = key_action(K_BOL, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_DEL, .mods = 0, .action = key_action(K_DEL, 0) });
     assert(strcmp(edited, "bXc") == 0);
     /* A character beyond ASCII: inserted whole, gone whole with Backspace. */
-    ui_line_edit_key(K_EOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key(K_TEXT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key('!', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    assert(strcmp(edited, "bXcé!") == 0 && epos == strlen(edited));
-    ui_line_edit_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key('\b', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    assert(strcmp(edited, "bXc!") == 0 && epos == 3);
-    ui_line_edit_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall, 0, NULL);
-    assert(eall && strcmp(edited, "bXc!") == 0);
-    ui_line_edit_key('z', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key(K_BOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key('y', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    assert(!eall && strcmp(edited, "yz") == 0 && epos == 1);
-    ui_line_edit_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall, 0, NULL);
-    ui_line_edit_key('\b', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
-    assert(!eall && edited[0] == '\0' && epos == 0);
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_EOL, .mods = 0, .action = key_action(K_EOL, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_TEXT, .mods = 0, .action = key_action(K_TEXT, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = '!', .mods = 0, .action = key_action('!', 0) });
+    assert(strcmp(edited, "bXcé!") == 0 && edit.caret == strlen(edited));
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_LEFT, .mods = 0, .action = key_action(K_LEFT, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = '\b', .mods = 0, .action = key_action('\b', 0) });
+    assert(strcmp(edited, "bXc!") == 0 && edit.caret == 3);
+    ui_edit_step(&edit, &(struct ui_input){ .key = 'a' & 0x1F, .mods = KEYS_CTRL, .action = key_action('a' & 0x1F, KEYS_CTRL) });
+    assert(edit.anchor == 0 && edit.caret == strlen(edited) && strcmp(edited, "bXc!") == 0);
+    ui_edit_step(&edit, &(struct ui_input){ .key = 'z', .mods = 0, .action = key_action('z', 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = K_BOL, .mods = 0, .action = key_action(K_BOL, 0) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = 'y', .mods = 0, .action = key_action('y', 0) });
+    assert(edit.anchor == edit.caret && strcmp(edited, "yz") == 0 && edit.caret == 1);
+    ui_edit_step(&edit, &(struct ui_input){ .key = 'a' & 0x1F, .mods = KEYS_CTRL, .action = key_action('a' & 0x1F, KEYS_CTRL) });
+    ui_edit_step(&edit, &(struct ui_input){ .key = '\b', .mods = 0, .action = key_action('\b', 0) });
+    assert(edit.anchor == edit.caret && edited[0] == '\0' && edit.caret == 0);
     puts("PASS line editing: Ctrl+A selects it all, typing or Backspace replaces it; Home is the start");
     test_session_power_gamepad();
     test_update_rows();

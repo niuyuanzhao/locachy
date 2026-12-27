@@ -8,13 +8,31 @@
  * Build with -DVIEW_RENDER_TEST_PATH, progs/view-layout.c,
  * progs/view-client.c and base/ui.c. PASS lines; an assert ends it otherwise.
  */
+/* Substitute only at the selection stream's call site; all other I/O is real. */
+#include <assert.h>
+#include <stdio.h>
+static FILE *test_open_memstream(char **text, size_t *size);
+#define open_memstream test_open_memstream
+#ifdef CONFIG_IME
+#define ime_init test_ime_init
+#endif
 #define main view_main
 #include "../progs/view.c"
+#undef open_memstream
+#ifdef CONFIG_IME
+#undef ime_init
+int ime_init(const char *shared_dir, const char *user_dir);
+static char rime_work[PATH_MAX];
+int test_ime_init(const char *shared_dir, const char *user_dir)
+{
+    assert(!shared_dir && !user_dir);
+    return ime_init(NULL, rime_work);
+}
+#endif
 
 #include "i18n-stub.h"
 #include "test-view-client.h"
 #undef main
-#include <assert.h>
 #include <png.h>
 
 /* The screen: 1024 by 768 pixels, cells of 8 by 16 from 8 pixels down. */
@@ -29,6 +47,25 @@ static uint32_t pic[SH][SW];
 static char grid[ROWS][COLS + 1];
 static int shape = -1, flushes;
 static int screen_w = SW, screen_h = SH, window_top;
+static int fail_selection_write, failed_selection_writes;
+
+static ssize_t fail_word_write(void *arg, const char *data, size_t n)
+{
+    (void)arg; (void)data; (void)n;
+    failed_selection_writes++;
+    errno = ENOSPC;
+    return 0; /* Short write from a glibc cookie stream; fclose itself succeeds. */
+}
+
+static FILE *test_open_memstream(char **text, size_t *size)
+{
+    if (!fail_selection_write) return open_memstream(text, size);
+    *text = strdup("partial text");
+    assert(*text);
+    FILE *f = fopencookie(NULL, "w", (cookie_io_functions_t){ .write = fail_word_write });
+    assert(f && setvbuf(f, NULL, _IONBF, 0) == 0);
+    return f;
+}
 
 static struct theme_palette test_theme = {
     .rgb = { [THEME_BG] = 0xF6F8FB, [THEME_FG] = 0x202934, [THEME_DESKTOP] = 0xD6DFE9,
@@ -53,9 +90,6 @@ void screen_cursor(int s) { shape = s; }
 void screen_flush(void) { flushes++; }
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 int keys_open(void) { return 1; }
-#ifdef CONFIG_IME
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
-#endif
 void say(const char *fmt, ...) { (void)fmt; }
 
 /* Text under pixels drawn over it is gone: the cells all inside them. */
@@ -516,7 +550,7 @@ static int yellowish(uint32_t c)
 
 static void found_first(void)
 {
-    assert(find.cur_page == 0 && find.cur_hit == 0 && doc.page[0].hits == 2 && doc.page[1].hits == 2);
+    assert(find.cur_page == 0 && find.cur_hit == 0 && doc.page[0].query[PG_HITS] == 2 && doc.page[1].query[PG_HITS] == 2);
     uint32_t a = hit_colour(0, 0), b = hit_colour(1, 0);
     assert(yellowish(a) && yellowish(b) && (a & 0xFF) < (b & 0xFF)); /* the current one stronger */
     printf("PASS search (Ctrl+F quokka Enter): both visible pages' hits highlighted (%06X current, %06X other)\n", a, b);
@@ -556,7 +590,7 @@ static void word_only(void)
 
 static void links_here(void)
 {
-    assert(doc.page[0].links == 2 && doc.page[0].nlink == 2);
+    assert(doc.page[0].query[PG_LINKS] == 2 && doc.page[0].nlink == 2);
     place_before = pos_now();
 }
 
@@ -629,9 +663,10 @@ static void text_at(int page, double y, float lw, float lh, float em, char *out,
     assert(view_call(s, &q, &r, &fd) == 0 && r.status == 0 && fd >= 0);
     void *m = r.size <= SIZE_MAX ? base_memfd_map_sealed(fd, (size_t)r.size, F_SEAL_WRITE, BASE_MEMFD_AT_LEAST) : NULL;
     close(fd);
-    size_t len;
-    const char *t = reply_text(&r, m, (size_t)r.size, &len);
-    assert(t);
+    struct job select = { .page = page, .req = q };
+    assert(m && reply_frame(&select, &r) == 0 && reply_values(&select, &r, m));
+    const char *t = reply_text(&r, m);
+    size_t len = (size_t)r.w;
     /* Its first words, one space apart. */
     size_t n = 0;
     int words = 0, space = 1;
@@ -858,8 +893,8 @@ static void thumbnails_drawn(void)
     int n = 0;
     for (int y = ay; y < SH; y++)
         for (int x = 0; x < side_cols * CW; x++) n += red(pic[y][x]);
-    struct preview p = preview_spec(J_THUMB, 0);
-    double z = preview_size(&p, 0).zoom;
+    struct preview p = { .kind = J_THUMB, .current = 0 };
+    double z = preview_layout(&p, 0).zoom;
     assert(n > 0 && abs(n - (int)lround(100 * z) * (int)lround(100 * z)) < 30 * (int)lround(100 * z));
     assert(pix_find(1, 0, v.rotate, (float)z, -1, -1) >= 0 && (on_screen("Thumbnails") || on_screen("Thumbs")));
     press_id(HIT_THUMB + 1);
@@ -868,8 +903,10 @@ static void thumbnails_drawn(void)
 static void thumbnail_went(void)
 {
     assert(current_page() == 1 && pos_now().page == 1);
+    struct preview p = { .kind = J_THUMB };
+    preview_layout(&p, -1);
     printf("PASS sidebar: F7 hides and shows it; the thumbnails drawn (red square %dx%d), a click goes to page 2\n",
-           (int)lround(100 * preview_spec(J_THUMB, 0).w / 612.0), (int)lround(100 * preview_spec(J_THUMB, 0).w / 612.0));
+           (int)lround(100 * p.w / 612.0), (int)lround(100 * p.w / 612.0));
 }
 
 /* A zoom at the pointer: the page's point under it stays under it. */
@@ -985,7 +1022,7 @@ static void state_written(void)
 /* Regression of the real pointer dispatch, not a parallel geometry model. */
 static void pointer_focus_splitter(void)
 {
-    find_bar(1);
+    panel_show(PANEL_FIND, 1);
     draw();
     struct pointer_event e = { .x = ax + aw / 2, .y = ay + 80,
         .col = (ax + aw / 2) / CW, .row = (ay + 80 - TOP) / CH,
@@ -994,7 +1031,7 @@ static void pointer_focus_splitter(void)
     assert(ui.focus == FOCUS_DOC);
     e.pressed = 0;
     pointer(&e);
-    find_bar(0);
+    panel_show(PANEL_FIND, 0);
     draw();
     int before = ax;
     e = (struct pointer_event){ .x = ax - 2, .y = ay + 100,
@@ -1055,7 +1092,7 @@ static void parity_bbox_huge(void)
 {
     int failed = -1;
     for (int i = 0; i < doc.pages; i++) if (doc.page[i].bbox_failed > 0) failed = i;
-    assert(failed >= 0 && doc.page[failed].bounds == 0);
+    assert(failed >= 0 && doc.page[failed].query[PG_BOUNDS] == 0);
     assert(doc.crop[failed].x0 == 0 && doc.crop[failed].y1 == 1 && doc.item[failed].ox == 0);
     do_action(A_TRIM_MARGINS, NULL);
     assert(!settings.trim_margins);
@@ -1065,17 +1102,17 @@ static void parity_bbox_huge(void)
 static void parity_trim_start(void)
 {
     v.rotate = 0; v.facing = 0; v.mode = VL_FIT_PAGE;
-    layout(); pos_go(pos_point(0, 0, -1));
+    layout(); nav_go(NAV_RESTORE, pos_point(0, 0, -1));
     do_action(A_TRIM_MARGINS, NULL);
 }
 
 static void parity_margins(void)
 {
-    assert(settings.trim_margins && !trim.selection && doc.page[0].bounds == 2);
+    assert(settings.trim_margins && !trim.selection && doc.page[0].query[PG_BOUNDS] == 2);
     struct vl_crop b = doc.crop[0];
     assert(b.x0 > 0 && b.y0 > 0 && b.x1 < 1 && b.y1 < 1);
     assert(b.x1 - b.x0 >= .5 && b.y1 - b.y0 >= .5);
-    pos_go(pos_point(0, 0, -1)); draw();
+    nav_go(NAV_RESTORE, pos_point(0, 0, -1)); draw();
     assert(red(at_point(0, 450, 142)));
     struct vl_params p = params();
     double X, Y, px, py;
@@ -1088,7 +1125,7 @@ static void parity_margins(void)
     v.rotate = 0;
     do_action(A_TRIM_SELECTION, NULL);
     assert(!settings.trim_margins && trim.picking && trim.selection && doc.item[0].ox == 0);
-    v.mode = VL_FIT_PAGE; layout(); pos_go(pos_point(0, 0, -1)); draw();
+    v.mode = VL_FIT_PAGE; layout(); nav_go(NAV_RESTORE, pos_point(0, 0, -1)); draw();
     printf("PASS Trim Margins: rendered-content bounds, 4%% expansion/minimum, rotation, actual pixels and zoom coordinate anchors\n");
 }
 
@@ -1099,9 +1136,9 @@ static void parity_selection(void)
         assert(fabs(doc.crop[i].x0 - trim.box.x0) < 1e-6 && fabs(doc.crop[i].y0 - trim.box.y0) < 1e-6);
         assert(doc.item[i].ox > 0 && doc.item[i].oy > 0);
     }
-    pos_go(pos_point(0, 0, -1)); draw();
+    nav_go(NAV_RESTORE, pos_point(0, 0, -1)); draw();
     assert(red(at_point(0, 450, 142)));
-    find_bar(1);
+    panel_show(PANEL_FIND, 1);
     snprintf(clip[0], sizeof clip[0], "quokka");
     send_key(22, KEYS_CTRL);
     send_key('\n', 0);
@@ -1110,7 +1147,7 @@ static void parity_selection(void)
 static void parity_selection_found(void)
 {
     assert(find.cur_page >= 0 && find.cur_hit >= 0);
-    find_bar(0);
+    panel_show(PANEL_FIND, 0);
     do_action(A_TRIM_SELECTION, NULL);
     assert(!trim.selection && doc.item[0].ox == 0 && doc.item[0].oy == 0);
     do_action(A_TRIM_SELECTION, NULL);
@@ -1123,13 +1160,13 @@ static void parity_selection_found(void)
     free(stored);
     struct saved test;
     settings.side_width = 377;
-    sidebar(0);
+    panel_show(PANEL_SIDE, 0);
     state_save();
     settings.trim_margins = 0; settings.sidebar = 1; settings.side_width = 90;
     state_load(NULL, &test, 0);
     assert(settings.trim_margins && !settings.sidebar && settings.side_width == 377);
     do_action(A_TRIM_MARGINS, NULL);
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     printf("PASS Trim To Selection: actual rectangle pointer dispatch, normalized all-page crop, search after crop, toggle/Escape and margins/sidebar persistence\n");
 }
 
@@ -1159,7 +1196,7 @@ static void parity_crop_link(void)
 
 static void parity_find_utf8(void)
 {
-    find_bar(1);
+    panel_show(PANEL_FIND, 1);
     typed_text = "A中文B"; send_key(K_TEXT, 0); typed_text = NULL;
     send_key(K_LEFT, 0);
     send_key('\b', 0);
@@ -1184,7 +1221,7 @@ static void parity_find_utf8(void)
     e.pressed = 1; e.clicks = 2; pointer(&e);
     e.pressed = 0; pointer(&e);
     assert(!find.in.edit.dragging && find.in.edit.anchor == 0 && find.in.edit.caret == strlen(find.in.text));
-    find_bar(0);
+    panel_show(PANEL_FIND, 0);
     printf("PASS find UTF-8 insertion cursor, codepoint backspace/delete, selection, clipboard cut/copy/paste\n");
 }
 
@@ -1194,7 +1231,7 @@ static void parity_blank_page(void)
 }
 static void parity_blank_bounds(void)
 {
-    assert(doc.page[0].bounds == 2);
+    assert(doc.page[0].query[PG_BOUNDS] == 2);
     assert(doc.crop[0].x0 == 0 && doc.crop[0].y0 == 0 && doc.crop[0].x1 == 1 && doc.crop[0].y1 == 1);
     assert(doc.item[0].ox == 0 && doc.item[0].oy == 0);
     printf("PASS real blank white PDF page remains uncropped under Trim Margins\n");
@@ -1206,9 +1243,9 @@ static void parity_reflow_resize(void)
 {
     parity_old_lw = doc.lw;
     settings.side_width = settings.side_width >= 550 ? 200 : 600;
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     settings.side_width = settings.side_width >= 550 ? 180 : 580;
-    sidebar(1); /* A second resize while the old top-text/layout job is pending. */
+    panel_show(PANEL_SIDE, 1); /* A second resize while the old top-text/layout job is pending. */
 }
 
 static void parity_reflow_resized(void)
@@ -1216,7 +1253,7 @@ static void parity_reflow_resized(void)
     assert(!font.busy && fabs(doc.lw - parity_old_lw) > 50);
     assert(fabs(doc.lw - (aw - col_margin) / z100) < .5);
     parity_old_lw = doc.lw;
-    sidebar(0);
+    panel_show(PANEL_SIDE, 0);
 }
 
 static void parity_reflow_hidden(void)
@@ -1247,7 +1284,7 @@ static void parity_bookmarks(void)
     assert(!strcmp(doc.bookmark[1], "Second chapter"));
     do_action(A_BOOKMARK_PREV, NULL); assert(current_page() == 0);
     do_action(A_BOOKMARK_NEXT, NULL); assert(current_page() == 1);
-    sidebar(1); ui.tab = TAB_BOOKMARKS; draw(); press_id(HIT_BOOKMARK); assert(current_page() == 0);
+    panel_show(PANEL_SIDE, 1); ui.tab = TAB_BOOKMARKS; draw(); press_id(HIT_BOOKMARK); assert(current_page() == 0);
     state_save();
     free(doc.bookmark[0]); doc.bookmark[0] = NULL;
     free(doc.bookmark[1]); doc.bookmark[1] = NULL;
@@ -1280,9 +1317,25 @@ static void parity_reloaded(void)
 }
 
 #ifdef CONFIG_IME
+/* The word that this root's Chinese schema gives first for "ni" (its dictionary's order): 0 without one. */
+static int test_chinese_ime(char *word, size_t size)
+{
+    int initialized = ime_init(NULL, rime_work) == 0;
+    ime_set_focus(1); /* as the program's start finds it, whatever the last one ended with */
+    ime_set_caps(0);
+    if (initialized) ime_set_mode(IME_MODE_CN);
+    *word = '\0';
+    if (initialized && ime_mode() == IME_MODE_CN && ime_process_key('n') && ime_process_key('i') && ime_process_key(' ')) {
+        const char *commit = ime_get_commit();
+        if (commit) base_copy_z(word, size, commit);
+    }
+    ime_done();
+    return (unsigned char)word[0] >= 128;
+}
+
 static void parity_ime_start(void)
 {
-    find_bar(1);
+    panel_show(PANEL_FIND, 1);
     ime_set_mode(IME_MODE_CN);
     mods_now = 0;
     handle('n'); handle('i');
@@ -1299,7 +1352,7 @@ static void parity_ime_found(void)
     if (find.failed || find.cur_page < 0) printf("IME query: %s active: %s pages %d flags %u failed %d\n", find.in.text, find.active, doc.pages, doc.flags, find.failed);
     assert(!find.failed && find.cur_page >= 0);
     printf("PASS real Rime Chinese preedit, committed UTF-8 query and real renderer search result\n");
-    find_bar(0);
+    panel_show(PANEL_FIND, 0);
     ime_set_mode(IME_MODE_RAW);
 }
 #endif
@@ -1324,7 +1377,7 @@ static void ime_prompt(void)
     assert(prompt.kind == P_NONE && (unsigned char)doc.bookmark[0][0] >= 128);
     ime_set_mode(IME_MODE_RAW);
     printf("PASS real Rime: a bookmark renamed in Chinese through the prompt's input method (\"%s\")\n", doc.bookmark[0]);
-    bookmark_remove(0);
+    bookmark_set(0, NULL);
 }
 #endif
 
@@ -1337,7 +1390,7 @@ static void parity_tabs_open(void)
 
 static void parity_tabs_back(void)
 {
-    assert(tabs.n == 2 && tabs.current == 1 && !strcmp(doc.format, "Markdown"));
+    assert(tabs.n == 2 && tabs.current == 1 && doc.open && !strcmp(doc.path, sample("sample.md")));
     draw(); press_id(HIT_DOCUMENT_TAB);
 }
 
@@ -1349,7 +1402,7 @@ static void parity_tabs_close(void)
 
 static void parity_tabs_reopen(void)
 {
-    assert(tabs.n == 1 && tabs.nclosed == 1 && !strcmp(doc.format, "Markdown"));
+    assert(tabs.n == 1 && tabs.nclosed == 1 && doc.open && !strcmp(doc.path, sample("sample.md")));
     do_action(A_REOPEN_TAB, NULL);
 }
 
@@ -1428,7 +1481,7 @@ static int chosen(const char *name, const char *value)
 
 static void forms_opened(void)
 {
-    assert(doc.open && pdf_on() && (pdf.flags & VIEW_PDF_HAS_FORMS) && doc.page[0].fields == 2 && !pdf.forms);
+    assert(doc.open && pdf_on() && (pdf.flags & VIEW_PDF_HAS_FORMS) && doc.page[0].query[PG_FIELDS] == 2 && !pdf.forms);
     const struct view_field *f = field_named("text", 0, NULL);
     assert(f && f->required && f->max_length == 16 && !strcmp(f->value, "before") && field_named("readonly", 0, NULL)->readonly);
     assert(on_screen("This document has forms.") && on_screen("This document has signature placeholder fields."));
@@ -1570,7 +1623,7 @@ static void forms_saved_as(void)
 
 static void forms_reopened(void)
 {
-    assert(doc.page[0].fields == 2 && !strcmp(value_of("text"), "after0123456789A") && !strcmp(value_of("check"), "Off"));
+    assert(doc.page[0].query[PG_FIELDS] == 2 && !strcmp(value_of("text"), "after0123456789A") && !strcmp(value_of("check"), "Off"));
     assert(!strcmp(field_named("radio", 0, NULL)->value, "One") && !strcmp(value_of("combo"), "b"));
     assert(chosen("list", "a") == 1 && chosen("list", "c") == 1 && !pdf_modified());
     printf("PASS forms: reopened, the saved text, check box, radio, combo and list values are there\n");
@@ -1598,7 +1651,7 @@ static void guard_cancelled(void)
 
 static void guard_save_failed(void)
 {
-    assert(ui.toast_error && strstr(ui.toast, "File could not be saved in") && pdf_modified() && doc.open);
+    assert(ui.toast_error && strstr(ui.toast, "File not saved:") && pdf_modified() && doc.open);
     assert(!strcmp(value_of("text"), "first") && !strcmp(doc.path, out_file("forms-guard.pdf")));
     snprintf(pick_out, sizeof pick_out, "%s", out_dir);
     printf("PASS save error: a folder uid 1000 cannot write to: the error shown, the document and its changes kept\n");
@@ -1606,7 +1659,7 @@ static void guard_save_failed(void)
 
 static void guard_discarded(void)
 {
-    assert(doc.open && !pdf_modified() && doc.page[0].fields == 2 && !strcmp(value_of("text"), "before"));
+    assert(doc.open && !pdf_modified() && doc.page[0].query[PG_FIELDS] == 2 && !strcmp(value_of("text"), "before"));
     printf("PASS unsaved changes: Ctrl+Q asks (Okular's save or discard), Esc keeps them; F5, Discard reloads the file\n");
 }
 
@@ -1738,7 +1791,7 @@ static void annots_edited(void)
 static void annots_panel(void)
 {
     settings.side_width = 480;
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     draw();
     press_id(HIT_TAB + TAB_ANNOTATIONS);
     assert(ui.tab == TAB_ANNOTATIONS);
@@ -1765,7 +1818,7 @@ static void annots_saved(void)
 
 static void annots_reopened(void)
 {
-    assert(doc.page[0].annots == 2 && doc.page[0].nannot == 12 && !count_type(VIEW_ANNOT_STAMP));
+    assert(doc.page[0].query[PG_ANNOTS] == 2 && doc.page[0].nannot == 12 && !count_type(VIEW_ANNOT_STAMP));
     const struct view_annot *r = annot_of(VIEW_ANNOT_SQUARE, 0), *e = annot_of(VIEW_ANNOT_CIRCLE, 0);
     assert(fabsf(r->x0 - 270) < 3 && r->color[2] > .99 && fabsf(r->opacity - .5f) < .01 && !strcmp(r->author, "Reviewer") &&
            fabsf(e->x1 - 520) < 3);
@@ -1790,11 +1843,11 @@ static void enc_reopened(void)
 static void signed_opened(void)
 {
     assert(pdf_on() && pdf.nsig_fields == 1 && (pdf.flags & VIEW_PDF_HAS_SIGNED) && pdf.sigs == 2 && pdf.nsig == 1);
-    sidebar(0);
+    panel_show(PANEL_SIDE, 0);
     draw();
     assert(on_screen("This document is digitally signed. Some of the signatures could not be validated properly."));
     settings.side_width = 480;
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     draw();
     press_id(HIT_PDF_BAR + 2); /* Show Signatures Panel */
     assert(ui.tab == TAB_SIGNATURES);
@@ -1876,8 +1929,7 @@ static void write_pdf(const char *path, int n, const char *(*content)(int))
     for (int i = 1; i <= objs; i++) fprintf(f, "%010ld 00000 n \n", off[i]);
     fprintf(f, "trailer << /Size %d /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n", objs + 1, xref);
     fclose(f);
-    struct passwd *pw = getpwuid(VIEW_USER);
-    assert(pw && chown(path, VIEW_USER, pw->pw_gid) == 0);
+    assert(chown(path, VIEW_USER, user_gid) == 0);
 }
 
 /* table.pdf: three columns of three rows (baselines 92, 112, 132 from the top). */
@@ -1985,7 +2037,7 @@ static void area_flat(void)
 static void area_searched(void)
 {
     assert(find.bar && !strcmp(find.active, "Search target: quokka") && find.cur_page == 0);
-    find_bar(0);
+    panel_show(PANEL_FIND, 0);
     printf("PASS Area Selection: Search for 'Search target: quokka' in this document: found on page 1\n");
 }
 
@@ -2103,8 +2155,8 @@ static void magnifier_gone(void)
 /* The presentation's page: page i's point on the screen. */
 static void pres_spot(double x, double y, int *X, int *Y)
 {
-    struct preview p = preview_spec(J_SLIDE, 1);
-    struct vl_item it = preview_size(&p, pres.page);
+    struct preview p = { .kind = J_SLIDE, .current = 1 };
+    struct vl_item it = preview_layout(&p, pres.page);
     double ix, iy;
     vl_point_to_item(v.rotate, doc.pw[pres.page], doc.ph[pres.page], it.zoom, x, y, &ix, &iy);
     *X = it.x + (int)ix;
@@ -2113,16 +2165,16 @@ static void pres_spot(double x, double y, int *X, int *Y)
 
 static int slide_drawn(void)
 {
-    struct preview p = preview_spec(J_SLIDE, 1);
-    float z = (float)preview_size(&p, pres.page).zoom;
+    struct preview p = { .kind = J_SLIDE, .current = 1 };
+    float z = (float)preview_layout(&p, pres.page).zoom;
     return pres.on && pix_find(2, pres.page, v.rotate, z, -1, -1) >= 0 && !fly.busy && !nqueue;
 }
 
 static void pres_first(void)
 {
     int X, Y;
-    struct preview p = preview_spec(J_SLIDE, 1);
-    struct vl_item it = preview_size(&p, 0);
+    struct preview p = { .kind = J_SLIDE, .current = 1 };
+    struct vl_item it = preview_layout(&p, 0);
     pres_spot(450, 142, &X, &Y);
     assert(pres.on && pres.page == 0 && red(pic[Y][X]) && pic[2][2] == 0 && pic[it.y + 5][it.x + 5] == PAPER);
     assert(it.h == SH && it.w == (int)(612 * (SH / 792.0) + .5) && it.x == (SW - it.w) / 2); /* fit to the screen */
@@ -2134,8 +2186,8 @@ static void pres_first(void)
 static void pres_window(void)
 {
     window_top = TOP + CH;
-    struct preview p = preview_spec(J_SLIDE, 1);
-    struct vl_item it = preview_size(&p, 0);
+    struct preview p = { .kind = J_SLIDE, .current = 1 };
+    struct vl_item it = preview_layout(&p, 0);
     assert(it.y == window_top && it.h == SH - window_top);
     pres.overlay_until = base_monotonic() + 2.5;
     draw();
@@ -2214,7 +2266,7 @@ static void pres_left(void)
 
 static void pres_link_press(void)
 {
-    assert(pres.on && pres.page == 0 && doc.page[0].links == 2);
+    assert(pres.on && pres.page == 0 && doc.page[0].query[PG_LINKS] == 2);
     int X, Y;
     pres_spot(100, 287, &X, &Y);
     struct pointer_event e = { .x = X, .y = Y, .col = X / CW, .row = (Y - TOP) / CH, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
@@ -2460,7 +2512,7 @@ static void tab_a_ready(void)
 
 static void tab_b_own(void)
 {
-    assert(tabs.n == 2 && tabs.current == 1 && !strcmp(doc.format, "Markdown"));
+    assert(tabs.n == 2 && tabs.current == 1 && doc.open && !strcmp(doc.path, sample("sample.md")));
     assert(!find.bar && !find.in.text[0] && !find.active[0] && !sel.active && hist.n == 1);
     draw();
     press_id(HIT_DOCUMENT_TAB);
@@ -2477,7 +2529,7 @@ static void tab_a_back(void)
 
 static void tab_a_history(void)
 {
-    assert(current_page() == 0 && doc.page[0].hits == 2);
+    assert(current_page() == 0 && doc.page[0].query[PG_HITS] == 2);
     printf("PASS tabs: a tab's find bar and match, text selection and history are its own, back when it is shown again\n");
 }
 
@@ -2607,14 +2659,14 @@ static void reflow_bookmark_reopened(void)
 {
     assert(bookmarked_page() == 3 && doc.bmark[3]);
     printf("PASS bookmarks of a reflowed document: back on page 4 at the old size, and so when reopened (the state file's mark)\n");
-    bookmark_remove(3); /* not left for the other runs */
+    bookmark_set(3, NULL); /* not left for the other runs */
 }
 
 /* The bookmarks panel's keys and menu. */
 static void panel_start(void)
 {
     for (int i = 0; i < 2; i++) if (!doc.bookmark[i]) { nav_go(0, pos_point(i, 0, -1)); do_action(A_BOOKMARK, NULL); }
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     ui.tab = TAB_BOOKMARKS;
     draw();
     press_id(HIT_TAB + TAB_BOOKMARKS);
@@ -2660,7 +2712,7 @@ static void pick_markdown(void)
 
 static void drop_bookmarks(void)
 {
-    for (int i = 0; i < doc.pages; i++) bookmark_remove(i);
+    for (int i = 0; i < doc.pages; i++) bookmark_set(i, NULL);
 }
 
 static void clip_chinese(void)
@@ -2696,12 +2748,12 @@ static int blue_px(uint32_t c)
 /* The screen's pixel at (fx, fy) of item k's thumbnail. */
 static uint32_t gal_pixel(int k, double fx, double fy)
 {
-    struct gallery_layout g = gallery_layout();
+    struct gallery_layout g = gallery_layout(-1);
     int X = ax + k % g.cols * g.w, Y = ay + k / g.cols * g.h - gal.top;
     int cell_w = g.w;
     int bw = g.box_w, bh = g.box_h;
-    struct preview p = preview_spec(J_GRID, 0);
-    struct vl_item it = preview_size(&p, k - gal.nitem);
+    struct preview p = { .kind = J_GRID, .current = 0 };
+    struct vl_item it = preview_layout(&p, k - gal.nitem);
     int tx = X + (cell_w - bw) / 2 + (bw - it.w) / 2, ty = Y + col_margin + bh - it.h;
     return pic[ty + (int)(fy * it.h)][tx + (int)(fx * it.w)];
 }
@@ -2871,7 +2923,7 @@ static void image_escaped(void)
 static void test_scrollbar_continuous(void)
 {
     /* Ensure continuous multi-page overflow in Fit Width mode. */
-    sidebar(0);
+    panel_show(PANEL_SIDE, 0);
     settings.paged = 0;
     v.facing = VL_SINGLE;
     v.mode = VL_FIT_WIDTH;
@@ -2882,7 +2934,7 @@ static void test_scrollbar_continuous(void)
     draw();
 
     /* Scrollbar rendered on right side: border, track, and thumb. */
-    struct ui_scrollbar_geom g = scroll_model().bar;
+    struct ui_scrollbar_geom g = scroll_model(NULL, 0).bar;
     assert(g.max == doc.full_h - ah && g.thumb_start == ay && g.thumb_len < ah);
     int sbx = ax + aw;
     int mid_x = sbx + scroll_w / 2;
@@ -2919,7 +2971,7 @@ static void test_scrollbar_continuous(void)
     assert(!sb.drag.active && v.sy == doc.full_h - ah);
 
     /* Clicking the track above the thumb jumps up and continues dragging. */
-    g = scroll_model().bar;
+    g = scroll_model(NULL, 0).bar;
     assert(g.thumb_start > ay + 10);
     int track_y = ay + 4;
     ev = (struct pointer_event){ .x = mid_x, .y = track_y, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
@@ -2937,7 +2989,7 @@ static void test_scrollbar_continuous(void)
 
     /* Clicking track below thumb jumps down. */
     v.sy = 0;
-    g = scroll_model().bar;
+    g = scroll_model(NULL, 0).bar;
     ev = (struct pointer_event){ .x = mid_x, .y = ay + ah - 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
     pointer(&ev);
     assert(sb.drag.active && v.sy == doc.full_h - ah);
@@ -2947,7 +2999,7 @@ static void test_scrollbar_continuous(void)
 
     /* Scrollbar drag preserves a pending multi-point line/polygon placement on release or cancel. */
     ptr.drag = D_LINE;
-    g = scroll_model().bar;
+    g = scroll_model(NULL, 0).bar;
     ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
     pointer(&ev);
     assert(ptr.drag == D_SCROLL && ptr.saved_drag == D_LINE);
@@ -2984,7 +3036,7 @@ static void test_scrollbar_continuous(void)
     v.zoom = VL_ZOOM_MIN;
     layout();
     assert(doc.full_h <= ah);
-    g = scroll_model().bar;
+    g = scroll_model(NULL, 0).bar;
     assert(g.max == 0);
     draw();
     assert(pic[ay + 10][sbx] == (DESK & 0xFFFFFF) && pic[ay + 10][mid_x] == (DESK & 0xFFFFFF));
@@ -2997,7 +3049,7 @@ static void test_scrollbar_continuous(void)
     layout();
     v.sy = 0;
     assert(doc.pages >= 5);
-    g = scroll_model().bar;
+    g = scroll_model(NULL, 0).bar;
     assert(g.max > 0);
     ev = (struct pointer_event){ .x = ax + 20, .y = ay + 20 };
     pointer(&ev);
@@ -3020,11 +3072,11 @@ static void test_scrollbar_continuous(void)
     /* Presentation mode: scroll_w == 0 (full width, scrollbar hidden). */
     do_action(A_PRESENTATION, NULL);
     assert(pres.on && scroll_w == 0 && aw == SW);
-    pres_exit();
+    nav_go(NAV_LEAVE_SLIDES, (struct pos){0});
     assert(!pres.on && scroll_w > 0 && aw == SW - scroll_w);
 
     /* Restore sidebar and layout state before subsequent runs read saved settings. */
-    sidebar(1);
+    panel_show(PANEL_SIDE, 1);
     settings.paged = 0;
     v.facing = VL_SINGLE;
     v.mode = VL_FIT_WIDTH;
@@ -3040,8 +3092,8 @@ static void test_scrollbar_gallery(void)
     gal_size(512);
     geometry();
     gal.top = 0;
-    gal_place(0);
-    struct ui_scrollbar_geom g = scroll_model().bar;
+    gallery_layout(0);
+    struct ui_scrollbar_geom g = scroll_model(NULL, 0).bar;
     assert(g.max > 0 && gal.top == 0);
     struct pointer_event ev = { .x = ax + 20, .y = ay + 20 };
     pointer(&ev);
@@ -3070,13 +3122,241 @@ static void test_scrollbar_gallery(void)
     /* Restore original gallery state for subsequent checks. */
     gal_size(saved_size);
     gal.top = 0;
-    gal_place(0);
+    gallery_layout(0);
     draw();
     printf("PASS scrollbar (gallery Browse mode): drag and wheel update gal.top\n");
 }
 
 /* A view canvas with synthetic document pixels; no renderer or user setup
  * is needed to distinguish them from the surrounding chrome. */
+static void test_view_defensive(void)
+{
+    forget(); geometry();
+    assert(reset_pages(2) == 0);
+    doc.open = 1; doc.flags = VIEW_REFLOWABLE;
+    font = (typeof(font)){ .lw = 612, .lh = 792, .em = 11 };
+    layout();
+    table.on = table.nparts = 1; table.part_page[0] = pres.page = 1; pres.on = 1;
+    struct job j = job_at(J_LAYOUT, 0);
+    fly.busy = 1; fly.job = j;
+    receive_answer((struct view_reply){ .op = VIEW_LAYOUT, .pages = 1 }, -1);
+    assert(doc.open && doc.pages == 1 && !table.on && pres.page == 0);
+
+    /* A rejected resize must not use the old buffer as though it had grown. */
+    free(scratch); scratch = calloc(1, sizeof *scratch); assert(scratch); scratch_size = 1;
+    int width = screen_w, height = screen_h;
+    screen_w = 65536; screen_h = 65536;
+    geometry();
+    assert(scratch_size == 1 && ui.toast_error);
+    screen_w = width; screen_h = height; W = width; H = height;
+    pres.overlay_until = base_monotonic() + 20;
+    draw();
+    assert(scratch[0] == 0);
+    geometry();
+    pres.on = 0;
+
+    /* Collection fails on a write even when closing the stream succeeds. */
+    table.ncols = table.nrows = 0;
+    fail_selection_write = 1;
+    char *text = selection_words(1);
+    fail_selection_write = 0;
+    assert(!text && failed_selection_writes == 1 && ui.toast_error && strstr(ui.toast, "Cannot collect"));
+
+    j = job_at(J_HITS, 0);
+    fly.busy = 1; fly.job = j;
+    struct view_rect point = { .x0 = 1, .y0 = 1, .x1 = 2, .y1 = 2, .hit = INT_MAX };
+    int fd = base_memfd_sealed("viewer query fixture", sizeof point, &point);
+    assert(fd >= 0);
+    receive_answer((struct view_reply){ .op = VIEW_SEARCH, .count = 1, .size = sizeof point }, fd);
+    assert(!doc.page[0].nhit && ui.toast_error);
+    j = job_at(J_RENDER, 0); j.req.w = j.req.h = 1;
+    uint64_t bytes = 2 * sizeof(uint32_t);
+    assert(reply_frame(&j, &(struct view_reply){ .op = VIEW_RENDER, .w = 1, .h = 1, .size = bytes }) == EPROTO);
+    assert(!reply_values(&j, &(struct view_reply){ .op = VIEW_PAGE, .pw = 1e30f, .ph = 792 }, NULL));
+    j = job_at(J_LAYOUT, 0);
+    fly.job = j; fly.busy = 1;
+    int gen = doc.gen, sx = v.sx, sy = v.sy;
+    font.busy = 1;
+    receive_answer((struct view_reply){ .op = VIEW_LAYOUT, .status = VIEW_LAYOUT_RESTORED, .text = "Previous layout kept" }, -1);
+    assert(doc.open && doc.gen == gen && v.sx == sx && v.sy == sy && !font.busy);
+    assert(ui.toast_error && strstr(ui.toast, "Previous layout kept"));
+    assert(push_job(&j, 0) == 0);
+    do_action(A_BOOKMARK, NULL);
+    /* The mark and the page's first words (the bookmark's name) come from the layout still in place. */
+    assert(nqueue == 3 && queue[0].kind == J_MARK && queue[0].req.op == VIEW_MARK &&
+           queue[1].kind == J_TOPTEXT && queue[2].kind == J_LAYOUT);
+    fly.job = queue[0]; fly.busy = 1;
+    receive_answer((struct view_reply){ .op = VIEW_MARK, .text = "42" }, -1);
+    assert(doc.bmark[0] && !strcmp(doc.bmark[0], "42"));
+    bookmark_set(0, NULL);
+    fly.job = j; fly.busy = 1;
+    do_action(A_BOOKMARK, NULL);
+    assert(!doc.bookmark[0] && strstr(ui.toast, "finish reflowing"));
+    receive_answer((struct view_reply){ .op = VIEW_LAYOUT, .pages = VIEW_MAX_PAGES + 1 }, -1);
+    assert(!doc.open && !doc.pages && sock < 0 && strstr(ui.toast, "exceeds the page limit"));
+    forget();
+    puts("PASS viewer rejects undersized scratch, stale page indexes, invalid renderer replies and incomplete selected text");
+}
+
+static void test_view_caches(void)
+{
+    forget(); geometry();
+    assert(reset_pages(2) == 0);
+    doc.open = doc.page[0].known = 1; layout();
+    struct preview p = { .kind = J_RENDER, .current = 1, .cropped = 1 };
+    struct job j;
+    assert(preview_job(&j, &p, 0));
+    frame_start = ++ticks;
+    cache = calloc(2, sizeof *cache); assert(cache); ncache = 2;
+    cache[0] = (struct pix){ .used = frame_start, .size = CACHE_LIMIT - 4, .recol_size = 4, .recol_px = malloc(4) };
+    assert(cache[0].recol_px);
+    cache_used_bytes = CACHE_LIMIT;
+    assert(pix_room(4, frame_start, 1) == 0 && !cache[0].recol_px && cache[0].used == frame_start);
+    cache[0].size += 4; cache_used_bytes += 4;
+    const uint32_t pixel = 0;
+    int fd = base_memfd_sealed("viewer raster fixture", sizeof pixel, &pixel);
+    assert(fd >= 0);
+    fly.busy = 1; fly.job = j;
+    receive_answer((struct view_reply){ .op = VIEW_RENDER, .w = 1, .h = 1, .size = sizeof pixel }, fd);
+    assert(!doc.page[0].failed && !preview_job(&j, &p, 0));
+    relayout_keep(NULL, 1);
+    assert(preview_job(&j, &p, 0));
+    pix_flush();
+
+    /* Simulated full retention counters keep the real fixture small. */
+    doc.reply_bytes = VIEW_QUERY_CACHE;
+    doc.search_bytes = VIEW_SEARCH_CACHE - VIEW_SEARCH_CACHE % sizeof(struct view_rect);
+    doc.page[0].hit = calloc(2, sizeof(struct view_rect)); assert(doc.page[0].hit);
+    doc.page[0].nhit = 2; doc.page[0].query[PG_HITS] = QUERY_READY;
+    struct view_rect boxes[2] = {{1, 1, 2, 2, 0}, {3, 3, 4, 4, 1}};
+    fd = base_memfd_sealed("viewer query fixture", sizeof boxes, boxes);
+    assert(fd >= 0);
+    j = job_at(J_HITS, 1); fly.busy = 1; fly.job = j;
+    receive_answer((struct view_reply){ .op = VIEW_SEARCH, .count = 2, .size = sizeof boxes }, fd);
+    assert(!doc.page[0].hit && !doc.page[0].query[PG_HITS] && doc.page[1].nhit == 2 && doc.reply_bytes == VIEW_QUERY_CACHE);
+    doc.search_bytes = sizeof boxes; doc.reply_bytes = 0;
+    j = job_at(J_HITS, 0); fly.busy = 1; fly.job = j;
+    int huge = VIEW_QUERY_COUNT + 1;
+    receive_answer((struct view_reply){ .op = VIEW_SEARCH, .count = huge, .size = (size_t)huge * sizeof boxes[0] }, -1);
+    assert(doc.page[0].query[PG_HITS] == QUERY_FAILED && strstr(ui.toast, "Cannot search page 1"));
+    j = job_at(J_HITS, 1); fly.busy = 1; fly.job = j;
+    receive_answer((struct view_reply){ .op = VIEW_SEARCH }, -1);
+    base_copy_z(find.in.text, sizeof find.in.text, "needle");
+    base_copy_z(find.active, sizeof find.active, find.in.text);
+    find_go(1);
+    assert(find.failed && find.incomplete && doc.page[1].query[PG_HITS] == QUERY_READY);
+    forget();
+    puts("PASS viewer raster cache pressure retries on viewport change; search eviction and incomplete searches are distinct from no matches");
+}
+
+static void test_export_target(void)
+{
+    forget(); geometry();
+    assert(reset_pages(1) == 0);
+    doc.open = 1; layout();
+    const char *path = out_file("replaced.txt"), *old = out_file("confirmed.txt");
+    int fd = base_user_open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0 && base_write_all(fd, "confirmed", 9, 0) == 0 && close(fd) == 0);
+    base_copy_z(save.dir, sizeof save.dir, out_dir);
+    save.kind = P_EXPORT; save.job = job_at(J_EXPORT, -1);
+    prompt_open(P_EXPORT, "Export", "replaced.txt", NULL);
+    assert(!save_step(&save, SAVE_NAME, NULL) && prompt.kind == P_OVERWRITE);
+    assert(rename(path, old) == 0);
+    fd = base_user_open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0 && base_write_all(fd, "replacement", 11, 0) == 0 && close(fd) == 0);
+    assert(save_step(&save, SAVE_YES, NULL) && nqueue == 1);
+    fly.job = queue[--nqueue]; fly.busy = 1;
+    const char text[] = "exported\n";
+    fd = base_memfd_sealed("viewer export fixture", sizeof text - 1, text);
+    assert(fd >= 0);
+    receive_answer((struct view_reply){ .op = VIEW_EXPORT, .size = sizeof text - 1 }, fd);
+    char read[24];
+    assert(base_read_text(path, read, sizeof read) == 11 && !strcmp(read, "replacement"));
+    assert(base_read_text(old, read, sizeof read) == 9 && !strcmp(read, "confirmed"));
+    assert(ui.toast_error && strstr(ui.toast, "target changed"));
+    assert(unlink(path) == 0 && unlink(old) == 0);
+    forget();
+    puts("PASS export only publishes to the confirmed target and leaves both originals intact on replacement");
+}
+
+static void test_pdf_save_targets(void)
+{
+    forget(); geometry();
+    assert(reset_pages(1) == 0);
+    doc.open = pdf.attached = 1; pdf.flags = VIEW_PDF_DIRTY; layout();
+    base_copy_z(doc.format, sizeof doc.format, "PDF");
+    base_copy_z(doc.path, sizeof doc.path, out_file("moved.pdf"));
+    assert(save_named(P_NONE, NULL, NULL, NULL) && nqueue == 1);
+    assert(!queue[0].target->file.exists);
+    clear_queue(); pdf_writes = 0;
+
+    char target[PATH_MAX], link[PATH_MAX], fixed[PATH_MAX];
+    base_copy_z(target, sizeof target, out_file("actual.pdf"));
+    base_copy_z(link, sizeof link, out_file("alias.pdf"));
+    assert(symlink(target, link) == 0);
+    assert(pdf_save_path(link, fixed) < 0 && errno == ELOOP);
+    int fd = base_user_open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    base_copy_z(save.dir, sizeof save.dir, out_dir);
+    save.kind = P_PDF_SAVE_AS; save.job = job_at(J_PDF_WRITE, -1);
+    prompt_open(P_PDF_SAVE_AS, "Save As", "alias.pdf", NULL);
+    assert(!save_step(&save, SAVE_NAME, NULL) && prompt.kind == P_OVERWRITE);
+    assert(!strcmp(save.job.target->file.name, "actual.pdf"));
+    fd = save.job.target->file.dir;
+    do_action(A_QUIT, NULL);
+    assert(prompt.kind == P_PDF_UNSAVED && !save.job.target && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    assert(save_step(&save, SAVE_NO, NULL) == 0);
+    struct stat st;
+    assert(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(unlink(link) == 0 && unlink(target) == 0);
+
+    /* The shared save path can still replace the contents of a writable existing
+     * document when the directory does not allow the desktop user to create files. */
+    base_copy_z(fixed, sizeof fixed, out_file("read-only-folder"));
+    assert(mkdir(fixed, 0755) == 0 && base_path_join(target, sizeof target, fixed, "existing.pdf") == 0);
+    fd = open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0 && fchown(fd, VIEW_USER, user_gid) == 0 && base_write_all(fd, "old", 3, 0) == 0 && close(fd) == 0);
+    base_copy_z(doc.path, sizeof doc.path, target);
+    assert(save_named(P_NONE, NULL, NULL, NULL) && nqueue == 1);
+    fly.job = queue[--nqueue]; fly.busy = 1;
+    assert(fly.job.target && !fly.job.target->file.temp[0]);
+    assert(base_write_all(fly.job.target->file.fd, "new contents", 12, 0) == 0);
+    receive_answer((struct view_reply){ .op = VIEW_PDF_WRITE }, -1);
+    char bytes[16];
+    assert(!pdf_modified() && base_read_text(target, bytes, sizeof bytes) == 12 && !strcmp(bytes, "new contents"));
+    assert(unlink(target) == 0 && rmdir(fixed) == 0);
+
+    pdf_unpublished = 1;
+    pdf_state(NULL);
+    assert(strstr(ui.toast, "were lost"));
+    pdf_state(&(struct view_reply){ .op = VIEW_PDF_STATUS });
+    assert(!pdf_modified());
+    forget();
+    puts("PASS viewer PDF save accepts a missing original, pins symlink targets, releases cancelled saves and starts with a clean renderer session");
+}
+
+static void test_markdown_notice(void)
+{
+    forget(); geometry();
+    struct view_request q = { .op = VIEW_OPEN };
+    base_copy_z(q.text, sizeof q.text, sample("sample.md"));
+    int s, fd;
+    pid_t pid = view_spawn(&s);
+    assert(pid > 0);
+    struct view_reply r;
+    assert(view_call(s, &q, &r, &fd) == 0 && r.status == 0 && fd < 0);
+    close(s); assert(waitpid(pid, NULL, 0) == pid);
+    if (r.flags & VIEW_MARKDOWN_FALLBACK) {
+        assert(!strncmp(r.text, "Plain text\t", strlen("Plain text\t")));
+    } else assert(!strncmp(r.text, "Markdown\t", strlen("Markdown\t")));
+    fly.busy = 1; fly.job = job_at(J_OPEN, -1);
+    receive_answer((struct view_reply){ .op = VIEW_OPEN, .pages = 1, .flags = VIEW_MARKDOWN_FALLBACK,
+        .text = "Plain text\t" }, -1);
+    assert(doc.open && !ui.toast_error && strstr(ui.toast, "Opened as plain text"));
+    forget();
+    puts("PASS viewer reports Markdown fallback as a non-fatal notice");
+}
+
 static void test_theme_pixels(void)
 {
     const uint32_t page[] = { 0xFFFFFF, 0xFE6032, 0x131E45 };
@@ -3090,7 +3370,7 @@ static void test_theme_pixels(void)
         test_theme.config.scheme = light ? THEME_LIGHT : THEME_DARK;
         draw();
         memcpy(scratch, page, sizeof page);
-        finish(8, ay + 8, 3, 1);
+        finish(8, ay + 8, 3, 1, !settings.invert || settings.render_mode == CM_PAPER);
         assert(pic[ay + 8][7] == (light ? 0xD6DFE9u : 0x2E3238u));
         assert(!memcmp(&pic[ay + 8][8], page, sizeof page) && (settings.invert && settings.render_mode == CM_PAPER ? settings.paper : PAPER) == 0xFFFFFF);
         assert(tools[T_HIGHLIGHT].rgb == 0xFFFF00 && tools[T_INK].rgb == 0x00FF00);
@@ -3109,19 +3389,26 @@ int main(int argc, char **argv)
     samples = argv[1];
     pdf_dir = argc == 4 ? argv[3] : NULL;
     struct passwd *pw = getpwuid(VIEW_USER);
-    assert(pw && pw->pw_dir);
+    assert(pw && pw->pw_dir && pw->pw_dir[0] && strlen(pw->pw_dir) < sizeof home);
     user_gid = pw->pw_gid;
-    snprintf(home, sizeof home, "%.3900s", pw->pw_dir);
-    snprintf(out_dir, sizeof out_dir, "%s/view-test-out", home);
-    snprintf(state_file, sizeof state_file, "%s/%s", home, STATE_FILE);
+    base_copy_z(home, sizeof home, pw->pw_dir);
+    assert(base_path_join(out_dir, sizeof out_dir, argv[2], "files") == 0);
+    assert(base_path_join(state_file, sizeof state_file, home, STATE_FILE) == 0);
     unlink(state_file);
-    char cmd[PATH_MAX * 2 + 128];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", out_dir);
-    assert(system(cmd) == 0);
-    assert(mkdir(out_dir, 0755) == 0 && chown(out_dir, VIEW_USER, pw->pw_gid) == 0);
-    (void)argv[2];
+    assert(mkdir(argv[2], 0755) == 0);
+    assert(mkdir(out_dir, 0755) == 0 && chown(out_dir, VIEW_USER, user_gid) == 0);
+#ifdef CONFIG_IME
+    assert(base_path_join(rime_work, sizeof rime_work, argv[2], "rime") == 0 && mkdir(rime_work, 0700) == 0);
+    assert(chown(rime_work, VIEW_USER, user_gid) == 0); /* the viewer, who builds the dictionaries there, is this user */
+    assert(setenv("LOCACHY_BACKEND", "direct", 1) == 0);
+#endif
     snprintf(pick_out, sizeof pick_out, "%s", out_dir);
     pick_ok = 1;
+    test_view_defensive();
+    test_view_caches();
+    test_export_target();
+    test_pdf_save_targets();
+    test_markdown_notice();
 
     idle();
     check(pointer_focus_splitter);
@@ -3130,7 +3417,7 @@ int main(int argc, char **argv)
     assert(legacy_state);
     fputs("sidebar=1 side_width=195\t\n", legacy_state);
     fclose(legacy_state);
-    assert(chown(state_file, VIEW_USER, pw->pw_gid) == 0);
+    assert(chown(state_file, VIEW_USER, user_gid) == 0);
 
     /* Existing workflows also run with a saved, wider sidebar. */
     /* sample.pdf: open, zoom, scroll, go to page, rotate, invert. */
@@ -3381,7 +3668,7 @@ int main(int argc, char **argv)
     fputs("xref\n0 5\n0000000000 65535 f \n", blank);
     for (int i = 1; i <= 4; i++) fprintf(blank, "%010ld 00000 n \n", offset[i]);
     fprintf(blank, "trailer << /Size 5 /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n", xref);
-    fclose(blank); assert(chown(blank_path, VIEW_USER, pw->pw_gid) == 0);
+    fclose(blank); assert(chown(blank_path, VIEW_USER, user_gid) == 0);
     idle(); check(parity_blank_page); idle(); check(parity_blank_bounds);
     run("blank PDF margins", blank_path);
 
@@ -3647,7 +3934,7 @@ int main(int argc, char **argv)
         assert(f);
         fprintf(f, "recent file %d\n", k);
         fclose(f);
-        assert(chown(recent_file[k], VIEW_USER, pw->pw_gid) == 0);
+        assert(chown(recent_file[k], VIEW_USER, user_gid) == 0);
     }
     idle(); check(recent_started); check(recent_kept);
     key('f', KEYS_ALT); downs(7); key('\n', 0); check(folder_asked);           /* Open Containing Folder */
@@ -3727,13 +4014,15 @@ int main(int argc, char **argv)
     run("years: a folder of folders only", sample("years"));
 
 #ifdef CONFIG_IME
-    char ime_doc[PATH_MAX];
-    snprintf(ime_doc, sizeof ime_doc, "%s/ime-search.md", out_dir);
-    FILE *im = fopen(ime_doc, "w");
-    assert(im); fputs("# Chinese find\n\n你，泥，妮。\n", im); fclose(im);
-    assert(chown(ime_doc, VIEW_USER, pw->pw_gid) == 0);
-    idle(); check(parity_ime_start); idle(); check(parity_ime_found); check(ime_prompt);
-    run("real Rime search commit", ime_doc);
+    char ime_doc[PATH_MAX], ime_word[64];
+    if (test_chinese_ime(ime_word, sizeof ime_word)) {
+        snprintf(ime_doc, sizeof ime_doc, "%s/ime-search.txt", out_dir);
+        FILE *im = fopen(ime_doc, "w");
+        assert(im); fprintf(im, "Chinese find\n\n%s\n", ime_word); fclose(im);
+        assert(chown(ime_doc, VIEW_USER, user_gid) == 0);
+        idle(); check(parity_ime_start); idle(); check(parity_ime_found); check(ime_prompt);
+        run("real Rime search commit", ime_doc);
+    } else puts("SKIP Chinese input: no usable Rime Chinese schema in this root");
 #endif
     puts("ALL PASSED");
     return 0;

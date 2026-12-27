@@ -24,7 +24,8 @@
 #   subscription       the subscription's URL (settings writes it)
 #   secret             the controller's, made once
 #   subscription.yaml  what the URL gave, last
-#   config.yaml        made from it (make_config); mihomo's own files beside
+#   config.yaml        made from it (make_config)
+#   runtime/           mihomo's writable state and controller socket
 # It waits for the package and the subscription. It ends when the mode or the
 # subscription or Tor's arrangement changes, or a day on when the subscription
 # gives something new: process 1 starts it again. Its routes go with it, those
@@ -39,17 +40,18 @@ SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$SELF_DIR/locachy_rc.sh" || exit 1
 
 STATE=${LOCACHY_CLASH_STATE:-/var/lib/locachy/clash}
+RUNTIME=$STATE/runtime
 NS=${LOCACHY_CLASH_NETNS:-$LOCACHY_NETNS_DEFAULT}
 MIHOMO=${LOCACHY_MIHOMO:-/usr/bin/mihomo}
+TAILNET_DEV=tailscale0 # tailscaled's default Linux TUN
+TAILNET_DNS=100.100.100.100 # MagicDNS is reachable only over the tailnet.
 TOR_GROUP=LOCachy-Tor-front
+TOR_EXCLUDED_TYPES='direct|compatible|rematch|dns'
 
-# Only these top-level sections of a Clash subscription are kept; every other
-# key (ports, controllers, dns, tun, providers, hosts, sniffer) is dropped.
-ALLOW_KEYS="mode proxies proxy-groups rules"
-# Rules before the subscription's: tailscaled itself, the time zone guessed
-# from the address (timezone-client, which runs as root: only root's request to
-# that host, never a container's) and network time keep away from proxies.
-FIRST_RULES="PROCESS-NAME,tailscaled,DIRECT
+# Rules before the subscription's. Some mihomo versions cannot distinguish
+# UID 0 from an unresolved owner; keep the UID check rather than opening
+# either bypass to an unknown owner or a spoofable process name.
+FIRST_RULES="AND,((UID,0),(PROCESS-NAME,tailscaled)),DIRECT
 AND,((UID,0),(DOMAIN,$LOCACHY_TIMEZONE_HOST)),DIRECT
 DST-PORT,123,DIRECT"
 
@@ -65,68 +67,143 @@ rc_tor_on=0 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
 # speed, everything through them. As Tor's front, a group of all its proxies
 # (the fastest, never DIRECT) comes first among the groups, for Tor's port.
 make_config() { # FILE MODE SECRET [TOR]
-    local file=$1 mode=$2 secret=$3 tor=${4:-none} url group= uid
-    echo "# Made by clash-client from the subscription; changes here are lost."
+    local file=$1 mode=$2 secret=$3 tor=${4:-none} group= uid=""
+    if [ "$tor" = bridges ] && [ "$mode" = tun ]; then
+        if ! uid=$(id -u "${LOCACHY_TOR_USER:-tor}" 2>/dev/null) || ! [[ "$uid" =~ ^[0-9]+$ ]]; then
+            echo "clash-client: cannot look up tor user ${LOCACHY_TOR_USER:-tor}" >&2
+            return 1
+        fi
+    fi
     if [ "$tor" = mihomo ]; then
-        group="{ name: $TOR_GROUP, type: url-test, include-all: true, exclude-type: direct, url: 'https://www.gstatic.com/generate_204', interval: 600 }"
+        # Static members precede live providers; REJECT stays when those are
+        # empty and is only selected when nothing has a successful test.
+        group="{ name: $TOR_GROUP, type: url-test, proxies: [REJECT], empty-fallback: REJECT, include-all: true, exclude-type: '$TOR_EXCLUDED_TYPES', url: 'https://www.gstatic.com/generate_204', interval: 600 }"
     fi
-    if grep -q '^proxies:' "$file" && ! grep -q '^[[:space:]]*{' "$file"; then
-        awk -v allow=" $(echo $ALLOW_KEYS) " -v first="$FIRST_RULES" -v group="$group" '
-            BEGIN { n = split(first, add, "\n"); keep = 0 }
-            function insert(indent) { for (i = 1; i <= n; i++) print indent "- " add[i]; pending = 0 }
-            function put_group(indent) { print indent "- " group; grouping = 0 }
-            /^[A-Za-z0-9_-]+:/ {
-                if (pending) insert("  ")
-                if (grouping) put_group("  ")
-                key = $0
-                sub(/:.*/, "", key)
-                keep = index(allow, " " key " ") > 0
-                if (key == "rules") { seen = 1; pending = 1 }
-                if (key == "proxy-groups" && group != "") { grouped = 1; grouping = 1 }
-                if (keep) print
-                next
-            }
-            !keep { next }
-            pending && /^[ \t]*- / { indent = $0; sub(/-.*/, "", indent); insert(indent) }
-            grouping && /^[ \t]*- / { indent = $0; sub(/-.*/, "", indent); put_group(indent) }
-            { print }
-            END {
-                if (pending) insert("  ")
-                if (grouping) put_group("  ")
-                if (!seen) { print "rules:"; insert("  ") }
-                if (group != "" && !grouped) { print "proxy-groups:"; put_group("  ") }
-            }' "$file"
-    else
-        url=$(cat "$STATE/subscription")
-        url=${url//"'"/"''"} # in single quotes in YAML
-        cat <<EOF
-proxy-providers:
-  subscription:
-    type: http
-    url: '$url'
-    path: ./providers/subscription.yaml
-    interval: 86400
-    health-check: { enable: true, url: 'https://www.gstatic.com/generate_204', interval: 600 }
-proxy-groups:
-EOF
-        [ -z "$group" ] || echo "  - $group"
-        cat <<EOF
-  - { name: Proxy, type: select, proxies: [Auto], use: [subscription] }
-  - { name: Auto, type: url-test, use: [subscription], url: 'https://www.gstatic.com/generate_204', interval: 600 }
-rules:
-EOF
-        printf '  - %s\n' $FIRST_RULES "MATCH,Proxy"
-    fi
+    python3 -I - "$file" "$STATE/subscription" "$FIRST_RULES" "$group" "$TOR_GROUP" "$TOR_EXCLUDED_TYPES" <<'PY' || return $?
+from gettext import gettext as _
+import re
+import sys
+
+try:
+    import yaml
+except ImportError:
+    print(_("clash-client: install python-yaml to read Clash subscriptions"), file=sys.stderr)
+    raise SystemExit(3)
+
+sub_file, url_file, first_raw, tor_group_line, tor_group_name, tor_excluded_types = sys.argv[1:7]
+first_rules = [line for line in first_raw.splitlines() if line]
+ALLOWED = frozenset(("proxies", "proxy-groups", "rules"))
+
+
+def validate_url(raw):
+    url = raw.strip()
+    if (not url or "\n" in url or "\r" in url or any(ord(c) <= 0x20 or ord(c) == 0x7f or c in "'\"\\" for c in url)):
+        raise ValueError("invalid subscription URL")
+    if not url.startswith("https://"):
+        raise ValueError("subscription URL must use https://")
+    return url
+
+
+def emit_provider():
+    with open(url_file, "r", encoding="utf-8") as f:
+        raw = f.read()
+    lines = raw.splitlines()
+    if len(lines) != 1:
+        raise ValueError("subscription URL must be a single line")
+    url = validate_url(lines[0])
+    print("mode: rule")
+    print("proxy-providers:")
+    print("  subscription:")
+    print("    type: http")
+    print(f"    url: '{url}'")
+    print("    path: ./providers/subscription.yaml")
+    print("    interval: 86400")
+    if tor_group_line:
+        # A provider tests its own nodes, independently of the group's filter.
+        print(f"    exclude-type: '{tor_excluded_types}'")
+    print("    health-check: { enable: true, url: 'https://www.gstatic.com/generate_204', interval: 600 }")
+    print("proxy-groups:")
+    if tor_group_line:
+        print(f"  - {tor_group_line}")
+    print("  - { name: Proxy, type: select, proxies: [Auto], use: [subscription] }")
+    print("  - { name: Auto, type: url-test, use: [subscription], url: 'https://www.gstatic.com/generate_204', interval: 600 }")
+    print("rules:")
+    for r in first_rules:
+        print(f"  - {r}")
+    print("  - MATCH,Proxy")
+
+
+def _check_doc_markers(text):
+    for line in text.splitlines():
+        s = line.lstrip()
+        if not s or s.startswith("#"):
+            continue
+        if line.startswith("---") or line.startswith("..."):
+            raise ValueError("multi-document YAML markers are not allowed")
+        if not line[0].isspace():
+            if line[0] in ("{", "[", "'", '"', "!", "&", "*", "%", "?", ","):
+                raise ValueError("unsafe top-level YAML syntax")
+
+
+def filter_config(text):
+    data = yaml.safe_load(text)
+    if not isinstance(data, dict) or "proxies" not in data:
+        return False
+    sections = {key: data.get(key) if data.get(key) is not None else [] for key in ALLOWED}
+    for key, body in sections.items():
+        if not isinstance(body, list):
+            raise ValueError(f"{key} must be a list")
+
+    def field(item, key):
+        value = item.get(key) if isinstance(item, dict) else None
+        if isinstance(value, str):
+            return value.lower() if key == "type" else value
+        return None
+
+    proxies = sections["proxies"]
+    groups = [g for g in sections["proxy-groups"] if field(g, "name") != tor_group_name]
+    if tor_group_line:
+        excluded = set(tor_excluded_types.split("|")) | {"reject"}
+        if not any((kind := field(node, "type")) and kind not in excluded for node in proxies):
+            raise ValueError("Tor front requires at least one non-direct proxy")
+        groups.insert(0, yaml.safe_load(tor_group_line))
+    out = {"mode": "rule", "proxies": proxies}
+    if groups:
+        out["proxy-groups"] = groups
+    out["rules"] = first_rules + [r for r in sections["rules"] if isinstance(r, str)]
+    sys.stdout.write(yaml.safe_dump(out, sort_keys=False, allow_unicode=True))
+    return True
+
+
+with open(sub_file, "r", encoding="utf-8", errors="replace") as f:
+    raw_text = f.read()
+
+if not raw_text.strip():
+    raise SystemExit(1)
+
+try:
+    _check_doc_markers(raw_text)
+    print("# Made by clash-client from the subscription; changes here are lost.")
+    try:
+        handled = filter_config(raw_text)
+    except yaml.YAMLError:
+        if re.search(r"^proxies[ \t]*:", raw_text, re.M):
+            raise ValueError("invalid subscription YAML") from None
+        handled = False
+    if not handled:
+        emit_provider()
+except (ValueError, RecursionError) as exc:
+    print(f"clash-client: subscription rejected: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
     cat <<EOF
 # ---- LOCachy (clash-client): these keys replace the subscription's ----
-mixed-port: $LOCACHY_CLASH_PORT
 allow-lan: false
 external-controller: 127.0.0.1:9090
-external-controller-unix: $STATE/controller.sock
+external-controller-unix: $RUNTIME/controller.sock
 secret: '$secret'
 external-ui: ui
 external-ui-name: zashboard
-external-ui-url: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip'
 profile:
   store-selected: true
 dns:
@@ -137,25 +214,27 @@ dns:
   fake-ip-filter: ['+.lan', '+.local', '+.ts.net', 'localhost.ptlogin2.qq.com']
   nameserver: [system]
   nameserver-policy:
-    '+.ts.net': '100.100.100.100#tailscale0'
+    '+.ts.net': '$TAILNET_DNS#$TAILNET_DEV'
 EOF
     if [ "$tor" = mihomo ]; then
         cat <<EOF
 # Tor's front (tor-client): its port, through $TOR_GROUP only; its own
-# connections marked, which tor-enforce lets out.
+# connections marked, which tor-enforce lets out. No TUN or mixed-port.
 routing-mark: $LOCACHY_CLASH_FRONT_MARK
 listeners:
   - { name: locachy-tor, type: socks, listen: 127.0.0.1, port: $LOCACHY_CLASH_TOR_PORT, udp: false, users: [], proxy: $TOR_GROUP }
 EOF
-    elif [ "$tor" = bridges ]; then
-        cat <<EOF
+    else
+        echo "mixed-port: $LOCACHY_CLASH_PORT"
+        if [ "$tor" = bridges ]; then
+            cat <<EOF
 # Above Tor (tor-client): its own connections marked, which the main routes
 # take (rule $LOCACHY_CLASH_OVER_TOR_RULE), and with them Tor's TransPort.
 routing-mark: $LOCACHY_CLASH_OVER_TOR_MARK
 EOF
-    fi
-    if [ "$mode" = tun ]; then
-        cat <<EOF
+        fi
+        if [ "$mode" = tun ]; then
+            cat <<EOF
 tun:
   enable: true
   device: $LOCACHY_CLASH_DEVICE
@@ -167,8 +246,9 @@ tun:
   dns-hijack: ['any:53']
   route-exclude-address: [$LOCACHY_TAILNET_V4, '$LOCACHY_TAILNET_V6']
 EOF
-        if [ "$tor" != none ] && uid=$(id -u "${LOCACHY_TOR_USER:-tor}" 2>/dev/null); then
-            echo "  exclude-uid: [$uid]"
+            if [ "$tor" = bridges ]; then
+                echo "  exclude-uid: [$uid]"
+            fi
         fi
     fi
 }
@@ -176,7 +256,7 @@ EOF
 if [ "${1:-}" = --config ]; then
     [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "usage: clash-client --config FILE MODE SECRET [TOR]" >&2; exit 2; }
     make_config "$2" "$3" "$4" "${5:-none}"
-    exit 0
+    exit $?
 fi
 
 if [ "${1:-}" = --rules ]; then
@@ -186,18 +266,28 @@ delete table inet locachy-clash
 table inet locachy-clash {
     chain output {
         type filter hook output priority filter; policy drop;
-        oifname { "lo", "$LOCACHY_CLASH_DEVICE", "tailscale0" } accept
+        oifname { "lo", "$LOCACHY_CLASH_DEVICE", "$TAILNET_DEV" } accept
         fib daddr type local accept
-        ip daddr $LOCACHY_TAILNET_V4 accept
-        ip6 daddr { $LOCACHY_TAILNET_V6, fe80::/10 } accept
-        meta l4proto ipv6-icmp accept
-        udp sport 68 udp dport 67 accept
+        ip daddr $TAILNET_DNS reject
+        # Physical networks can supply a DNS server in the same IPv4 range.
+        ip daddr $LOCACHY_TAILNET_V4 meta skgid $LOCACHY_CLASH_GID meta l4proto { tcp, udp } th dport 53 accept
+        ip daddr $LOCACHY_TAILNET_V4 meta skuid 0 meta l4proto { tcp, udp } th dport 53 accept
+        ip daddr $LOCACHY_TAILNET_V4 reject
+        ip6 daddr $LOCACHY_TAILNET_V6 reject
+        # The link itself: Thunderbolt sharing, the LAN extended display and its discovery. Nothing here is routed on.
+        ip6 daddr fe80::/10 accept
+        ip6 daddr ff02::fb udp dport 5353 accept
+        ip6 daddr ff02::/16 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld-listener-done, mld2-listener-report } accept
         udp sport 546 udp dport 547 accept
+        udp sport 68 udp dport 67 accept
         meta skgid $LOCACHY_CLASH_GID accept
         meta skuid 0 udp dport { 53, 123 } accept
         meta skuid 0 tcp dport { 53, 123 } accept
         meta l4proto tcp reject with tcp reset
         reject
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
     }
 }
 EOF
@@ -205,15 +295,102 @@ EOF
 fi
 
 # The subscription, asked as a Clash client (which most give their
-# configuration to), into subscription.yaml.
+# configuration to), into subscription.yaml, through nobody with HTTPS only
+# (file:// only for an explicit test fixture via LOCACHY_CLASH_ALLOW_FILE=1).
 fetch() {
-    locachy_netns_run "$NS" setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups -- \
-        curl -fsSL --max-time 60 -A "clash.meta" -o "$STATE/subscription.yaml.new" "$(cat "$STATE/subscription")" &&
-        [ -s "$STATE/subscription.yaml.new" ] && mv "$STATE/subscription.yaml.new" "$STATE/subscription.yaml"
+    local url proto="=https"
+    IFS= read -r url <"$STATE/subscription" || return 1
+    [ -n "$url" ] || return 1
+    case $url in
+    https://*) ;;
+    file://*)
+        [ "${LOCACHY_CLASH_ALLOW_FILE:-0}" = 1 ] || return 1
+        proto="=file"
+        ;;
+    *) return 1 ;;
+    esac
+    if [[ "$url" =~ [[:cntrl:][:space:]\'\"\\] ]]; then
+        return 1
+    fi
+    local download
+    download=$(mktemp -- "$STATE/.subscription.XXXXXXXX") || return 1
+    if locachy_netns_run "$NS" setpriv --reuid=nobody --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs \
+        --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- \
+        curl --disable -fsSL --proto "$proto" --proto-redir =https --tlsv1.2 --max-time 60 --max-filesize 10485760 \
+        -A "clash.meta" -- "$url" >"$download" &&
+        [ -s "$download" ] && mv -fT -- "$download" "$STATE/subscription.yaml"; then
+        return 0
+    fi
+    rm -f -- "$download"
+    return 1
 }
 
-pid= release=()
-layer_claim clash 'layer_exit "$pid" "${release[@]}"' || exit 1
+# Seal the old group-writable directory before root touches any entry in it.
+# Keep the previous cache and dashboard without following links in either tree.
+prepare_state() {
+    python3 -IB - "$SELF_DIR" "$STATE" "$LOCACHY_CLASH_GID" <<'PY'
+import os
+from pathlib import Path
+import secrets
+import stat
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from locachy_config import atomic_write_bytes_at
+from locachy_sys import open_dir_nofollow, owned_fd
+
+state, gid = Path(sys.argv[2]).absolute(), int(sys.argv[3])
+
+def entry(fd, name):
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+try:
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with owned_fd(open_dir_nofollow(state)) as root:
+        old = os.fstat(root)
+        if old.st_uid != 0:
+            raise ValueError(f"{state} is not owned by root")
+        os.fchmod(root, 0o750)
+        os.fchown(root, 0, gid)
+        if old.st_mode & 0o022 and entry(root, "config.policy") is not None:
+            os.unlink("config.policy", dir_fd=root)  # Never fall back to a legacy unsealed config.
+        for name in ("subscription", "subscription.yaml", "secret", "config.yaml", "config.policy"):
+            if (info := entry(root, name)) is not None and not (
+                stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022 and info.st_nlink == 1
+            ):
+                raise ValueError(f"unsafe Clash state entry: {state / name}")
+        if not (secret := entry(root, "secret")) or secret.st_size == 0:
+            atomic_write_bytes_at(root, "secret", secrets.token_hex(16).encode(), 0o600)
+        try:
+            os.mkdir("runtime", 0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        with owned_fd(open_dir_nofollow(state, "runtime")) as runtime:
+            if os.fstat(runtime).st_uid != 0:
+                raise ValueError(f"{state / 'runtime'} is not owned by root")
+            os.fchown(runtime, 0, gid)
+            os.fchmod(runtime, 0o770)
+            for name in ("cache.db", "ui", "providers", "Country.mmdb", "GeoSite.dat", "GeoIP.dat", "ASN.mmdb"):
+                info = entry(root, name)
+                expected = stat.S_ISDIR if name in ("ui", "providers") else stat.S_ISREG
+                if info and expected(info.st_mode) and entry(runtime, name) is None:
+                    os.rename(name, name, src_dir_fd=root, dst_dir_fd=runtime)
+        # Settings still looks here; mihomo binds and unlinks only runtime/controller.sock.
+        if entry(root, "controller.sock") is not None:
+            os.unlink("controller.sock", dir_fd=root)
+        os.symlink("runtime/controller.sock", "controller.sock", dir_fd=root)
+except (OSError, ValueError) as exc:
+    raise SystemExit(f"clash-client: cannot prepare state: {exc}")
+PY
+}
+
+pid= candidate= test_log= release=()
+layer_claim clash 'rm -f -- "${candidate:-}" "${test_log:-}"; layer_exit "$pid" "${release[@]}"' || exit 1
+umask 077
+prepare_state || exit 1
 
 until locachy_wait_netns "$NS" 5 1; do :; done
 wait_policy=
@@ -225,24 +402,32 @@ until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
     fi
     idle_wait 2
 done
-umask 077
-mkdir -p "$STATE"
-[ -s "$STATE/secret" ] || od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$STATE/secret"
 while :; do
     layer_policy reconcile || exit 1
     locachy_read_rc_state active-front
     mode=$rc_clash_mode
     tor=$rc_tor_front
+    prev_policy=
+    [ ! -r "$STATE/config.policy" ] || IFS= read -r prev_policy <"$STATE/config.policy" || true
     layer_watch_file "$STATE/subscription" "$POLICY_STATE/clash-sub.$$.stamp"
     # As Tor's front, a fetch now would wait for Tor, which waits for mihomo.
-    candidate=$STATE/config.yaml.new
+    candidate=$(mktemp -- "$STATE/.config.XXXXXXXX") || exit 1
+    test_log=$(mktemp -- "$STATE/.test.XXXXXXXX") || exit 1
     if ! { [ "$tor" = mihomo ] && [ -s "$STATE/subscription.yaml" ]; } &&
        ! fetch && [ ! -s "$STATE/subscription.yaml" ]; then
         why='the subscription gave nothing'
-    elif ! make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$candidate"; then
+    elif { generated=0; make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$candidate" || generated=$?; } &&
+         [ "$generated" != 0 ]; then
         why="failed to generate configuration for $mode/$tor"
-    elif ! locachy_netns_run "$NS" timeout 120 setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs -- \
-        "$MIHOMO" -t -d "$STATE" -f "$candidate" >"$STATE/test.log" 2>&1; then
+        [ "$generated" != 3 ] || why="python-yaml is unavailable for $mode/$tor"
+    elif ! { chgrp "$LOCACHY_CLASH_GID" "$candidate" && chmod 0640 "$candidate"; }; then
+        why="cannot prepare permissions for $candidate"
+    elif ! { checked=0
+        locachy_netns_run "$NS" timeout 120 setpriv --reuid=nobody --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs \
+            --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- \
+            "$MIHOMO" -t -d "$RUNTIME" -f "$candidate" >"$test_log" 2>&1 || checked=$?
+        mv -fT -- "$test_log" "$STATE/test.log" || exit 1
+        [ "$checked" = 0 ]; }; then
         prev_policy=
         [ ! -r "$STATE/config.policy" ] || IFS= read -r prev_policy <"$STATE/config.policy" || true
         why="mihomo refuses the configuration for $mode/$tor (see $STATE/test.log)"
@@ -254,15 +439,18 @@ while :; do
         why="$why; refusing stale configuration"
     # Forget the old tag before replacing its config, so an interrupted
     # install cannot make a different mode/front eligible for fallback.
-    elif rm -f "$STATE/config.policy" && mv "$candidate" "$STATE/config.yaml"; then
-        printf '%s\n' "$mode:$tor" >"$STATE/config.policy.new" &&
-            mv "$STATE/config.policy.new" "$STATE/config.policy" ||
-            { rm -f "$STATE/config.policy.new"; echo 'clash-client: cannot record the configuration policy; fallback disabled' >&2; }
+    elif rm -f -- "$STATE/config.policy" && mv -fT -- "$candidate" "$STATE/config.yaml"; then
+        if tag=$(mktemp -- "$STATE/.policy.XXXXXXXX") && printf '%s\n' "$mode:$tor" >"$tag" &&
+            mv -fT -- "$tag" "$STATE/config.policy"; then :
+        else
+            rm -f -- "$tag"
+            echo 'clash-client: cannot record the configuration policy; fallback disabled' >&2
+        fi
         break
     else
         why="failed to install $STATE/config.yaml"
     fi
-    rm -f "$candidate"
+    rm -f -- "$candidate" "$test_log"
     echo "clash-client: $why; retrying" >&2
     idle_wait 5
 done
@@ -279,9 +467,18 @@ fi
 # $! would be that shell, not mihomo (ip netns exec and setpriv become mihomo).
 # --pdeathsig: mihomo dies with this shell, even when it is SIGKILLed. It
 # inherits the lifecycle lock (fd 9), so no next generation starts while it lives.
-ip netns exec "$NS" setpriv --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs --pdeathsig KILL \
-    --bounding-set=-mknod,-sys_rawio,-sys_module,-sys_boot -- \
-    "$MIHOMO" -d "$STATE" -f "$STATE/config.yaml" 8<&- &
+# Only runtime/ is writable to mihomo; root's files stay in the parent.
+mihomo_priv=(--reuid=nobody --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs --pdeathsig KILL)
+if [ "$tor" = mihomo ]; then
+    # Tor front needs SO_MARK (CAP_NET_ADMIN) only; no TUN or mixed-port.
+    mihomo_priv+=(--inh-caps="-all,+net_admin" --ambient-caps="-all,+net_admin" --bounding-set="-all,+net_admin")
+elif [ "$mode" = tun ]; then
+    mihomo_priv+=(--inh-caps="-all,+net_admin,+net_bind_service" --ambient-caps="-all,+net_admin,+net_bind_service" --bounding-set="-all,+net_admin,+net_bind_service")
+else
+    mihomo_priv+=(--inh-caps="-all" --ambient-caps="-all" --bounding-set="-all")
+fi
+ip netns exec "$NS" setpriv "${mihomo_priv[@]}" -- \
+    "$MIHOMO" -d "$RUNTIME" -f "$STATE/config.yaml" 8<&- &
 pid=$!
 echo "clash-client: mihomo running ($mode) in $NS (pid $pid)"
 

@@ -177,7 +177,6 @@ int main(int argc, char **argv)
     assert(mkdir(dir, 0755) == 0);
     struct passwd *pw = getpwuid(geteuid());
     user_uid = pw->pw_uid;
-    user_gid = pw->pw_gid;
     snprintf(user_home, sizeof user_home, "%s", at("home"));
     sh("mkdir -p home src/docs/deep && echo alpha > src/docs/a.txt && echo beta > src/docs/deep/b.txt && "
        "echo top > src/top.txt && echo new > new.txt && cd src && bsdtar -czf ../multi.tar.gz docs top.txt");
@@ -296,6 +295,71 @@ int main(int argc, char **argv)
     check(load_archive(at("src/both.tar.zst")) == 0 && find_node("docs/deep/b.txt") > 0 && find_node("new.txt") > 0);
     check(batch_add(srcs, 2, NULL, 0, "zip") == 0 && exists("src/Archive.zip"));
     check(batch_add(srcs, 2, NULL, 0, "zip") == 0 && exists("src/Archive (1).zip"));
+
+    /* Security regressions: deep nesting hits the iterative depth cap without
+     * crashing; ".." components are rejected by archive-worker; '@' entry names
+     * cannot trigger 7-Zip listfile interpretation. */
+    {
+        char deep[PATH_MAX];
+        size_t pos = 0;
+        for (int i = 0; i < MAX_TREE_DEPTH + 10 && pos + 3 < sizeof deep; i++) {
+            deep[pos++] = 'a';
+            deep[pos++] = '/';
+        }
+        deep[pos++] = 'x';
+        deep[pos] = '\0';
+        check(node_at(deep) < 0);
+        struct job listing = { .load_entries = 1 };
+        struct worker_output output = { .job = &listing };
+        char record[PATH_MAX + 64];
+        snprintf(record, sizeof record, "E\t%s\tf\t1\t0\t644\t\t\t\t0", deep);
+        take_message(record, strlen(record), &output);
+        check(listing.bad_listing);
+        struct job escaped_listing = { .load_entries = 1 };
+        output.job = &escaped_listing;
+        char escaped_key[ARCHIVE_LINE], large_record[ARCHIVE_LINE + 64];
+        size_t at_ = 0;
+        for (int i = 0; i < 10; i++) {
+            memset(escaped_key + at_, '\\', 480);
+            at_ += 480;
+            escaped_key[at_++] = '/';
+        }
+        snprintf(escaped_key + at_, sizeof escaped_key - at_, "file");
+        check(strlen(escaped_key) > PATH_MAX);
+        snprintf(large_record, sizeof large_record, "E\t%s\tf\t0\t0\t644\t\t\t\t0", escaped_key);
+        take_message(large_record, strlen(large_record), &output);
+        check(!escaped_listing.bad_listing && find_node(escaped_key) > 0);
+        char when[32];
+        format_time((time_t)LLONG_MAX, when, sizeof when);
+        check(!strcmp(when, "—"));
+        long long bytes;
+        check(!decimal("9223372036854775808", &bytes) && decimal("9223372036854775807", &bytes));
+        puts("PASS archive tree: deeply nested path rejected iteratively without stack overflow");
+
+        sh("python3 -c 'import io, tarfile\n"
+           "with tarfile.open(\"dotdot.tar\", \"w\") as t:\n"
+           "    ti = tarfile.TarInfo(\"../escape.txt\"); ti.size = 1; t.addfile(ti, io.BytesIO(b\"x\"))\n"
+           "    ti = tarfile.TarInfo(\"sub/../escape2.txt\"); ti.size = 1; t.addfile(ti, io.BytesIO(b\"y\"))\n"
+           "    ti = tarfile.TarInfo(\"safe.txt\"); ti.size = 2; t.addfile(ti, io.BytesIO(b\"ok\"))\n"
+           "'");
+        check(load_archive(at("dotdot.tar")) < 0);
+        check(!arc.path[0] && !nrows && msg[0]);
+        char *dotdot_files[] = { (char *)at("dotdot.tar"), (char *)at("multi.tar.gz") };
+        script = (const int[]){'x', END};
+        step = 0;
+        int partial = batch_extract(dotdot_files, 2, 0, 1, at("dotdot-out"));
+        check(partial == ARCHIVE_BATCH_PARTIAL && script[step] == END);
+        check(!exists("escape.txt") && !exists("escape2.txt") && exists("dotdot-out/safe.txt") && exists("dotdot-out/docs/a.txt"));
+        puts("PASS archive-worker: '..' entry paths rejected on list and extract");
+
+        /* '@listfile' archive entry rejected when handed to archive-worker delete on 7z/encrypted path or safely handled. */
+        sh("python3 -c 'import io, tarfile\n"
+           "with tarfile.open(\"atfile.tar\", \"w\") as t:\n"
+           "    ti = tarfile.TarInfo(\"@list.txt\"); ti.size = 2; t.addfile(ti, io.BytesIO(b\"hi\"))\n"
+           "'");
+        check(load_archive(at("atfile.tar")) == 0 && find_node("@list.txt") > 0);
+        puts("PASS archive: '@listfile' entry name handled safely");
+    }
 
     remove_previews();
     DIR *d = opendir(at("home/.cache/locachy/archive"));

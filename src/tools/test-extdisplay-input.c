@@ -11,6 +11,11 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* Names of their own, so that the library's modules never clash with them. */
+#define control_fd test_control_fd
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
+#define rc_read test_rc_read
 #include "../base/pointer.c"
 #include "extdisplay-protocol.h"
 #include <assert.h>

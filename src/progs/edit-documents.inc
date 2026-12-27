@@ -44,12 +44,6 @@ static struct {
     uint32_t base, focus;
 } docs_shade_cache;
 
-static const char *last_part(const char *path)
-{
-    const char *s = strrchr(path, '/');
-    return s && s[1] ? s + 1 : path;
-}
-
 /* on < 0: query; on == 0: collapse; on > 0: expand. Returns 1 if expanded. */
 static int docs_expanded_op(const char *path, int on)
 {
@@ -98,14 +92,14 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
             struct doc *d = docs[i];
             if (!d->path[0] || !base_path_has_prefix(d->path, dir)) continue;
             const char *rest = d->path + dl + 1, *slash = strchr(rest, '/');
-            if (!slash) { kids[nk++] = (struct docchild){ d, NULL, last_part(d->path), i }; continue; }
+            if (!slash) { kids[nk++] = (struct docchild){ d, NULL, base_path_name(d->path), i }; continue; }
             char sub[PATH_MAX];
             snprintf(sub, sizeof sub, "%.*s", (int)(slash - d->path), d->path);
             int k = 0;
             while (k < nk && !(kids[k].path && strcmp(kids[k].path, sub) == 0)) k++;
             if (k == nk) {
                 char *name = strdup(sub);
-                if (name) kids[nk++] = (struct docchild){ NULL, name, last_part(name), i };
+                if (name) kids[nk++] = (struct docchild){ NULL, name, base_path_name(name), i };
             }
         }
     }
@@ -155,7 +149,7 @@ static void docs_build(int all, struct doc *reveal)
         int changed = 0;
         for (int i = 0; i < nroots && !changed; i++)
             for (int k = i + 1; k < nroots && !changed; k++)
-                if (strcmp(last_part(roots[i]), last_part(roots[k])) == 0)
+                if (strcmp(base_path_name(roots[i]), base_path_name(roots[k])) == 0)
                     for (int j = 0; j < 2; j++) {
                         char *r = roots[j ? k : i], *slash = strrchr(r, '/');
                         if (slash && slash != r) { *slash = '\0'; changed = 1; }
@@ -174,7 +168,7 @@ static void docs_build(int all, struct doc *reveal)
         int order = ndocs;
         for (int k = 0; k < ndocs; k++)
             if (docs[k]->path[0] && base_path_has_prefix(docs[k]->path, roots[i]) && k < order) order = k;
-        top[nt++] = (struct docchild){ NULL, roots[i], last_part(roots[i]), order };
+        top[nt++] = (struct docchild){ NULL, roots[i], base_path_name(roots[i]), order };
     }
     char dname[ndocs ? ndocs : 1][256];
     for (int i = 0; top && i < ndocs; i++) {
@@ -199,17 +193,45 @@ static void docs_draw_row(int i, struct ui_rect area, int selected, void *arg)
     (void)selected;
     struct docrow *r = &docs_rows[i];
     int on = r->doc && r->doc == arg;
-    uint32_t bg = on ? C_FOCUS : docs_shade_cache.valid && r->doc ? ui_of(r->doc)->shade : C_WINDOW;
+    uint32_t bg = on ? C_FOCUS : docs_shade_cache.valid && r->doc ? r->doc->ui->shade : C_WINDOW;
     const char *mark = !r->doc ? (docs_expanded_op(r->path, -1) ? "- " : "+ ") :
                        r->doc->disk != DISK_NONE ? "! " : doc_modified(r->doc) ? "* " : "  ";
     side_row(area, r->depth, mark, r->name, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
 }
 
-static void docs_prepare(void)
+struct ranked_doc { struct doc *doc; long stamp; int index; };
+
+static int recent_document_first(const void *pa, const void *pb)
+{
+    const struct ranked_doc *a = pa, *b = pb;
+    return a->stamp < b->stamp ? 1 : a->stamp > b->stamp ? -1 : a->index - b->index;
+}
+
+/* The documents, the most recent first, those without a stamp after them in
+ * opening order: by when they were last raised (also those never shown), last
+ * shown in a view that still exists, or last edited. */
+enum document_stamp { STAMP_RAISED, STAMP_VIEWED, STAMP_EDITED };
+static struct ranked_doc *ranked_documents(enum document_stamp by)
+{
+    struct ranked_doc *rank = ndocs ? malloc((size_t)ndocs * sizeof *rank) : NULL;
+    for (int i = 0; rank && i < ndocs; i++) {
+        struct doc *d = docs[i];
+        long stamp = by == STAMP_RAISED ? d->ui->raised : by == STAMP_EDITED ? d->ui->edited : 0;
+        for (int s = 0; by == STAMP_VIEWED && s < nspaces; s++) {
+            int k = tab_index(s, d);
+            if (k >= 0) stamp = MAX(stamp, spaces[s].tabs[k].used);
+        }
+        rank[i] = (struct ranked_doc){ d, stamp, i };
+    }
+    if (rank) qsort(rank, (size_t)ndocs, sizeof *rank, recent_document_first);
+    return rank;
+}
+
+static void docs_prepare(struct ui_list *panel)
 {
     struct tab *cur = cur_tab();
     struct doc *a = cur ? cur->doc : NULL;
-    int height = screen_rows() - 4;
+    int height = panel->area.rows;
     if (!docs_rows_valid || docs_rows_names != docs_name_gen || a != docs_shown_active) {
         docs_build(0, a != docs_shown_active ? a : NULL);
         if (a != docs_shown_active) {
@@ -236,32 +258,19 @@ static void docs_prepare(void)
     if (!docs_shade_cache.valid || docs_shade_cache.viewed != use_clock || docs_shade_cache.edited != edit_clock ||
         docs_shade_cache.base != base || docs_shade_cache.focus != focus) {
         enum { HISTORY = 10 };
-        long top[2][HISTORY] = {0};
         int count[2] = {0};
-        for (int i = 0; i < ndocs; i++) ui_of(docs[i])->shade_viewed = 0;
-        for (int s = 0; s < nspaces; s++) for (int k = 0; k < spaces[s].ntabs; k++) {
-            const struct tab *t = &spaces[s].tabs[k];
-            struct docui *u = ui_of(t->doc);
-            if (t->used > u->shade_viewed) u->shade_viewed = t->used;
-        }
-        for (int i = 0; i < ndocs; i++) {
-            const struct docui *u = ui_of(docs[i]);
-            long stamps[] = { u->shade_viewed, u->edited };
-            for (int k = 0; k < 2; k++) if (stamps[k] > top[k][HISTORY - 1]) {
-                int j = count[k] < HISTORY ? count[k]++ : HISTORY - 1;
-                while (j && stamps[k] > top[k][j - 1]) { top[k][j] = top[k][j - 1]; j--; }
-                top[k][j] = stamps[k];
-            }
+        for (int i = 0; i < ndocs; i++) memset(docs[i]->ui->shade_rank, 0, sizeof docs[i]->ui->shade_rank);
+        for (int k = 0; k < 2; k++) {
+            struct ranked_doc *rank = ranked_documents(k ? STAMP_EDITED : STAMP_VIEWED);
+            for (int i = 0; rank && i < MIN(ndocs, HISTORY) && rank[i].stamp > 0; i++)
+                rank[i].doc->ui->shade_rank[k] = count[k] = i + 1;
+            free(rank);
         }
         int hc = count[0], ec = count[1];
         uint32_t vshade = theme_mix(base, 0x9B59B6, 77), eshade = theme_mix(base, focus, 77);
         for (int i = 0; i < ndocs; i++) {
-            struct docui *u = ui_of(docs[i]);
-            long stamps[] = { u->shade_viewed, u->edited };
-            int ranks[2] = {0};
-            for (int k = 0; k < 2; k++) if (stamps[k] > 0 && stamps[k] >= top[k][HISTORY - 1])
-                while (ranks[k] < count[k] && top[k][ranks[k]] >= stamps[k]) ranks[k]++;
-            int view = ranks[0], edit = ranks[1];
+            struct docui *u = docs[i]->ui;
+            int view = u->shade_rank[0], edit = u->shade_rank[1];
             if (!view && !edit) { u->shade = base; continue; }
             uint32_t shade = vshade;
             if (edit > 0) {
@@ -273,9 +282,9 @@ static void docs_prepare(void)
         }
         docs_shade_cache = (typeof(docs_shade_cache)){ 1, use_clock, edit_clock, base, focus };
     }
-    sidebar_rows = (struct ui_list){ .area = { 0, 4, SIDE_W, height }, .count = ndocs_rows, .top = docs_top,
-        .selected = -1, .wheel_rows = WHEEL_LINES, .flags = UI_LIST_WHEEL_SCROLL, .hit_base = HIT_DOCROW,
-        .draw = docs_draw_row, .arg = a };
+    panel->count = ndocs_rows;
+    panel->draw = docs_draw_row;
+    panel->arg = a;
 }
 
 static void docs_forget(struct doc *d)
@@ -340,8 +349,11 @@ static int docs_command(int id, void *arg)
         for (int i = 0; i < count; i++) {
             struct doc *d = list[i];
             if (id == DOCS_RELOAD) {
-                if (d->path[0] && (!doc_modified(d) || query_close(d))) reload(d);
-            } else if (live_document(d) && !close_doc(d)) break;
+                if (live_document(d) && d->path[0] && (!doc_modified(d) || query_close(d))) reload(d);
+            } else if (live_document(d)) {
+                if (!query_close(d)) break;
+                close_doc_views(d);
+            }
         }
         if (id != DOCS_RELOAD) follow_project();
         return 1;
@@ -385,7 +397,7 @@ static int docs_pointer(int id, const struct pointer_event *e)
         struct ui_command rows[G_N_ELEMENTS(labels)];
         for (size_t i = 0; i < G_N_ELEMENTS(rows); i++) rows[i] =
             (struct ui_command){ .id = (int)i, .projections = UI_CMD_MENU, .name = labels[i], .state = docs_command_state };
-        edit_modal_result(ui_command_menu(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), docs_command, &target }, e->col, e->row));
+        edit_menu_run(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), docs_command, &target }, e->col, e->row);
         return 1;
     }
     if (e->button != BTN_LEFT) return 0;
@@ -421,20 +433,14 @@ static void editor_focus_set(enum editor_focus focus)
     ui_dirty = 1;
 }
 
-static int sw_by_use(const void *pa, const void *pb)
-{
-    long a = ui_of(*(struct doc *const *)pa)->raised, b = ui_of(*(struct doc *const *)pb)->raised;
-    return a < b ? 1 : a > b ? -1 : 0;
-}
-
-/* The documents, the last raised (shown, or created) first. */
 static void switcher_list(void)
 {
     free(doc_switcher.list);
-    doc_switcher.list = ndocs ? malloc((size_t)ndocs * sizeof *doc_switcher.list) : NULL;
+    struct ranked_doc *rank = ranked_documents(STAMP_RAISED);
+    doc_switcher.list = rank ? malloc((size_t)ndocs * sizeof *doc_switcher.list) : NULL;
     doc_switcher.rows.count = doc_switcher.list ? ndocs : 0;
-    if (doc_switcher.rows.count) memcpy(doc_switcher.list, docs, (size_t)doc_switcher.rows.count * sizeof *docs);
-    if (doc_switcher.rows.count > 1) qsort(doc_switcher.list, (size_t)doc_switcher.rows.count, sizeof *doc_switcher.list, sw_by_use);
+    for (int i = 0; i < doc_switcher.rows.count; i++) doc_switcher.list[i] = rank[i].doc;
+    free(rank);
 }
 
 static void switcher_close(int activate)
@@ -456,18 +462,22 @@ static void switcher_walk(int backward)
     } else doc_switcher.rows.selected = (doc_switcher.rows.selected + (backward ? doc_switcher.rows.count - 1 : 1)) % doc_switcher.rows.count;
 }
 
+/* The display-only parent of a relative or absolute path, with its leading
+ * slash intact. A caller may use the original path when no folder is shown. */
+static int display_folder(const char *file, char *out, size_t size)
+{
+    const char *slash = strrchr(file, '/');
+    snprintf(out, size, "%.*s", slash ? (int)(slash - file) : 0, file);
+    return slash != NULL;
+}
+
 /* A row's two columns (TabswitcherFilesModel): the folder after the common
  * prefix of all, and the document's name. */
 static void switcher_texts(int i, size_t prefix, char *name, size_t nsize, char *path, size_t psize)
 {
     struct doc *d = doc_switcher.list[i];
     doc_name(d, name, nsize);
-    path[0] = '\0';
-    if (d->path[0] && strlen(d->path) > prefix) {
-        const char *base = strrchr(d->path, '/');
-        int len = (int)(base - d->path) - (int)prefix;
-        if (len > 0) snprintf(path, psize, "%.*s", len, d->path + prefix);
-    }
+    display_folder(d->path + MIN(strlen(d->path), prefix), path, psize);
 }
 
 static void switcher_row(int i, struct ui_rect r, int selected, void *arg)

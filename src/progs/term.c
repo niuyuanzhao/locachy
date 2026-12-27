@@ -7,9 +7,12 @@
  * the child exits, term exits with its status. Lines scrolled off the top
  * are kept (HISTORY of them) to scroll back to with the wheel or Shift+PgUp.
  */
-#define _XOPEN_SOURCE 600
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <poll.h>
@@ -20,6 +23,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -231,12 +235,12 @@ static void reset_term(void)
 
 static void feed(uint8_t b)
 {
-    if (b == 0x1B) { state = ST_ESC; return; }
+    if (b == 0x1B) { state = ST_ESC; return; } /* also ends a string that was never closed */
     switch (state) {
     case ST_OSC:
         if (b == '\a' || b == '\n' || (!osc_n && b == 'R')) state = ST_NORM;
         else if (!osc_n && b == 'P') state = ST_OSC_P;
-        else osc_n++;
+        else osc_n = 1; /* its text is not kept, so its length does not matter */
         return;
     case ST_OSC_P:
         if (++osc_n >= 7) state = ST_NORM;
@@ -272,7 +276,8 @@ static void feed(uint8_t b)
         if (b == '?' || b == '>') csi_priv = b;
         else if (b >= '0' && b <= '9') {
             if (nparam == 0) nparam = 1;
-            param[nparam - 1] = param[nparam - 1] * 10 + (b - '0');
+            int *p = &param[nparam - 1], digit = b - '0';
+            *p = *p > (INT_MAX - digit) / 10 ? INT_MAX : *p * 10 + digit;
         } else if (b == ';') {
             if (nparam == 0) nparam = 1;
             if (nparam < MAX_PARAMS) param[nparam++] = 0;
@@ -295,7 +300,6 @@ static void feed(uint8_t b)
                         selection.active = selection.dragging = 0;
                         memcpy(on ? alt_grid : grid, on ? grid : alt_grid, sizeof *grid * (size_t)(cols * rows));
                         if (soft && alt_soft) memcpy(on ? alt_soft : soft, on ? soft : alt_soft, (size_t)rows);
-                        if (soft && alt_soft && on) memset(soft, 0, (size_t)rows);
                         if (on) {
                             alt_cx = cx; alt_cy = cy;
                             for (int r = 0; r < rows; r++) clear_span(r, 0, cols);
@@ -310,10 +314,10 @@ static void feed(uint8_t b)
             wrap = 0;
             switch (b) {
             case 'A': case 'B': case 'E': case 'F':
-                cy = base_clamp(cy + (b == 'A' || b == 'F' ? -n : n), 0, rows - 1);
+                cy += base_clamp(b == 'A' || b == 'F' ? -n : n, -cy, rows - 1 - cy);
                 if (b == 'E' || b == 'F') cx = 0;
                 break;
-            case 'C': case 'D': cx = base_clamp(cx + (b == 'C' ? n : -n), 0, cols - 1); break;
+            case 'C': case 'D': cx += base_clamp(b == 'C' ? n : -n, -cx, cols - 1 - cx); break;
             case 'G': case '`': cx = base_clamp(n - 1, 0, cols - 1); break;
             case 'd': cy = base_clamp(n - 1, 0, rows - 1); break;
             case 'H': case 'f':
@@ -336,7 +340,7 @@ static void feed(uint8_t b)
                         sizeof *grid * (size_t)(cols - cx - n));
                 clear_span(cy, b == '@' ? cx : cols - n, b == '@' ? cx + n : cols);
                 break;
-            case 'X': clear_span(cy, cx, cx + n); break;
+            case 'X': clear_span(cy, cx, cx + base_clamp(n, 0, cols - cx)); break;
             case 'S': case 'T': scroll_rows(top, bot, n, b == 'S'); break;
             case 'r':
                 top = base_clamp(n - 1, 0, rows - 1);
@@ -473,7 +477,8 @@ static void paint(int redraw)
         dirty[r] = 0;
         const struct cell *line = shown_row(r);
         int c = 0, n = r < view ? base_clamp(hist_cols, 0, cols) : cols;
-        if (n < cols) screen_fill(n, r + 1, cols - n, 1, terminal_rgb(DEF_BG));
+        const int rest = n < cols ? n : cols - 1; /* the last column at least: the screen's edge beside it */
+        screen_fill(rest, r + 1, cols - rest, 1, terminal_rgb(DEF_BG));
         while (c < n) {
             struct cell first = line[c];
             if (first.ch == 0) { c++; continue; }
@@ -597,7 +602,7 @@ static const char *selection_clipboard(int primary, int paste)
     int input = size ? base_memfd_open_ro(fd, 0) : -1;
     close(fd);
     ssize_t n = size ? base_read_bytes_fd(input, text, size) : 0;
-    if (input >= 0) close(input);
+    base_close(input);
     int failed = n != (ssize_t)size || queue_paste(text, size) < 0;
     free(text);
     return failed ? _("Cannot queue paste") : NULL;
@@ -632,17 +637,15 @@ static int pointer_input(const struct pointer_event *event, const char **notice)
         }
         if (mods & KEYS_CTRL) button |= 16;
         if (mods & KEYS_ALT) button |= 8;
-        for (int i = 0; i < (event->wheel ? abs(event->wheel) : 1); i++) {
-            if (mouse_sgr) {
-                int n = snprintf(sequence, sizeof sequence, "\033[<%d;%d;%d%c", button, col + 1, row + 1,
-                                 event->button && !event->pressed ? 'm' : 'M');
-                write_output(sequence, (size_t)n);
-            } else if (col < 223 && row < 223) {
-                char report[] = { 27, '[', 'M', (char)(32 + (event->button && !event->pressed ? 3 : button)),
-                                  (char)(33 + col), (char)(33 + row) };
-                write_output(report, sizeof report);
-            }
+        int n, release = event->button && !event->pressed;
+        if (mouse_sgr) n = snprintf(sequence, sizeof sequence, "\033[<%d;%d;%d%c", button, col + 1, row + 1, release ? 'm' : 'M');
+        else if (col >= 223 || row >= 223) return 0;
+        else {
+            const char report[] = { 27, '[', 'M', (char)(32 + (release ? 3 : button)), (char)(33 + col), (char)(33 + row) };
+            n = sizeof report;
+            memcpy(sequence, report, sizeof report);
         }
+        for (int i = 0, ticks = event->wheel ? abs(event->wheel) : 1; i < ticks; i++) write_output(sequence, (size_t)n);
         return 0;
     }
     if (event->cancelled) {
@@ -830,6 +833,27 @@ fail:
     return -1;
 }
 
+/* The PTY can close before the child exits. Give exit (or the hangup trap)
+ * a short grace period, then leave the remaining process tree to its cgroup. */
+static pid_t wait_child_grace(pid_t pid, int *status)
+{
+    pid_t done;
+    do { done = waitpid(pid, status, WNOHANG); } while (done < 0 && errno == EINTR);
+    if (done != 0) return done;
+    struct pollfd child = { .fd = (int)syscall(SYS_pidfd_open, pid, 0), .events = POLLIN };
+    if (child.fd < 0) return -1;
+    const struct base_deadline grace = { CLOCK_MONOTONIC, base_monotonic_ms() + 500 };
+    int ready = 0, left;
+    while ((left = base_deadline_left_ms(&grace)) > 0) {
+        ready = poll(&child, 1, left);
+        if (ready >= 0 || errno != EINTR) break;
+    }
+    if (ready < 0 && errno != EINTR) { base_close(child.fd); return -1; }
+    base_close(child.fd);
+    do { done = waitpid(pid, status, WNOHANG); } while (done < 0 && errno == EINTR);
+    return done;
+}
+
 int main(int argc, char **argv)
 {
     static char *default_argv[] = { "/bin/bash", "-l", NULL };
@@ -880,8 +904,7 @@ int main(int argc, char **argv)
     say("term: started %s (pid %d), %dx%d", cmd[0], (int)pid, cols, rows);
     ime_init(NULL, NULL);
 
-    int shown = 0;
-    int pty_more = 0;
+    int shown = 0, pty_more = 0, result = 0;
     paint(1);
     for (;;) {
         int need_draw = 0, timeout = pty_more ? 0 : -1;
@@ -903,12 +926,9 @@ int main(int argc, char **argv)
             say("term: closed: hanging up %s (pid %d)", cmd[0], (int)pid);
             kill(-pid, SIGHUP);
             close(pty);
-            pty_fd = -1;
-            for (int i = 0; i < 50 && waitpid(pid, NULL, WNOHANG) == 0; i++) {
-                usleep(10000);
-            }
-            ime_done();
-            return 0;
+            if (wait_child_grace(pid, NULL) < 0)
+                say("term: cannot wait for the shell's hangup trap: %s", strerror(errno));
+            break;
         }
         if (key == K_SHOWN || key == K_REPAINT) {
             if (key == K_SHOWN) {
@@ -924,6 +944,7 @@ int main(int argc, char **argv)
                     }
                 }
             }
+            screen_fill(0, 1, cols, rows, terminal_rgb(DEF_BG)); /* the screen's edge below the last row too */
             memset(dirty, 1, (size_t)rows);
             painted.mouse = -1;
         } else if (key != K_POINTER) {
@@ -967,14 +988,23 @@ int main(int argc, char **argv)
                 continue;
             }
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-            int status = 0;
-            waitpid(pid, &status, 0);
-            status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-            say("term: %s (pid %d) exited with status %d", cmd[0], (int)pid, status);
-            pty_fd = -1;
-            ime_done();
-            return status;
+            close(pty);
+            int status;
+            pid_t ended = wait_child_grace(pid, &status);
+            if (ended == pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+                result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+                say("term: %s (pid %d) exited with status %d", cmd[0], (int)pid, result);
+            } else {
+                result = 1;
+                say("term: %s (pid %d): no exit status after PTY closed: %s", cmd[0], (int)pid,
+                    ended < 0 ? strerror(errno) : "child still running");
+            }
+            goto done;
         }
         paint(need_draw);
     }
+done:
+    pty_fd = -1;
+    ime_done();
+    return result;
 }

@@ -186,7 +186,7 @@ SHA-256 校验通过后，按流读取归档的成员列表（即校验过的同
 - 启动失败时总共尝试 3 次，每次间隔 5 秒。
 - 开启 GPU 直通的环境（且 `compute_gpu` 不为 `"0"`）会先等待，直到 CDI 规格定义了 GPU 设备，且其设备节点和挂载来源都已存在；从服务启动算起最多等 `LOCACHY_COMPUTE_AUTOSTART_WAIT` 秒（默认 120，须为正整数），每秒检查一次；超时后以缺少的内容作为失败原因。
 - 失败原因会显示在 `status --json` 与 `env list --json` 的 `autostart_error` 中。`status --tsv` 和设置界面也会显示它，但实例状态错误优先显示。服务也会把失败原因写到标准错误输出。这条原因一直保留，直到该环境成功启动一次，或执行 `env stop 名称`、`env remove 名称`。它存放在运行目录里，所以机器重启后即清除。
-- 实例之后自行退出时，不会有任何机制再次启动它。重启服务会再次启动设为开机启动的环境（已在运行的保持原样）。
+- 实例之后自行退出时，不会有任何机制再次启动它。重启服务会再次启动设为开机启动的环境（已在运行的保持原样）。因此更新不会自行重启这个服务：在重启服务或重启电脑之前，packages 会把 `compute` 列在仍运行旧版本的程序里。正在运行的实例不受影响。
 - 服务无法写入计算 cgroup 根目录时（没有控制套接字，见下文[无特权容器](#无特权容器)），开机时不启动任何环境。读不到环境列表时（例如 `compute_storage` 未挂载），或 `LOCACHY_COMPUTE_AUTOSTART_WAIT` 不是正整数时，一个也不启动，服务在标准错误输出中说明原因，并且在服务重启之前不会再试。
 
 ## 基础镜像
@@ -212,6 +212,7 @@ SHA-256 校验通过后，按流读取归档的成员列表（即校验过的同
 
 - `locachy-compute image fetch --url https://... --name 名称 --sha256 HEX`：自定义链接必须提供可信来源的 SHA-256；下载后校验不匹配则不保留导入的镜像。
 - `locachy-compute image import 名称 归档 --sha256 HEX`：提供普通归档文件和可信来源的 SHA-256，不接受目录或符号链接。交给 Podman 的归档与通过校验的内容一致：以 `/` 为根的完整根文件系统用 `image import`，OCI 或 Docker 镜像归档用 `image load`。LOCachy 不自行解包或改写客体文件的属主、链接、删除标记或启动声明。
+- `locachy-compute image remove 名称`：删除镜像的记录和 Podman 里的那一份。还有环境在用的镜像不会被删除；另一条镜像记录也用到的那一份会留下。
 
 ### 校验元数据
 
@@ -240,6 +241,8 @@ ssh -p GUEST_PORT GUEST_USER@GUEST_ADDRESS
 两者在需要时先启动实例，再经由 `podman exec` 直接进入（`run` 不分配
 TTY），并返回客体命令的真实退出码。普通会话与后台任务请直连客体 OpenSSH；
 LOCachy 不在宿主维护作业队列或命令监督进程。
+联网的容器要从处在 `locachy-net` 中的会话启动和进入。如果在 **设置 → 网络 → 终端 →
+终端联网** 关闭了终端的网络（`term_network="0"`），请在 LOCachy 终端里加 `sudo` 运行。
 
 - `locachy-compute shell --kind vm 名称` 通过回环 SSH 端口连接运行中的微型虚拟机；`--console` 则连接 QEMU 串口套接字，按 `Ctrl+]` 脱离。
 - 在 `--net user` 下，`vm create` 会自动分配仅绑定回环的 SSH 转发（`hostfwd=tcp:127.0.0.1:<端口>-:22`，在 `2222..2999` 中自动选取，或使用 `--ssh-port` 指定，`--ssh-port 0` 则禁用；可选 `--ssh-user`）。它从不绑定 `0.0.0.0`。
@@ -297,7 +300,7 @@ NVIDIA 的 `disable-device-node-modification` 钩子覆盖 `/proc/driver/nvidia/
 
 每个环境（`envs/名称/env.lock`）和每台微型虚拟机（`vms/名称/vm.lock`）各有一把排他的 `flock(2)` 锁。锁文件是权限为 `0600` 的普通文件，用 `O_NOFOLLOW` 和 `O_CLOEXEC` 打开；遇到符号链接直接拒绝。锁只覆盖对环境或虚拟机本身的改动，且只在这一改动期间持有；会话和运行中的命令从不持有它。已启动虚拟机的 QEMU 在运行期间持有该虚拟机的锁。
 
-- **改动时取锁。** `env start`、`env stop`、`env reset`、`env remove`、`env set`、本地命令启动实例，以及开机启动，都要取环境的锁；`vm start`、`vm run`、`vm reset`、`vm remove` 取虚拟机的锁。环境的改动遇到同一环境的并发改动时最多等待 30 秒，然后报 `env busy: 名称 (held by pid N)`。虚拟机的锁不等待：锁被占用时，虚拟机的改动立即失败，报 `vm busy: 名称 (held by pid N)`。
+- **改动时取锁。** `env start`、`env stop`、`env reset`、`env remove`、`env set`、本地命令启动实例，以及开机启动，都要取环境的锁；`vm start`、`vm run`、`vm reset`、`vm remove` 取虚拟机的锁。环境的改动遇到同一环境的并发改动时最多等待 30 秒，然后报 `env busy: 名称 (held by pid N)`。虚拟机的操作锁不等待：锁被占用时，另一项改动会报 `vm busy: 名称 (held by pid N)`。后台虚拟机还在等待辅助进程或 QMP 时，`vm stop` 可以取消启动，等启动清理完再继续。
 - **客体会话不持有生命周期锁。** 直连 SSH 和客体进程不持有宿主的环境锁。
 - **由内核释放。** 持有锁的进程一旦退出（包括被强制结束），锁就随之释放，因此没有需要清理的残留锁。
 - **运行中拒绝。** 实例运行时，`env reset`、`env remove`，以及修改实例设置（`env set --gpu`、`--net`、`--memory`、`--cpu`、`--init`、`--mount`、`--volume`、`--device` 及适用的 `--clear-` 选项；同样的列表换个顺序不算修改）都会被拒绝，并说明原因：`env 名称 is running ... stop it first: locachy-compute env stop 名称`（即先执行 `env stop`）。运行中的虚拟机，`vm reset` 与 `vm remove` 仍会先停止它。
@@ -331,6 +334,7 @@ NVIDIA 的 `disable-device-node-modification` 钩子覆盖 `/proc/driver/nvidia/
 `none` 表示使用系统盘。指定卷名时，该卷必须已挂载，角色为 `compute` 或 `shared`，并使用支持
 POSIX 且未在超级块层面启用 `nosuid` 的 Linux 文件系统（见[挂载选项](STORAGE.zh.md#挂载选项)）。
 这个命令不会搬动数据；如果当前存储已有内容，或者有计算容器或虚拟机在运行，就会拒绝更改。
+环境、镜像和虚拟机都删除后，存储就算空的；Podman 自己留下的文件不算内容，也不会移走。
 
 手动用 `locachy-storage umount` 卸载计算存储所在的卷时，命令会独占维护锁；若仍有计算容器或
 虚拟机在运行，就拒绝卸载。否则先卸载 `<base>/podman`，再卸载卷。运行中的系统不会把仍由
@@ -421,7 +425,7 @@ virtiofsd --socket-path=/run/locachy/compute/vm-名称/vfs-1.sock --shared-dir=/
 | 本机架构的 QEMU、`virtiofsd` | uid 1000 可执行 |
 | `/etc/locachy/containers/应用名.conf` | root 写入（`export-app`），`locachy-app` 可读 |
 
-仍需要 root 的有：`vm start` 和 `vm stop`（虚拟机的 cgroup `vm-名称` 和它的运行目录属于 root）、`export-app`（它写入 `/etc/locachy/containers`），以及 `locachy-app` 中应用的 cgroup 和虚拟机运行目录。`vm create` 和 `vm reset` 只在真实主机上需要 root，用来把虚拟机目录、覆盖层和 `vm.json` 交给 uid 1000。root 不运行任何虚拟机进程：QEMU、virtiofsd 和 `qemu-img` 在任何情况下都以 uid 1000 运行。
+仍需要 root 的有：`vm start` 和 `vm stop`（虚拟机的 cgroup `vm-名称` 和它的运行目录属于 root）、`export-app`（它写入 `/etc/locachy/containers`），以及 `locachy-app` 中应用的 cgroup 和虚拟机运行目录。从主屏幕启动已停止的计算虚拟机时，系统会在持有虚拟机操作锁的情况下把运行目录交回前台用户。`vm create` 和 `vm reset` 只在真实主机上需要 root，用来把虚拟机目录、覆盖层和 `vm.json` 交给 uid 1000。root 不运行任何虚拟机进程：QEMU、virtiofsd 和 `qemu-img` 在任何情况下都以 uid 1000 运行。
 
 ## Cgroup
 

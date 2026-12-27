@@ -60,6 +60,12 @@ int ime_width_match(uint32_t unshifted_sym, int mods)
 }
 #endif
 
+static int current_mode = IME_MODE_RAW;
+static char mode_labels[3][16] = { "RAW", "CN", "EN" };
+static char mode_descriptions[3][64] = {
+    " [RAW] Direct input ", " [CN] Pinyin ", " [EN] English completion "
+};
+
 #ifdef CONFIG_IME
 #include <errno.h>
 #include <stdlib.h>
@@ -68,14 +74,14 @@ int ime_width_match(uint32_t unshifted_sym, int mods)
 #include <unistd.h>
 #include <rime_api.h>
 
-#include "base.h"
 #include "file-io.h"
 #include "wayland-backend.h"
+
+static void end_composition(void);
 
 static RimeApi *rime;
 static RimeSessionId session;
 static int focused = 1;
-static int current_mode = IME_MODE_RAW; /* Default: RAW passthrough */
 static char commit_buf[512];
 /* A window on the shared display (LOCACHY_BACKEND=wayland): the display's
  * bar is the input method of every window there, typing through its virtual
@@ -88,10 +94,6 @@ static int en_pick = -1;
 static const char *cn_schema = "rime_frost";
 static int chinese_enabled = 1;
 static int english_enabled = 0;
-static char mode_labels[3][16] = { "RAW", "CN", "EN" };
-static char mode_descriptions[3][64] = {
-    " [RAW] Direct input ", " [CN] Pinyin ", " [EN] English completion "
-};
 /* Chinese mode's punctuation: full width each time it starts (the Chinese
  * punctuation of default.custom.yaml's table; other keys as typed), or half
  * width (ASCII): Rime's ascii_punct. Only punctuation:
@@ -200,8 +202,11 @@ static struct timespec deploy_time(const char *user_dir)
     return stat(path, &st) == 0 ? st.st_mtim : (struct timespec){ 0 };
 }
 
+#endif
+
 int ime_init(const char *shared_dir, const char *user_dir)
 {
+#ifdef CONFIG_IME
     load_mode_labels();
     current_mode = IME_MODE_RAW;
     en_pick = -1;
@@ -252,20 +257,26 @@ int ime_init(const char *shared_dir, const char *user_dir)
     session = rime->create_session();
     if (!session) return -1;
     apply_schema(chinese_enabled, 0);
+#else
+    (void)shared_dir; (void)user_dir;
+#endif
     return 0;
 }
 
 void ime_done(void)
 {
+#ifdef CONFIG_IME
     if (!rime) return;
     if (session) rime->destroy_session(session);
     rime->finalize();
     session = 0;
     rime = NULL;
+#endif
 }
 
 int ime_reload(void)
 {
+#ifdef CONFIG_IME
     /* Its own directories again (the system's, unless ime_init was given others). */
     struct timespec deployed = deploy_time(started_user);
     if (rime && session && installed_cn_schema() == started_schema &&
@@ -284,21 +295,27 @@ int ime_reload(void)
     /* As ibus-rime and fcitx5-rime redeploy: finalize, initialize again. */
     ime_done();
     return ime_init(started_shared, started_user) == 0 ? 1 : -1;
+#else
+    return 0;
+#endif
 }
-
-static void end_composition(void);
 
 void ime_set_focus(int f)
 {
+#ifdef CONFIG_IME
     focused = f != 0;
     if (!focused && rime && session) {
         rime->clear_composition(session);
         en_pick = -1;
     }
+#else
+    (void)f;
+#endif
 }
 
 void ime_set_mode(int mode)
 {
+#ifdef CONFIG_IME
     if (in_window || mode < IME_MODE_RAW || mode > IME_MODE_EN ||
         (mode == IME_MODE_CN && !chinese_enabled) ||
         (mode == IME_MODE_EN && !english_enabled)) return;
@@ -307,10 +324,14 @@ void ime_set_mode(int mode)
     end_composition(); /* English mode's word is committed, as fcitx5 does on a switch */
     current_mode = mode;
     if (current_mode != IME_MODE_RAW) apply_schema(current_mode == IME_MODE_CN, current_mode == IME_MODE_CN);
+#else
+    (void)mode;
+#endif
 }
 
 int ime_cycle_mode(void)
 {
+#ifdef CONFIG_IME
     load_mode_settings(rime != NULL);
     int next = IME_MODE_RAW;
     if (current_mode == IME_MODE_RAW)
@@ -318,7 +339,8 @@ int ime_cycle_mode(void)
     else if (current_mode == IME_MODE_CN)
         next = english_enabled ? IME_MODE_EN : IME_MODE_RAW;
     ime_set_mode(next);
-    return current_mode;
+#endif
+    return ime_mode();
 }
 
 int ime_mode(void) { return current_mode; }
@@ -326,28 +348,39 @@ const char *ime_mode_desc(void) { return mode_descriptions[current_mode]; }
 
 const char *ime_mode_label(void)
 {
+#ifdef CONFIG_IME
     static char label[40];
     if (current_mode == IME_MODE_CN) {
         snprintf(label, sizeof label, "%.15s%.15s", mode_labels[current_mode], width_labels[full_width]);
         return label;
     }
+#endif
     return mode_labels[current_mode];
 }
 
 const char *ime_toggle_width(void)
 {
+#ifdef CONFIG_IME
     if (!rime || !session || current_mode != IME_MODE_CN) return NULL;
     rime->clear_composition(session);
     full_width = !full_width;
     rime->set_option(session, "ascii_punct", full_width ? False : True);
     rime->set_option(session, "full_shape", False);
     return width_descriptions[full_width];
+#else
+    return NULL;
+#endif
 }
 
 int ime_width_key(int key, int mods)
 {
+#ifdef CONFIG_IME
     /* Cooked input carries an ASCII character, not the key's level-0 symbol. */
     return key > 0 && key < 128 && width_match((uint32_t)tolower(key), mods, 1);
+#else
+    (void)key; (void)mods;
+    return 0;
+#endif
 }
 
 int ime_action(int key, const char **notice)
@@ -355,14 +388,18 @@ int ime_action(int key, const char **notice)
     *notice = NULL;
     if (key == K_CTRL_SPACE) ime_cycle_mode();
     else if (key == K_ACT_IME_CN) {
+#ifdef CONFIG_IME
         load_mode_settings(rime != NULL);
         ime_set_mode(chinese_enabled ? IME_MODE_CN : english_enabled ? IME_MODE_EN : IME_MODE_RAW);
+#endif
     } else if (key == K_ACT_IME_RAW) ime_set_mode(IME_MODE_RAW);
     else if (key == K_ACT_IME_WIDTH) { *notice = ime_toggle_width(); return 1; }
     else return 0;
     *notice = ime_mode_desc();
     return 1;
 }
+
+#ifdef CONFIG_IME
 
 static int menu_count(void)
 {
@@ -417,17 +454,29 @@ static void end_composition(void)
 #define RIME_RELEASE_MASK (1 << 30)
 static int caps_locked;
 
+#endif
+
 void ime_caps_key(int pressed, int locked)
 {
     (void)locked;
+#ifdef CONFIG_IME
     if (pressed) end_composition();
+#else
+    (void)pressed;
+#endif
 }
 
 void ime_set_caps(int locked)
 {
+#ifdef CONFIG_IME
     caps_locked = locked != 0;
     if (caps_locked) end_composition();
+#else
+    (void)locked;
+#endif
 }
+
+#ifdef CONFIG_IME
 
 /* A key, as librime's front ends give it: the keysym and the X11 modifiers
  * fcitx5-rime and IBus use (Shift, Control, Mod1, Mod4/Super) with the
@@ -489,8 +538,11 @@ static int en_key(unsigned int sym, unsigned int mask)
     return 0;
 }
 
+#endif
+
 int ime_process_key(int key)
 {
+#ifdef CONFIG_IME
     if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked) return 0;
     static const struct { int key, sym; } keymap[] = {
         { '\b', 0xff08 }, { '\t', 0xff09 }, { '\n', 0xff0d }, { 27, 0xff1b },
@@ -554,24 +606,35 @@ int ime_process_key(int key)
     // and gives back the others (digits, space, Enter, the rest), which go on
     // as typed. It has to see them to know what came before.
     return ime_key_event(sym, 0);
+#else
+    (void)key;
+    return 0;
+#endif
 }
 
 int ime_key_event(unsigned int sym, unsigned int mask)
 {
+#ifdef CONFIG_IME
     if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked || !sym) return 0;
     return current_mode == IME_MODE_EN ? en_key(sym, mask) : rime_key(sym, mask);
+#else
+    (void)sym; (void)mask;
+    return 0;
+#endif
 }
 
 const char *ime_get_commit(void)
 {
+#ifdef CONFIG_IME
     if (commit_buf[0] == '\0') return NULL;
     static char out[512];
     base_copy_z(out, sizeof out, commit_buf);
     commit_buf[0] = '\0';
     return out;
+#else
+    return NULL;
+#endif
 }
-
-#endif /* CONFIG_IME */
 
 int ime_get_menu(struct ime_menu *m)
 {
@@ -603,24 +666,15 @@ int ime_get_candidates(int start, char (*out)[48], int max, int *more)
 #ifdef CONFIG_IME
     if (!rime || !session || current_mode == IME_MODE_RAW || start < 0 || max <= 0 || !out) return 0;
     int got = 0;
-    if (rime->candidate_list_from_index && rime->candidate_list_next && rime->candidate_list_end) {
-        RimeCandidateListIterator it = { 0 };
-        if (rime->candidate_list_from_index(session, &it, start)) {
-            while (got < max && rime->candidate_list_next(&it)) {
-                base_copy_z(out[got], sizeof out[0], it.candidate.text ? it.candidate.text : "");
-                got++;
-            }
-            if (more && got == max && rime->candidate_list_next(&it)) *more = 1;
-            rime->candidate_list_end(&it);
+    RimeCandidateListIterator it = { 0 };
+    if (rime->candidate_list_from_index(session, &it, start)) {
+        while (got < max && rime->candidate_list_next(&it)) {
+            base_copy_z(out[got], sizeof out[0], it.candidate.text ? it.candidate.text : "");
+            got++;
         }
-        return got;
+        if (more && got == max && rime->candidate_list_next(&it)) *more = 1;
+        rime->candidate_list_end(&it);
     }
-    struct ime_menu m;
-    if (!ime_get_menu(&m)) return 0;
-    int base = m.page * (m.page_size > 0 ? m.page_size : m.n);
-    for (int i = start - base; i >= 0 && i < m.n && got < max; i++)
-        base_copy_z(out[got++], sizeof out[0], m.cand[i]);
-    if (more && (!m.last_page || start - base + got < m.n)) *more = 1;
     return got;
 #else
     (void)start; (void)out; (void)max;
@@ -633,12 +687,8 @@ int ime_select(int idx)
 #ifdef CONFIG_IME
     if (!rime || !session || current_mode == IME_MODE_RAW || idx < 0) return 0;
     size_t before = strlen(commit_buf);
-    if (rime->select_candidate) {
-        if (!rime->select_candidate(session, (size_t)idx)) return 0;
-        rime_collect(-1, 0);
-    } else {
-        rime_collect(idx, menu_count());
-    }
+    if (!rime->select_candidate(session, (size_t)idx)) return 0;
+    rime_collect(-1, 0);
     en_pick = -1;
     return strlen(commit_buf) > before;
 #else

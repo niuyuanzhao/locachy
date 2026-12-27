@@ -55,6 +55,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "daemon-helpers.h"
 #include "config.h"
 #include "exec.h"
 #include "file-io.h"
@@ -246,7 +247,8 @@ static struct disk *disk_at(const char *name)
     return k;
 }
 
-/* The disk itself, then its partitions as the kernel lists them. */
+/* The disk itself, then its partitions as the kernel lists them.
+ * Returns -1 (fail closed) if the disk has more than max - 1 partitions. */
 static int disk_blocks(const char *disk, char names[][32], int max)
 {
     if (max <= 0) return 0;
@@ -254,17 +256,20 @@ static int disk_blocks(const char *disk, char names[][32], int max)
     snprintf(path, sizeof path, "%s/sys/block/%s", SYS_ROOT, disk);
     DIR *dir = opendir(path);
     struct dirent *p;
-    int n = 1;
+    int n = 1, overflow = 0;
     size_t len = strlen(disk);
     snprintf(names[0], 32, "%.31s", disk);
-    while (dir && n < max && (p = readdir(dir)) != NULL) {
+    while (dir && (p = readdir(dir)) != NULL) {
         struct stat st;
         if (strncmp(p->d_name, disk, len) || strlen(p->d_name) >= 32) continue;
         snprintf(part, sizeof part, "%s/%s/partition", path, p->d_name);
-        if (stat(part, &st) == 0) snprintf(names[n++], 32, "%.31s", p->d_name);
+        if (stat(part, &st) == 0) {
+            if (n == max) { overflow = 1; break; }
+            base_copy_z(names[n++], 32, p->d_name);
+        }
     }
     if (dir) closedir(dir);
-    return n;
+    return overflow ? -1 : n;
 }
 
 /* TYPE, LABEL, UUIDs and the partition entry (blkid -p prints it: util-linux
@@ -479,83 +484,79 @@ static void consider(const struct base_mounts *mounts, const char *dev, const st
         if (d->owned && !mount_matches(mounts, d->dir, 0, NULL, 0)) remove_dir(d->dir);
         d->dir[0] = '\0'; d->owned = 0; d->ejected = 1;
     }
-    if (may_mount && !d->dir[0] && !d->ejected && !adopt_mount(mounts, d)) {
-        static const struct mount_kind { const char *type, *alias, *owned_opts; unsigned long flags; } kinds[] = {
-            { "vfat", NULL, "umask=022,showexec,utf8,shortname=mixed,flush", 0 },
-            { "exfat", NULL, "dmask=022,fmask=133", 0 }, { "ntfs", "ntfs3", "dmask=022,fmask=133", 0 },
-            { "ext4", NULL, NULL, 0 }, { "ext3", "ext4", NULL, 0 }, { "ext2", "ext4", NULL, 0 },
-            { "btrfs", NULL, NULL, 0 }, { "xfs", NULL, NULL, 0 }, { "f2fs", NULL, NULL, 0 },
-            { "iso9660", NULL, NULL, MS_RDONLY }, { "udf", NULL, NULL, MS_RDONLY },
-        };
-        static const char *const dos[] = {
-            "0x0", "0x11", "0x12", "0x14", "0x16", "0x17", "0x1b", "0x1c", "0x1e", "0x27", "0x3d", "0x84", "0x8d",
-            "0x8e", "0x90", "0x91", "0x92", "0x93", "0x97", "0x98", "0x9a", "0x9b", "0xab", "0xbb", "0xc2", "0xc3",
-            "0xdd", "0xef", "0xfd", NULL,
-        };
-        static const char *const gpt[] = {
-            "426f6f74-0000-11aa-aa11-00306543ecac", "69646961-6700-11aa-aa11-00306543ecac",
-            "52637672-7900-11aa-aa11-00306543ecac", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
-            "21686148-6449-6e6f-744e-656564454649", "a19d880f-05fc-4d3b-a006-743f0f84911e",
-            "e6d6d379-f507-44c2-a23c-238f2a3df928", "e3c9e316-0b5c-4db8-817d-f92df00215ae",
-            "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "bc13c2ff-59e6-4262-a352-b275fd6f7172", NULL,
-        };
-        static const char *const recovery[] = {
-            "Recovery", "RECOVERY", "Lenovo_Recovery", "HP_RECOVERY", "Recovery_Partition", "DellUtility",
-            "DellRestore", "IBM_SERVICE", "SERVICEV001", "SERVICEV002", "SYSTEM_RESERVED", "System_Reserved",
-            "WINRE_DRV", "DIAGS", "IntelRST", NULL,
-        };
-        struct probe p;
-        if (probe(d->dev, &p) == 0) {
-            const struct mount_kind *mk = kinds, *end = kinds + sizeof kinds / sizeof *kinds;
-            while (mk != end && strcmp(mk->type, p.type)) mk++;
-            int registered = managed_volume(&p), sys = 0;
-            if (!registered && !(strcmp(p.scheme, "dos") == 0 && (!strcmp(p.entry, "0x0") || !strcmp(p.entry, "0x17")) &&
-                (!strcmp(p.number, "1") || !strcmp(p.number, "2")) && (!strcmp(p.type, "iso9660") || !strcmp(p.type, "udf")))) {
-                if (!strcmp(p.type, "ntfs") || !strcmp(p.type, "vfat"))
-                    for (int i = 0; !sys && recovery[i]; i++) sys = !strcmp(p.label, recovery[i]);
-                const char *const *types = !strcmp(p.scheme, "dos") ? dos : !strcmp(p.scheme, "gpt") ? gpt : NULL;
-                for (; !sys && types && *types; types++) sys = !strcasecmp(p.entry, *types);
-                if (!sys) sys = !strcmp(p.scheme, "mac") && !strcmp(p.entry, "Apple_Bootstrap");
-            }
-            if (registered || sys || mk == end) {
-                if (registered) say("drives: %s: registered in %s, not mounted here", d->dev, DRIVES_VOLUMES);
-                else if (sys) say("drives: %s: a system partition (%s %s), not mounted", d->dev, p.scheme, p.entry);
-                else say("drives: %s: %s is not a filesystem mounted here", d->dev, p.type);
-                d->ejected = 1;
-            } else {
-                char name[160], leaf[176], src[64], target[64], opts[128] = "";
-                snprintf(name, sizeof name, "%s", p.label[0] ? p.label : d->dev);
-                for (char *c = name; *c; c++) if (*c == '/' || (unsigned char)*c < 32) *c = '_';
-                snprintf(leaf, sizeof leaf, "%s", name);
-                int made = 1;
-                for (int i = 2; mkdirat(topfd, leaf, 0755) < 0; i++) {
-                    if (i > 9) { say("drives: %s: no place for it in %s", d->dev, top); d->ejected = 1; made = 0; break; }
-                    snprintf(leaf, sizeof leaf, "%s (%d)", name, i);
-                }
-                if (made) {
-                    snprintf(d->dir, sizeof d->dir, "%s/%s", top, leaf);
-                    int at = openat(topfd, leaf, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
-                    snprintf(src, sizeof src, "/dev/%s", d->dev);
-                    snprintf(target, sizeof target, "/proc/self/fd/%d", at);
-                    if (mk->owned_opts) snprintf(opts, sizeof opts, "uid=%u,gid=%u,%s", (unsigned)user_uid, (unsigned)user_gid, mk->owned_opts);
-                    if (at < 0 || mount(src, target, mk->alias ? mk->alias : mk->type, MS_NOSUID | MS_NODEV | mk->flags, opts) < 0) {
-                        say("drives: cannot mount %s (%s) at %s: %m", src, p.type, d->dir);
-                        if (at >= 0) close(at);
-                        unlinkat(topfd, leaf, AT_REMOVEDIR);
-                        d->dir[0] = '\0'; d->ejected = 1;
-                    } else {
-                        close(at);
-                        struct stat st;
-                        d->device = stat(src, &st) == 0 && S_ISBLK(st.st_mode) ? st.st_rdev : 0;
-                        d->owned = 1;
-                        say("drives: %s (%s) at %s", src, p.type, d->dir);
-                    }
-                }
-            }
-        }
+    if (!may_mount || d->dir[0] || d->ejected || adopt_mount(mounts, d)) return;
+    static const struct mount_kind { const char *type, *alias, *owned_opts; unsigned long flags; } kinds[] = {
+        { "vfat", NULL, "umask=022,showexec,utf8,shortname=mixed,flush", 0 },
+        { "exfat", NULL, "dmask=022,fmask=133", 0 }, { "ntfs", "ntfs3", "dmask=022,fmask=133", 0 },
+        { "ext4", NULL, NULL, 0 }, { "ext3", "ext4", NULL, 0 }, { "ext2", "ext4", NULL, 0 },
+        { "btrfs", NULL, NULL, 0 }, { "xfs", NULL, NULL, 0 }, { "f2fs", NULL, NULL, 0 },
+        { "iso9660", NULL, NULL, MS_RDONLY }, { "udf", NULL, NULL, MS_RDONLY },
+    };
+    static const char *const dos[] = {
+        "0x0", "0x11", "0x12", "0x14", "0x16", "0x17", "0x1b", "0x1c", "0x1e", "0x27", "0x3d", "0x84", "0x8d",
+        "0x8e", "0x90", "0x91", "0x92", "0x93", "0x97", "0x98", "0x9a", "0x9b", "0xab", "0xbb", "0xc2", "0xc3",
+        "0xdd", "0xef", "0xfd", NULL,
+    };
+    static const char *const gpt[] = {
+        "426f6f74-0000-11aa-aa11-00306543ecac", "69646961-6700-11aa-aa11-00306543ecac",
+        "52637672-7900-11aa-aa11-00306543ecac", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+        "21686148-6449-6e6f-744e-656564454649", "a19d880f-05fc-4d3b-a006-743f0f84911e",
+        "e6d6d379-f507-44c2-a23c-238f2a3df928", "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+        "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "bc13c2ff-59e6-4262-a352-b275fd6f7172", NULL,
+    };
+    static const char *const recovery[] = {
+        "Recovery", "RECOVERY", "Lenovo_Recovery", "HP_RECOVERY", "Recovery_Partition", "DellUtility",
+        "DellRestore", "IBM_SERVICE", "SERVICEV001", "SERVICEV002", "SYSTEM_RESERVED", "System_Reserved",
+        "WINRE_DRV", "DIAGS", "IntelRST", NULL,
+    };
+    struct probe p;
+    if (probe(d->dev, &p) != 0) { retry_pending |= RETRY_SCAN; return; }
+    const struct mount_kind *mk = kinds, *end = kinds + sizeof kinds / sizeof *kinds;
+    while (mk != end && strcmp(mk->type, p.type)) mk++;
+    int registered = managed_volume(&p), sys = 0;
+    if (!registered && !(strcmp(p.scheme, "dos") == 0 && (!strcmp(p.entry, "0x0") || !strcmp(p.entry, "0x17")) &&
+        (!strcmp(p.number, "1") || !strcmp(p.number, "2")) && (!strcmp(p.type, "iso9660") || !strcmp(p.type, "udf")))) {
+        if (!strcmp(p.type, "ntfs") || !strcmp(p.type, "vfat"))
+            for (int i = 0; !sys && recovery[i]; i++) sys = !strcmp(p.label, recovery[i]);
+        const char *const *types = !strcmp(p.scheme, "dos") ? dos : !strcmp(p.scheme, "gpt") ? gpt : NULL;
+        for (; !sys && types && *types; types++) sys = !strcasecmp(p.entry, *types);
+        if (!sys) sys = !strcmp(p.scheme, "mac") && !strcmp(p.entry, "Apple_Bootstrap");
     }
-    /* Still unmounted, with no decision made: retry on timer (2 s) until decided. */
-    if (may_mount && !d->dir[0] && !d->ejected) retry_pending |= RETRY_SCAN;
+    if (registered || sys || mk == end) {
+        if (registered) say("drives: %s: registered in %s, not mounted here", d->dev, DRIVES_VOLUMES);
+        else if (sys) say("drives: %s: a system partition (%s %s), not mounted", d->dev, p.scheme, p.entry);
+        else say("drives: %s: %s is not a filesystem mounted here", d->dev, p.type);
+        d->ejected = 1;
+        return;
+    }
+    char name[160], leaf[176], src[64], target[64], opts[128] = "";
+    snprintf(name, sizeof name, "%s", p.label[0] ? p.label : d->dev);
+    for (char *c = name; *c; c++)
+        if (*c == '/' || (unsigned char)*c < 32 || (unsigned char)*c == 127) *c = '_';
+    if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..")) snprintf(name, sizeof name, "%s", d->dev);
+    /* Re-check the lock marker after probe() and right before mounting. */
+    if (access(DRIVES_LOCKED, F_OK) == 0) return;
+    snprintf(leaf, sizeof leaf, "%s", name);
+    for (int i = 2; mkdirat(topfd, leaf, 0755) < 0; i++) {
+        if (i > 9) { say("drives: %s: no place for it in %s", d->dev, top); d->ejected = 1; return; }
+        snprintf(leaf, sizeof leaf, "%s (%d)", name, i);
+    }
+    snprintf(d->dir, sizeof d->dir, "%s/%s", top, leaf);
+    int at = openat(topfd, leaf, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    snprintf(src, sizeof src, "/dev/%s", d->dev);
+    snprintf(target, sizeof target, "/proc/self/fd/%d", at);
+    if (mk->owned_opts) snprintf(opts, sizeof opts, "uid=%u,gid=%u,%s", (unsigned)user_uid, (unsigned)user_gid, mk->owned_opts);
+    if (at < 0 || mount(src, target, mk->alias ? mk->alias : mk->type, MS_NOSUID | MS_NODEV | mk->flags, opts) < 0) {
+        say("drives: cannot mount %s (%s) at %s: %m", src, p.type, d->dir);
+        unlinkat(topfd, leaf, AT_REMOVEDIR);
+        d->dir[0] = '\0'; d->ejected = 1;
+    } else {
+        struct stat st;
+        d->device = stat(src, &st) == 0 && S_ISBLK(st.st_mode) ? st.st_rdev : 0;
+        d->owned = 1;
+        say("drives: %s (%s) at %s", src, p.type, d->dir);
+    }
+    base_close(at);
 }
 
 /* Before using a disk, discard drives from its old medium; at the end of
@@ -616,10 +617,7 @@ static void scan(void)
             if (!volumes_bad) say("drives: cannot stat %s: %m; pausing automount", DRIVES_VOLUMES);
             volumes_loaded = 0; volumes_bad = 1;
         }
-    } else if (!volumes_loaded || vst.st_dev != volumes_generation.st_dev || vst.st_ino != volumes_generation.st_ino ||
-               vst.st_size != volumes_generation.st_size || vst.st_mode != volumes_generation.st_mode ||
-               vst.st_ctim.tv_sec != volumes_generation.st_ctim.tv_sec || vst.st_ctim.tv_nsec != volumes_generation.st_ctim.tv_nsec ||
-               vst.st_mtim.tv_sec != volumes_generation.st_mtim.tv_sec || vst.st_mtim.tv_nsec != volumes_generation.st_mtim.tv_nsec) {
+    } else if (!volumes_loaded || !base_stat_matches(&vst, &volumes_generation, BASE_STAT_CONTENT | BASE_STAT_MODE_OWNER)) {
         char out[sizeof managed_uuids + 1], err[512];
         char *argv[] = { DRIVES_STORAGE, "owned-uuids", "--manifest", DRIVES_VOLUMES, NULL };
         int rc = base_run_capture(argv, out, sizeof out, err, sizeof err, 2000), saved = errno;
@@ -654,6 +652,11 @@ static void scan(void)
         }
         if (k->blocked) continue;
         int n = disk_blocks(k->name, blocks, MAX_BLOCKS + 1), in_use = 0;
+        if (n < 0) {
+            if (!k->said) say("drives: %s has more than %d partitions; refusing to mount", k->name, MAX_BLOCKS);
+            k->said = 1;
+            continue;
+        }
         for (int i = 0; i < n && !in_use; i++) in_use = held(mounts, k->name, i ? blocks[i] : NULL, why, sizeof why, NULL);
         if (in_use && !k->said) say("drives: %s is the system's; not mounted here: %s", k->name, why);
         k->said = in_use;
@@ -782,11 +785,19 @@ static int eject_job(int c, const struct drive *d, const char *name)
     int removable = k->kind != DISK_SD && removable_media(k->name);
     method = removable ? EJECT_MEDIUM : k->kind == DISK_USB ? EJECT_POWER_OFF :
              (k->kind == DISK_SD || k->kind == DISK_FIREWIRE) ? EJECT_FLUSH : EJECT_STOP;
-    for (int i = 0; i < ndisks && nblocks < MAX_BLOCKS; i++) {
+    /* USB remove disconnects the physical device, not just this interface. */
+    for (int i = 0; i < ndisks; i++) {
         struct disk *o = &disks[i];
-        if (o != k && !(method == EJECT_POWER_OFF && o->kind == DISK_USB && !strcmp(o->usb_interface, k->usb_interface))) continue;
+        if (o != k && (method != EJECT_POWER_OFF ||
+                       (k->usb_device[0] ? strcmp(o->usb_device, k->usb_device)
+                                         : strcmp(o->usb_interface, k->usb_interface)))) continue;
         int first = nblocks;
-        nblocks += disk_blocks(o->name, blocks + first, MAX_BLOCKS - first);
+        int added = disk_blocks(o->name, blocks + first, MAX_BLOCKS - first);
+        if (added <= 0) {
+            snprintf(why, sizeof why, "%s has more than %d partitions", o->name, MAX_BLOCKS);
+            goto refused;
+        }
+        nblocks += added;
         for (int j = first; j < nblocks; j++) snprintf(owner[j], 32, "%.31s", o->name);
     }
     struct base_mounts *snapshot = base_mount_load(NULL);
@@ -887,7 +898,7 @@ static int eject_job(int c, const struct drive *d, const char *name)
             char attr[PATH_MAX + 16];
             int power_off = method == EJECT_POWER_OFF;
             int valid = 1;
-            if (power_off) valid = base_path_join(attr, sizeof attr, k->usb_device, "remove") == 0;
+            if (power_off) valid = k->usb_device[0] && base_path_join(attr, sizeof attr, k->usb_device, "remove") == 0;
             else snprintf(attr, sizeof attr, "%s/sys/block/%s/device/delete", SYS_ROOT, k->name);
             int ok = valid && base_write_file(AT_FDCWD, attr, "1") == 0;
             how = power_off ? (ok ? "powered off" : "stopped (not powered off)") : (ok ? "stopped" : "flushed (not stopped)");
@@ -936,18 +947,11 @@ static void take_request(int control)
     char request[PATH_MAX + 16];
     ssize_t n = -1;
     if (c < 0) return;
-    const uid_t root = 0;
-    const struct base_unix_policy policy = { .uids = &root, .nuids = 1, .proc_root = PROC_ROOT,
-                                             .flags = BASE_UNIX_ALLOW_NO_PIDFD };
     struct base_unix_peer peer;
-    int ok = base_unix_peer(c, &policy, &peer) == 0;
-    enum base_cgroup_peer_kind kind = ok ? base_cgroup_peer_kind(peer.cgroup) : BASE_PEER_UNKNOWN;
-    if (!ok || kind == BASE_PEER_CONTAINER || kind == BASE_PEER_UNKNOWN) {
-        const char *why = ok ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno);
+    int ok = base_unix_host_peer(c, 0, PROC_ROOT, &peer) != BASE_PEER_UNKNOWN;
+    if (!ok)
         say("drives: pid %d (%s) refused: %s%s", (int)peer.id.pid, peer.comm[0] ? peer.comm : "?",
-            ok ? "0::" : "", why);
-        ok = 0;
-    }
+            peer.cgroup[0] ? "0::" : "", peer.cgroup[0] ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno));
     base_unix_peer_close(&peer);
     if (!ok || setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait) < 0 ||
         (n = recv(c, request, sizeof request - 1, 0)) <= 6 || strncmp(request, "eject\t", 6) != 0) {
@@ -1042,7 +1046,7 @@ static int setup_top(void)
     /* The bind mount's own root now, which must be the same folder. */
     topfd = open(top, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     snprintf(at, sizeof at, "/proc/self/fd/%d", topfd);
-    if (topfd < 0 || fstat(topfd, &after) < 0 || after.st_dev != before.st_dev || after.st_ino != before.st_ino ||
+    if (topfd < 0 || fstat(topfd, &after) < 0 || !base_stat_matches(&after, &before, 0) ||
         mount(NULL, at, NULL, MS_SHARED, NULL) < 0) {
         say("drives: cannot make %s a shared mount point: %m", top);
         return -1;
@@ -1050,26 +1054,26 @@ static int setup_top(void)
     return 0;
 }
 
-/* --classify's line for a disk: name, kind, diskseq. */
-static void print_kind(const char *name)
-{
-    struct disk k = { 0 };
-    printf("%s\t%s\t%llu\n", name, kind_names[classify(name, &k)], disk_seq(name));
-}
-
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--classify") == 0) {
-        for (int i = 2; i < argc; i++) {
-            const char *name = base_path_name(argv[i]);
-            if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) >= sizeof disks[0].name) return 2;
-            print_kind(name);
-        }
         char path[PATH_MAX];
         snprintf(path, sizeof path, "%s/sys/block", SYS_ROOT);
         DIR *block = argc == 2 ? opendir(path) : NULL;
-        for (struct dirent *e; block && (e = readdir(block)) != NULL;)
-            if (!skip_disk(e->d_name)) print_kind(e->d_name);
+        for (int i = 2;;) {
+            const char *name;
+            if (i < argc) {
+                name = base_path_name(argv[i++]);
+                if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) >= sizeof disks[0].name) return 2;
+            } else {
+                struct dirent *e = block ? readdir(block) : NULL;
+                if (!e) break;
+                name = e->d_name;
+                if (skip_disk(name)) continue;
+            }
+            struct disk k = { 0 };
+            printf("%s\t%s\t%llu\n", name, kind_names[classify(name, &k)], disk_seq(name));
+        }
         if (block) closedir(block);
         return 0;
     }
@@ -1103,8 +1107,8 @@ int main(int argc, char **argv)
         if (need_scan) {
             if (lock_watch < 0) lock_watch = open_lock_watch();
             scan();
-            need_scan = 0;
         }
+        need_scan = 0;
         struct pollfd p[4] = { { control, POLLIN, 0 }, { uevent, POLLIN, 0 }, { lock_watch, POLLIN, 0 }, { sigfd, POLLIN, 0 } };
         int timeout = (uevent >= 0 && lock_watch >= 0 && !retry_pending) ? -1 : 2000;
         int ready = poll(p, 4, timeout);

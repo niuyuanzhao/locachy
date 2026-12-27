@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "../progs/view-pdf.h"
+#include "save.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -20,6 +21,27 @@
 static fz_context *ctx;
 static char pathbuf[4096];
 static const char *path(const char *dir, const char *name) { snprintf(pathbuf, sizeof(pathbuf), "%s/%s", dir, name); return pathbuf; }
+/* The interface owns the staging file and the commit; the backend never
+ * sees the pathname. Keep the existing save/reopen tests at that boundary. */
+static void save_pdf(view_pdf *p, const char *name, unsigned mode)
+{
+    char *real = realpath(name, NULL);
+    struct stat st;
+    if (!real && (errno != ENOENT || (lstat(name, &st) == 0 && S_ISLNK(st.st_mode))))
+        fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot resolve save target");
+    struct base_save s;
+    int pinned = base_save_pin(&s, real ? real : name);
+    free(real);
+    if (pinned < 0) fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot pin save target");
+    fz_var(s);
+    fz_try(ctx) {
+        if (base_save_open(&s, 0600) < 0) fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot stage save");
+        view_pdf_save(p, s.fd, mode);
+        if (base_save_commit(&s) < 0) fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot publish save");
+    }
+    fz_always(ctx) base_save_close(&s);
+    fz_catch(ctx) fz_rethrow(ctx);
+}
 static pdf_obj *field(pdf_document *doc, pdf_obj *page, pdf_obj *annots, pdf_obj *fields, const char *name, pdf_obj *ft, int flags, int y)
 {
     pdf_obj *o = pdf_new_dict(ctx, doc, 12);
@@ -196,7 +218,7 @@ static void forms_test(const char *dir)
     const char *many[] = {"a", "c"}; view_pdf_edit(p, VIEW_PDF_EDIT_FORM, multi, (union view_pdf_edit_args){ .count = 2, .values = many });
     REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_FORM, validated, (union view_pdf_edit_args){ .count = 2, .values = many }));
     check_choices(doc, "c");
-    view_pdf_save(p, path(dir, "forms-saved.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
+    save_pdf(p, path(dir, "forms-saved.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty); view_pdf_journal_step(p, 1); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_signatures sigs = view_pdf_list_signatures(p); CHECK(sigs.count == 1 && !sigs.items[0].signed_value);
     CHECK(sigs.items[0].digest_status == PDF_SIGNATURE_ERROR_NOT_SIGNED); view_pdf_drop_signatures(ctx, &sigs);
@@ -274,7 +296,7 @@ static void annotations_test(const char *dir)
     update.opacity = NAN; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_OPACITY }));
     REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_ICON }));
     CHECK(view_pdf_get_status(p).position == pos);
-    view_pdf_save(p, path(dir, "annotations.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
+    save_pdf(p, path(dir, "annotations.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty);
     update.contents = "Branch edit"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[0], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_CONTENTS }); CHECK(!view_pdf_get_status(p).can_redo);
     view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty);
@@ -294,7 +316,7 @@ static void encryption_test(const char *dir)
     view_pdf_id id = widget_id(page, "text");
     fz_drop_page(ctx, (fz_page *)page);
     const char *v[] = {"encrypted edit"}; view_pdf_edit(p, VIEW_PDF_EDIT_FORM, id, (union view_pdf_edit_args){ .count = 1, .values = v });
-    view_pdf_save(p, path(dir, "encrypted-saved.pdf"), 0); view_pdf_drop(p); fz_drop_document(ctx, doc);
+    save_pdf(p, path(dir, "encrypted-saved.pdf"), 0); view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = fz_open_document(ctx, path(dir, "encrypted-saved.pdf")); CHECK(fz_needs_password(ctx, doc));
     CHECK(!fz_authenticate_password(ctx, doc, "wrong")); CHECK(fz_authenticate_password(ctx, doc, "user-secret"));
     p = view_pdf_attach(ctx, doc); check_value(doc, "text", "encrypted edit"); view_pdf_drop(p); fz_drop_document(ctx, doc);
@@ -308,19 +330,19 @@ static void permissions_test(const char *dir)
 {
     fz_document *doc = open_pdf(dir, "forms.pdf", NULL); view_pdf *p = view_pdf_attach(ctx, doc);
     const char *target = path(dir, "untouched.pdf"); FILE *f = fopen(target, "wb"); CHECK(f); CHECK(fwrite("ORIGINAL", 1, 8, f) == 8); fclose(f);
-    CHECK(!chmod(target, 0444)); REJECT(view_pdf_save(p, target, 0));
+    CHECK(!chmod(target, 0444)); REJECT(save_pdf(p, target, 0));
     char content[20]; bytes(target, content, sizeof(content)); CHECK(!strcmp(content, "ORIGINAL")); CHECK(!chmod(target, 0640));
-    view_pdf_save(p, target, 0); struct stat st; CHECK(!stat(target, &st) && st.st_uid == 1000 && (st.st_mode & 0777) == 0640);
-    const char *newfile = path(dir, "new-private.pdf"); view_pdf_save(p, newfile, 0); CHECK(!stat(newfile, &st) && (st.st_mode & 0777) == 0600);
+    save_pdf(p, target, 0); struct stat st; CHECK(!stat(target, &st) && st.st_uid == 1000 && (st.st_mode & 0777) == 0640);
+    const char *newfile = path(dir, "new-private.pdf"); save_pdf(p, newfile, 0); CHECK(!stat(newfile, &st) && (st.st_mode & 0777) == 0600);
     char targetcopy[4096]; snprintf(targetcopy, sizeof(targetcopy), "%s", newfile);
-    const char *linkpath = path(dir, "link.pdf"); CHECK(!symlink(targetcopy, linkpath)); view_pdf_save(p, linkpath, 0); CHECK(!lstat(linkpath, &st) && S_ISLNK(st.st_mode));
-    REJECT(view_pdf_save(p, path(dir, "root-only/original.pdf"), 0));
-    REJECT(view_pdf_save(p, "/dev/full", 0));
-    CHECK(!mkdir(path(dir, "no-write"), 0500)); REJECT(view_pdf_save(p, path(dir, "no-write/file.pdf"), 0));
+    const char *linkpath = path(dir, "link.pdf"); CHECK(!symlink(targetcopy, linkpath)); save_pdf(p, linkpath, 0); CHECK(!lstat(linkpath, &st) && S_ISLNK(st.st_mode));
+    REJECT(save_pdf(p, path(dir, "root-only/original.pdf"), 0));
+    REJECT(save_pdf(p, "/dev/full", 0));
+    CHECK(!mkdir(path(dir, "no-write"), 0500)); REJECT(save_pdf(p, path(dir, "no-write/file.pdf"), 0));
     /* A write failure after temp creation must never overwrite the target. */
     target = path(dir, "limited.pdf"); f = fopen(target, "wb"); CHECK(f); CHECK(fwrite("ORIGINAL", 1, 8, f) == 8); fclose(f);
     struct rlimit oldlim, lim; CHECK(!getrlimit(RLIMIT_FSIZE, &oldlim)); lim = oldlim; lim.rlim_cur = 32;
-    signal(SIGXFSZ, SIG_IGN); CHECK(!setrlimit(RLIMIT_FSIZE, &lim)); REJECT(view_pdf_save(p, target, 0)); CHECK(!setrlimit(RLIMIT_FSIZE, &oldlim));
+    signal(SIGXFSZ, SIG_IGN); CHECK(!setrlimit(RLIMIT_FSIZE, &lim)); REJECT(save_pdf(p, target, 0)); CHECK(!setrlimit(RLIMIT_FSIZE, &oldlim));
     bytes(target, content, sizeof(content)); CHECK(!strcmp(content, "ORIGINAL"));
     view_pdf_drop(p); fz_drop_document(ctx, doc);
     puts("PASS save permissions: uid1000/modes, root-owned/readonly refusal, symlink, no-write directory, mid-write failure preserves original");
@@ -348,13 +370,13 @@ static void new_document_test(const char *dir)
     view_pdf *p = view_pdf_attach(ctx, (fz_document *)pdf);
     view_pdf_annotation_spec s = view_pdf_default_annotation(PDF_ANNOT_SQUARE, fz_make_rect(50,50,150,100));
     view_pdf_id id = view_pdf_edit(p, VIEW_PDF_EDIT_CREATE, (view_pdf_id){ .page = 0 }, (union view_pdf_edit_args){ .spec = &s });
-    view_pdf_save(p, path(dir, "new-document.pdf"), 0);
+    save_pdf(p, path(dir, "new-document.pdf"), 0);
     CHECK(!view_pdf_get_status(p).dirty && view_pdf_get_status(p).can_undo);
     view_pdf_journal_step(p, 0);
     check_annot_count((fz_document *)pdf, 0);
     view_pdf_journal_step(p, 1); CHECK(!view_pdf_get_status(p).dirty);
     s.contents = "After initial save"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, id, (union view_pdf_edit_args){ .spec = &s, .mask = VIEW_PDF_CONTENTS });
-    view_pdf_save(p, path(dir, "new-document.pdf"), 0);
+    save_pdf(p, path(dir, "new-document.pdf"), 0);
     view_pdf_drop(p); pdf_drop_document(ctx, pdf);
     fz_document *doc = open_pdf(dir, "new-document.pdf", NULL); p = view_pdf_attach(ctx, doc);
     pdf_page *page = first_page(doc);
@@ -376,15 +398,39 @@ static void signatures_test(const char *dir)
     CHECK(sigs.items[0].digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE && sigs.items[0].certificate_status == VIEW_PDF_SIGNATURE_UNAVAILABLE);
     CHECK(!strcmp(sigs.items[0].name, "Generated test signer"));
     CHECK(sigs.items[0].change_status == 0); view_pdf_drop_signatures(ctx, &sigs);
-    view_pdf_save(p, path(dir, "signed-copy.pdf"), 0);
+    save_pdf(p, path(dir, "signed-copy.pdf"), 0);
     view_pdf_annotation_spec s = view_pdf_default_annotation(PDF_ANNOT_TEXT, fz_make_rect(50,50,80,80));
     s.contents = "post-signature change"; view_pdf_edit(p, VIEW_PDF_EDIT_CREATE, (view_pdf_id){ .page = 0 }, (union view_pdf_edit_args){ .spec = &s });
     sigs = view_pdf_list_signatures(p); CHECK(sigs.items[0].document_modified && sigs.items[0].digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE); view_pdf_drop_signatures(ctx, &sigs);
-    REJECT(view_pdf_save(p, path(dir, "must-not-exist.pdf"), 0)); CHECK(access(path(dir, "must-not-exist.pdf"), F_OK) < 0);
-    view_pdf_save(p, path(dir, "signed-consented.pdf"), VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION);
+    REJECT(save_pdf(p, path(dir, "must-not-exist.pdf"), 0)); CHECK(access(path(dir, "must-not-exist.pdf"), F_OK) < 0);
+    save_pdf(p, path(dir, "signed-consented.pdf"), VIEW_PDF_INVALIDATE_SIGNATURES);
+    REJECT(save_pdf(p, path(dir, "unacknowledged.pdf"), 0));
+    save_pdf(p, path(dir, "signed-consented.pdf"), VIEW_PDF_PREVIOUS_PUBLISHED);
     view_pdf_drop(p); fz_drop_document(ctx, doc);
     puts("PASS signatures: generated CMS signature enumerated, unavailable != valid, unsaved change state, explicit save consent");
 }
+static void signature_budget_test(void)
+{
+    pdf_document *doc = pdf_create_document(ctx);
+    pdf_obj *root = pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Root));
+    pdf_obj *form = pdf_dict_put_dict(ctx, root, PDF_NAME(AcroForm), 1);
+    pdf_obj *fields = pdf_dict_put_array(ctx, form, PDF_NAME(Fields), VIEW_PDF_ITEMS + 1);
+    for (int i = 0; i <= VIEW_PDF_ITEMS; i++) {
+        pdf_obj *o = pdf_array_push_dict(ctx, fields, 2);
+        pdf_dict_put(ctx, o, PDF_NAME(FT), PDF_NAME(Sig));
+        char name[32]; snprintf(name, sizeof name, "Field %d", i);
+        pdf_dict_put_text_string(ctx, o, PDF_NAME(T), name);
+    }
+    view_pdf *p = view_pdf_attach(ctx, (fz_document *)doc);
+    int signed_fields;
+    CHECK(view_pdf_signature_count(p, &signed_fields) == VIEW_PDF_ITEMS + 1 && !signed_fields);
+    view_pdf_signatures list = view_pdf_list_signatures(p);
+    CHECK(list.count == VIEW_PDF_ITEMS && list.more && !strcmp(list.items[0].field, "Field 0"));
+    view_pdf_drop_signatures(ctx, &list);
+    view_pdf_drop(p); pdf_drop_document(ctx, doc);
+    puts("PASS signatures: status counts separately; materialization stops at the wire limit");
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 3); ctx = fz_new_context(NULL, NULL, FZ_STORE_UNLIMITED); CHECK(ctx); fz_register_document_handlers(ctx);
@@ -393,8 +439,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "fixture")) { fixture(argv[2]); signature_fixture(argv[2]); }
         else if (!strcmp(argv[1], "root")) {
             CHECK(getuid() == 0); fz_document *doc = open_pdf(argv[2], "forms.pdf", NULL); view_pdf *p = view_pdf_attach(ctx, doc);
-            REJECT(view_pdf_save(p, path(argv[2], "root-output.pdf"), 0)); view_pdf_drop(p); fz_drop_document(ctx, doc); puts("PASS root save refused");
-        } else { CHECK(getuid() == 1000 && geteuid() == 1000); forms_test(argv[2]); annotations_test(argv[2]); encryption_test(argv[2]); permissions_test(argv[2]); new_document_test(argv[2]); signatures_test(argv[2]); }
+            REJECT(save_pdf(p, path(argv[2], "root-output.pdf"), 0)); view_pdf_drop(p); fz_drop_document(ctx, doc); puts("PASS root save refused");
+        } else { CHECK(getuid() == 1000 && geteuid() == 1000); forms_test(argv[2]); annotations_test(argv[2]); encryption_test(argv[2]); permissions_test(argv[2]); new_document_test(argv[2]); signatures_test(argv[2]); signature_budget_test(); }
     }
     fz_catch(ctx) { fprintf(stderr, "FAIL MuPDF: %s\n", fz_caught_message(ctx)); result = 1; }
     fz_drop_context(ctx); return result;

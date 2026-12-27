@@ -46,6 +46,7 @@
 
 struct alias {
     char *pattern, *name;
+    int next; /* index + 1 of the next one in its group, 0: the last */
 };
 
 struct module {
@@ -56,45 +57,34 @@ struct module {
     int state;    /* 0 not tried, 1 loading, 2 loaded (or built in), 3 failed */
 };
 
-struct mod_option {
+struct targets { char **items; int count, cap; };
+struct mod_config {
     char *name;   /* normalised ('-' -> '_') */
-    char *params; /* space-separated options passed to finit_module */
+    char *params; /* space-separated finit_module options */
+    int blacklisted;
+    struct targets pre, post;
 };
 
-struct softdep {
-    char *name;   /* normalised ('-' -> '_') */
-    char **pre;
-    int npre, cappre;
-    char **post;
-    int npost, cappost;
-};
-
-struct alias_bucket {
-    char prefix[32]; /* subsystem prefix before ':', or "" for wildcard/other */
-    int *indices;
-    int count, cap;
+struct alias_group {
+    const char *prefix; /* the subsystem before ':', len bytes of a pattern */
+    size_t len;
+    int first, last;    /* alias index + 1, in the order of the file */
 };
 
 static char dir[512];
 static char *dep_buf;
 static char *alias_buf;
 static struct alias *aliases;
-static int naliases;
-static int aliases_indexed;
-static struct alias_bucket *buckets;
-static int nbuckets, capbuckets;
-static int *wild_aliases;
-static int nwild_aliases, capwild_aliases;
+static int naliases, capaliases;
+static struct alias_group *groups;
+static int ngroups, capgroups;
+static struct alias_group wild_aliases; /* a wildcard before ':', or no ':' */
 static struct module *modules;
 static int nmodules;
 static int *mod_hash; /* open-addressing table: entry = module index + 1, 0 = empty */
 static int mod_hash_size;
-static struct mod_option *mod_options;
-static int nmod_options, capmod_options;
-static char **blacklist;
-static int nblacklist, capblacklist;
-static struct softdep *softdeps;
-static int nsoftdeps, capsoftdeps;
+static struct mod_config *configs;
+static int nconfigs, capconfigs;
 static const char *modload_cmdline_path = "/proc/cmdline";
 static const char *modload_sysfs_devices = "/sys/devices";
 static int modload_quiet_ms = 500;
@@ -184,96 +174,102 @@ static int is_wild(const char *s, size_t len)
     return 0;
 }
 
-static struct alias_bucket *find_bucket(const char *prefix, size_t len)
+static struct alias_group *find_group(const char *prefix, size_t len)
 {
-    for (int i = 0; i < nbuckets; i++)
-        if (strlen(buckets[i].prefix) == len && memcmp(buckets[i].prefix, prefix, len) == 0)
-            return &buckets[i];
+    for (int i = 0; i < ngroups; i++)
+        if (groups[i].len == len && memcmp(groups[i].prefix, prefix, len) == 0) return &groups[i];
     return NULL;
+}
+
+static int add_alias(char *pattern, char *name)
+{
+    if (!base_grow(&aliases, &capaliases, (size_t)naliases + 1, sizeof *aliases)) return -1;
+    aliases[naliases] = (struct alias){ .pattern = pattern, .name = name };
+    struct alias_group *g = &wild_aliases;
+    size_t len = strcspn(pattern, ":");
+    if (len && pattern[len] && !is_wild(pattern, len) && !(g = find_group(pattern, len))) {
+        if (base_grow(&groups, &capgroups, (size_t)ngroups + 1, sizeof *groups)) {
+            g = &groups[ngroups++];
+            *g = (struct alias_group){ .prefix = pattern, .len = len };
+        } else g = &wild_aliases; /* no memory: looked at for every device */
+    }
+    if (g->last) aliases[g->last - 1].next = naliases + 1;
+    else g->first = naliases + 1;
+    g->last = ++naliases;
+    return 0;
+}
+
+static struct mod_config *mod_config(const char *name)
+{
+    for (int i = 0; i < nconfigs; i++)
+        if (!strcmp(configs[i].name, name)) return &configs[i];
+    return NULL;
+}
+
+static struct mod_config *ensure_config(char *name)
+{
+    normalise(name);
+    struct mod_config *c = mod_config(name);
+    if (c) return c;
+    if (!base_grow(&configs, &capconfigs, (size_t)nconfigs + 1, sizeof *configs)) return NULL;
+    char *copy = strdup(name);
+    if (!copy) return NULL;
+    c = &configs[nconfigs++];
+    *c = (struct mod_config){ .name = copy };
+    return c;
 }
 
 static const char *options_for(const char *name)
 {
-    for (int i = 0; i < nmod_options; i++)
-        if (strcmp(mod_options[i].name, name) == 0) return mod_options[i].params;
-    return "";
+    const struct mod_config *c = mod_config(name);
+    return c && c->params ? c->params : "";
 }
 
-static void add_module_options(const char *raw_name, const char *params)
+static void add_module_options(char *name, const char *params)
 {
-    while (*params == ' ' || *params == '\t') params++;
-    size_t plen = strlen(params);
-    while (plen > 0 && (params[plen - 1] == ' ' || params[plen - 1] == '\t' || params[plen - 1] == '\r'))
-        plen--;
-    if (!raw_name[0] || !plen) return;
-    char *name = strdup(raw_name);
-    if (!name) return;
-    normalise(name);
-    for (int i = 0; i < nmod_options; i++) {
-        if (strcmp(mod_options[i].name, name) == 0) {
-            size_t old_len = strlen(mod_options[i].params);
-            char *joined = realloc(mod_options[i].params, old_len + 1 + plen + 1);
-            if (joined) {
-                joined[old_len] = ' ';
-                memcpy(joined + old_len + 1, params, plen);
-                joined[old_len + 1 + plen] = '\0';
-                mod_options[i].params = joined;
-            }
-            free(name);
-            return;
-        }
+    params += strspn(params, " \t");
+    size_t len = strlen(params);
+    while (len && strchr(" \t\r", params[len - 1])) len--;
+    struct mod_config *c = *name && len ? ensure_config(name) : NULL;
+    if (!c) return;
+    if (!c->params) c->params = strndup(params, len);
+    else {
+        size_t used = strlen(c->params);
+        char *joined = realloc(c->params, used + len + 2);
+        if (!joined) return;
+        joined[used++] = ' ';
+        memcpy(joined + used, params, len);
+        joined[used + len] = '\0';
+        c->params = joined;
     }
-    char *copy = NULL;
-    if (!base_grow(&mod_options, &capmod_options, (size_t)nmod_options + 1, sizeof *mod_options) ||
-        !(copy = strndup(params, plen))) {
-        free(name);
-        return;
-    }
-    mod_options[nmod_options++] = (struct mod_option){ .name = name, .params = copy };
 }
 
 static int is_blacklisted(const char *name)
 {
-    for (int i = 0; i < nblacklist; i++)
-        if (strcmp(blacklist[i], name) == 0) return 1;
-    return 0;
+    const struct mod_config *c = mod_config(name);
+    return c && c->blacklisted;
 }
 
-static void add_blacklist(const char *raw_name)
+static void add_blacklist(char *name)
 {
-    if (!raw_name[0]) return;
-    char *name = strdup(raw_name);
-    if (!name) return;
-    normalise(name);
-    if (is_blacklisted(name) ||
-        !base_grow(&blacklist, &capblacklist, (size_t)nblacklist + 1, sizeof *blacklist)) {
-        free(name);
-        return;
-    }
-    blacklist[nblacklist++] = name;
+    struct mod_config *c = *name ? ensure_config(name) : NULL;
+    if (c) c->blacklisted = 1;
 }
 
-static struct softdep *find_softdep(const char *name)
-{
-    for (int i = 0; i < nsoftdeps; i++)
-        if (strcmp(softdeps[i].name, name) == 0) return &softdeps[i];
-    return NULL;
-}
-
-static void add_softdep_target(char ***list, int *n, int *cap, const char *raw_target)
+static void add_softdep_target(struct targets *list, const char *raw_target)
 {
     if (!raw_target[0]) return;
-    for (int i = 0; i < *n; i++) {
-        const char *a = (*list)[i], *b = raw_target;
+    for (int i = 0; i < list->count; i++) {
+        const char *a = list->items[i], *b = raw_target;
         if (strcmp(a, b) == 0) return;
         if (!strchr(a, ':') && !strchr(b, ':')) {
             while (*a && *b && (*a == '-' ? '_' : *a) == (*b == '-' ? '_' : *b)) { a++; b++; }
             if (!*a && !*b) return;
         }
     }
-    char *copy = NULL;
-    if (!base_grow(list, cap, (size_t)*n + 1, sizeof **list) || !(copy = strdup(raw_target))) return;
-    (*list)[(*n)++] = copy;
+    if (!base_grow(&list->items, &list->cap, (size_t)list->count + 1, sizeof *list->items)) return;
+    char *copy = strdup(raw_target);
+    if (copy) list->items[list->count++] = copy;
 }
 
 static int cmp_conf_name(const void *a, const void *b)
@@ -304,28 +300,14 @@ static void parse_modprobe_text(char *text, int softdep_only)
             continue;
         }
         /* "<modulename> pre: ... post: ..." */
-        struct softdep *sd = NULL;
-        int mode = 0; /* 1 = pre, 2 = post */
+        struct mod_config *c = NULL;
+        unsigned mode = 0; /* 1 = pre, 2 = post */
         for (char *next, *p = strtok_r(rest, " \t\r", &next); p; p = strtok_r(NULL, " \t\r", &next)) {
-            if (strcmp(p, "pre:") == 0) mode = 1;
-            else if (strcmp(p, "post:") == 0) mode = 2;
-            else if (mode != 0) {
-                if (!sd) {
-                    char *norm = strdup(m);
-                    if (!norm) break;
-                    normalise(norm);
-                    sd = find_softdep(norm);
-                    if (sd) free(norm);
-                    else if (!base_grow(&softdeps, &capsoftdeps, (size_t)nsoftdeps + 1, sizeof *softdeps)) {
-                        free(norm);
-                        break;
-                    } else {
-                        sd = &softdeps[nsoftdeps++];
-                        *sd = (struct softdep){ .name = norm };
-                    }
-                }
-                if (mode == 1) add_softdep_target(&sd->pre, &sd->npre, &sd->cappre, p);
-                else add_softdep_target(&sd->post, &sd->npost, &sd->cappost, p);
+            if (!strcmp(p, "pre:")) mode = 1;
+            else if (!strcmp(p, "post:")) mode = 2;
+            else if (mode) {
+                if (!c && !(c = ensure_config(m))) break;
+                add_softdep_target(mode == 1 ? &c->pre : &c->post, p);
             }
         }
     }
@@ -430,7 +412,7 @@ static void load_modprobe_config(const char *root)
 static int load_tables(void)
 {
     char path[600];
-    int cap_modules = 0, cap_aliases = 0;
+    int cap_modules = 0;
 
     snprintf(path, sizeof path, "%s/modules.dep", dir);
     dep_buf = mod_read_text(path, MOD_INDEX);
@@ -466,11 +448,10 @@ static int load_tables(void)
         if (strncmp(line, "alias ", 6) != 0 || !(pattern = strtok_r(line + 6, " ", &name)) || !name || !*name)
             continue;
         normalise(name);
-        if (!base_grow(&aliases, &cap_aliases, (size_t)naliases + 1, sizeof *aliases)) {
+        if (add_alias(pattern, name) < 0) {
             say("modules: out of memory reading modules.alias");
             return -1;
         }
-        aliases[naliases++] = (struct alias){ pattern, name };
     }
     /* Build open-addressing module index (falls back to linear scan on OOM). */
     int hsize = 64;
@@ -487,36 +468,6 @@ static int load_tables(void)
         free(mod_hash);
         mod_hash = table;
         mod_hash_size = hsize;
-    }
-    /* Bucket aliases by subsystem prefix before ':'. */
-    aliases_indexed = 1;
-    for (int i = 0; i < naliases; i++) {
-        const char *pat = aliases[i].pattern, *colon = strchr(pat, ':');
-        size_t plen = colon ? (size_t)(colon - pat) : 0;
-        if (!colon || !plen || plen >= sizeof buckets[0].prefix || is_wild(pat, plen)) {
-            if (!base_grow(&wild_aliases, &capwild_aliases, (size_t)nwild_aliases + 1, sizeof *wild_aliases)) {
-                aliases_indexed = 0;
-                break;
-            }
-            wild_aliases[nwild_aliases++] = i;
-            continue;
-        }
-        struct alias_bucket *b = find_bucket(pat, plen);
-        if (!b) {
-            if (!base_grow(&buckets, &capbuckets, (size_t)nbuckets + 1, sizeof *buckets)) {
-                aliases_indexed = 0;
-                break;
-            }
-            b = &buckets[nbuckets++];
-            memset(b, 0, sizeof *b);
-            memcpy(b->prefix, pat, plen);
-            b->prefix[plen] = '\0';
-        }
-        if (!base_grow(&b->indices, &b->cap, (size_t)b->count + 1, sizeof *b->indices)) {
-            aliases_indexed = 0;
-            break;
-        }
-        b->indices[b->count++] = i;
     }
     snprintf(path, sizeof path, "%s/modules.softdep", dir);
     char *softdep = mod_read_text(path, MOD_INDEX);
@@ -549,9 +500,9 @@ static int load(struct module *m)
     if (m->state == 2 || m->state == 1) return 0;
     if (m->state == 3) return -1;
     m->state = 1;
-    struct softdep *sd = find_softdep(m->name);
-    if (sd)
-        for (int i = 0; i < sd->npre; i++) (void)load_named(sd->pre[i], 1);
+    const struct mod_config *c = mod_config(m->name);
+    if (c)
+        for (int i = 0; i < c->pre.count; i++) (void)load_named(c->pre.items[i], 1);
     for (int i = m->ndeps - 1; i >= 0; i--) {
         struct module *d = find(m->deps[i]);
         if (d && load(d) < 0) { m->state = 3; return -1; }
@@ -593,8 +544,8 @@ static int load(struct module *m)
     loaded++;
     double ms = (uptime() - t0) * 1000;
     if (ms >= 20) say("modules: %s took %.0f ms", m->name, ms); /* to see where boot time goes */
-    if (sd)
-        for (int i = 0; i < sd->npost; i++) (void)load_named(sd->post[i], 1);
+    if (c)
+        for (int i = 0; i < c->post.count; i++) (void)load_named(c->post.items[i], 1);
     return 0;
 }
 
@@ -610,29 +561,21 @@ static int match_alias(int idx, const char *modalias, size_t prefix)
     return 1;
 }
 
-/* Load every module whose alias matches this modalias. */
+static int load_group(const struct alias_group *g, const char *modalias, size_t prefix)
+{
+    int matched = 0;
+    for (int i = g->first; i; i = aliases[i - 1].next) matched += match_alias(i - 1, modalias, prefix);
+    return matched;
+}
+
+/* Load every module whose alias matches this modalias: a pattern of a group
+ * starts with its prefix and ':', so only its own group can match. */
 static int load_for(const char *modalias)
 {
     size_t prefix = strcspn(modalias, ":");
-    int matched = 0;
-
-    if (!aliases_indexed) {
-        for (int i = 0; i < naliases; i++) matched += match_alias(i, modalias, prefix);
-        return matched;
-    }
-    if (modalias[prefix] == ':' && prefix > 0 && prefix < sizeof buckets[0].prefix) {
-        struct alias_bucket *b = find_bucket(modalias, prefix);
-        if (b)
-            for (int i = 0; i < b->count; i++) matched += match_alias(b->indices[i], modalias, prefix);
-    } else {
-        for (int bi = 0; bi < nbuckets; bi++) {
-            struct alias_bucket *b = &buckets[bi];
-            if (strncmp(b->prefix, modalias, prefix) != 0) continue;
-            for (int i = 0; i < b->count; i++) matched += match_alias(b->indices[i], modalias, prefix);
-        }
-    }
-    for (int i = 0; i < nwild_aliases; i++) matched += match_alias(wild_aliases[i], modalias, prefix);
-    return matched;
+    const struct alias_group *g = modalias[prefix] ? find_group(modalias, prefix) : NULL;
+    int matched = g ? load_group(g, modalias, prefix) : 0;
+    return matched + load_group(&wild_aliases, modalias, prefix);
 }
 
 /* Every modalias file under path. */
@@ -644,15 +587,9 @@ static void coldplug(const char *path, int depth)
     if (!d) return;
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
         if (e->d_name[0] == '.' || snprintf(sub, sizeof sub, "%s/%s", path, e->d_name) >= (int)sizeof sub) continue;
-        unsigned char dt = e->d_type;
-        if (dt == DT_UNKNOWN) {
-            struct stat st;
-            if (lstat(sub, &st) == 0)
-                dt = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
-        }
-        if (dt == DT_DIR) {
+        if (e->d_type == DT_DIR) { /* sysfs always gives the type */
             coldplug(sub, depth + 1);
-        } else if (dt == DT_REG && strcmp(e->d_name, "modalias") == 0) {
+        } else if (e->d_type == DT_REG && strcmp(e->d_name, "modalias") == 0) {
             char *alias = mod_read_text(sub, MOD_INDEX);
             if (alias) {
                 alias[strcspn(alias, "\n")] = '\0';

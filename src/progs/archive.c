@@ -18,7 +18,7 @@
  *   archive --batch --dialog FILE                               Extract to...
  *   archive --add-to ARCHIVE --changetofirstpath FILE...        Compress to "NAME"
  *   archive --add --changetofirstpath FILE...                   Compress to...
- * Its status then: 0 done, 1 failed, 2 cancelled.
+ * Its status then: 0 complete, 1 failed, 2 cancelled, 3 partial extraction.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -69,6 +69,8 @@
 #define HIT_COMMAND UI_APP_HIT_USER
 #define HIT_JOB_CANCEL (UI_APP_HIT_USER + 1000)
 #define MAX_WARNINGS 64
+#define MAX_TREE_DEPTH 128
+#define MAX_TREE_NODES 200000
 
 struct node {
     char *key;   /* its path as the worker said it, escaped: given back to it */
@@ -103,7 +105,6 @@ static struct ui_notice notice;
 static char *const msg = notice.text;
 static int quit, preview_seq;
 static uid_t user_uid = ARCHIVE_USER;
-static gid_t user_gid = ARCHIVE_USER;
 
 /* ---- The tree ---- */
 
@@ -121,6 +122,16 @@ static int find_node(const char *key)
 
 static int new_node(const char *key, int parent)
 {
+    if (nnodes >= MAX_TREE_NODES) { errno = EFBIG; return -1; }
+    if ((size_t)(nnodes + 1) * 2 >= hash_cap) {
+        size_t cap = hash_cap ? hash_cap * 2 : 1024;
+        int *h = calloc(cap, sizeof *h);
+        if (!h) return -1;
+        free(hash);
+        hash = h;
+        hash_cap = cap;
+        for (int i = 0; i < nnodes; i++) hash[hash_slot(nodes[i].key)] = i + 1;
+    }
     if (!base_grow(&nodes, &node_cap, (size_t)nnodes + 1, sizeof *nodes)) return -1;
     struct node *n = &nodes[nnodes];
     char name[NAME_MAX * 4 + 1];
@@ -132,43 +143,44 @@ static int new_node(const char *key, int parent)
     n->first = n->next = -1;
     n->type = 'd';
     n->implicit = 1;
-    if (!n->key || !n->name) return -1;
+    if (!n->key || !n->name) { free(n->key); free(n->name); errno = ENOMEM; return -1; }
     if (parent >= 0) {
         n->next = nodes[parent].first;
         nodes[parent].first = nnodes;
         nodes[parent].kids++;
     }
-    if ((size_t)(nnodes + 1) * 2 >= hash_cap) {
-        size_t cap = hash_cap ? hash_cap * 2 : 1024;
-        int *h = calloc(cap, sizeof *h);
-        if (h) {
-            free(hash);
-            hash = h;
-            hash_cap = cap;
-            for (int i = 0; i < nnodes; i++) hash[hash_slot(nodes[i].key)] = i + 1;
-        }
-    }
-    if (hash_cap) hash[hash_slot(n->key)] = nnodes + 1;
+    hash[hash_slot(n->key)] = nnodes + 1;
     return nnodes++;
 }
 
-/* The node of key, with the folders above it (made as needed). */
+/* The node of key, with the folders above it (made as needed). Iterative with
+ * bounded depth and node count so hostile archives cannot blow the stack. */
 static int node_at(const char *key)
 {
-    int n = find_node(key);
-    if (n >= 0) return n;
-    const char *slash = strrchr(key, '/');
-    int parent = 0;
-    if (slash) {
-        char up[PATH_MAX];
-        snprintf(up, sizeof up, "%.*s", (int)(slash - key), key);
-        parent = node_at(up);
-        if (parent < 0) return -1;
+    int existing = find_node(key);
+    if (existing >= 0) return existing;
+    int parent = 0, depth = 0;
+    const char *p = key;
+    char prefix[ARCHIVE_LINE];
+    while (*p) {
+        if (++depth > MAX_TREE_DEPTH) return -1;
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - key) : strlen(key);
+        if (len >= sizeof prefix) return -1;
+        memcpy(prefix, key, len);
+        prefix[len] = '\0';
+        int n = find_node(prefix);
+        if (n < 0) n = new_node(prefix, parent);
+        if (n < 0) return -1;
+        parent = n;
+        if (!slash) break;
+        p = slash + 1;
+        while (*p == '/') p++;
     }
-    return new_node(key, parent);
+    return parent;
 }
 
-static void start_tree(void)
+static int start_tree(void)
 {
     for (int i = 0; i < nnodes; i++) {
         free(nodes[i].key); free(nodes[i].name); free(nodes[i].user); free(nodes[i].group); free(nodes[i].link);
@@ -177,8 +189,9 @@ static void start_tree(void)
     hash = NULL;
     hash_cap = 0;
     nnodes = nrows = main_app.list_sel = main_app.list_top = 0;
-    new_node("", -1);
+    if (new_node("", -1) < 0) return -1;
     nodes[0].open = 1;
+    return 0;
 }
 
 static int by_kind_name(const void *a, const void *b)
@@ -214,7 +227,7 @@ static void build_rows(int keep)
         }
     }
     nrows = 0;
-    add_rows(0);
+    if (nnodes) add_rows(0);
     main_app.list_sel = 0;
     for (int i = 0; i < nrows; i++) if (rows[i] == was) main_app.list_sel = i;
 }
@@ -230,7 +243,7 @@ struct job {
     long long bytes;      /* progress: what the worker has read or written */
     long long total;      /* what it will read or write, when known; 0: not (no percentage) */
     char at[PATH_MAX];
-    int load_entries;     /* populate the archive tree from E records */
+    int load_entries, have_format, bad_listing;
     int quiet;            /* nothing shown */
 };
 
@@ -239,49 +252,78 @@ static void help_screen(void *arg);
 
 struct worker_output { struct job *job; int to; };
 
+static int decimal(const char *text, long long *result)
+{
+    char *end;
+    errno = 0;
+    long long n = strtoll(text, &end, 10);
+    if (errno || end == text || *end) return 0;
+    *result = n;
+    return 1;
+}
+
 static int take_message(const char *line, size_t len, void *arg)
 {
     struct worker_output *out = arg;
     struct job *j = out->job;
     char *f[10];
     /* base_lines supplies the writable, NUL-terminated record buffer. */
-    if (memchr(line, '\0', len)) return 0;
+    if (memchr(line, '\0', len)) { j->bad_listing |= j->load_entries; return 0; }
     int n = base_split_tsv((char *)line, f, sizeof f / sizeof *f);
     if (!n) return 0;
     switch (f[0][0]) {
     case 'E': {
-        if (!j->load_entries || n < 10 || !f[1][0] || !strcmp(f[1], ".")) break;
+        if (!j->load_entries || j->bad_listing) break;
+        if (n != 10 || !f[1][0] || strlen(f[1]) >= ARCHIVE_LINE) goto bad_listing;
+        if (!strcmp(f[1], ".")) break;
+        char decoded[ARCHIVE_LINE];
+        archive_decode(f[1], decoded, sizeof decoded, 0);
+        if (strlen(decoded) >= PATH_MAX) goto bad_listing;
         int idx = node_at(f[1]);
-        if (idx <= 0 || !nodes[idx].implicit) break;
+        if (idx <= 0) goto bad_listing;
+        if (!nodes[idx].implicit) break;
+        long long size, mtime;
+        if (!decimal(f[3], &size) || size < 0 || !decimal(f[4], &mtime) || (long long)(time_t)mtime != mtime)
+            goto bad_listing;
         struct node *e = &nodes[idx];
         char text[PATH_MAX];
         e->implicit = 0;
-        e->type = strchr("dflho", f[2][0]) ? f[2][0] : 'o';
-        e->size = atoll(f[3]);
-        e->mtime = (time_t)atoll(f[4]);
+        e->type = f[2][0] && strchr("dflho", f[2][0]) ? f[2][0] : 'o';
+        e->size = size;
+        e->mtime = (time_t)mtime;
         e->mode = (unsigned)strtoul(f[5], NULL, 8);
         archive_decode(f[6], text, sizeof text, 1); e->user = strdup(text);
         archive_decode(f[7], text, sizeof text, 1); e->group = strdup(text);
         archive_decode(f[8], text, sizeof text, 1); e->link = strdup(text);
         e->enc = f[9][0] == '1';
+        if (!e->user || !e->group || !e->link) goto bad_listing;
         if (e->type == 'd') arc.dirs++;
-        else { arc.files++; arc.bytes += e->size; }
+        else {
+            if (size > LLONG_MAX - arc.bytes) goto bad_listing;
+            arc.files++;
+            arc.bytes += size;
+        }
         arc.encrypted |= e->enc;
         break;
     }
     case 'F':
-        if (n >= 9) {
+        if (j->load_entries) {
+            long long volumes;
+            if (n != 9 || !decimal(f[6], &volumes) || volumes <= 0 || volumes > INT_MAX ||
+                !decimal(f[7], &arc.packed) || arc.packed < 0) goto bad_listing;
+            j->have_format = 1;
+            arc.volumes = (int)volumes;
             archive_decode(f[1], arc.format, sizeof arc.format, 1);
             archive_decode(f[2], arc.filters, sizeof arc.filters, 1);
             archive_decode(f[3], arc.backend, sizeof arc.backend, 1);
             arc.headers = f[4][0] == '1';
             arc.readonly = f[5][0] == '1';
-            arc.volumes = atoi(f[6]);
-            arc.packed = atoll(f[7]);
             archive_decode(f[8], arc.stem, sizeof arc.stem, 1);
         }
         break;
-    case 'P': if (n >= 3) { j->bytes = atoll(f[1]); base_copy_z(j->at, sizeof j->at, f[2]); } break;
+    case 'P':
+        if (n >= 3 && decimal(f[1], &j->bytes)) base_copy_z(j->at, sizeof j->at, f[2]);
+        break;
     case 'Q': {
         char reply[sizeof arc.password + 8] = "c\n";
         if (n >= 2 && !strcmp(f[1], "password")) {
@@ -345,6 +387,10 @@ static int take_message(const char *line, size_t len, void *arg)
     case 'X': if (n >= 2) archive_decode(f[1], j->error, sizeof j->error, 1); break;
     }
     return 0;
+
+bad_listing:
+    j->bad_listing = 1;
+    return 0;
 }
 
 static int worker_feed(const void *data, size_t size, void *arg) { return base_lines_feed(arg, data, size); }
@@ -357,12 +403,18 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
     char *argv[512];
     int n = 0, answer[2];
     argv[n++] = "archive-worker";
-    for (int i = 0; args[i] && n < 511; i++) argv[n++] = args[i];
+    for (int i = 0; args[i]; i++) {
+        if (n == 511) {
+            base_copy_z(j->error, sizeof j->error, _("Too many files were selected."));
+            return j->status = WORKER_FAILED;
+        }
+        argv[n++] = args[i];
+    }
     argv[n] = NULL;
     struct passwd *pw = getpwuid(user_uid);
     struct worker_output output = { .job = j };
     static char buf[ARCHIVE_LINE * 2];
-    struct base_lines lines = { .buf = buf, .cap = sizeof buf, .flags = BASE_LINES_LF | BASE_LINES_DROP,
+    struct base_lines lines = { .buf = buf, .cap = sizeof buf, .flags = BASE_LINES_LF,
                                .line = take_message, .arg = &output };
     struct base_child child;
     int rc, st, cancelled = 0, need_draw = 1, error = ENOENT;
@@ -411,7 +463,7 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
             screen_bar(_("archive"), NULL);
             screen_text(2, r, title, ACCENT_TEXT, BG);
             if (j->bytes > 0 && j->total > 0) {
-                int pct = base_clamp((int)(j->bytes * 100 / j->total), 0, 100), w = cols - 12;
+                int pct = base_clamp((int)(j->bytes >= j->total ? 100 : 100.0 * j->bytes / j->total), 0, 100), w = cols - 12;
                 screen_fill(2, r + 1, w, 1, BAR_BG);
                 screen_fill(2, r + 1, w * pct / 100, 1, ACCENT);
                 snprintf(line, sizeof line, "%3d%%", pct);
@@ -458,8 +510,10 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
     close(answer[0]);
     base_child_close(&child);
     st = child.status;
-    j->status = cancelled ? WORKER_CANCELLED : rc > 0 && WIFEXITED(st) && WEXITSTATUS(st) <= WORKER_NO_PASSWORD
+    j->status = cancelled ? WORKER_CANCELLED : rc > 0 && WIFEXITED(st) && WEXITSTATUS(st) <= WORKER_PARTIAL
                 ? WEXITSTATUS(st) : WORKER_FAILED;
+    if (j->status == WORKER_PARTIAL && strcmp(args[0], "extract")) j->status = WORKER_FAILED;
+    if (j->load_entries && lines.len) j->bad_listing = 1;
     if (rc < 0 && !j->error[0] && !cancelled && (!child.reaped || !WIFEXITED(st) || WEXITSTATUS(st) != 127))
         snprintf(j->error, sizeof j->error, _("archive-worker: %s."), strerror(error));
     if (j->status == WORKER_FAILED && !j->error[0])
@@ -517,8 +571,12 @@ static int edit_text(const char *label, char *text, size_t size, int masked, str
 }
 
 /* The properties and worker diagnostics share the selectable detail screen. */
-static void show_details(const char *title, const struct ui_kv_row *kv, int n, const struct job *j)
+static int show_details(const char *title, const struct ui_kv_row *kv, int n,
+                        const struct job *j, const char *why)
 {
+    char saved[sizeof ((struct job *)0)->error];
+    if (why) base_copy_z(saved, sizeof saved, why);
+    const char *error_text = j ? j->error : why ? saved : NULL;
     textsel_clear();
     for (;;) {
         int cols = screen_cols(), rows_n = screen_rows();
@@ -526,9 +584,9 @@ static void show_details(const char *title, const struct ui_kv_row *kv, int n, c
         ui_hits_clear();
         textsel_frame();
         screen_bar(_("archive"), NULL);
-        screen_text(1, 1, title, j ? ERROR : ACCENT_TEXT, BG);
+        screen_text(1, 1, title, j || why ? ERROR : ACCENT_TEXT, BG);
+        if (error_text && error_text[0]) textsel_put_fit(1, 2, error_text, cols - 2, 1, ERROR, BG);
         if (j) {
-            if (j->error[0]) textsel_put_fit(1, 2, j->error, cols - 2, 1, ERROR, BG);
             int r = 4;
             for (int i = 0; i < j->nwarnings && r < rows_n - 2; i++, r++)
                 textsel_put_fit(3, r, j->warnings[i], cols - 4, 1, FG, BG);
@@ -566,20 +624,19 @@ static void show_details(const char *title, const struct ui_kv_row *kv, int n, c
             redraw = key == K_SHOWN || key == K_REPAINT;
             break;
         }
-        if (!redraw) break;
+        if (!redraw) return 1;
     }
 }
 
 /* Report warnings on WORKER_DONE, or show error details on failure. Returns warning count. */
 static int finish_job(const struct job *j, const char *warn_title, const char *fail_title)
 {
-    if (j->status == WORKER_DONE) {
-        int nw = j->nwarnings + j->more_warnings;
-        if (nw > 0 && warn_title) show_details(warn_title, NULL, 0, j);
-        return nw;
-    }
-    if (j->status != WORKER_CANCELLED && fail_title) show_details(fail_title, NULL, 0, j);
-    return 0;
+    int done = j->status == WORKER_DONE || j->status == WORKER_PARTIAL;
+    int nw = done ? j->nwarnings + j->more_warnings : 0;
+    const char *title = j->status == WORKER_PARTIAL ? _("Extraction incomplete.") :
+                        done ? (nw > 0 ? warn_title : NULL) : j->status != WORKER_CANCELLED ? fail_title : NULL;
+    if (title) show_details(title, NULL, 0, j, NULL);
+    return nw;
 }
 
 /* ---- The archive ---- */
@@ -588,7 +645,7 @@ static int finish_job(const struct job *j, const char *warn_title, const char *f
 static int load_archive(const char *path)
 {
     struct job j = { .load_entries = 1 };
-    char title[PATH_MAX + 32], keep[PATH_MAX] = "";
+    char title[PATH_MAX + 32], keep[ARCHIVE_LINE] = "";
     char **was_open = NULL;
     int nopen = 0;
     if (strcmp(path, arc.path) != 0) {
@@ -605,16 +662,16 @@ static int load_archive(const char *path)
     arc.files = arc.dirs = arc.encrypted = 0;
     arc.bytes = 0;
     arc.format[0] = '\0';
-    start_tree();
     snprintf(title, sizeof title, _("Loading %s..."), base_path_name(path));
-    int loaded = run_worker(&j, title, (char *[]){ "list", arc.path, NULL }, NULL) == WORKER_DONE;
+    int loaded = start_tree() == 0 && run_worker(&j, title, (char *[]){ "list", arc.path, NULL }, NULL) == WORKER_DONE;
+    loaded = loaded && !j.bad_listing && j.have_format;
     /* Each folder's entries in Ark's order: folders first, by name. */
     int *kids = NULL, cap = 0;
     for (int p = 0; loaded && p < nnodes; p++) {
         if (nodes[p].kids < 2) continue;
         if (nodes[p].kids > cap) {
             int *k = realloc(kids, (size_t)nodes[p].kids * sizeof *k);
-            if (!k) break;
+            if (!k) { loaded = 0; break; }
             kids = k;
             cap = nodes[p].kids;
         }
@@ -632,7 +689,11 @@ static int load_archive(const char *path)
     }
     free(was_open);
     if (!loaded) {
-        ui_notice_set(&notice, THEME_ERROR, "%s: %s", base_path_name(path), j.status == WORKER_NO_PASSWORD ? _("no password: not opened.") : j.error);
+        ui_notice_set(&notice, THEME_ERROR, "%s: %s", base_path_name(path), j.status == WORKER_NO_PASSWORD ? _("no password: not opened.") :
+                      j.error[0] ? j.error : _("The archive listing is incomplete: too large, invalid, or out of memory."));
+        arc.path[0] = arc.format[0] = '\0';
+        arc.files = arc.dirs = arc.encrypted = arc.headers = arc.readonly = 0;
+        arc.bytes = arc.packed = 0;
         start_tree();
         return -1;
     }
@@ -724,6 +785,12 @@ static void draw_header(struct ui_rect area, void *arg)
     if (wo) screen_text(1 + wn + ws + wm + wp, area.row + 2, _("Owner"), DIM, BAR_BG);
 }
 
+static void format_time(time_t mtime, char *out, size_t size)
+{
+    struct tm t;
+    if (!localtime_r(&mtime, &t) || !strftime(out, size, "%Y-%m-%d %H:%M", &t)) base_copy_z(out, size, "—");
+}
+
 static void draw_row(int i, struct ui_rect area, int selected, int focused, void *arg)
 {
     (void)focused;
@@ -748,9 +815,7 @@ static void draw_row(int i, struct ui_rect area, int selected, int focused, void
     screen_text(c, r, cell, fg, bg);
     c += ws;
     if (e->mtime && !e->implicit) {
-        struct tm t;
-        localtime_r(&e->mtime, &t);
-        strftime(tm, sizeof tm, "%Y-%m-%d %H:%M", &t);
+        format_time(e->mtime, tm, sizeof tm);
         screen_text(c + 1, r, tm, fg, bg);
     }
     c += wm;
@@ -799,7 +864,10 @@ static void sync_app(struct ui_app *app, void *arg)
         char a[32], b[32];
         int marked = 0;
         long long bytes = 0;
-        for (int i = 1; i < nnodes; i++) if (nodes[i].marked) { marked++; bytes += nodes[i].size; }
+        for (int i = 1; i < nnodes; i++) if (nodes[i].marked) {
+            marked++;
+            bytes += nodes[i].size > LLONG_MAX - bytes ? LLONG_MAX - bytes : nodes[i].size;
+        }
         if (marked) {
             text_human_size(bytes, a, sizeof a);
             snprintf(status_buf, sizeof status_buf, P_("%d entry marked (%s)", "%d entries marked (%s)", marked), marked, a);
@@ -835,7 +903,7 @@ static int preview_dir(char *out, size_t size, int seq)
  * viewer), ARC_EXTERNAL (its application), or ARC_OPEN_WITH (home asks). */
 static void open_entry(int command)
 {
-    char path[PATH_MAX], dir[PATH_MAX], key[PATH_MAX], title[PATH_MAX + 32], type[OPEN_TYPE], names[8][OPEN_NAME];
+    char path[PATH_MAX], dir[PATH_MAX], key[ARCHIVE_LINE], title[PATH_MAX + 32], type[OPEN_TYPE], names[8][OPEN_NAME];
     const char *with = command == ARC_OPEN_WITH ? "ask" : NULL;
     if (main_app.list_sel >= nrows) return;
     struct node *e = &nodes[rows[main_app.list_sel]];
@@ -851,9 +919,8 @@ static void open_entry(int command)
     int len = snprintf(path, sizeof path, "%s/%s", dir, base_path_name(key));
     if (len < 0 || len >= (int)sizeof path) return;
     if (command == ARC_PREVIEW) {
-        base_fsuid(1, user_uid, user_gid);
-        int typed = open_type(path, type, sizeof type) == 0;
-        base_fsuid(0, user_uid, user_gid);
+        int user = base_user_enter();
+        int typed = user >= 0 && base_user_leave(user, open_type(path, type, sizeof type)) == 0;
         int n = typed ? open_candidates(type, names, 8) : 0;
         for (int i = 0; i < n && !with; i++)
             if (!strncmp(names[i], OPEN_PROGRAM, strlen(OPEN_PROGRAM))) with = names[i];
@@ -936,21 +1003,22 @@ static int dialog_on_action(int id, int key, int mods, int dir, void *arg)
     struct creation *c = ctx->c;
     int activate = key == '\n' || key == K_POINTER;
     switch (id) {
-    case EX_DEST:
-        if (activate) pick_path(x->dest, NULL, 1, _("Extract to: o chooses the selected folder."), x->dest, sizeof x->dest);
-        else if (key == K_F1 + 1) edit_text(_("Destination:"), x->dest, sizeof x->dest, 0, NULL);
-        else return 1;
+    case EX_DEST: case CR_FOLDER: {
+        int extract = id == EX_DEST;
+        char *dest = extract ? x->dest : c->folder;
+        size_t size = extract ? sizeof x->dest : sizeof c->folder;
+        if (activate) pick_path(dest, NULL, 1, extract ? _("Extract to: o chooses the selected folder.") :
+                               _("Create in: o chooses the selected folder."), dest, size);
+        else if (extract && key == K_F1 + 1) edit_text(_("Destination:"), dest, size, 0, NULL);
+        else return extract;
         break;
+    }
     case EX_SUB:
         if (key == ' ') { x->use_sub = !x->use_sub; return 1; }
         if (!activate) return 0;
         if (edit_text(_("Subfolder:"), x->sub, sizeof x->sub, 0, NULL)) x->use_sub = 1;
         break;
     case EX_SCOPE: return !ctx->can_select && (key == ' ' || activate || dir);
-    case CR_FOLDER:
-        if (!activate) return 0;
-        pick_path(c->folder, NULL, 1, _("Create in: o chooses the selected folder."), c->folder, sizeof c->folder);
-        break;
     case CR_TYPE: {
         if (!activate && !dir) return 0;
         enum { ntypes = sizeof archive_types / sizeof *archive_types - 1 };
@@ -985,8 +1053,9 @@ static int dialog_on_action(int id, int key, int mods, int dir, void *arg)
         char text[32];
         snprintf(text, sizeof text, "%lld", c->volume_mb);
         if (edit_text(_("Volume size (MB):"), text, sizeof text, 0, NULL)) {
-            long long mb = atoll(text);
-            if (mb > 0) { c->volume_mb = mb; c->volumes = 1; }
+            long long mb;
+            if (decimal(text, &mb) && mb > 0 && mb <= LLONG_MAX / 1000000) { c->volume_mb = mb; c->volumes = 1; }
+            else ui_notice_set(&notice, THEME_ERROR, "%s", _("Invalid volume size."));
         }
         break;
     }
@@ -1016,10 +1085,7 @@ static int dialog_validate(void *arg)
         ui_notice_set(&notice, THEME_ERROR, "%s", _("The archive needs a name (without /)."));
         return 0;
     }
-    base_fsuid(1, user_uid, user_gid);
-    int there = lstat(path, &st) == 0;
-    base_fsuid(0, user_uid, user_gid);
-    if (there) { ui_notice_set(&notice, THEME_ERROR, _("%s is there already."), base_path_name(path)); return 0; }
+    if (base_user_stat(path, &st, 1) == 0) { ui_notice_set(&notice, THEME_ERROR, _("%s is there already."), base_path_name(path)); return 0; }
     if (t->password == 2 && c->password[0] && access(ARCHIVE_7Z, X_OK) != 0) {
         ui_notice_set(&notice, THEME_ERROR, "%s", _("A 7z archive with a password needs 7-Zip (settings: Optional Components)."));
         return 0;
@@ -1076,9 +1142,9 @@ static void extraction_defaults(struct extraction *x, int selected)
 {
     memset(x, 0, sizeof *x);
     archive_dir_of(arc.path, x->dest, sizeof x->dest);
-    int single_folder = nodes[0].kids == 1 && nodes[nodes[0].first].type == 'd';
+    int single_folder = nnodes && nodes[0].kids == 1 && nodes[nodes[0].first].type == 'd';
     snprintf(x->sub, sizeof x->sub, "%s", single_folder ? nodes[nodes[0].first].name : arc.stem);
-    x->use_sub = nodes[0].kids > 1;
+    x->use_sub = nnodes && nodes[0].kids > 1;
     x->selected = selected;
     x->preserve = 1;
 }
@@ -1087,18 +1153,20 @@ static void extraction_defaults(struct extraction *x, int selected)
  * When bytes is non-NULL, estimate progress over the complete selection, including descendants. */
 static int chosen_entries(char **keys, long long *bytes)
 {
-    int n = 0, any = 0, current = main_app.list_sel < nrows ? rows[main_app.list_sel] : -1;
-    for (int i = 1; i < nnodes; i++) {
-        if (nodes[i].marked) { any = 1; if (n < 500) keys[n++] = nodes[i].key; }
+    int n = 0, current = main_app.list_sel < nrows ? rows[main_app.list_sel] : -1;
+    for (int i = 1; i < nnodes; i++) if (nodes[i].marked) {
+        if (n == 500) return -1;
+        keys[n++] = nodes[i].key;
     }
-    if (!n && current >= 0) keys[n++] = nodes[current].key;
+    int any = n > 0;
+    if (!any && current >= 0) keys[n++] = nodes[current].key;
     keys[n] = NULL;
     if (bytes) {
         long long sum = 0;
         for (int i = 1; i < nnodes; i++) {
             if (nodes[i].type == 'd') continue;
             for (int k = i; k > 0; k = nodes[k].parent) {
-                if (any ? nodes[k].marked : k == current) { sum += nodes[i].size > 0 ? nodes[i].size : 0; break; }
+                if (any ? nodes[k].marked : k == current) { sum += nodes[i].size; break; }
             }
         }
         *bytes = sum;
@@ -1119,14 +1187,16 @@ static int extract_with(const struct extraction *x, int batch_direct)
     args[n++] = arc.path;
     args[n++] = (char *)x->dest;
     args[n] = NULL;
-    if (x->selected) chosen_entries(args + n, &j.total);
-    else j.total = arc.bytes;
+    if (x->selected && chosen_entries(args + n, &j.total) < 0)
+        return show_details(_("Extraction failed."), NULL, 0, NULL, _("Too many files were selected."));
+    if (!x->selected) j.total = arc.bytes;
     snprintf(title, sizeof title, _("Extracting %s..."), base_path_name(arc.path));
     run_worker(&j, title, args, NULL);
     int nw = finish_job(&j, _("Extracted with warnings."), !batch_direct && j.status == WORKER_NO_PASSWORD
                         ? _("No password: nothing extracted.") : _("Extraction failed."));
     if (batch_direct) return j.status;
-    if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Extracted to %s (%d warning).", "Extracted to %s (%d warnings).", nw), j.done, nw);
+    if (j.status == WORKER_PARTIAL) ui_notice_set(&notice, THEME_ERROR, _("Extraction incomplete: some files were extracted to %s."), j.done);
+    else if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Extracted to %s (%d warning).", "Extracted to %s (%d warnings).", nw), j.done, nw);
     else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("Extracted to %s."), j.done);
     else ui_notice_set(&notice, THEME_ERROR, "%s", j.status == WORKER_CANCELLED ? _("Extraction cancelled.") : _("Extraction failed."));
     return j.status;
@@ -1180,7 +1250,13 @@ static int create_with(const struct creation *c, const char *dir, char **names, 
         return WORKER_FAILED;
     args[k++] = "create";
     if (archive_types[c->type].lmax) { snprintf(level, sizeof level, "%d", c->level); args[k++] = "-l"; args[k++] = level; }
-    if (c->volumes) { snprintf(vol, sizeof vol, "%lld", c->volume_mb * 1000 * 1000); args[k++] = "-v"; args[k++] = vol; }
+    if (c->volumes) {
+        if (c->volume_mb <= 0 || c->volume_mb > LLONG_MAX / 1000000)
+            return show_details(_("The archive could not be made."), NULL, 0, NULL, _("Invalid volume size."));
+        snprintf(vol, sizeof vol, "%lld", c->volume_mb * 1000000);
+        args[k++] = "-v";
+        args[k++] = vol;
+    }
     if (c->password[0]) args[k++] = "-P";
     if (c->encrypt_list) args[k++] = "-H";
     args[k++] = path;
@@ -1196,6 +1272,12 @@ static int create_with(const struct creation *c, const char *dir, char **names, 
 
 /* What files_pick chose to add: a file or a folder (asked first). 1 with
  * its folder in dir and its name in name. */
+static void archive_folder(char *out, size_t size)
+{
+    if (arc.path[0]) archive_dir_of(arc.path, out, size);
+    else base_copy_z(out, size, user_home);
+}
+
 static int pick_to_add(char *dir, size_t dsize, char *name, size_t nsize)
 {
     const char *items[] = { _("Add a file..."), _("Add a folder..."), NULL };
@@ -1203,8 +1285,7 @@ static int pick_to_add(char *dir, size_t dsize, char *name, size_t nsize)
     int got = ui_menu(2, 2, items);
     if (got == UI_MENU_QUIT) { quit = 1; return 0; }
     if (got < 0) return 0;
-    if (arc.path[0]) archive_dir_of(arc.path, from, sizeof from);
-    else base_copy_z(from, sizeof from, user_home);
+    archive_folder(from, sizeof from);
     if (!pick_path(from, NULL, got,
                    got ? _("Add: o chooses the selected folder.") : _("Add: Enter chooses the selected file."),
                    out, sizeof out)) return 0;
@@ -1218,9 +1299,8 @@ static int pick_to_add(char *dir, size_t dsize, char *name, size_t nsize)
 static void absolute(const char *path, char *out, size_t size)
 {
     char real[PATH_MAX];
-    base_fsuid(1, user_uid, user_gid);
-    int ok = realpath(path, real) != NULL;
-    base_fsuid(0, user_uid, user_gid);
+    int user = base_user_enter();
+    int ok = user >= 0 && base_user_leave(user, realpath(path, real) != NULL);
     snprintf(out, size, "%s", ok ? real : path);
 }
 
@@ -1236,8 +1316,7 @@ static int invoke_command(int id, void *arg)
     switch (id) {
     case ARC_OPEN: {
         char from[PATH_MAX], out[PATH_MAX];
-        if (arc.path[0]) archive_dir_of(arc.path, from, sizeof from);
-        else base_copy_z(from, sizeof from, user_home);
+        archive_folder(from, sizeof from);
         if (!pick_path(from, arc.path[0] ? base_path_name(arc.path) : NULL, 0,
                        _("Open an archive: Enter chooses it."), out, sizeof out)) break;
         filter[0] = '\0';
@@ -1247,8 +1326,7 @@ static int invoke_command(int id, void *arg)
     case ARC_NEW: {
         struct creation c = { .level = archive_types[0].ldef, .volume_mb = 100 };
         char dir[PATH_MAX], name[NAME_MAX + 1], made[PATH_MAX];
-        if (arc.path[0]) archive_dir_of(arc.path, c.folder, sizeof c.folder);
-        else base_copy_z(c.folder, sizeof c.folder, user_home);
+        archive_folder(c.folder, sizeof c.folder);
         base_copy_z(c.name, sizeof c.name, _("Archive"));
         if (!archive_dialog(&(struct dialog_ctx){ .c = &c }, _("New archive"))) break;
         /* As Ark's: written when something is added to it. */
@@ -1280,7 +1358,7 @@ static int invoke_command(int id, void *arg)
     }
     case ARC_ADD: {
         struct job j = { 0 };
-        char dir[PATH_MAX], name[NAME_MAX + 1], inside[PATH_MAX], title[PATH_MAX + 32];
+        char dir[PATH_MAX], name[NAME_MAX + 1], inside[ARCHIVE_LINE], title[PATH_MAX + 32];
         if (!pick_to_add(dir, sizeof dir, name, sizeof name)) break;
         base_copy_z(inside, sizeof inside, !e ? "" : e->type == 'd' ? e->key : nodes[e->parent].key);
         char *args[7] = { "add" };
@@ -1304,7 +1382,8 @@ static int invoke_command(int id, void *arg)
         args[0] = "delete";
         args[1] = arc.path;
         int n = chosen_entries(args + 2, &selected_bytes);
-        if (n == 0) break;
+        if (n < 0) ui_notice_set(&notice, THEME_ERROR, "%s", _("Too many files were selected."));
+        if (n <= 0) break;
         snprintf(question, sizeof question, P_("Remove %d entry from the archive?", "Remove %d entries from the archive?", n), n);
         if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = question, .on_help = help_screen, .quit_flag = &quit }) != 1) break;
         j.total = arc.bytes > selected_bytes ? arc.bytes - selected_bytes : 0;
@@ -1336,10 +1415,11 @@ static int invoke_command(int id, void *arg)
         char a[32], b[32], when[64] = "", type[OPEN_TYPE] = "", kind[300], vols[16], count[128], ratio[32];
         if (!arc.path[0]) break;
         run_worker(&j, _("Reading the archive..."), (char *[]){ "hash", arc.path, NULL }, NULL);
-        base_fsuid(1, user_uid, user_gid);
-        if (stat(arc.path, &st) == 0) strftime(when, sizeof when, "%Y-%m-%d %H:%M", localtime(&st.st_mtime));
-        if (open_type(arc.path, type, sizeof type) != 0) type[0] = '\0';
-        base_fsuid(0, user_uid, user_gid);
+        int user = base_user_enter();
+        if (user >= 0) {
+            if (stat(arc.path, &st) == 0) format_time(st.st_mtime, when, sizeof when);
+            if (base_user_leave(user, open_type(arc.path, type, sizeof type)) != 0) type[0] = '\0';
+        }
         text_human_size(arc.bytes, a, sizeof a);
         text_human_size(arc.packed, b, sizeof b);
         snprintf(kind, sizeof kind, "%s%s%s", arc.format, arc.filters[0] ? ", " : "", arc.filters);
@@ -1361,7 +1441,7 @@ static int invoke_command(int id, void *arg)
             { .key = _("MD5 hash:"), .value = j.hashes[0] }, { .key = _("SHA-1 hash:"), .value = j.hashes[1] },
             { .key = _("SHA-256 hash:"), .value = j.hashes[2] },
         };
-        show_details(_("Properties"), kv, sizeof kv / sizeof *kv, NULL);
+        show_details(_("Properties"), kv, sizeof kv / sizeof *kv, NULL, NULL);
         break;
     }
     case ARC_FIND: if (edit_text(_("Find:"), filter, sizeof filter, 0, &main_app)) build_rows(-1); break;
@@ -1440,26 +1520,18 @@ static int app_event(struct ui_app *app, enum ui_app_event ev, int index, int ke
 
 /* ---- What the file manager asks for ---- */
 
-/* A batch that ends here: why, shown until a key. Its exit status. */
-static int batch_failed(const char *title, const char *why)
-{
-    struct job j = { 0 };
-    base_copy_z(j.error, sizeof j.error, why);
-    show_details(title, NULL, 0, &j);
-    return 1;
-}
-
 /* Ark's batch extraction: each archive into its folder (autodestination) or
  * destination, a subfolder as "Extract here" decides (autosubfolder); with
  * dialog, the extraction dialog first. */
 static int batch_extract(char **files, int n, int dialog, int autosub, const char *destination)
 {
+    int result = 0;
     for (int i = 0; i < n; i++) {
         char path[PATH_MAX];
         struct extraction x = { .preserve = 1, .auto_sub = autosub };
         absolute(files[i], path, sizeof path);
         if (dialog) {
-            if (load_archive(path) < 0) return batch_failed(_("The archive could not be opened."), msg);
+            if (load_archive(path) < 0) return show_details(_("The archive could not be opened."), NULL, 0, NULL, msg);
             extraction_defaults(&x, 0);
         } else {
             base_copy_z(arc.path, sizeof arc.path, path);
@@ -1469,9 +1541,10 @@ static int batch_extract(char **files, int n, int dialog, int autosub, const cha
         if (destination) base_copy_z(x.dest, sizeof x.dest, destination);
         if (dialog && !archive_dialog(&(struct dialog_ctx){ .x = &x }, _("Extract"))) return 2;
         int status = extract_with(&x, !dialog);
-        if (status != WORKER_DONE) return status == WORKER_CANCELLED ? 2 : 1;
+        if (status == WORKER_PARTIAL) result = ARCHIVE_BATCH_PARTIAL;
+        else if (status != WORKER_DONE) return status == WORKER_CANCELLED ? 2 : 1;
     }
-    return 0;
+    return result;
 }
 
 /* Ark's --add-to ARCHIVE (made, or added to if it is there), --add (its
@@ -1488,7 +1561,7 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
         absolute(files[i], path, sizeof path);
         archive_dir_of(path, i ? other : dir, PATH_MAX);
         if (i && strcmp(other, dir) != 0)
-            return batch_failed(_("Nothing was compressed."), _("The files to compress are to be in one folder."));
+            return show_details(_("Nothing was compressed."), NULL, 0, NULL, _("The files to compress are to be in one folder."));
         base_copy_z(name_of[i], sizeof name_of[i], base_path_name(path));
         names[i] = name_of[i];
     }
@@ -1498,10 +1571,7 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
     base_copy_z(c.name, sizeof c.name, name);
     if (add_to) {
         absolute(add_to, path, sizeof path);
-        base_fsuid(1, user_uid, user_gid);
-        int there = stat(path, &st) == 0;
-        base_fsuid(0, user_uid, user_gid);
-        if (there) {
+        if (base_user_stat(path, &st, 0) == 0) {
             struct job j = { 0 };
             char *args[510] = { "add", path, dir };
             memcpy(args + 3, names, (size_t)n * sizeof *names);
@@ -1522,7 +1592,7 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
             char why[512];
             if (!add_to) return 1;
             snprintf(why, sizeof why, _("%s: not a kind of archive that can be written."), c.name);
-            return batch_failed(_("Nothing was compressed."), why);
+            return show_details(_("Nothing was compressed."), NULL, 0, NULL, why);
         }
         c.type = (int)(type - archive_types);
         c.level = type->ldef;
@@ -1530,10 +1600,8 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
             char want[NAME_MAX + 1];
             size_t used = base_copy_z(want, sizeof want, name);
             base_copy_z(want + used, sizeof want - used, type->suffix);
-            base_fsuid(1, user_uid, user_gid);
-            int ok = archive_suggest_name(dir, want, c.name, sizeof c.name) == 0;
-            base_fsuid(0, user_uid, user_gid);
-            if (!ok) return 1;
+            int user = base_user_enter();
+            if (user < 0 || base_user_leave(user, archive_suggest_name(dir, want, c.name, sizeof c.name)) < 0) return 1;
         }
     } else if (dialog && !archive_dialog(&(struct dialog_ctx){ .c = &c }, _("Compress"))) {
         return 2;
@@ -1576,7 +1644,6 @@ int main(int argc, char **argv)
     struct passwd *pw = getpwuid(geteuid() == 0 ? ARCHIVE_USER : geteuid());
     if (!pw || !pw->pw_dir) return 1;
     user_uid = pw->pw_uid;
-    user_gid = pw->pw_gid;
     base_copy_z(user_home, sizeof user_home, pw->pw_dir);
     screen_open(BASE_FONT);
     keys_open();

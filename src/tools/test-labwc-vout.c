@@ -3,29 +3,35 @@
  *   test-labwc-vout [--hold] NAME only|extend WIDTH HEIGHT MILLIHERTZ [SECONDS]
  * It asks labwc-control for the output, gives it that mode ("mode ok"), and
  * counts for SECONDS the frames a surface that always changes gets there:
- * "rate HZ ok", or "high" (above what was asked) or "low" (under nine
- * tenths). It holds the output until it is killed. With --hold it asks process
- * 1 for the display first (base_display_hold) and prints what that says
- * ("ready", "locked", ...), and "pointer" for each motion of the pointer there;
- * a line "WIDTH HEIGHT MILLIHERTZ" of standard input is another mode, answered
- * by one more "mode ok".
+ * "rate HZ ok", or "high" (half a percent above what was asked) or "low" (two
+ * below). It holds the output until it is killed; a line "WIDTH HEIGHT
+ * MILLIHERTZ" of standard input is another mode, answered by one more "mode
+ * ok". With --hold it asks process 1 for the display first (base_display_hold)
+ * and gives it a view's screen of each size; it prints what process 1 says
+ * ("ready", "front host", "locked", ...), "picture WIDTH HEIGHT PIXELS" for
+ * each other picture there, with how many are not black, and "pointer" for each
+ * motion of the pointer on the output.
  *   test-labwc-vout --panel LOG
- * stands for the program that sends the desktop: started by process 1 on a
- * screen (under the name of the program for links, for its hold), it asks for
- * BASE_HOLD_DESKTOP at once and at every Enter, draws a counter, and writes to
- * LOG "pid N", "shown" when it is given its screens, "hold N" as the hold
- * changes, "key C" and "pointer". Ctrl+Q ends it. */
+ * is a program on the screen that process 1 starts it on. Under the name of the
+ * program for links it stands for that one. It draws the last key and whether
+ * the keyboard is here, and writes to LOG "pid N", "shown" when it is given its
+ * screen, "keys here" or "keys there", "key C" and "pointer". Enter goes where
+ * home is; Ctrl+Q ends it. */
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
 #include "base.h"
+#include "internal.h"
 #include "session.h"
+#include "view-screen.h"
 #include "wl-client.h"
 #include "wl-output.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -95,7 +101,7 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
         wl_bind_once(r, name, iface, version, &zwlr_layer_shell_v1_interface, 1, &shell, NULL, NULL) ||
         wl_heads_bind(&heads, r, name, iface, version)) return;
     if (!strcmp(iface, wl_output_interface.name) && noutputs < sizeof outputs / sizeof *outputs &&
-        wl_output_watch(&outputs[noutputs], r, name, version, NULL, NULL) == 0) noutputs++;
+        wl_output_watch(&outputs[noutputs], r, name, version) == 0) noutputs++;
 }
 
 static void global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
@@ -183,7 +189,43 @@ static void cover(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t seri
     wl_surface_commit(surface);
 }
 
-/* Until it is killed: what process 1 and the pointer say, and other modes. */
+static struct { struct view_screen_header *head; uint32_t w, h; size_t size; int event; uint64_t hash; } screen = { .event = -1 };
+
+static int screen_offer(int process1, int w, int h)
+{
+    const struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = (uint32_t)w, .height = (uint32_t)h, .stride = (uint32_t)w * 4 };
+    if (screen.head) munmap(screen.head, screen.size);
+    base_close(screen.event);
+    screen.w = head.width;
+    screen.h = head.height;
+    screen.size = VIEW_SCREEN_PIXELS + (size_t)head.stride * head.height;
+    screen.event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int memfd = base_memfd_sealed("test-view", screen.size, NULL);
+    if (memfd < 0 || pwrite(memfd, &head, sizeof head, 0) != (ssize_t)sizeof head) return -1;
+    void *map = mmap(NULL, screen.size, PROT_READ, MAP_SHARED, memfd, 0);
+    screen.head = map == MAP_FAILED ? NULL : map;
+    char line[48];
+    int len = snprintf(line, sizeof line, "view-screen %d %d 1000", w, h);
+    int rc = screen.head ? base_packet_send(process1, line, (size_t)len, (int[]){ memfd, screen.event }, 2, 0) : -1;
+    close(memfd);
+    return rc;
+}
+
+/* A picture drawn on meanwhile is left: its event is still to come. */
+static void screen_look(void)
+{
+    uint64_t events, hash = 14695981039346656037ULL;
+    uint32_t seq, lit = 0;
+    if (read(screen.event, &events, sizeof events) < 0 || !view_screen_copy_begin(screen.head, &seq)) return;
+    const uint32_t *px = (const uint32_t *)((const char *)screen.head + VIEW_SCREEN_PIXELS);
+    hash = base_fnv1a(hash, px, screen.size - VIEW_SCREEN_PIXELS);
+    for (size_t i = 0; i < (size_t)screen.w * screen.h; i++) lit += (px[i] & 0xFFFFFF) != 0;
+    if (!view_screen_copy_end(screen.head, seq) || hash == screen.hash) return;
+    screen.hash = hash;
+    printf("picture %u %u %u\n", screen.w, screen.h, lit);
+}
+
+/* Until it is killed: what process 1 and the pointer say, the pictures, and other modes. */
 static int watch(struct wl_display *display, struct wl_output *output, const char *name, int process1)
 {
     int modes = STDIN_FILENO;
@@ -197,24 +239,25 @@ static int watch(struct wl_display *display, struct wl_output *output, const cha
     zwlr_layer_surface_v1_add_listener(layer, &listener, NULL);
     wl_surface_commit(surface);
     for (;;) {
-        struct pollfd p[3] = { { process1, POLLIN, 0 }, { .fd = -1 }, { modes, POLLIN, 0 } };
+        struct pollfd p[4] = { { process1, POLLIN, 0 }, { .fd = -1 }, { modes, POLLIN, 0 }, { screen.event, POLLIN, 0 } };
         int prepared;
         while ((prepared = wl_poll_prepare(display, &p[1])) > 0 && wl_display_dispatch_pending(display) >= 0) {}
         if (prepared) return fail("the compositor went");
-        int ready = poll(p, 3, -1);
+        int ready = poll(p, 4, -1);
         if (wl_poll_finish(display, p[1].revents, ready) < 0 || wl_display_dispatch_pending(display) < 0)
             return fail("the compositor went");
-        char line[32];
+        char line[128];
         ssize_t n = p[0].revents ? recv(process1, line, sizeof line - 1, MSG_DONTWAIT) : -1;
         if (p[0].revents && n <= 0) return fail("process 1 ended the hold");
         if (n > 0) printf("%.*s\n", (int)n, line);
+        if (p[3].revents) screen_look();
         if (!p[2].revents) continue;
         int w, h, mhz;
         n = read(modes, line, sizeof line - 1);
         line[n > 0 ? n : 0] = '\0';
         if (n <= 0) modes = -1;
-        else if (sscanf(line, "%d %d %d", &w, &h, &mhz) != 3 || mode_set(display, name, w, h, mhz) < 0)
-            return fail("the mode was refused");
+        else if (sscanf(line, "%d %d %d", &w, &h, &mhz) != 3 || mode_set(display, name, w, h, mhz) < 0 ||
+                 screen_offer(process1, w, h) < 0) return fail("the mode was refused");
         else puts("mode ok");
     }
 }
@@ -222,6 +265,7 @@ static int watch(struct wl_display *display, struct wl_output *output, const cha
 static int panel(const char *path)
 {
     enum { BG = 0x101820, FG = 0xD0D0D0 };
+    int had = -1, typed = '-';
     FILE *out = fopen(path, "a");
     if (!out) return fail(path);
     setvbuf(out, NULL, _IOLBF, 0);
@@ -229,20 +273,19 @@ static int panel(const char *path)
     screen_direct_only();
     if (!screen_open(BASE_FONT)) return 1;
     keys_open();
-    enum base_hold was = BASE_HOLD_NONE;
-    (void)base_session_hold(BASE_HOLD_DESKTOP);
-    for (unsigned count = 0;; count++) {
-        int key = key_poll_timeout(-1, 200);
-        if (key == K_SHOWN) {
-            fprintf(out, "shown\n");
-            screen_fill(0, 0, screen_cols(), screen_rows(), BG);
-        } else if (key == '\n') (void)base_session_hold(BASE_HOLD_DESKTOP);
+    (void)base_session_hold(BASE_HOLD_BACKGROUND);
+    for (;;) {
+        int key = key_poll_timeout(-1, 200), fd, here = keys_fds(&fd, 1) > 0;
+        if (key == K_SHOWN) fprintf(out, "shown\n");
+        else if (key == '\n') control_send_fields(control_fd(), (const char *const[]){ "home", NULL });
         else if (key == K_POINTER) fprintf(out, "pointer\n");
         else if (key_action(key, keys_modifiers()) == ACT_QUIT) return 0;
-        else if (key > ' ' && key < 127) fprintf(out, "key %c\n", key);
-        if (base_session_held() != was) fprintf(out, "hold %d\n", (int)(was = base_session_held()));
+        else if (key > ' ' && key < 127) fprintf(out, "key %c\n", typed = key);
+        else if (here == had) continue;
+        if (here != had) fprintf(out, "keys %s\n", (had = here) ? "here" : "there");
         char text[64];
-        snprintf(text, sizeof text, "panel %u, keys: %s   ", count, was == BASE_HOLD_DESKTOP ? "the desktop" : "here");
+        snprintf(text, sizeof text, "last key %c, keys %s", typed, here ? "here" : "there");
+        screen_fill(0, 0, screen_cols(), screen_rows(), BG);
         screen_text(2, 4, text, FG, BG);
         screen_flush();
     }
@@ -299,9 +342,15 @@ int main(int argc, char **argv)
         wl_surface_commit(surface);
         while (last - first < wanted) if (wl_display_dispatch(display) < 0) return fail("the compositor went");
         double rate = (frames - 1) / (last - first), asked = mhz / 1e3;
-        /* One percent: the first frame of the count may have been late. */
-        printf("rate %.2f %s\n", rate, rate > asked * 1.01 ? "high" : rate < asked * 0.9 ? "low" : "ok");
+        /* A clock of whole milliseconds is one percent off at 90 Hz, four at 60; a lost frame is not the clock's. */
+        printf("rate %.3f %s\n", rate, rate > asked * 1.005 ? "high" : rate < asked * 0.98 ? "low" : "ok");
     }
+    if (process1 >= 0 && screen_offer(process1, atoi(argv[3]), atoi(argv[4])) < 0) return fail("no screen for process 1");
     if (process1 >= 0) return watch(display, output, name, process1);
+    int w, h;
+    while (scanf("%d %d %d", &w, &h, &mhz) == 3) {
+        if (mode_set(display, name, w, h, mhz) < 0) return fail("the mode was refused");
+        puts("mode ok");
+    }
     for (;;) pause();
 }

@@ -225,7 +225,7 @@ int main(void)
     puts("PASS touch: a tap clicks where it went down, a near second one double-clicks, the cursor hides");
 
     touch_down(1, 400, 400, 40, 40);
-    touch_motion(1, 405, 402, 40.5, 40.2); /* within 3 mm: still */
+    touch_step(0, 1, 405, 402, 40.5, 40.2); /* within 3 mm: still */
     touch_timer();
     assert(touch_state == TOUCH_HELD && !pointer_next());
     touch_up(1);
@@ -237,24 +237,24 @@ int main(void)
 
     touch_down(0, 400, 400, 40, 40);
     touch_timer();
-    touch_motion(0, 429, 400, 42.9, 40); /* still short of 3 mm */
+    touch_step(0, 0, 429, 400, 42.9, 40); /* still short of 3 mm */
     assert(touch_state == TOUCH_HELD && !pointer_next());
-    touch_motion(0, 430, 400, 43, 40);
+    touch_step(0, 0, 430, 400, 43, 40);
     e = next();
     assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1 && e.buttons == 1 && e.x == 400 && e.y == 400);
     e = next();
     assert(!e.button && !e.wheel && !e.gesture && e.buttons == 1 && e.x == 430 && e.y == 400);
     touch_down(1, 500, 400, 50, 40);
-    touch_motion(1, 510, 420, 51, 42);
+    touch_step(0, 1, 510, 420, 51, 42);
     assert(touch_state == TOUCH_DRAG && touches[1].down && !pointer_next());
-    touch_motion(0, 440, 420, 44, 42);
+    touch_step(0, 0, 440, 420, 44, 42);
     e = next();
     assert(!e.button && !e.wheel && !e.gesture && e.buttons == 1 && e.x == 440 && e.y == 420);
     touch_up(0);
     e = next();
     assert(e.button == BTN_LEFT && !e.pressed && !e.buttons && !e.cancelled && e.x == 440 && e.y == 420);
     assert(touch_state == TOUCH_DONE && !pointer_next());
-    touch_motion(1, 540, 440, 54, 44);
+    touch_step(0, 1, 540, 440, 54, 44);
     touch_up(1);
     assert(touch_state == TOUCH_IDLE && !pointer_next());
     puts("PASS touch: a hold then drag selects from the origin and ignores other fingers until they lift");
@@ -268,7 +268,7 @@ int main(void)
     touch_down(0, 400, 400, 40, 40);
     assert(touch_tap_drag && !pointer_next());
     /* The same origin would make this a double click without resetting the count. */
-    touch_motion(0, 400, 430, 40, 43);
+    touch_step(0, 0, 400, 430, 40, 43);
     e = next();
     assert(e.button == BTN_LEFT && e.pressed && e.clicks == 1 && e.buttons == 1 && e.x == 400 && e.y == 400);
     e = next();
@@ -286,7 +286,7 @@ int main(void)
     struct pollfd ready = { .fd = timer_fd, .events = POLLIN };
     assert(timer_armed && timerfd_settime(timer_fd, TFD_TIMER_ABSTIME, &due, NULL) == 0);
     assert(poll(&ready, 1, -1) == 1 && (ready.revents & POLLIN));
-    touch_motion(0, 330, 400, 33, 40); /* motion is handled before the poller's timer callback */
+    touch_step(0, 0, 330, 400, 33, 40); /* motion is handled before the poller's timer callback */
     next(); next();
     touch_reset();
     e = next();
@@ -308,12 +308,12 @@ int main(void)
     puts("PASS touch: a ready hold timer is honored even when lift is handled first");
 
     touch_down(0, 500, 400, 50, 40);
-    touch_motion(0, 500, 420, 50, 42);
+    touch_step(0, 0, 500, 420, 50, 42);
     assert(!pointer_next()); /* 2 mm: not yet moving */
-    touch_motion(0, 500, 460, 50, 46);
+    touch_step(0, 0, 500, 460, 50, 46);
     e = next();
     assert(e.wheel == 3 && e.hwheel == 0 && e.x == 500 && e.y == 400 && !e.button); /* rows 19 to 22 */
-    touch_motion(0, 480, 440, 48, 44);
+    touch_step(0, 0, 480, 440, 48, 44);
     e = next();
     assert(e.wheel == -1 && e.hwheel == 2);
     touch_timer(); /* a hold timer after moving: nothing */
@@ -323,14 +323,14 @@ int main(void)
 
     touch_down(0, 300, 300, 30, 30);
     touch_down(1, 400, 300, 40, 30);
-    touch_motion(1, 410, 300, 41, 30);
+    touch_step(0, 1, 410, 300, 41, 30);
     px = 50; moved_delta(0, 0); /* a pinch is no motion to merge with */
     e = next();
     assert(e.gesture == GESTURE_PINCH && fabs(e.scale - 1.1) < 1e-9 && !e.button && !e.wheel);
     e = next();
     assert(!e.gesture && e.x == 50);
-    touch_motion(0, 300, 340, 30, 30.1);
-    touch_motion(1, 410, 340, 41, 30.1);
+    touch_step(0, 0, 300, 340, 30, 30.1);
+    touch_step(0, 1, 410, 340, 41, 30.1);
     int wheel = 0;
     while (pointer_next()) {
         assert(!pointer_last()->gesture && !pointer_last()->button);
@@ -426,13 +426,13 @@ int main(void)
     puts("PASS pinching cancels a pending finger scroll before its zoom event");
 
     touch_down(0, 200, 200, 20, 20);
-    touch_motion(0, 200, 260, 20, 26);
+    touch_step(0, 0, 200, 260, 20, 26);
     e = next();
     assert(e.gesture == GESTURE_SCROLL && e.scroll_source == SCROLL_TOUCH && e.scroll_phase == SCROLL_BEGIN &&
            e.scroll_fingers == 1 && e.x == 200 && e.y == 200);
     e = next();
     assert(e.wheel == 3 && e.scroll_source == SCROLL_TOUCH && e.scroll_phase == SCROLL_UPDATE && e.scroll_fingers == 1);
-    touch_motion(0, 200, 220, 20, 22);
+    touch_step(0, 0, 200, 220, 20, 22);
     e = next(); assert(e.wheel == -2 && e.scroll_fingers == 1);
     touch_up(0);
     e = next(); assert(e.scroll_phase == SCROLL_END && e.scroll_fingers == 1 && !pointer_next());
@@ -441,11 +441,11 @@ int main(void)
     puts("PASS single-finger touch scrolling reports direction reversal and exactly one release at its origin");
 
     touch_down(0, 300, 300, 30, 30);
-    touch_motion(0, 300, 360, 30, 36);
+    touch_step(0, 0, 300, 360, 30, 36);
     next(); next();
     touch_down(1, 400, 360, 40, 36);
     e = next(); assert(e.scroll_phase == SCROLL_CANCEL && e.scroll_fingers == 1);
-    touch_motion(0, 300, 400, 30, 40);
+    touch_step(0, 0, 300, 400, 30, 40);
     e = next(); assert(e.gesture == GESTURE_PINCH && !e.scroll_phase);
     e = next(); assert(e.scroll_phase == SCROLL_BEGIN && e.scroll_fingers == 2);
     e = next(); assert(e.scroll_phase == SCROLL_UPDATE && e.scroll_fingers == 2);
@@ -454,7 +454,7 @@ int main(void)
     touch_up(0);
     assert(!pointer_next());
     touch_down(0, 300, 300, 30, 30);
-    touch_motion(0, 300, 360, 30, 36);
+    touch_step(0, 0, 300, 360, 30, 36);
     next(); next();
     touch_reset();
     e = next(); assert(e.scroll_phase == SCROLL_CANCEL && e.scroll_source == SCROLL_TOUCH && !pointer_next());
@@ -464,11 +464,11 @@ int main(void)
 
     touch_down(0, 300, 300, 30, 30);
     touch_down(1, 400, 300, 40, 30);
-    touch_motion(0, 300, 340, 30, 30.1);
+    touch_step(0, 0, 300, 340, 30, 30.1);
     next(); next();
     touch_down(2, 500, 300, 50, 30);
     e = next(); assert(e.scroll_phase == SCROLL_CANCEL && e.scroll_fingers == 2);
-    touch_motion(0, 300, 400, 30, 30.2);
+    touch_step(0, 0, 300, 400, 30, 30.2);
     touch_up(0); touch_up(1); touch_up(2);
     assert(!pointer_next());
     touch_down(0, 200, 200, 20, 20);
@@ -485,7 +485,7 @@ int main(void)
     puts("PASS third-finger arrival cancels scrolling; opted-in taps and holds retain their button events");
 
     touch_down(0, 300, 300, 30, 30);
-    touch_motion(0, 300, 360, 30, 36);
+    touch_step(0, 0, 300, 360, 30, 36);
     assert(pointer_scroll_events(0) == 1); /* already queued boundaries disappear too */
     e = next(); assert(e.wheel == 3 && e.scroll_phase == SCROLL_UPDATE && !pointer_next());
     touch_up(0);
@@ -531,7 +531,7 @@ int main(void)
     assert(e.col == 96 && e.row == 26 && cursor_x == 480 && cursor_y == 270 && selected_fixture == 1);
     next();
     touch_down(0, 100, 100, 10, 10);
-    touch_motion(0, 100, 140, 10, 14); /* 80 of the panel's pixels: 4 of its rows */
+    touch_step(0, 0, 100, 140, 10, 14); /* 80 of the panel's pixels: 4 of its rows */
     e = next();
     assert(e.wheel == 4 && e.hwheel == 0 && e.output == 0 && e.x == 100 && e.y == 100);
     touch_up(0);
@@ -711,8 +711,30 @@ int main(void)
     assert(opened == 0);
     pointer_resume();
     assert(recv(channel[1], request, sizeof request, 0) == 8);
-    close(channel[0]); close(channel[1]);
     puts("PASS all frontend copies close, every original is revoked, resume requests fresh descriptors");
+
+    /* The next screen is a smaller one (a view's, at another size): the
+     * pointer is on it before anything moves it. */
+    px = 900.5; py = 100.5;
+    outs[0] = (struct screen_output){ .width = 640, .height = 480, .pixel_width = 640, .pixel_height = 480, .scale = 1 };
+    pointer_resume();
+    assert(recv(channel[1], request, sizeof request, 0) == 8);
+    assert(px == 639 && py == 100.5 && cursor_x == 639 && cursor_y == 100);
+    /* A mouse with absolute axes reaches every pixel of it and leaves it nowhere, whatever is beside it. */
+    static const struct { double nx, ny; int x, y; } points[] = {
+        { 0, 0, 0, 0 }, { 0.5, 0.25, 320, 120 }, { 32767 / 32768.0, 32767 / 32768.0, 639, 479 },
+    };
+    desk_fixture = 2;
+    for (size_t i = 0; i < sizeof points / sizeof *points; i++) {
+        absolute_area(&ax, &ay, &aw, &ah, &tr);
+        absolute_map_norm(points[i].nx, points[i].ny, ax, ay, aw, ah, tr, &px, &py);
+        moved_delta(0, 0);
+        e = next();
+        assert(!away && e.x == points[i].x && e.y == points[i].y && cursor_x == e.x && cursor_y == e.y);
+    }
+    desk_fixture = 0;
+    close(channel[0]); close(channel[1]);
+    puts("PASS a smaller screen at the next take has the pointer on it, an absolute mouse reaches its corners");
     puts("ALL PASSED");
     return 0;
 }

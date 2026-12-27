@@ -20,6 +20,7 @@ enum audio_test_stage { AUDIO_TEST_IDLE = 0, AUDIO_TEST_LEFT = 1, AUDIO_TEST_GAP
 struct audio_pw_bind;
 struct audio_pw;
 struct audio_state;
+struct pw_core;
 
 struct audio_node {
     uint32_t id, serial, device_id;
@@ -114,8 +115,17 @@ void audio_disconnect(struct audio_state *st);
 int audio_poll_fd(const struct audio_state *st);
 int audio_iterate(struct audio_state *st);
 int audio_sync_wait(struct audio_state *st, int timeout_ms);
+/* Wait up to timeout_ms per phase: graph sync, then the sink notification. */
+int audio_wait_default_sink(struct audio_state *st, int timeout_ms, const char *sink);
 int audio_set_prop(struct audio_state *st, uint32_t node_id, int is_mute, int val);
 int audio_set_default(struct audio_state *st, enum audio_node_kind kind, const char *node_name);
+/* The default output from now on, until the session manager chooses again: what
+ * it chose itself is overwritten, and nothing is stored (audio_set_default is
+ * a person's choice, which is). */
+int audio_set_current_sink(struct audio_state *st, const char *node_name);
+/* The connection, for a program with streams of its own on it (NULL without
+ * one). Its loop is st's: audio_iterate runs them, and they end with it. */
+struct pw_core *audio_pw_core(const struct audio_state *st);
 int audio_set_route(struct audio_state *st, uint32_t stream_id, const char *target);
 int audio_set_profile(struct audio_state *st, uint32_t dev_id, int32_t profile_idx);
 int audio_stream_start(struct audio_state *st, int is_monitor, uint32_t node_id, const char *node_name,

@@ -31,9 +31,21 @@ const char *jobj_str(struct json_object *obj, const char *key, const char *def);
 const char *jobj_str_strict(struct json_object *obj, const char *key);
 /* Require an integer in [min, max], returning 0 and optionally storing it, or -1. */
 int jobj_int_range(struct json_object *obj, const char *key, int64_t min, int64_t max, int64_t *out);
+/* Overwrite the named string values in place before releasing the object. */
+void jobj_cleanse_keys(struct json_object *obj, const char *const *keys, size_t n);
 int64_t jobj_int64(struct json_object *obj, const char *key, int64_t def);
 struct json_object *jobj_obj(struct json_object *obj, const char *key);
 struct json_object *jobj_arr(struct json_object *obj, const char *key);
+int jobj_arr_len(struct json_object *arr);
+/* Non-array, missing, non-string, or embedded NUL: empty string. */
+const char *jobj_arr_str(struct json_object *arr, int i);
+int jobj_arr_has(struct json_object *arr, const char *text);
+/* Copy nonempty strings to fixed-width rows; words_only rejects whitespace and overflow.
+ * An optional NULL-terminated fallback is used when no strings were copied. */
+int jobj_arr_copy_strs(struct json_object *arr, void *rows, size_t stride, int max,
+                       int words_only, const char *const *fallback);
+/* Capture stdout and parse a whole object on successful exit. */
+struct json_object *base_run_json(char *const argv[], char *buf, size_t size, int timeout_ms);
 
 /* Decode fields from obj (missing optional fields keep caller's preset value).
  * Returns 0 on success, -1 on missing required key or strict type/range error. */

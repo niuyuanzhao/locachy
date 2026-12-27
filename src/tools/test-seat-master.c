@@ -32,6 +32,8 @@ static int test_child_run(const struct base_child_spec *spec);
 #define mkdir test_mkdir
 #define base_sticky_dir test_sticky_dir
 #define base_child_run test_child_run
+static int test_udev_trigger(const struct base_child_spec *trigger, int timeout_ms, int settle_ms);
+#define base_udev_wait_and_trigger test_udev_trigger
 #define access test_access
 #define base_child_spawn test_child_spawn
 #define ioctl fake_ioctl
@@ -55,6 +57,7 @@ static int test_child_run(const struct base_child_spec *spec);
 #undef ioctl
 #undef base_child_spawn
 #undef access
+#undef base_udev_wait_and_trigger
 #undef base_child_run
 #undef base_sticky_dir
 #undef mkdir
@@ -94,10 +97,16 @@ static void test_say(const char *fmt, ...)
     vsnprintf(control_log, sizeof control_log, fmt, ap);
     va_end(ap);
 }
+static int test_udev_trigger(const struct base_child_spec *trigger, int timeout_ms, int settle_ms)
+{
+    assert(timeout_ms == 30000 && settle_ms == 5000);
+    return test_child_run(trigger);
+}
 static double fixture_uptime(void) { ticks += 0.02; return ticks; }
+static struct input_id device_id; /* the opened input device's, and whether it is a touch screen */
+static int device_direct;
 static int test_access(const char *path, int mode)
 {
-    if (fixture_socket[0] && !strcmp(path, "/run/udev/control")) return 0;
     return mode == X_OK && !strcmp(path, CONTROL_PROGRAM) ? 0 : access(path, mode);
 }
 static pid_t test_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup)
@@ -122,8 +131,8 @@ static pid_t test_child_spawn(const char *path, char *const argv[], const struct
 static int test_control_fd(void) { return mock_ctl; }
 static int test_control_send(int fd, const char *msg, size_t len, const int *fds, int n)
 {
-    if (fixture_socket[0]) return control_send(fd, msg, len, fds, n);
-    (void)fd; (void)fds;
+    if (fixture_socket[0] || fd == bar_keys) return control_send(fd, msg, len, fds, n);
+    (void)fds;
     assert(n == 0);
     if (len == 8 && !memcmp(msg, "released", 8)) releases++;
     else if (len == 14 && !memcmp(msg, "input-activity", 14)) activities++;
@@ -157,6 +166,15 @@ static int test_control_recv(int fd, char *msg, size_t size, int *fds, int *n)
 static int fake_ioctl(int fd, unsigned long request, ...)
 {
     (void)fd;
+    if (request == EVIOCGID || _IOC_NR(request) == _IOC_NR(EVIOCGPROP(0))) {
+        va_list ap;
+        va_start(ap, request);
+        void *out = va_arg(ap, void *);
+        va_end(ap);
+        if (request == EVIOCGID) memcpy(out, &device_id, sizeof device_id);
+        else if (device_direct) *(unsigned long *)out |= 1ul << INPUT_PROP_DIRECT;
+        return 0;
+    }
     if (request == DRM_IOCTL_SET_MASTER) {
         acquires++;
         if (acquire_fail) { errno = EBUSY; return -1; }
@@ -227,8 +245,34 @@ static void input_test(void)
     assert(send(bar[1], "activity", 8, 0) == 8);
     bar_reports(ctl[0]);
     assert(activities == 1);
-    close(bar[0]); close(bar[1]); bar_keys = -1;
     puts("PASS the bar's input activity goes to process 1 while the seat has input alone");
+
+    /* In a view the compositor is in front: its empty desktop says so and can be closed. */
+    desktop_wait_generation = 7;
+    assert(send(bar[1], "desktop-wait?", 13, 0) == 13);
+    bar_reports(ctl[0]);
+    char wait[32];
+    assert(recv(bar[1], wait, sizeof wait, 0) == 14 && !memcmp(wait, "desktop-wait\0007", 14));
+    desktop_wait_generation = 0;
+    close(bar[0]); close(bar[1]); bar_keys = -1;
+    puts("PASS a bar that starts anew in a view gets the empty desktop's panel again");
+
+    /* What the person at the other computer types there is not for the
+     * compositor's own devices; a touch screen is touched elsewhere. */
+    static const struct input_id viewer = BASE_VIEW_INPUT_ID, own = { .bustype = BUS_USB, .vendor = 1, .product = 1 };
+    device_id = viewer;
+    assert(device_refused(0) == EACCES);
+    device_id = own;
+    assert(device_refused(0) == 0);
+    device_direct = 1;
+    assert(device_refused(0) == EACCES);
+    seat_phase = SEAT_ACTIVE;
+    assert(device_refused(0) == 0);
+    device_id = viewer;
+    assert(device_refused(0) == EACCES);
+    seat_phase = SEAT_INPUT;
+    device_direct = 0;
+    puts("PASS no compositor opens the viewer's devices, nor in a view a touch screen that shows another program");
 
     seat_set_phase(ctl[0], SEAT_RELEASED);
     devs[ndevs++].is_drm = 0;
@@ -262,6 +306,29 @@ static void input_test(void)
     client_says(pair[1], pair[0], CLIENT_OPEN_SEAT);
     assert(client_heard(pair[1]) == SERVER_SEAT_OPENED && client_heard(pair[1]) == 0);
     puts("PASS the seat is enabled while it has the input alone");
+
+    /* A stalled partial header/payload never hangs seat or blocks release. */
+    client_rx_reset();
+    struct proto_header partial = { .opcode = CLIENT_OPEN_DEVICE, .size = 16 };
+    assert(send(pair[1], &partial, sizeof partial, 0) == sizeof partial);
+    assert(handle_client_msg(pair[0]) == 0 && client_rx.have == sizeof partial && client_rx.partial_since > 0);
+    struct { uint16_t len; char path[14]; } tail = { 12, "/dev/input/e" };
+    assert(send(pair[1], &tail, sizeof tail, 0) == sizeof tail);
+    assert(handle_client_msg(pair[0]) == 0 && client_rx.have == 0);
+    assert(client_heard(pair[1]) == SERVER_DISABLE_SEAT && client_heard(pair[1]) == SERVER_ERROR);
+    disabling = 0;
+    /* Oversized frame disconnects cleanly with SERVER_ERROR instead of blocking. */
+    struct proto_header huge = { .opcode = CLIENT_OPEN_DEVICE, .size = SEAT_MAX_PAYLOAD + 1 };
+    assert(send(pair[1], &huge, sizeof huge, 0) == sizeof huge);
+    assert(handle_client_msg(pair[0]) == -1 && client_heard(pair[1]) == SERVER_ERROR);
+    client_rx_reset();
+    /* Complete zero-payload frames must not stay buffered at the batch limit:
+     * no bytes would remain to make the next poll readable. */
+    struct proto_header ping = { .opcode = CLIENT_PING };
+    for (int i = 0; i < 16; i++) assert(send(pair[1], &ping, sizeof ping, 0) == sizeof ping);
+    assert(handle_client_msg(pair[0]) == 0 && client_rx.have == 0);
+    for (int i = 0; i < 16; i++) assert(client_heard(pair[1]) == SERVER_PONG);
+    puts("PASS partial seat frames resume non-blocking and oversized frames disconnect cleanly");
 
     /* The screens afterwards, as ever. */
     is_labwc = 0;
@@ -451,15 +518,15 @@ int main(int argc, char **argv)
     devs[0].is_drm = devs[1].is_drm = 1;
     snprintf(devs[0].path, sizeof devs[0].path, "fake-card0");
     snprintf(devs[1].path, sizeof devs[1].path, "fake-card1");
-    assert(acquire_drm_masters() == 0 && acquires == 2);
+    assert(drm_masters(1) == 0 && acquires == 2);
     acquire_fail = 1;
-    assert(acquire_drm_masters() == -1 && drops == 2);
+    assert(drm_masters(1) == -1 && drops == 2);
     acquire_fail = 0;
     drop_fail = 1;
     ticks = 0;
-    assert(drop_all_devices() == -1 && ticks < 0.2);
+    assert(drm_masters(0) == -1 && ticks < 0.2);
     drop_fail = 0;
-    assert(drop_all_devices() == 0);
+    assert(drm_masters(0) == 0);
     puts("PASS acquire failure returns partial ownership; release has one bounded deadline");
     input_test();
     char sock[64];

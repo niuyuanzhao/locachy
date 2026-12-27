@@ -1,4 +1,5 @@
 /* No DRM device is opened: all screen ownership and buffer syscalls are mocked.
+ * A view's screen (test_view) is real shared memory with a real event counter.
  * Build with the same UAPI include path as screen.c, without CONFIG_FREETYPE:
  * cc -O2 -Wall -Wextra -Werror -I src/base/include src/tools/test-screen-mirror.c -o /tmp/test-screen-mirror
  */
@@ -9,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -35,12 +37,13 @@ static int mock_open(const char *path, int flags, ...);
 #define osk_set_size test_osk_set_size
 #define osk_draw test_osk_draw
 #define osk_touch test_osk_touch
+#define osk_load_rc test_osk_load_rc
+#define osk_has_slot test_osk_has_slot
+#define osk_action_to_syskey test_osk_action_to_syskey
 #define base_screenshot_save_rgb test_screenshot_save_rgb
 #define cc_layout_size test_cc_layout_size
+#define cc_paint test_cc_paint
 #include "base.h"
-#undef TABLET_STATE
-#define TABLET_STATE tablet_state
-static char tablet_state[64] = "/run/locachy/tablet";
 #define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
 #include "../base/screen.c"
 #include "../base/psf.c" /* screen.c's font reads, through the same mocks */
@@ -48,9 +51,13 @@ static char tablet_state[64] = "/run/locachy/tablet";
 #undef monitor_profiles_select_sysfs
 #undef monitor_internal
 #undef keys_inject
+#undef cc_paint
 #undef cc_layout_size
 #undef base_screenshot_save_rgb
 #undef osk_touch
+#undef osk_load_rc
+#undef osk_has_slot
+#undef osk_action_to_syskey
 #undef osk_draw
 #undef osk_set_size
 #undef osk_height
@@ -91,6 +98,10 @@ static int internal_panel_orient = -1, external_panel_orient = -1; /* -1: no pro
 /* A real 2x2 PSF2 file stands in for Terminus; Terminus itself is "missing". */
 static char test_font[] = "/tmp/test-screen-font-XXXXXX";
 static int font_fd = -1, scale_lines, extended_conf, positioned;
+/* The descriptors a program is given for a view's screen are real ones, from
+ * GIVEN on: mapped and closed as they are, and no DRM request may name them. */
+enum { GIVEN = 100 };
+static int given[2] = { -1, -1 };
 static double internal_scale = 1.0, external_scale = 2.0;
 /* When set, Terminus is "there" (the test font) but for its bold at 12, as
  * the real one; the paths asked for are kept. */
@@ -169,7 +180,7 @@ const struct panel_font *panel_font(int h, int bold)
 }
 /* The bar's status (test_live_bar): its text is the status's version. */
 static int status_version, status_events, snapshot_draws, audio_held = -1, tablet_mode, repaints, shown_keys;
-static int osk_fixture, osk_touches;
+static int osk_fixture, osk_touches, injected;
 static uint32_t screenshot_height;
 
 /* Keyboard raster and input stand-ins; test-osk exercises the real key layout. */
@@ -207,6 +218,9 @@ int test_osk_touch(struct osk *k, enum osk_touch_ev ev, int slot, int x, int y, 
     }
     return 0;
 }
+int test_osk_load_rc(struct osk *k, enum osk_policy *policy) { (void)k; (void)policy; return 0; }
+int test_osk_has_slot(const struct osk *k, int32_t id) { (void)k; (void)id; return 0; }
+int test_osk_action_to_syskey(enum osk_action act) { (void)act; return 0; }
 int test_screenshot_save_rgb(const char *path, const uint32_t *p, size_t stride, uint32_t w, uint32_t h,
                              char *saved, size_t size)
 {
@@ -221,6 +235,16 @@ void test_cc_layout_size(const struct cc_state *cc, uint32_t scale, int w, int h
     (void)cc; (void)scale;
     *rw = w; *rh = h;
 }
+int test_cc_paint(struct cc_state *cc, uint32_t *p, int w, int h, int stride,
+                  int x, int y, int pw, int ph, uint32_t scale)
+{
+    (void)cc; (void)scale;
+    assert(x >= 0 && y >= 0 && x + pw <= w && y + ph <= h);
+    if (p) for (int i = y; i < y + ph; i++)
+        for (int j = x; j < x + pw; j++) p[i * stride + j] = 0xFF102030;
+    return ph;
+}
+
 static char sent[4][64];
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
 {
@@ -234,6 +258,7 @@ void test_keys_inject(int key, int value, const char *text)
 {
     (void)value; (void)text;
     repaints += key == K_REPAINT;
+    injected++;
     shown_keys += key == K_SHOWN;
 }
 void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
@@ -443,7 +468,7 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 
 static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
-    (void)addr; (void)prot; (void)flags; (void)off;
+    if (fd >= GIVEN) return mmap(addr, len, prot, flags, fd, off);
     assert(fd == 7 || fd == 8);
     if (fail_map && ++request_calls == fail_at) return MAP_FAILED;
     void *p = malloc(len);
@@ -454,7 +479,7 @@ static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, off_
 }
 static int mock_munmap(void *addr, size_t len)
 {
-    (void)len;
+    if (addr == (void *)view.head) return munmap(addr, len);
     assert(mappings > 0);
     mappings--;
     free(addr);
@@ -462,10 +487,11 @@ static int mock_munmap(void *addr, size_t len)
 }
 static int mock_close(int fd)
 {
-    if (fd == font_fd || fd == direct_tablet_fd) {
-        if (fd == font_fd) font_fd = -1;
+    if (fd == font_fd) {
+        font_fd = -1;
         return close(fd);
     }
+    if (fd >= GIVEN) return close(fd);
     assert(fd == 7 || fd == 8);
     closes++;
     return 0;
@@ -907,6 +933,7 @@ static void test_lifecycle(void)
     screen_release();
     external_only = disconnected = 1;
     snprintf(font_fallback, sizeof font_fallback, "%s", "/nonexistent/font.psf");
+    drawing_surface->scale = 2; /* another scale: only then is the font read again */
     assert(!screen_take(8) && drawing_surface->width == 8 && drawing_surface->height == 6 && drawing_surface->pixels == saved && card == -1);
     snprintf(font_fallback, sizeof font_fallback, "%s", test_font);
     assert(screen_take(8) && drawing_surface->width == 12 && drawing_surface->height == 10);
@@ -1291,41 +1318,28 @@ static void test_live_bar(void)
 }
 
 /* A program that shows something of tablet mode itself (the lock) is asked to
- * draw again when the mode changes: by the file's event, and for a change from
- * before the file was watched, at once. */
+ * draw again when the status reports a change of it (its watch, and a change
+ * from before that watch: test-status-events). */
 static void test_tablet_repaint(void)
 {
-    char dir[] = "/tmp/test-screen-tablet-XXXXXX";
-    assert(mkdtemp(dir));
-    snprintf(tablet_state, sizeof tablet_state, "%s/tablet", dir);
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
     write_test_font();
     assert(screen_take(8));
     screen_bar("files", NULL);
-    struct pollfd p[SCREEN_BAR_POLL_MAX];
-    int ms, n;
     repaints = 0;
-    tablet_mode = 1;
-    n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
-    assert(ms == 0);
-    for (int i = 0; i < n; i++) p[i].revents = 0;
-    screen_bar_poll_dispatch(p, n, 0);
-    assert(repaints == 1);
-    n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms);
-    assert(direct_poll_tablet_idx >= 0 && direct_poll_tablet_idx < n);
-    struct pollfd *watch = &p[direct_poll_tablet_idx];
-    for (int i = 0; i < n; i++) p[i].revents = 0;
-    FILE *f = fopen(tablet_state, "w");
-    assert(f && fputs("tablet=\"0\"\n", f) >= 0 && fclose(f) == 0);
-    tablet_mode = 0;
-    assert(poll(watch, 1, 5000) == 1 && (watch->revents & POLLIN));
-    screen_bar_poll_dispatch(p, n, 1);
-    assert(repaints == 2);
+    for (int on = 1; on >= 0; on--) {
+        struct pollfd p[SCREEN_BAR_POLL_MAX];
+        int ms, n = screen_bar_poll_prepare(p, SCREEN_BAR_POLL_MAX, &ms), drawn = snapshot_draws;
+        tablet_mode = on;
+        status_events = on ? BASE_STATUS_TABLET : BASE_STATUS_AWAKE; /* either bit draws the bar again */
+        screen_bar_poll_dispatch(p, n, 1);
+        assert(snapshot_draws > drawn && repaints == 2 - on);
+    }
+    status_events = 0;
     screen_release();
-    assert(unlink(tablet_state) == 0 && rmdir(dir) == 0);
     unlink(test_font); free(drawing_surface->pixels); drawing_surface->pixels = NULL;
     drop_presented(drawing_surface);
-    puts("PASS tablet mode: a change asks the program to draw again, also one from before the watch");
+    puts("PASS tablet mode: a change of it asks the program to draw again");
 }
 
 /* Process 1 (fd 7) and a program (fd 8) in one test: what a process has of
@@ -1504,6 +1518,27 @@ static void check_dock_output(int output, int is_input, void *arg)
     *visits |= 1 << output;
 }
 
+static void test_overlay_restore(void)
+{
+    uint32_t pixels[24];
+    for (size_t i = 0; i < sizeof pixels / sizeof *pixels; i++) pixels[i] = 0x123456;
+    struct output_surface c = { .pixels = pixels, .width = 6, .height = 4, .dirty = { 0, 0, 6, 4 } };
+    const struct cc_rect rects[] = { { 0, 2, 6, 2 }, { 2, 1, 3, 2 } };
+    direct_osk.width = 6;
+    direct_osk.height = 2;
+    unsigned saved = overlay_compose(&c, rects, 0);
+    assert(saved == (1u << DIRECT_OVERLAY_COUNT) - 1);
+    assert(pixels[2 * 6] == 0xABCDEF);
+    assert(pixels[2 * 6 + 2] == 0x102030); /* Control Center above keyboard. */
+    overlay_restore(&c, rects, saved);
+    for (size_t i = 0; i < sizeof pixels / sizeof *pixels; i++) assert(pixels[i] == 0x123456);
+    for (int i = 0; i < DIRECT_OVERLAY_COUNT; i++) {
+        free(overlays[i].under);
+        overlays[i] = (struct direct_overlay){ 0 };
+    }
+    puts("PASS direct overlays: composited in display order and restored in reverse without leaking into capture");
+}
+
 static void test_dock_osk(void)
 {
     snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
@@ -1571,6 +1606,20 @@ static void test_dock_osk(void)
     direct_osk.dock = 0;
     direct_osk_emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_DOCK_TOGGLE }, NULL);
     assert(!drawing_surface->reserved_h && shown_keys == shown + 2);
+    /* While locked its keys type, but none leaves the lock or changes the input method. */
+    static const enum osk_action guarded[] = { OSK_ACT_HOME, OSK_ACT_LOCK, OSK_ACT_IME_TOGGLE };
+    for (int locked = 1; locked >= 0; locked--) {
+        screen_set_locked(locked);
+        for (size_t i = 0; i < sizeof guarded / sizeof *guarded; i++) {
+            int was = injected;
+            direct_osk_emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = guarded[i] }, NULL);
+            assert(injected == was + !locked);
+        }
+        int was = injected;
+        direct_osk_emit(&(struct osk_event){ .kind = OSK_EV_KEY, .key = 'a' }, NULL);
+        assert(injected == was + 1);
+    }
+    puts("PASS direct OSK: Home, Lock and the input method do nothing while the screen is locked");
     screen_osk_set(OSK_HIDDEN);
     screen_release();
     forget_canvases();
@@ -1578,6 +1627,217 @@ static void test_dock_osk(void)
     direct_osk_ready = osk_fixture = 0;
     unlink(test_font);
     puts("PASS direct OSK docks only on the active canvas, clips app paint, redraws once, and preserves Float screenshots");
+}
+
+/* The side that sends the picture: its memory, its events. */
+static struct engine {
+    int mem, event;
+    size_t size;
+    struct view_screen_header *head;
+    uint32_t *px, w, h, pitch; /* pixels a row */
+} engine;
+
+static void engine_make(uint32_t w, uint32_t h, uint32_t pitch, int sealed)
+{
+    size_t size = VIEW_SCREEN_PIXELS + (size_t)pitch * 4 * h;
+    int mem = sealed ? base_memfd_sealed("test-view", size, NULL) :
+                       memfd_create("test-view", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(mem >= 0 && event >= 0 && (sealed || ftruncate(mem, (off_t)size) == 0));
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mem, 0);
+    assert(map != MAP_FAILED);
+    engine = (struct engine){ .mem = mem, .event = event, .size = size, .head = map,
+                              .px = (uint32_t *)((uint8_t *)map + VIEW_SCREEN_PIXELS), .w = w, .h = h, .pitch = pitch };
+    engine.head->magic = VIEW_SCREEN_MAGIC;
+    engine.head->width = w;
+    engine.head->height = h;
+    engine.head->stride = pitch * 4;
+}
+
+static void engine_end(const struct engine *e)
+{
+    assert(munmap(e->head, e->size) == 0 && close(e->mem) == 0 && close(e->event) == 0);
+}
+
+static int view_take(uint32_t w, uint32_t h, double scale)
+{
+    given[0] = fcntl(engine.mem, F_DUPFD_CLOEXEC, GIVEN);
+    given[1] = fcntl(engine.event, F_DUPFD_CLOEXEC, GIVEN);
+    assert(given[0] >= GIVEN && given[1] >= GIVEN);
+    return screen_take_view("view", given[0], given[1], w, h, scale);
+}
+
+static int view_closed(const int fds[2]) { return fcntl(fds[0], F_GETFD) < 0 && fcntl(fds[1], F_GETFD) < 0; }
+
+/* The events since the last look, always at a whole picture. */
+static int view_events(void)
+{
+    uint64_t n = 0;
+    assert(!(atomic_load(&engine.head->seq) & 1u));
+    return read(engine.event, &n, sizeof n) == (ssize_t)sizeof n ? (int)n : 0;
+}
+
+static uint32_t view_at(uint32_t x, uint32_t y) { return engine.px[y * engine.pitch + x]; }
+
+static int view_all(uint32_t rgb)
+{
+    for (uint32_t y = 0; y < engine.h; y++)
+        for (uint32_t x = 0; x < engine.w; x++) if (view_at(x, y) != rgb) return 0;
+    return 1;
+}
+
+static void test_view(void)
+{
+    enum { W = 40, H = 30, PITCH = 48 };
+    const uint32_t back = 0x101820, left = 0x777777;
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    engine_make(W, H, PITCH, 1);
+    for (int i = 0; i < PITCH * H; i++) engine.px[i] = left; /* the last program's picture */
+
+    assert(view_take(W, H, 1.5) == 1 && noutputs == 1 && screen_output_count() == 1);
+    struct screen_output o;
+    assert(screen_output_get(0, &o) == 0 && !strcmp(o.name, "view") && !o.internal && !o.transform);
+    assert(o.width == W && o.height == H && o.scale == 1.5 && o.cols == W / 2);
+    assert(!view_events() && view_all(left)); /* it stays until this one has painted */
+    screen_fill_px(0, 0, W, H, back);
+    screen_flush();
+    assert(view_events() == 1 && view_all(back) && view_at(W, 0) == left); /* rows of the header's stride */
+    uint32_t seq;
+    assert(view_screen_copy_begin(engine.head, &seq) && view_screen_copy_end(engine.head, seq));
+    screen_fill_px(0, 0, W, H, back);
+    screen_flush();
+    assert(!view_events() && view_screen_copy_end(engine.head, seq));
+    screen_fill_px(5, 6, 1, 1, 0xABCDEF);
+    screen_flush();
+    assert(view_events() == 1 && view_at(5, 6) == 0xABCDEF && view_at(6, 6) == back);
+    assert(!view_screen_copy_end(engine.head, seq)); /* a copy during that is dropped */
+    (void)scanout(&outputs[0].front);
+    assert(!view_screen_copy_begin(engine.head, &seq)); /* and none is begun while it is written */
+    view_commit();
+    assert(view_events() == 1);
+    puts("PASS view: the canvas at its own scale in shared memory, one event for what changed, none for nothing");
+
+    screen_fill_px(0, 0, W, H, back);
+    screen_flush();
+    screen_cursor_move(3, 8);
+    (void)view_events();
+    screen_cursor_visible(1);
+    assert(view_events() == 1 && view_at(3, 8) == 0 && view_at(2, 8) == back); /* the arrow's black tip */
+    screen_cursor_move(30, 20);
+    assert(view_events() == 1 && view_at(3, 8) == back && view_at(30, 20) == 0);
+    screen_fill_px(0, 0, W, H, 0x203040);
+    screen_flush();
+    assert(view_events() == 1 && view_at(30, 20) == 0 && view_at(29, 20) == 0x203040);
+    screen_cursor(CURSOR_NONE);
+    screen_fill_px(0, 0, W, H, back);
+    screen_flush();
+    assert(view_events() == 2 && view_all(back));
+    screen_cursor(CURSOR_ARROW);
+    assert(view_events() == 1 && view_at(30, 20) == 0);
+    screen_cursor_visible(0);
+    assert(view_events() == 1 && view_all(back));
+    puts("PASS view: the pointer is drawn into the picture, moves, stays over a new picture and leaves none of it behind");
+
+    status_version = 7;
+    screen_bar("files", NULL);
+    screen_flush();
+    assert(view_events() == 1 && view_at(0, 0) == 7 && view_at(W - 1, drawing_surface->bar_h - 1) == 7);
+    test_osk_init(&direct_osk, 1);
+    direct_osk_ready = osk_fixture = 1;
+    screen_osk_set(OSK_FULL);
+    assert(view_events() == 1 && screen_osk_height() == 3 && view_at(0, H - 1) == 0xABCDEF && view_at(0, H - 4) == back);
+    assert(screen_osk_pointer(SCREEN_OSK_DOWN, 0, 0, H - 1) == 1);
+    screen_osk_set(OSK_HIDDEN);
+    assert(view_events() == 1 && view_at(0, H - 1) == back);
+    direct_osk = (struct osk){ 0 };
+    direct_osk_ready = osk_fixture = 0;
+    direct_cc_open = direct_cc_dirty = 1;
+    screen_flush();
+    const struct cc_rect cc = cc_rect;
+    assert(view_events() == 1 && cc.w > 0 && cc.h > 0 && view_at((uint32_t)cc.x, (uint32_t)cc.y) == 0x102030);
+    direct_cc_close(1);
+    assert(view_events() == 1 && view_at((uint32_t)cc.x, (uint32_t)cc.y) == back);
+    direct_take_screenshot(0);
+    assert(screenshot_height == H && !view_events());
+    puts("PASS view: the bar, the keyboard's strip, Control Center and a screenshot are as on a connector");
+
+    char *desk_fields[] = { "eDP-1", "0", "0", "8", "6", "view", "8", "0", "40", "30" };
+    int gx = -1, gy = -1;
+    screen_desk(desk_fields, 10);
+    assert(screen_desk_project(1, 5, 5, &gx, &gy) == 0 && gx == 13 && gy == 5);
+    assert(!screen_desk_foreign(gx, gy) && screen_desk_foreign(2, 2));
+    screen_hover(0);
+    assert(view_events() == 1 && view_at(0, H - 1) == HOVER_GREEN);
+    screen_hover(-1);
+    assert(view_events() == 1 && view_at(0, H - 1) == back);
+    screen_desk(desk_fields, 5); /* a desktop without this screen: no way out of it */
+    assert(screen_desk_project(1, 5, 5, &gx, &gy) < 0 && !screen_desk_foreign(2, 2));
+    screen_desk(NULL, 0);
+    puts("PASS view: a place on the desktop as process 1 gives it, and no edge to other screens without one");
+
+    const struct screen_dmabuf_planes planes = { .num_planes = 1 };
+    char node[64];
+    errno = 0;
+    assert(screen_present_shm_flip(drawing_surface->pixels, W, H) == -1 && errno == ENOTSUP);
+    errno = 0;
+    assert(screen_present_dmabuf_planes(&planes, W, H) == -1 && errno == ENOTSUP);
+    assert(screen_flip_fd() == -1 && screen_flip_complete() == 0 && screen_idle_power(0) == -1);
+    assert(screen_mode_millihz() == 0 && screen_render_node_for("auto", node, sizeof node) == -1 && !view_events());
+    puts("PASS view: flips, dma-bufs and DPMS are refused, so that callers draw on the canvas");
+
+    screen_release();
+    assert(view_closed(given) && !view.on && card == -1 && !noutputs && view_at(0, H - 1) == back && !view_events());
+    for (int i = 0; i < PITCH * H; i++) engine.px[i] = 0x999999; /* another program, killed as it wrote */
+    atomic_store(&engine.head->seq, 5u);
+    assert(view_take(W, H, 1.5) == 1);
+    assert(atomic_load(&engine.head->seq) == 6u && view_events() == 1 && view_at(0, 0) == 7 && view_at(0, H - 1) == back);
+    puts("PASS view: released with its picture left, taken again with all of this program's own");
+
+    const struct engine smaller = engine;
+    const int before[2] = { given[0], given[1] };
+    engine_make(50, 20, 50, 1);
+    assert(view_take(50, 20, 1) == 1 && view_closed(before) && !view_events());
+    assert(drawing_surface->width == 50 && drawing_surface->height == 20 && drawing_surface->scale == 1);
+    engine_end(&smaller);
+    screen_fill_px(0, 0, 50, 20, back);
+    screen_flush();
+    assert(view_events() == 1 && view_all(back));
+    screen_desk((char *[]){ "view", "8", "0", "50", "20" }, 5);
+    assert(screen_extended(1) == 1 && screen_output_get(0, &o) == 0 && o.x == 8 && o.pixel_width == 50 && o.scale == 1);
+    screen_fill_px(0, 0, 50, 20, 0x223344);
+    screen_flush();
+    screen_cursor_move(8 + 4, 3);
+    (void)view_events();
+    screen_cursor_visible(1);
+    assert(view_events() == 1 && view_at(4, 3) == 0 && view_at(3, 3) == 0x223344);
+    assert(screen_extended(0) == 1 && view_events() >= 1); /* the one canvas again, as it was */
+    screen_cursor_visible(0);
+    screen_flush();
+    assert(view_events() >= 1 && view_all(back));
+    screen_desk(NULL, 0);
+    screen_release();
+    engine_end(&engine);
+    puts("PASS view: a new size is another take, extended mode has its one output");
+
+    enum { MAGIC, SAID, NARROW, LONG, UNSEALED, FAULTS };
+    test_control_fd = 5;
+    for (int fault = 0; fault < FAULTS; fault++) {
+        engine_make(W, H, W, fault != UNSEALED);
+        if (fault == MAGIC) engine.head->magic++;
+        if (fault == NARROW) engine.head->stride = W * 4 - 4;
+        if (fault == LONG) engine.head->stride = PITCH * 4; /* rows past the descriptor's end */
+        memset(sent, 0, sizeof sent);
+        assert(!view_take(fault == SAID ? W + 1 : W, H, 1) && !strcmp(sent[0], "take-failed"));
+        assert(view_closed(given) && !view.on && card == -1 && !noutputs && !view_events());
+        engine_end(&engine);
+    }
+    test_control_fd = -1;
+    assert(screen_take(8) && noutputs == 2 && outputs[0].crtc_id); /* a lease again, as before */
+    screen_release();
+    forget_canvases();
+    unlink(test_font);
+    puts("PASS view: a wrong header, size or seal is refused, said to process 1, and nothing of it is kept");
 }
 
 int main(void)
@@ -1655,7 +1915,9 @@ int main(void)
     test_pictures();
     test_live_bar();
     test_tablet_repaint();
+    test_overlay_restore();
     test_dock_osk();
+    test_view();
     test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");
     return 0;

@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "config.h"
 #include "duress.h"
 #include "file-io.h"
@@ -127,6 +128,30 @@ static void sha256_final(struct sha256_ctx *c, uint8_t out[32])
     explicit_bzero(c, sizeof *c);
 }
 
+int base_sha256_stream(int in_fd, int out_fd, long long limit, long long *bytes, char hex[65])
+{
+    if (in_fd < 0 || limit < 0 || !bytes || !hex) { errno = EINVAL; return -1; }
+    *bytes = 0;
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    uint8_t buf[65536], digest[32];
+    for (;;) {
+        ssize_t n = read(in_fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) break;
+        if (n > 0 && n > limit - *bytes) { errno = EFBIG; n = -1; }
+        if (n < 0 || (out_fd >= 0 && base_write_all(out_fd, buf, (size_t)n, 0) < 0)) {
+            explicit_bzero(&ctx, sizeof ctx);
+            return -1;
+        }
+        sha256_update(&ctx, buf, (size_t)n);
+        *bytes += n;
+    }
+    sha256_final(&ctx, digest);
+    base_hex_encode(digest, sizeof digest, hex);
+    return 0;
+}
+
 static void pbkdf2_sha256(const char *pass, size_t pass_len, const uint8_t *salt, size_t salt_len,
                           uint32_t rounds, uint8_t out[32])
 {
@@ -208,14 +233,8 @@ static int fill_random(void *buf, size_t len)
     uint8_t *p = (uint8_t *)buf;
     while (len > 0) {
         ssize_t r = getrandom(p, len, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-            if (fd < 0) return -1;
-            ssize_t u = read(fd, p, len);
-            close(fd);
-            return u == (ssize_t)len ? 0 : -1;
-        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
         p += (size_t)r;
         len -= (size_t)r;
     }
@@ -238,9 +257,11 @@ int duress_set(const char *secret)
     pbkdf2_sha256(secret, len, salt, sizeof salt, DURESS_ITERATIONS, tag);
     char text[32 + 2 * (DURESS_SALT_BYTES + DURESS_TAG_BYTES)];
     int n = snprintf(text, sizeof text, "v1:%u:", DURESS_ITERATIONS);
-    for (size_t i = 0; i < sizeof salt; i++, n += 2) snprintf(text + n, 3, "%02x", salt[i]);
+    base_hex_encode(salt, sizeof salt, text + n);
+    n += 2 * sizeof salt;
     text[n++] = ':';
-    for (size_t i = 0; i < sizeof tag; i++, n += 2) snprintf(text + n, 3, "%02x", tag[i]);
+    base_hex_encode(tag, sizeof tag, text + n);
+    n += 2 * sizeof tag;
     text[n++] = '\n';
     int result = conf_write_atomic(DURESS_FILE, text, (size_t)n, 0600);
     explicit_bzero(text, sizeof text);
@@ -274,25 +295,52 @@ int duress_matches(const char *secret)
 
 int luks2_label(const char *dev, char *label, size_t size)
 {
-    uint8_t hdr[72];
-    if (size < 49) return -1;
+    uint8_t hdr[72]; /* bounded to the end of the label */
+    if (!label || size < 49) { errno = EINVAL; return -1; }
     int fd = open(dev, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t n = pread(fd, hdr, sizeof hdr, 0);
-    close(fd);
-    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) != 0 || hdr[6] != 0 || hdr[7] != 2) return -1;
-    memcpy(label, hdr + 24, 48); /* the 48-byte label at 24, NUL-padded */
+    ssize_t n;
+    do n = pread(fd, hdr, sizeof hdr, 0); while (n < 0 && errno == EINTR);
+    base_close(fd);
+    if (n < 0) return -1;
+    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) || hdr[6] != 0 || hdr[7] != 2) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(label, hdr + 24, 48);
     label[48] = '\0';
     return 0;
 }
 
-static void destroy_header(const char *dev)
+static uint64_t read_be64(const uint8_t b[8])
+{
+    return ((uint64_t)b[0] << 56) | ((uint64_t)b[1] << 48) | ((uint64_t)b[2] << 40) | ((uint64_t)b[3] << 32) |
+           ((uint64_t)b[4] << 24) | ((uint64_t)b[5] << 16) | ((uint64_t)b[6] << 8) | (uint64_t)b[7];
+}
+
+static int destroy_header(const char *dev)
 {
     int fd = open(dev, O_RDWR | O_CLOEXEC);
-    if (fd < 0) return;
-    static char json[12288];
+    if (fd < 0) {
+        say("duress: cannot open %s for wiping: %s", dev, strerror(errno));
+        return -1;
+    }
+    uint8_t bin[16];
+    uint64_t hdr_size = 16384u;
+    if (pread(fd, bin, sizeof bin, 0) == (ssize_t)sizeof bin &&
+        memcmp(bin, "LUKS\xba\xbe", 6) == 0 && bin[6] == 0 && bin[7] == 2) {
+        uint64_t h = read_be64(bin + 8);
+        if (h >= 16384u && h <= 4u * 1024u * 1024u) hdr_size = h;
+    }
+    size_t json_len = hdr_size > 4096u ? (size_t)(hdr_size - 4096u) : 12288u;
+    if (json_len > 4u * 1024u * 1024u - 4096u) json_len = 4u * 1024u * 1024u - 4096u;
+    static char fallback_json[12288];
+    char *heap_json = json_len + 1 > sizeof fallback_json ? malloc(json_len + 1) : NULL;
+    char *json = heap_json ? heap_json : fallback_json;
+    size_t cap = heap_json ? json_len : sizeof fallback_json - 1;
     uint64_t size = 0, end = 16u * 1024u * 1024u;
-    ssize_t n = pread(fd, json, sizeof json - 1, 4096);
+    if (hdr_size * 2 > end) end = hdr_size * 2;
+    ssize_t n = pread(fd, json, cap, 4096);
     if (n > 0) {
         json[n] = '\0';
         const char *seg = strstr(json, "\"segments\""), *at = seg ? strstr(seg, "\"offset\":\"") : NULL;
@@ -301,25 +349,41 @@ static void destroy_header(const char *dev)
             if (v > end && v <= 1024ull * 1024u * 1024u) end = v;
         }
     }
+    free(heap_json);
     struct stat st;
     if (ioctl(fd, BLKGETSIZE64, &size) < 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) size = (uint64_t)st.st_size;
     if (size && end > size) end = size;
     uint64_t range[2] = { 0, end };
     (void)ioctl(fd, BLKDISCARD, range);
     static uint8_t buf[65536];
+    int err = 0;
     for (int pass = 0; pass < 2; pass++) {
         for (uint64_t off = 0; off < end; off += sizeof buf) {
             size_t chunk = (size_t)(end - off < sizeof buf ? end - off : sizeof buf);
             if (pass == 0) {
                 if (fill_random(buf, chunk) < 0) memset(buf, 0xA5, chunk);
             } else memset(buf, 0, chunk);
-            if (pwrite(fd, buf, chunk, (off_t)off) < 0) break;
+            size_t written = 0;
+            while (written < chunk) {
+                ssize_t r = pwrite(fd, buf + written, chunk - written, (off_t)(off + written));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) { if (!err) err = r < 0 ? errno : EIO; break; }
+                written += (size_t)r;
+            }
+            /* One bad block does not save the key slots behind it. */
         }
-        (void)fdatasync(fd);
+        int rc;
+        do rc = fdatasync(fd); while (rc < 0 && errno == EINTR);
+        if (rc < 0 && !err) err = errno;
     }
     explicit_bzero(buf, sizeof buf);
     (void)ioctl(fd, BLKFLSBUF, 0);
-    close(fd);
+    if (close(fd) < 0 && !err) err = errno;
+    if (err) {
+        say("duress: could not finish wiping %s: %s", dev, strerror(err));
+        errno = err;
+    }
+    return err ? -1 : 0;
 }
 
 /* The LOCachy LUKS2 partitions: their count. The device paths of the first
@@ -335,7 +399,9 @@ static int each_luks(char paths[][160], int max, int destroy)
         snprintf(dev, sizeof dev, "%s/%.64s", DURESS_DEV_DIR, e->d_name);
         if (luks2_label(dev, label, sizeof label) < 0 ||
             (strcmp(label, "locachy-crypt") && strcmp(label, "locachy-swap-crypt"))) continue;
-        if (destroy) destroy_header(dev);
+        /* Count the match even if wiping failed: continue wiping other devices
+         * and the boot keys. destroy_header reports the failed device. */
+        if (destroy) (void)destroy_header(dev);
         if (paths && found < max) snprintf(paths[found], sizeof *paths, "%s", dev);
         found++;
     }
@@ -370,6 +436,26 @@ static void shred_file(const char *path)
     unlink(path);
 }
 
+#ifndef DURESS_TPM_PENDING_DIR
+#define DURESS_TPM_PENDING_DIR "/var/lib/locachy/tpm-pending"
+#endif
+
+static void shred_dir(const char *dir_path)
+{
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0')))
+            continue;
+        char path[512];
+        int n = snprintf(path, sizeof path, "%s/%s", dir_path, e->d_name);
+        if (n > 0 && (size_t)n < sizeof path) shred_file(path);
+    }
+    closedir(d);
+    (void)rmdir(dir_path);
+}
+
 void duress_wipe(void)
 {
     sigset_t all;
@@ -386,6 +472,7 @@ void duress_wipe(void)
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
         shred_file(keys[i]);
     }
+    shred_dir(DURESS_TPM_PENDING_DIR);
     sync();
 #ifndef DURESS_TEST_NO_POWEROFF
     reboot(RB_POWER_OFF);

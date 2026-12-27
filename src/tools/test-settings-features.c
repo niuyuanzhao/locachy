@@ -45,6 +45,7 @@ static int fake_rc_fields(struct conf_field *fields, size_t count) { (void)field
 #include "../base/fontmatch.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+#include "settings-rows-fixture.h"
 
 /* The rows of Maintenance Windows and of Windows' media are x86-64's alone
  * (locachy_sys.py, has_winmaint). A case that selects one needs them; what the
@@ -124,7 +125,7 @@ void keys_name_any(int on) { (void)on; }
 int keys_open(void) { return 0; }
 void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
-int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return 0; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
 int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
 int monitor_transform(const char *connector) { (void)connector; return 0; }
@@ -935,17 +936,17 @@ int main(void)
     assert(strstr(line, "sshd port") && strstr(line, "22   (Enter)"));
     int reloads_before_port = ssh_reload_calls;
     push_keys_str("\x15" "0", '\n'); /* Ctrl+U then "0" -> rejected */
-    ssh_edit_port_row();
+    settings_tcp_port(0);
     assert(ssh_port == 22 && !test_rc("ssh_port") && strstr(notice, "Invalid sshd port") &&
            ssh_reload_calls == reloads_before_port);
     push_keys_str("\x15" "70000", '\n');
-    ssh_edit_port_row();
+    settings_tcp_port(0);
     assert(ssh_port == 22 && !test_rc("ssh_port") && strstr(notice, "Invalid sshd port"));
     push_keys_str("\x15" "abc", '\n');
-    ssh_edit_port_row();
+    settings_tcp_port(0);
     assert(ssh_port == 22 && !test_rc("ssh_port") && strstr(notice, "Invalid sshd port"));
     push_keys_str("\x15" "2222", '\n');
-    ssh_edit_port_row();
+    settings_tcp_port(0);
     assert(ssh_port == 2222 && test_rc("ssh_port") && !strcmp(test_rc("ssh_port"), "2222") &&
            ssh_reload_calls == reloads_before_port + 1);
     setting_render(selected, line, sizeof line);
@@ -977,7 +978,7 @@ int main(void)
     /* Row 3: sshd AuthorizedKeys count, modal add, and double-Delete remove. */
     fake_ssh_installed = 1;
     fake_ssh_keys_list[0] = '\0';
-    nssh_keys = -1;
+    ssh_load_keys(NULL, 0);
     setting_render(SR_SSH_KEYS, line, sizeof line);
     assert(nssh_keys == 0 && strstr(line, "sshd AuthorizedKeys") && strstr(line, "0 keys   (Enter)"));
     /* Open modal, move down to "[ + Add public key ]" (row 3), paste an ed25519 key, then Esc back. */
@@ -1014,45 +1015,45 @@ int main(void)
 
     /* Row 4: sshd host key fingerprint display + two-Enter regen + reset on cursor move. */
     fake_ssh_host_fp[0] = '\0';
-    ssh_host_fp_loaded = 0;
+    ssh_host_key(0);
     ui_repeat_clear(&settings_repeat);
     setting_render(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "sshd host key") && strstr(line, "not generated yet   (Enter: generate)"));
     snprintf(fake_ssh_host_fp, sizeof fake_ssh_host_fp, "SHA256:initialhostfp");
-    load_ssh_host_fp();
+    ssh_host_key(0);
     setting_render(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "SHA256:initialhostfp   (Enter: regenerate)"));
     /* First Enter asks confirmation; cursor move clears confirmation. */
     selected = SR_SSH_HOST;
     ssh_regen_calls = 0;
-    ssh_regen_host_key_row();
+    ssh_host_key(1);
     assert(settings_repeat.action == REP_SSH_HOSTKEY && ssh_regen_calls == 0 && strstr(notice, "Enter again"));
     fixture_category(CAT_NETWORK);
     page_move(-1);
     assert(selected == SR_SSH_KEYS && settings_repeat.action == 0);
     /* A failed regeneration keeps the fingerprint and clears the confirmation. */
     selected = SR_SSH_HOST;
-    ssh_regen_host_key_row();
+    ssh_host_key(1);
     ssh_admin_fail_next = 1;
-    ssh_regen_host_key_row();
+    ssh_host_key(1);
     assert(ssh_regen_calls == 0 && settings_repeat.action == 0 && strstr(notice, "Cannot regenerate sshd host key"));
     assert(!strcmp(ssh_host_fp, "SHA256:initialhostfp"));
     /* Two consecutive Enters regenerate and update cached fingerprint. */
     selected = SR_SSH_HOST;
-    ssh_regen_host_key_row();
+    ssh_host_key(1);
     assert(settings_repeat.action == REP_SSH_HOSTKEY && ssh_regen_calls == 0);
-    ssh_regen_host_key_row();
+    ssh_host_key(1);
     assert(settings_repeat.action == 0 && ssh_regen_calls == 1 &&
            !strcmp(ssh_host_fp, "SHA256:regenfp1") && strstr(notice, "known_hosts"));
     setting_render(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "SHA256:regenfp1   (Enter: regenerate)"));
     /* Verify sshd row hints are non-empty and match actions. */
     char ssh_hint[256];
-    row_hint_text(SR_SSH_PORT, ssh_hint, sizeof ssh_hint);
+    row_hint_text(setting_row_at(SR_SSH_PORT), ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "port"));
-    row_hint_text(SR_SSH_KEYS, ssh_hint, sizeof ssh_hint);
+    row_hint_text(setting_row_at(SR_SSH_KEYS), ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "AuthorizedKeys"));
-    row_hint_text(SR_SSH_HOST, ssh_hint, sizeof ssh_hint);
+    row_hint_text(setting_row_at(SR_SSH_HOST), ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "host key"));
     puts("PASS dedicated 5-row SSH Server (sshd) section: mode, port, password, AuthorizedKeys, host key");
 
@@ -1137,7 +1138,7 @@ int main(void)
     assert(compute_snap.storage_nosuid == 1 && strstr(line, "data") && strstr(line, "m: unmount") &&
            strstr(line, "Podman store nosuid") &&
            !strstr(line, "no guest setuid/nested containers"));
-    row_hint_text(SR_COMPUTE_STORAGE, line, sizeof line);
+    row_hint_text(setting_row_at(SR_COMPUTE_STORAGE), line, sizeof line);
     assert(!strcmp(line, "Left/Right: choose compute storage volume   m: mount or unmount selected volume."));
     setting_render(SR_COMPUTE_MANAGER, line, sizeof line);
     assert(strstr(line, "imgs:1") && strstr(line, "envs:1/1") && !strstr(line, "jobs:") && strstr(line, "vms:0/1"));
@@ -1533,7 +1534,7 @@ int main(void)
     assert(strstr(line, "Maintenance Windows") && strstr(line, "not created"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 64"));
     setting_render(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "working..."));
@@ -1549,11 +1550,11 @@ int main(void)
 
     /* Reclaim requires two consecutive Enters. */
     jobs_double_last[0] = '\0';
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && jobs_double_last[0] == '\0');
     assert(!strcmp(notice, "Enter again: reclaim the Windows partition (the second Enter removes it)"));
     jobs_double_ended = 0;
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);
@@ -1561,10 +1562,10 @@ int main(void)
 
     /* Boot once requires two consecutive Enters (and created state). */
     jobs_double_last[0] = '\0';
-    winmaint_boot_action(REP_WINMAINT_BOOT_ONCE);
+    winmaint_action(REP_WINMAINT_BOOT_ONCE);
     assert(settings_repeat.action == REP_WINMAINT_BOOT_ONCE && winmaint_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
-    winmaint_boot_action(REP_WINMAINT_BOOT_ONCE);
+    winmaint_action(REP_WINMAINT_BOOT_ONCE);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-once"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);
@@ -1573,7 +1574,7 @@ int main(void)
     /* Heal boot queues winmaint-heal-boot immediately. */
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    winmaint_boot_action(0);
+    winmaint_action(0);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-heal-boot"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);
@@ -1584,14 +1585,14 @@ int main(void)
     term_last[0] = '\0';
     int vm_calls_before = term_calls;
     fake_winmaint_app = 1;
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(term_calls == vm_calls_before && term_last[0] == '\0' && !strcmp(app_last, "open winmaint") &&
            strstr(notice, "Opening Maintenance Windows on the desktop"));
     fake_winmaint_app = 0;
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(strstr(notice, "Cannot open Maintenance Windows on the desktop"));
     char hint[256];
-    row_hint_text(SR_WIN_VM, hint, sizeof hint);
+    row_hint_text(setting_row_at(SR_WIN_VM), hint, sizeof hint);
     assert(strstr(hint, "on the desktop") && !strstr(hint, "sudo") && !strstr(hint, "terminal"));
 
     /* windows_installed and tools_ready states gate SR_WIN_VM and enrich SR_WIN_STATUS. */
@@ -1604,7 +1605,7 @@ int main(void)
     assert(strstr(line, "install Maintenance Windows packages above first"));
     app_last[0] = '\0';
     fake_winmaint_app = 1;
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(!app_last[0] && strstr(notice, "Install Maintenance Windows packages above first"));
 
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": false, \"tools_ready\": true}";
@@ -1614,14 +1615,14 @@ int main(void)
     assert(winmaint_win_installed == 0 && winmaint_tools_ready == 1);
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "needs Windows ISO"));
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(!app_last[0] && strstr(notice, "Download the Windows 11 ISO below"));
 
     fake_winiso_win_path = "/var/lib/locachy/isos/windows-11-en-US.iso";
     load_winiso_status();
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "Enter: start Windows installer VM"));
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(!strcmp(app_last, "open winmaint"));
     fake_winiso_win_path = "";
     load_winiso_status();
@@ -1664,7 +1665,7 @@ int main(void)
     assert(strstr(line, "Start in Windows by default (until switched back)") && strstr(line, "[OFF]"));
     setting_render(SR_WIN_REBOOT, line, sizeof line);
     assert(strstr(line, "Reboot into Windows now") && strstr(line, "Enter, twice"));
-    row_hint_text(SR_WINMAINT_MODE, hint, sizeof hint);
+    row_hint_text(setting_row_at(SR_WINMAINT_MODE), hint, sizeof hint);
     assert(strstr(hint, "Enter, twice") && strstr(hint, "until switched back"));
     jobs_double_last[0] = '\0';
     if (WINDOWS_ROWS) {
@@ -1675,9 +1676,9 @@ int main(void)
 
     /* Off -> on takes two Enters. */
     jobs_double_ended = 0;
-    winmaint_boot_action(REP_WINMAINT_DEFAULT);
+    winmaint_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == REP_WINMAINT_DEFAULT && winmaint_job == 0 && jobs_double_last[0] == '\0');
-    winmaint_boot_action(REP_WINMAINT_DEFAULT);
+    winmaint_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default windows"));
     setting_render(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "working..."));
@@ -1696,11 +1697,11 @@ int main(void)
     winmaint_load_targets();
     setting_render(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "[ON] LOCachy was picked in the firmware menu") && strstr(line, "switch back"));
-    row_hint_text(SR_WINMAINT_MODE, hint, sizeof hint);
+    row_hint_text(setting_row_at(SR_WINMAINT_MODE), hint, sizeof hint);
     assert(strstr(hint, "LOCachy starts first again"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_boot_action(REP_WINMAINT_DEFAULT);
+    winmaint_action(REP_WINMAINT_DEFAULT);
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default locachy"));
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"locachy\", \"boot_default_overridden\": false, "
                            "\"boot_default_pending_reboot\": false, \"candidate_disks\": [], \"resolved_disk\": null}";
@@ -1712,10 +1713,10 @@ int main(void)
     /* Reboot into Windows now: two Enters, then boot-default windows --reboot. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    winmaint_boot_action(REP_WINMAINT_REBOOT);
+    winmaint_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == REP_WINMAINT_REBOOT && winmaint_job == 0 && jobs_double_last[0] == '\0' &&
            strstr(notice, "restarts now"));
-    winmaint_boot_action(REP_WINMAINT_REBOOT);
+    winmaint_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == 0 && winmaint_job != 0 &&
            !strcmp(jobs_double_last, "winmaint-boot-default windows --reboot"));
     setting_render(SR_WIN_REBOOT, line, sizeof line);
@@ -1725,18 +1726,18 @@ int main(void)
     assert(winmaint_job == 0);
 
     /* A pending confirmation is dropped by another row's Enter; not created refuses. */
-    winmaint_boot_action(REP_WINMAINT_DEFAULT);
+    winmaint_action(REP_WINMAINT_DEFAULT);
     assert(settings_repeat.action == REP_WINMAINT_DEFAULT);
-    winmaint_boot_action(REP_WINMAINT_REBOOT);
+    winmaint_action(REP_WINMAINT_REBOOT);
     assert(settings_repeat.action == REP_WINMAINT_REBOOT);
-    winmaint_boot_action(0);
+    winmaint_action(0);
     assert(settings_repeat.action == 0);
     jobs_double_ended = 1;
     fake_winmaint_status = "{\"configured\": false}";
     poll_settings_jobs(&winmaint_job);
     jobs_double_last[0] = '\0';
-    winmaint_boot_action(REP_WINMAINT_DEFAULT);
-    winmaint_boot_action(REP_WINMAINT_REBOOT);
+    winmaint_action(REP_WINMAINT_DEFAULT);
+    winmaint_action(REP_WINMAINT_REBOOT);
     assert(jobs_double_last[0] == '\0' && strstr(notice, "not created"));
     setting_render(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "not created"));
@@ -1761,7 +1762,7 @@ int main(void)
     assert(setting_opens(setting_row_at(SR_VM_NEW)) && setting_opens(setting_row_at(SR_WINMAINT_CONF)) &&
            setting_opens(setting_row_at(SR_WINISO)) && !setting_opens(setting_row_at(SR_WINISO_LANG)) && setting_opens(setting_row_at(SR_WINISO_CHECK)));
 
-    /* Create a new custom Windows VM app via vm_open_form(VM_FORM_NEW): default profile is win11 (Windows),
+    /* Create a new custom Windows VM app via vm_app_action_row(VM_APP_NEW, 'e'): default profile is win11 (Windows),
      * disk mode 0 (create blank 64 GiB qcow2); move from row 0 to Save (row 16) and press Enter. */
     compute_exec_calls = 0;
     compute_exec_last[0] = '\0';
@@ -1769,7 +1770,7 @@ int main(void)
     nfake_keys = fake_key_pos = 0;
     for (int d = 0; d < 16; d++) fake_keys[nfake_keys++] = K_DOWN;
     fake_keys[nfake_keys++] = '\n';
-    vm_open_form(VM_FORM_NEW);
+    vm_app_action_row(VM_APP_NEW, 'e');
     assert(compute_exec_calls == 1 && strstr(compute_exec_last, "qemu-img create -f qcow2") &&
            strstr(compute_exec_last, "win11.qcow2 64G"));
     assert(nvm_apps == 1 && !strcmp(vm_apps[0].name, "win11") && !strcmp(vm_apps[0].vm_kind, "custom") &&
@@ -1782,9 +1783,9 @@ int main(void)
 
     /* Open, stop, running-marker check (.ready blocks removal), then two-press remove. */
     fake_winmaint_app = 1;
-    vm_app_action_row(0, 0);
+    vm_app_action_row(0, '\n');
     assert(!strcmp(app_last, "open win11"));
-    vm_app_action_row(0, 1);
+    vm_app_action_row(0, 's');
     assert(!strcmp(app_last, "stop win11"));
     char ready_file[320];
     snprintf(ready_file, sizeof ready_file, "%s/win11.ready", fake_vm_run_dir);
@@ -1794,14 +1795,14 @@ int main(void)
     load_vm_apps();
     assert(vm_apps[0].running == 1);
     jobs_double_last[0] = '\0';
-    vm_app_remove_row(0);
+    vm_app_action_row(0, K_DEL);
     assert(strstr(notice, "Stop VM") && !jobs_double_last[0]);
     unlink(ready_file);
     load_vm_apps();
     assert(vm_apps[0].running == 0);
-    vm_app_remove_row(0);
+    vm_app_action_row(0, K_DEL);
     assert(settings_repeat.action == REP_VM_REMOVE && settings_repeat.id && !strcmp(settings_repeat.id, "win11") && !jobs_double_last[0]);
-    vm_app_remove_row(0);
+    vm_app_action_row(0, K_DEL);
     assert(vm_remove_job != 0 && !strcmp(jobs_double_last, "app-remove win11"));
     jobs_double_ended = 1;
     poll_settings_jobs(&vm_remove_job);
@@ -1809,7 +1810,7 @@ int main(void)
 
     /* Maintenance Windows VM settings refuses before creation so a broken winmaint.conf is never written. */
     fake_winmaint_status = "{\"configured\": false}";
-    vm_open_form(VM_FORM_MAINTENANCE);
+    vm_app_action_row(VM_APP_MAINTENANCE, 'e');
     assert(strstr(notice, "Create the Maintenance Windows partition first"));
     char wm_conf[320], wm_text[1024] = "";
     snprintf(wm_conf, sizeof wm_conf, "%s/winmaint.conf", fake_vm_conf_dir);
@@ -1836,7 +1837,7 @@ int main(void)
     fake_keys[nfake_keys++] = K_RIGHT;  /* step from 4096 MiB to next host-derived preset */
     for (int d = 0; d < 9; d++) fake_keys[nfake_keys++] = K_DOWN; /* Move 0 -> 9 (Save) */
     fake_keys[nfake_keys++] = '\n';
-    vm_open_form(VM_FORM_MAINTENANCE);
+    vm_app_action_row(VM_APP_MAINTENANCE, 'e');
     FILE *wf = fopen(wm_conf, "r");
     assert(wf != NULL);
     size_t wn = fread(wm_text, 1, sizeof wm_text - 1, wf);
@@ -1856,10 +1857,10 @@ int main(void)
     assert(strstr(line, "shrink plan armed (reboot to finish; Enter, twice: cancel)"));
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && !jobs_double_last[0] &&
            strstr(notice, "cancel the armed offline shrink plan"));
-    winmaint_status_row();
+    winmaint_action(REP_WINMAINT_RECLAIM);
     assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     jobs_double_ended = 1;
     poll_settings_jobs(&winmaint_job);
@@ -1867,7 +1868,7 @@ int main(void)
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"lock_held\": true}";
     setting_render(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "RUNNING") && strstr(line, "Enter: show") && strstr(line, "QMP stop"));
-    vm_app_action_row(-1, 1);
+    vm_app_action_row(-1, 's');
     assert(!strcmp(app_last, "stop winmaint"));
     /* Wayland backend routes open/stop through locachy-seat when no control_fd is present. */
     setenv("LOCACHY_BACKEND", "wayland", 1);
@@ -1875,9 +1876,9 @@ int main(void)
     compute_exec_last[0] = '\0';
     fake_compute_exec_rc = 0;
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": true, \"tools_ready\": true}";
-    vm_app_action_row(-1, 0);
+    vm_app_action_row(-1, '\n');
     assert(compute_exec_calls == 1 && !strcmp(compute_exec_last, LOCACHY_SEAT " --open winmaint"));
-    vm_app_action_row(-1, 1);
+    vm_app_action_row(-1, 's');
     assert(compute_exec_calls == 2 && !strcmp(compute_exec_last, LOCACHY_SEAT " --stop winmaint"));
     unsetenv("LOCACHY_BACKEND");
     fake_winmaint_status = "";
@@ -1979,7 +1980,8 @@ int main(void)
     fixture_commit(-1);
     fixture_commit(-1);
     assert(!strcmp(gpu_driver_values[gpu_driver_choice], "470xx"));
-    picker_cancel();
+    settings_focus_to(SETTINGS_EDIT, 0);
+    settings_focus_to(SETTINGS_ROW, 0);
     assert(!strcmp(gpu_driver_values[gpu_driver_choice], "auto"));
     fixture_commit(-1);
     fixture_commit(-1);

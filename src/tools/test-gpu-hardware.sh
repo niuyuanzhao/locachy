@@ -1092,7 +1092,8 @@ if "-Si" in args:
     pkg = args[-1]
     if pkg == "nvidia-580xx-utils":
         print("Name            : nvidia-580xx-utils")
-        print("Depends On      : opencl-nvidia-580xx  lib32-nvidia-580xx-utils")
+        print("Depends On      : opencl-nvidia-580xx")
+        print("                  lib32-nvidia-580xx-utils")
         sys.exit(0)
     print(f"Name            : {{pkg}}")
     print("Depends On      : dkms")

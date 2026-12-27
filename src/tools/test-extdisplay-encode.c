@@ -1,15 +1,29 @@
-#include "extdisplay-encode.h"
+/*
+ * The extended display's encoder (progs/extdisplay-encode.c, included here for
+ * its OpenGL ES): each picture is given, taken, decoded with the receiver's
+ * decoder and looked at. In software everywhere; on every GPU of this machine
+ * from dma-bufs, by its own encoder and read back by the CPU. Lines with SKIP say
+ * what this machine does not have.
+ *
+ *   test-extdisplay-encode            all of it. EXTDISPLAY_ZERO_COPY=1: a GPU whose
+ *                                     encoder does not take its dma-bufs is a failure
+ *   test-extdisplay-encode --time W H FPS
+ *                                     how long a HEVC picture takes, on each GPU
+ */
+#include "../progs/extdisplay-encode.c"
 #include "extdisplay-decode.h"
-#include <errno.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "test-extdisplay-patches.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#ifdef CONFIG_GBM
+#include <gbm.h>
+#endif
 
 enum { WIDTH = 320, HEIGHT = 240, STRIDE = WIDTH + 16, FPS = 30, FRAMES = 5, FORCED = 3 };
 static const struct extdisplay_encode_cfg fixture = {
     .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = FPS, .software_only = 1,
 };
+static const char *const codec_names[] = { [EXTDISPLAY_CODEC_H264] = "H.264", [EXTDISPLAY_CODEC_HEVC] = "HEVC" };
 
 static uint32_t sample(int x, int y, int frame)
 {
@@ -56,82 +70,96 @@ static uint64_t nal_types(const uint8_t *data, size_t len, int hevc)
     return types;
 }
 
+/* A packet or a failure waits: within ms. */
+static int readable(const struct extdisplay_encoder *enc, int ms)
+{
+    struct pollfd p = { .fd = extdisplay_encode_fd(enc), .events = POLLIN };
+    return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+/* The picture given, and its packet; 0 with why when that is not how it went. */
+static int through(struct extdisplay_encoder *enc, const struct extdisplay_picture *picture, int force_idr, uint64_t tag,
+                   struct extdisplay_packet *packet, const char **why)
+{
+    int r = extdisplay_encode_submit(enc, picture, force_idr, tag);
+    if (r == 1) r = readable(enc, 20000) ? extdisplay_encode_take(enc, packet) : 0;
+    *why = r < 0 ? "the encoder failed" : !r ? "no packet came" : packet->tag != tag ? "the packet has another tag" :
+           extdisplay_annex_b(packet->data, packet->len) < 0 ? "the packet has no four-byte start codes" : NULL;
+    return !*why;
+}
+
 static int round_trip(enum extdisplay_codec codec)
 {
     static uint32_t input[HEIGHT * STRIDE], decoded[HEIGHT * WIDTH];
+    static uint8_t before[EXTDISPLAY_WIRE_MAX];
     struct extdisplay_encode_cfg cfg = fixture;
     cfg.codec = codec;
     int hevc = codec == EXTDISPLAY_CODEC_HEVC;
-    const char *name = hevc ? "HEVC" : "H.264";
     const uint64_t headers = hevc ? UINT64_C(7) << 32 : UINT64_C(3) << 7;
     const uint64_t idr = hevc ? UINT64_C(3) << 19 : UINT64_C(1) << 5;
     const uint64_t irap = hevc ? UINT64_C(63) << 16 : idr;
     const uint64_t inter = hevc ? UINT64_C(0x3ff) : UINT64_C(1) << 1;
+    const struct extdisplay_picture picture = { .w = WIDTH, .h = HEIGHT, .px = input, .stride_px = STRIDE };
     struct extdisplay_encoder *enc = NULL;
     struct extdisplay_decoder *dec = NULL;
+    struct extdisplay_packet packet = { 0 }, last;
     char err[256];
     const char *why = err;
-    int frame = -1;
-    int backend = extdisplay_encode_open(&cfg, &enc, err, sizeof err);
+    int frame = -1, backend = extdisplay_encode_open(&cfg, &enc, err, sizeof err);
     if (backend < 0) goto done;
-    if (backend != EXTDISPLAY_ENC_SW) {
-        why = "expected the software encoder";
-        goto done;
-    }
-    if (strcmp(extdisplay_enc_names[backend], "software")) {
-        why = "the software encoder has another name";
-        goto done;
-    }
+    why = "expected the software encoder, under that name";
+    if (backend != EXTDISPLAY_ENC_SW || strcmp(extdisplay_enc_names[backend], "software") ||
+        extdisplay_encode_zero_copy(enc)) goto done;
+    why = "a packet waits before a picture was given";
+    if (readable(enc, 0) || extdisplay_encode_take(enc, &packet)) goto done;
     dec = extdisplay_decoder_open(codec, WIDTH, HEIGHT);
     if (!dec) {
         snprintf(err, sizeof err, "cannot open the receiver decoder: %s", strerror(errno));
+        why = err;
         goto done;
     }
     for (frame = 0; frame < FRAMES; frame++) {
         for (int y = 0; y < HEIGHT; y++)
-            for (int x = 0; x < WIDTH; x++)
-                input[y * STRIDE + x] = sample(x, y, frame);
-        const uint8_t *au;
-        size_t len;
-        if (extdisplay_encode_frame(enc, input, STRIDE, frame == FORCED, &au, &len) != 1) {
-            why = "encode did not immediately produce an access unit";
-            goto done;
-        }
-        if (extdisplay_annex_b(au, len) < 0) {
-            why = "violates the four-byte Annex-B invariant";
-            goto done;
-        }
-        uint64_t types = nal_types(au, len, hevc);
-        if (frame == 0 || frame == FORCED) {
-            if ((types & headers) != headers || !(types & idr)) {
-                why = "missing IDR or inline parameter sets";
-                goto done;
-            }
-        } else if ((types & irap) || !(types & inter)) {
-            why = "expected a non-key video slice";
-            goto done;
-        }
+            for (int x = 0; x < WIDTH; x++) input[y * STRIDE + x] = sample(x, y, frame);
+        last = packet;
+        if (frame) memcpy(before, last.data, last.len);
+        why = "the picture was not taken, or a second one while it was being encoded";
+        if (extdisplay_encode_submit(enc, &picture, frame == FORCED, 100u + (unsigned)frame) != 1 ||
+            extdisplay_encode_submit(enc, &picture, 0, 7)) goto done;
+        why = "no packet came";
+        if (!readable(enc, 20000)) goto done;
+        why = "the packet taken before did not stay as it was";
+        if (frame && memcmp(before, last.data, last.len)) goto done;
+        why = "the packet is not this picture's";
+        if (extdisplay_encode_submit(enc, &picture, 0, 7) || extdisplay_encode_take(enc, &packet) != 1 ||
+            packet.tag != 100u + (unsigned)frame || packet.encode_us <= 0 ||
+            packet.key != (frame == 0 || frame == FORCED)) goto done;
+        why = "the packet can be taken twice";
+        if (readable(enc, 0) || extdisplay_encode_take(enc, &(struct extdisplay_packet){ 0 })) goto done;
+        why = "violates the four-byte Annex-B invariant";
+        if (extdisplay_annex_b(packet.data, packet.len) < 0) goto done;
+        uint64_t types = nal_types(packet.data, packet.len, hevc);
+        why = "missing IDR or inline parameter sets";
+        if (packet.key && ((types & headers) != headers || !(types & idr))) goto done;
+        why = "expected a non-key video slice";
+        if (!packet.key && ((types & irap) || !(types & inter))) goto done;
         uint32_t width, height;
-        if (extdisplay_decoder_step(dec, au, len) != 1 || extdisplay_decoder_size(dec, &width, &height) != 1 ||
-            width != WIDTH || height != HEIGHT || extdisplay_decoder_render(dec, decoded) != 0) {
-            why = "receiver could not decode and render a 320x240 picture";
-            goto done;
-        }
-        if (!picture_matches(decoded, frame)) {
-            why = "decoded colors or moving bar do not match";
-            goto done;
-        }
+        why = "receiver could not decode and render a 320x240 picture";
+        if (extdisplay_decoder_step(dec, packet.data, packet.len) != 1 || extdisplay_decoder_size(dec, &width, &height) != 1 ||
+            width != WIDTH || height != HEIGHT || extdisplay_decoder_render(dec, decoded) != 0) goto done;
+        why = "decoded colors or moving bar do not match";
+        if (!picture_matches(decoded, frame)) goto done;
     }
     why = NULL;
 done:
     extdisplay_decoder_close(dec);
     extdisplay_encode_close(enc);
     if (why) {
-        if (frame >= 0) fprintf(stderr, "FAIL %s round-trip (frame %d): %s\n", name, frame, why);
-        else fprintf(stderr, "FAIL %s round-trip: %s\n", name, why);
+        fprintf(stderr, "FAIL %s round-trip (picture %d): %s\n", codec_names[codec], frame, why);
         return 1;
     }
-    printf("PASS %s round-trip (five frames, exact dimensions, matching colors and motion)\n", name);
+    printf("PASS %s round-trip (five pictures: one at a time, tags, a packet valid until the next, the forced IDR, "
+           "sizes, colors and motion)\n", codec_names[codec]);
     return 0;
 }
 
@@ -169,22 +197,347 @@ static int input_guards(void)
         fprintf(stderr, "FAIL invalid input guards: cannot open encoder: %s\n", err);
         return 1;
     }
-    static const uint32_t picture[HEIGHT * STRIDE];
-    const uint8_t *au = (const uint8_t *)picture;
-    size_t len = 1;
-    int good = extdisplay_encode_frame(NULL, picture, STRIDE, 0, &au, &len) == -1 && !au && !len &&
-        extdisplay_encode_frame(enc, NULL, STRIDE, 0, &au, &len) == -1 &&
-        extdisplay_encode_frame(enc, picture, WIDTH - 1, 0, &au, &len) == -1 &&
-        extdisplay_encode_frame(enc, picture, INT_MAX, 0, &au, &len) == -1 &&
-        extdisplay_encode_frame(enc, picture, STRIDE, 0, NULL, &len) == -1 &&
-        extdisplay_encode_frame(enc, picture, STRIDE, 0, &au, NULL) == -1;
+    static const uint32_t px[HEIGHT * STRIDE + 4];
+    const struct extdisplay_picture good = { .w = WIDTH, .h = HEIGHT, .px = px, .stride_px = STRIDE };
+    struct extdisplay_picture none = good, narrow = good, wide = good, flat = good;
+    none.px = NULL;
+    narrow.stride_px = WIDTH - 1;
+    wide.stride_px = INT_MAX;
+    flat.h = 0;
+    const struct wl_dmabuf unknown = { .w = WIDTH, .h = HEIGHT, .px = px, .stride = STRIDE * 4, .format = DRM_FORMAT_RGB565 };
+    const struct wl_dmabuf empty = { .w = WIDTH, .h = HEIGHT, .format = DRM_FORMAT_XRGB8888 };
+    struct extdisplay_packet packet;
+    const char *why = NULL;
+    int ok = extdisplay_encode_submit(NULL, &good, 0, 0) == -1 && extdisplay_encode_submit(enc, NULL, 0, 0) == -1 &&
+        extdisplay_encode_submit(enc, &none, 0, 0) == -1 && extdisplay_encode_submit(enc, &narrow, 0, 0) == -1 &&
+        extdisplay_encode_submit(enc, &wide, 0, 0) == -1 && extdisplay_encode_submit(enc, &flat, 0, 0) == -1 &&
+        extdisplay_encode_submit(enc, &(struct extdisplay_picture){ .w = WIDTH, .h = HEIGHT, .dma = &unknown }, 0, 0) == -1 &&
+        extdisplay_encode_submit(enc, &(struct extdisplay_picture){ .w = WIDTH, .h = HEIGHT, .dma = &empty }, 0, 0) == -1 &&
+        extdisplay_encode_take(NULL, &packet) == -1 && extdisplay_encode_take(enc, NULL) == -1 &&
+        extdisplay_encode_fd(NULL) == -1 && !extdisplay_encode_zero_copy(NULL) &&
+        through(enc, &good, 0, 1, &packet, &why); /* none of that harmed it */
     extdisplay_encode_close(enc);
-    if (!good) {
-        fprintf(stderr, "FAIL invalid input guards: missing frame argument or invalid stride was accepted\n");
+    if (!ok) {
+        fprintf(stderr, "FAIL invalid input guards: %s\n", why ? why : "a bad argument was accepted");
         return 1;
     }
     puts("PASS invalid input guards");
     return 0;
+}
+
+/* Closed with a picture under way and with a packet that nobody took; and a
+ * picture that no way leads from: a "dma-buf" on no GPU at all. */
+static int endings(void)
+{
+    static const uint32_t px[HEIGHT * STRIDE + 4];
+    const struct extdisplay_picture picture = { .w = WIDTH, .h = HEIGHT, .px = px, .stride_px = STRIDE };
+    struct extdisplay_encoder *enc = NULL;
+    struct extdisplay_packet packet;
+    const char *why = NULL;
+    char err[256];
+    for (int waits = 0; waits < 2 && !why; waits++) {
+        if (extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) why = err;
+        else if (extdisplay_encode_submit(enc, &picture, 0, 1) != 1 || (waits && !readable(enc, 20000)))
+            why = "no picture was under way";
+        extdisplay_encode_close(enc);
+    }
+    extdisplay_encode_close(NULL);
+    if (!why) puts("PASS closed with a picture under way, and with its packet waiting");
+    int file = memfd_create("not-a-dma-buf", MFD_CLOEXEC);
+    const struct wl_dmabuf nowhere = { .w = WIDTH, .h = HEIGHT, .format = DRM_FORMAT_XRGB8888, .planes = 1, .fd = { file },
+                                       .pitch = { WIDTH * 4 }, .serial = 1 };
+    if (!why && extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) why = err;
+    if (!why) {
+        if (extdisplay_encode_submit(enc, &(struct extdisplay_picture){ .w = WIDTH, .h = HEIGHT, .dma = &nowhere }, 0, 1) != 1 ||
+            !readable(enc, 20000)) why = "a failure does not make the descriptor readable";
+        else if (extdisplay_encode_take(enc, &packet) != -1 || extdisplay_encode_take(enc, &packet) != -1 ||
+                 extdisplay_encode_submit(enc, &picture, 0, 2) != -1 || !readable(enc, 0)) why = "a failure does not last";
+        extdisplay_encode_close(enc);
+    }
+    base_close(file);
+    if (why) {
+        fprintf(stderr, "FAIL endings: %s\n", why);
+        return 1;
+    }
+    puts("PASS a picture that cannot be read: the encoder says so, until it is closed");
+    return 0;
+}
+
+/* An encoder and the receiver's decoder, for pictures that must show the patches
+ * as they are now. dec NULL: they are only timed (us). */
+struct run {
+    struct extdisplay_encoder *enc;
+    struct extdisplay_decoder *dec;
+    struct extdisplay_encode_cfg cfg;
+    struct patches patches;
+    uint32_t *decoded;
+    int64_t *us;
+};
+
+static int run_open(struct run *run, const struct extdisplay_encode_cfg *cfg, int decode, char *err, size_t size)
+{
+    *run = (struct run){ .cfg = *cfg };
+    av_log_set_level(AV_LOG_WARNING); /* why something is not used */
+    int backend = extdisplay_encode_open(cfg, &run->enc, err, size);
+    if (backend < 0 || !decode) return backend;
+    run->dec = extdisplay_decoder_open(cfg->codec, cfg->width, cfg->height);
+    av_log_set_level(AV_LOG_WARNING); /* the decoder turned it off */
+    run->decoded = malloc((size_t)cfg->width * cfg->height * 4);
+    if (run->dec && run->decoded) return backend;
+    snprintf(err, size, "no decoder");
+    return -1;
+}
+
+static void run_close(struct run *run)
+{
+    extdisplay_encode_close(run->enc);
+    extdisplay_decoder_close(run->dec);
+    free(run->decoded);
+}
+
+static const char *run_picture(struct run *run, const struct extdisplay_picture *picture, int n, const char *what)
+{
+    struct extdisplay_packet packet;
+    const char *why;
+    if (!through(run->enc, picture, 0, (uint64_t)n, &packet, &why)) return why;
+    if (run->us) run->us[n] = packet.encode_us;
+    if (!run->dec) return NULL;
+    if (extdisplay_decoder_step(run->dec, packet.data, packet.len) != 1 || extdisplay_decoder_render(run->dec, run->decoded) != 0)
+        return "the receiver does not decode it";
+    return patches_wrong(&run->patches, run->decoded, (int)run->cfg.width, (int)run->cfg.height, what) ?
+           "a patch has another colour" : NULL;
+}
+
+/* The wl_shm pictures of a capture as they are, in every format it reads, also
+ * twice the stream's size, each ending 16 bytes before memory that is not there. */
+static int memory_formats(void)
+{
+    static const struct { uint32_t format; int bytes, red; const char *name; } formats[] = {
+        { DRM_FORMAT_XRGB8888, 4, 2, "XRGB8888" }, { DRM_FORMAT_XBGR8888, 4, 0, "XBGR8888" },
+        { DRM_FORMAT_RGB888, 3, 2, "RGB888" }, { DRM_FORMAT_BGR888, 3, 0, "BGR888" },
+    };
+    int failed = 0;
+    for (size_t i = 0; i < 2 * sizeof formats / sizeof formats[0]; i++) {
+        const int large = i % 2, w = WIDTH << large, h = HEIGHT << large, bytes = formats[i / 2].bytes, red = formats[i / 2].red;
+        const size_t page = (size_t)sysconf(_SC_PAGESIZE), size = (size_t)w * (size_t)h * (size_t)bytes;
+        const size_t pages = (size + 16 + page - 1) / page * page;
+        uint8_t *area = mmap(NULL, pages + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint32_t *px = malloc((size_t)w * (size_t)h * 4);
+        struct run run;
+        char err[256], what[64];
+        snprintf(what, sizeof what, "%s in memory, %dx%d", formats[i / 2].name, w, h);
+        const char *why = area == MAP_FAILED || !px || mprotect(area + pages, page, PROT_NONE) < 0 ? "no memory" : NULL;
+        if (!why && run_open(&run, &fixture, 1, err, sizeof err) < 0) why = err;
+        else if (!why) {
+            uint8_t *to = area + pages - 16 - size;
+            const struct wl_dmabuf d = { .w = w, .h = h, .format = formats[i / 2].format, .px = to, .stride = w * bytes };
+            for (int n = 0; n < 3 && !why; n++) {
+                run.patches.turn[n]++;
+                patches_paint(&run.patches, px, w, h, w);
+                for (size_t k = 0; k < (size_t)w * (size_t)h; k++) {
+                    to[k * (size_t)bytes + (size_t)red] = (uint8_t)(px[k] >> 16);
+                    to[k * (size_t)bytes + 1] = (uint8_t)(px[k] >> 8);
+                    to[k * (size_t)bytes + (size_t)(2 - red)] = (uint8_t)px[k];
+                }
+                why = run_picture(&run, &(struct extdisplay_picture){ .w = w, .h = h, .dma = &d }, n, what);
+            }
+            run_close(&run);
+        }
+        if (why) fprintf(stderr, "FAIL %s: %s\n", what, why);
+        else printf("PASS %s: every patch has its colour\n", what);
+        failed |= why != NULL;
+        if (area != MAP_FAILED) munmap(area, pages + page);
+        free(px);
+    }
+    return failed;
+}
+
+/* A GPU of this machine, and dma-bufs on it that this program draws, with one of
+ * the modifiers that its EGL draws in, as a compositor's session offers them. */
+enum { DMA_BUFFERS = 2 };
+struct gpu {
+    char node[32];
+    dev_t device;
+    struct gl gl;
+    struct wl_dmabuf buffers[DMA_BUFFERS];
+};
+
+static const char *gpu_buffer(struct gpu *gpu, int fd, int w, int h, struct wl_dmabuf *d)
+{
+#ifdef CONFIG_GBM
+    static uint32_t serial;
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+    EGLuint64KHR modifiers[128];
+    EGLBoolean external[128];
+    EGLint n = 0, drawable = 0;
+    if (!query || !query(gpu->gl.display, DRM_FORMAT_XRGB8888, 128, modifiers, external, &n)) return "EGL names no modifiers";
+    uint64_t offered[128];
+    for (EGLint i = 0; i < n; i++) if (!external[i]) offered[drawable++] = modifiers[i];
+    struct gbm_device *gbm = gbm_create_device(fd);
+    if (!gbm) return "it has no GBM";
+    struct gbm_bo *bo = drawable ? gbm_bo_create_with_modifiers2(gbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_XRGB8888, offered,
+                                                                 (unsigned)drawable, GBM_BO_USE_RENDERING) : NULL;
+    if (bo) {
+        *d = (struct wl_dmabuf){ .w = w, .h = h, .format = DRM_FORMAT_XRGB8888, .planes = gbm_bo_get_plane_count(bo),
+                                 .modifier = gbm_bo_get_modifier(bo), .serial = ++serial };
+        for (int i = 0; i < d->planes && i < 4; i++) {
+            d->fd[i] = gbm_bo_get_fd_for_plane(bo, i);
+            d->offset[i] = gbm_bo_get_offset(bo, i);
+            d->pitch[i] = gbm_bo_get_stride_for_plane(bo, i);
+        }
+        gbm_bo_destroy(bo);
+    }
+    gbm_device_destroy(gbm);
+    if (!bo) return "its GBM makes no buffer";
+    return gl_import(&gpu->gl, d) ? NULL : "its EGL does not draw into its buffers";
+#else
+    (void)gpu; (void)fd; (void)w; (void)h; (void)d;
+    return "this is a build without libgbm";
+#endif
+}
+
+static void gpu_buffers_close(struct gpu *gpu)
+{
+    for (int i = 0; i < DMA_BUFFERS; i++) {
+        for (int k = 0; k < gpu->buffers[i].planes; k++) base_close(gpu->buffers[i].fd[k]);
+        gpu->buffers[i].planes = 0;
+    }
+}
+
+static const char *gpu_buffers(struct gpu *gpu, int w, int h)
+{
+    const char *why = NULL;
+    int fd = open(gpu->node, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return "it cannot be opened";
+    for (int i = 0; i < DMA_BUFFERS && !why; i++) why = gpu_buffer(gpu, fd, w, h, &gpu->buffers[i]);
+    base_close(fd);
+    return why;
+}
+
+static void gpu_paint(struct gpu *gpu, const struct wl_dmabuf *d, const struct patches *patches)
+{
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_import(&gpu->gl, d));
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < PATCHES; i++) {
+        const struct patch_box b = patch_box(i, d->w, d->h);
+        const uint32_t c = patch_colour(patches, i);
+        glScissor(b.x, b.y, b.w, b.h);
+        glClearColor((GLfloat)(c >> 16 & 255) / 255, (GLfloat)(c >> 8 & 255) / 255, (GLfloat)(c & 255) / 255, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glFinish();
+}
+
+/* Six pictures in two buffers, each changed after it was read: an import that is
+ * kept must show what is in the buffer now. */
+static int gpu_case(struct gpu *gpu, enum extdisplay_codec codec, int software, int w, int h)
+{
+    struct extdisplay_encode_cfg cfg = fixture;
+    cfg.codec = codec;
+    cfg.device = gpu->device;
+    cfg.software_only = software;
+    struct run run;
+    char err[256], what[96];
+    snprintf(what, sizeof what, "%s, %s of a %dx%d dma-buf", gpu->node, codec_names[codec], w, h);
+    const char *why = NULL;
+    int backend = run_open(&run, &cfg, 1, err, sizeof err), direct = 0;
+    if (backend < 0) why = err;
+    for (int n = 0; n < 6 && !why; n++) {
+        const struct wl_dmabuf *d = &gpu->buffers[n % DMA_BUFFERS];
+        run.patches.turn[n]++;
+        gpu_paint(gpu, d, &run.patches);
+        why = run_picture(&run, &(struct extdisplay_picture){ .w = w, .h = h, .dma = d }, n, what);
+        direct += extdisplay_encode_zero_copy(run.enc);
+    }
+    run_close(&run);
+    const char *must = getenv("EXTDISPLAY_ZERO_COPY");
+    if (!why && !software && must && *must == '1' && direct != 6) why = "the CPU touched pictures";
+    if (why) fprintf(stderr, "FAIL %s: %s\n", what, why);
+    else printf("PASS %s by %s: every patch has its colour; %s\n", what, extdisplay_enc_names[backend],
+                direct == 6 ? "the CPU touched no picture" : "the CPU read the pictures back");
+    return why != NULL;
+}
+
+static int by_time(const void *a, const void *b)
+{
+    const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int gpu_time(struct gpu *gpu, const struct extdisplay_encode_cfg *asked)
+{
+    enum { PICTURES = 120 };
+    struct extdisplay_encode_cfg cfg = *asked;
+    const int w = (int)cfg.width, h = (int)cfg.height;
+    int64_t us[PICTURES] = { 0 };
+    uint32_t *px = malloc((size_t)w * (size_t)h * 4 + 16);
+    int failed = !px;
+    cfg.device = gpu->device;
+    for (int memory = 0; memory < 2 && px; memory++) {
+        struct run run;
+        char err[256];
+        const char *why = NULL;
+        int backend = run_open(&run, &cfg, 0, err, sizeof err);
+        if (backend < 0) why = err;
+        run.us = us;
+        for (int n = 0; n < PICTURES && !why; n++) {
+            const struct wl_dmabuf *d = &gpu->buffers[n % DMA_BUFFERS];
+            run.patches.turn[n % PATCHES]++;
+            if (memory) patches_paint(&run.patches, px, w, h, w);
+            else gpu_paint(gpu, d, &run.patches);
+            why = run_picture(&run, &(struct extdisplay_picture){ .w = w, .h = h, .px = memory ? px : NULL, .stride_px = w,
+                                                                 .dma = memory ? NULL : d }, n, gpu->node);
+        }
+        const int direct = extdisplay_encode_zero_copy(run.enc);
+        run_close(&run);
+        qsort(us, PICTURES, sizeof us[0], by_time);
+        if (why) fprintf(stderr, "FAIL %s: %s\n", gpu->node, why);
+        else printf("TIME %s, %dx%d at %u a second, from %s, by %s%s: median %.1f ms, 95 of 100 within %.1f ms, worst %.1f ms\n",
+                    gpu->node, w, h, cfg.fps, memory ? "memory" : "a dma-buf", extdisplay_enc_names[backend],
+                    memory ? "" : direct ? " without the CPU" : " through the CPU", (double)us[PICTURES / 2] / 1000,
+                    (double)us[PICTURES * 95 / 100] / 1000, (double)us[PICTURES - 1] / 1000);
+        failed |= why != NULL;
+    }
+    free(px);
+    return failed;
+}
+
+static int gpus(const struct extdisplay_encode_cfg *timed)
+{
+    int failed = 0, found = 0;
+    for (int i = 128; i <= 135; i++) {
+        struct gpu gpu = { 0 };
+        struct stat st;
+        snprintf(gpu.node, sizeof gpu.node, "/dev/dri/renderD%d", i);
+        if (stat(gpu.node, &st) < 0) continue;
+        found = 1;
+        gpu.device = st.st_rdev;
+        char name[PATH_MAX];
+        if (wl_dmabuf_node(gpu.device, name, sizeof name) < 0 || strcmp(name, gpu.node)) {
+            fprintf(stderr, "FAIL %s: its device number does not lead back to it\n", gpu.node);
+            failed = 1;
+        }
+        const char *why = gl_open(&gpu.gl, gpu.device);
+        for (int large = 0; large < 2 && !why && !(timed && large); large++) {
+            const int w = timed ? (int)timed->width : WIDTH << large, h = timed ? (int)timed->height : HEIGHT << large;
+            why = gpu_buffers(&gpu, w, h);
+            if (!why && timed) failed |= gpu_time(&gpu, timed);
+            else if (!why) {
+                failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_H264, 0, w, h);
+                failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_HEVC, 0, w, h);
+                failed |= gpu_case(&gpu, EXTDISPLAY_CODEC_H264, 1, w, h);
+            }
+            gpu_buffers_close(&gpu);
+        }
+        if (why) printf("SKIP %s: no dma-buf to encode: %s\n", gpu.node, why);
+        if (gpu.gl.context) {
+            eglMakeCurrent(gpu.gl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroyContext(gpu.gl.display, gpu.gl.context);
+        }
+    }
+    if (!found) puts("SKIP the GPUs' encoders: this machine has no render node");
+    return failed;
 }
 
 /* What is asked for, what a codec can carry of it, and its bit rate. */
@@ -231,15 +584,20 @@ static int limits(void)
     return failed;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--time")) {
+        struct extdisplay_encode_cfg cfg = { .codec = EXTDISPLAY_CODEC_HEVC, .width = (uint32_t)atoi(argv[2]),
+                                             .height = (uint32_t)atoi(argv[3]), .fps = (uint32_t)atoi(argv[4]) };
+        extdisplay_encode_fit(&cfg);
+        return gpus(&cfg) ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
     int failed = round_trip(EXTDISPLAY_CODEC_H264);
     failed |= round_trip(EXTDISPLAY_CODEC_HEVC);
-    if (!failed) {
-        puts("PASS four-byte Annex-B invariant (all H.264 and HEVC access units)");
-        puts("PASS forced IDR with inline parameter sets (H.264 SPS/PPS; HEVC VPS/SPS/PPS)");
-    }
     failed |= input_guards();
+    failed |= endings();
+    failed |= memory_formats();
     failed |= limits();
+    failed |= gpus(NULL);
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

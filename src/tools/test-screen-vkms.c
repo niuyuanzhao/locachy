@@ -113,6 +113,14 @@ static void configure(void)
     }
     put("/config/vkms/mirror/enabled", "1");
 }
+/* A program's drawing: an undrawn canvas is not shown, and outputs that came
+ * back show what another program left there until the next picture. */
+static void redraw(void)
+{
+    drawing_surface->drawn = 1;
+    mark_all();
+    screen_flush();
+}
 static void pattern(uint32_t seed)
 {
     for (uint32_t y = 0; y < drawing_surface->height; y++)
@@ -120,8 +128,7 @@ static void pattern(uint32_t seed)
             drawing_surface->pixels[(uint64_t)y * drawing_surface->width + x] =
                 ((x * 7u + seed) & 255u) << 16 |
                 ((y * 11u + seed) & 255u) << 8 | ((x ^ y ^ seed) & 255u);
-    mark_all();
-    screen_flush();
+    redraw();
 }
 static void verify_outputs(unsigned expected)
 {
@@ -346,6 +353,7 @@ static void leases(int events)
     char c;
     CHECK(read(a[0], &c, 1) == 1 && c == 'R');
     CHECK(screen_take_back(id) == 0);
+    redraw();
     verify_outputs(2);
     CHECK(write(b[1], "D", 1) == 1);
     close(a[0]); close(b[1]);
@@ -355,6 +363,7 @@ static void leases(int events)
     say("the lease's end came as a drm change with LEASE=1");
     CHECK(screen_drop_master(0) == 0);
     CHECK(screen_take_back(0) == 0);
+    redraw();
     verify_outputs(2);
     say("PASS two-output lease: child modeset and cursor, revoke removes visibility, master reacquired");
 }
@@ -375,13 +384,13 @@ static void resize_leases(void)
         uint32_t old_width = drawing_surface->width, old_height = drawing_surface->height;
         CHECK(drawing_surface->width == outputs[0].mode.hdisplay && drawing_surface->height == outputs[0].mode.vdisplay);
         snprintf(resized_output, sizeof resized_output, "%s", outputs[0].name);
-        resized_width = 1280;
-        resized_height = 720;
-        CHECK(old_width != 1280 || old_height != 720);
+        resized_width = 1024;
+        resized_height = 768;
+        CHECK(old_width == 1280 && old_height == 720); /* the timing alternate_mode() left is kept */
         int again = dup(card);
         CHECK(again >= 0 && screen_take(again));
-        CHECK(drawing_surface->width == 1280 && drawing_surface->height == 720);
-        CHECK(screen_cols() == 160 && screen_rows() == 44);
+        CHECK(drawing_surface->width == 1024 && drawing_surface->height == 768);
+        CHECK(screen_cols() == 128 && screen_rows() == 47);
         pattern(109);
         verify_outputs(1);
         CHECK(close(card) == 0);
@@ -392,6 +401,7 @@ static void resize_leases(void)
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(screen_take_back(id) == 0);
+    redraw();
     verify_outputs(2);
     say("PASS leased canvas resize: native mode, new rows/columns and redrawn scanout");
 }
@@ -414,6 +424,7 @@ static void side_by_side(void)
     CHECK(screen_take_back(ib) == 0 && !lent);
     close(la);
     close(lb);
+    redraw();
     verify_outputs(2);
     say("PASS side-by-side leases: one output each at once, taken back one at a time");
 }
@@ -466,6 +477,7 @@ static void three_programs(void)
         close(ready[i][0]); close(done[i][1]);
     }
     CHECK(!lent);
+    redraw();
     verify_outputs(3);
     say("PASS three-output programs: three simultaneous real leases, native canvases and independent revocation");
 }

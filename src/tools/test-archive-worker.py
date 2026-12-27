@@ -30,6 +30,7 @@ if "--stub-7z" in ARGS:
 WORKER, SCRATCH = ARGS[0], ARGS[1]
 WORKER_7Z = ARGS[2] if len(ARGS) > 2 else None
 del sys.argv[1:]
+WORKER_PARTIAL = 4
 
 # 7-Zip as the worker calls it, for the --stub-7z worker: the password on its
 # standard input; "l" lists one encrypted entry, "x" extracts it and ends as
@@ -41,6 +42,10 @@ case "$1" in
 l)
     # 7-Zip can use CRLF; the final record may end at EOF instead.
     printf 'Path = docs/a.txt\r\nSize = 6\r\nModified = 2026-01-02 03:04:05\r\nAttributes = A\r\nEncrypted = +'
+    if [ -e "${0}.list-warn" ]; then
+        printf '\r\n\r\nWARNING: listing notes\r\n'
+        exit 1
+    fi
     exit 0 ;;
 x)
     for a in "$@"; do case "$a" in -o*) out=${a#-o} ;; esac; done
@@ -74,10 +79,11 @@ def unescape(field):
     return "".join(out)
 
 
-def run(args, answers=(), worker=None, home=None, first_line=None):
+def run(args, answers=(), worker=None, home=None, first_line=None, extra_env=None):
     """The worker's messages (type, fields), its status, and the questions;
     first_line: what it reads first without asking (create -P's password)."""
     env = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "HOME": home or os.environ.get("HOME", "/")}
+    env.update(extra_env or {})
     p = subprocess.Popen([worker or WORKER] + [str(a) for a in args], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     answers = list(answers)
@@ -175,6 +181,7 @@ class Worker(unittest.TestCase):
         dest.mkdir()
         (dest / "top.txt").write_text("mine\n")
         msgs, rc, asked = run(["extract", "-p", arc, dest], ["s"])
+        self.assertEqual(rc, 1, msgs)  # all requested entries were skipped
         self.assertEqual(asked, [["exists", "top.txt", "0"]])
         self.assertEqual((dest / "top.txt").read_text(), "mine\n")
         run(["extract", "-p", arc, dest], ["rcopy.txt"])
@@ -202,12 +209,99 @@ class Worker(unittest.TestCase):
             t.addfile(info, io.BytesIO(b"z"))
         dest = self.tmp / "evil-out"
         msgs, rc, _ = run(["extract", "-p", path, dest])
-        self.assertEqual(rc, 1, msgs)
+        self.assertEqual(rc, WORKER_PARTIAL, msgs)
         self.assertFalse((self.tmp / "escape.txt").exists())
         self.assertEqual(list(outside.iterdir()), [])
         # An absolute path is taken as one inside the archive (Ark).
         self.assertTrue((dest / str(self.tmp / "abs.txt").lstrip("/")).is_file())
         self.assertTrue(any(m[0] == "W" and m[1][0] == "ln/through.txt" for m in msgs))
+
+    def test_rewrite_refuses_an_incomplete_archive(self):
+        path = self.tmp / "incomplete.tar"
+        with tarfile.open(path, "w") as out:
+            for name in ("kept.txt", "removed.txt", "../unlisted.txt"):
+                info = tarfile.TarInfo(name)
+                info.size = 1
+                out.addfile(info, io.BytesIO(b"x"))
+        original = path.read_bytes()
+        for request in (["delete", path, "removed.txt"], ["add", path, self.src, "top.txt"]):
+            msgs, rc, _ = run(request)
+            self.assertEqual(rc, 1, msgs)
+            self.assertIn("original archive is unchanged", first(msgs, "X")[0])
+            self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(run(["test", path])[1], 1)
+        self.assertFalse(list(self.tmp.glob(".*")))
+        print("PASS refused archive paths prevent rewrites and a successful integrity result")
+
+    def test_extract_metadata_warning_and_data_failure_preserve_contents(self):
+        # Drive actual libarchive calls, injecting a warning after the data is closed.
+        code = self.tmp / "warn.c"
+        library = self.tmp / "warn.so"
+        code.write_text(r'''#define _GNU_SOURCE
+#include <archive.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+int archive_write_finish_entry(struct archive *a) {
+    int (*finish)(struct archive *) = dlsym(RTLD_NEXT, "archive_write_finish_entry");
+    int rc = finish(a);
+    if (rc != ARCHIVE_OK || !getenv("FINISH_WARNING")) return rc;
+    archive_set_error(a, ENOTSUP, "cannot restore attributes");
+    return ARCHIVE_WARN;
+}
+int archive_read_next_header(struct archive *a, struct archive_entry **e) {
+    int (*next)(struct archive *, struct archive_entry **) = dlsym(RTLD_NEXT, "archive_read_next_header");
+    int rc = next(a, e);
+    if (rc != ARCHIVE_OK || !getenv("HEADER_WARNING")) return rc;
+    archive_set_error(a, ENOTSUP, "entry attributes were incomplete");
+    return ARCHIVE_WARN;
+}
+''')
+        subprocess.run(["cc", "-shared", "-fPIC", code, "-ldl", "-o", library], check=True)
+        archive = self.tar("overwrite.tar", ["top.txt"], mode="w")
+        dest = self.tmp / "overwrites"
+        dest.mkdir()
+        target = dest / "top.txt"
+        target.write_text("original\n")
+        env = {"LD_PRELOAD": str(library), "FINISH_WARNING": "1"}
+        msgs, rc, _ = run(["extract", "-p", archive, dest], ["o"], extra_env=env)
+        self.assertEqual(rc, WORKER_PARTIAL, msgs)
+        self.assertEqual(target.read_text(), "top\n")
+        self.assertIn(("W", ["top.txt", "cannot restore attributes"]), msgs)
+        env = {"LD_PRELOAD": str(library), "HEADER_WARNING": "1"}
+        msgs, rc, _ = run(["list", archive], extra_env=env)
+        self.assertEqual(rc, 0, msgs)
+        self.assertIn("top.txt", entries(msgs))
+        self.assertEqual([m for m in msgs if m[0] == "W"], [("W", ["top.txt", "entry attributes were incomplete"])])
+        original = archive.read_bytes()
+        self.assertEqual(run(["add", archive, self.src, "docs"], extra_env=env)[1], 1)
+        self.assertEqual(archive.read_bytes(), original)
+        encrypted = self.tmp / "overwrite.zip"
+        self.assertEqual(run(["create", "-P", encrypted, self.src, "top.txt"], first_line="pw")[1], 0)
+        target.write_text("original\n")
+        self.assertEqual(run(["extract", "-p", encrypted, dest], ["o", "c"])[1], 3)
+        self.assertEqual(target.read_text(), "original\n")
+        self.assertEqual(list(dest.iterdir()), [target])
+
+    def test_rewrite_preserves_sparse_offsets_and_refuses_dangling_links(self):
+        data = self.src / "sparse"
+        with data.open("wb") as out:
+            out.write(b"first")
+            out.seek(1024 * 1024)
+            out.write(b"last")
+        arc = self.tmp / "sparse.tar"
+        subprocess.run(["tar", "--format=pax", "--sparse", "-cf", arc, "-C", self.src, "sparse", "top.txt"], check=True)
+        self.assertEqual(run(["delete", arc, "top.txt"])[1], 0)
+        with tarfile.open(arc) as t:
+            self.assertEqual(t.extractfile("sparse").read(), data.read_bytes())
+        os.link(self.src / "top.txt", self.src / "linked")
+        arc = self.tar("links.tar", ["top.txt", "linked"], mode="w")
+        original = arc.read_bytes()
+        msgs, rc, _ = run(["delete", arc, "top.txt"])
+        self.assertEqual(rc, 1, msgs)
+        self.assertIn("linked still links to top.txt", first(msgs, "X")[0])
+        self.assertEqual(arc.read_bytes(), original)
+        self.assertEqual(run(["delete", arc, "linked"])[1], 0)
 
     def test_compressed_file_is_one_entry(self):
         path = self.tmp / "notes.txt.gz"
@@ -391,10 +485,17 @@ class Worker(unittest.TestCase):
         (self.tmp / "add.txt").write_text("added\n")
         msgs, rc, _ = run(["add", "-i", "docs", arc, self.tmp, "add.txt"], ["ppw7"], worker=WORKER_7Z)
         self.assertEqual(rc, 0, msgs)
+        (self.tmp / "@notes.txt").write_text("ordinary file name\n")
+        msgs, rc, _ = run(["add", arc, self.tmp, "@notes.txt"], ["ppw7"], worker=WORKER_7Z)
+        self.assertEqual(rc, 0, msgs)
+        msgs, rc, _ = run(["delete", arc, "@notes.txt"], ["ppw7"], worker=WORKER_7Z)
+        self.assertEqual(rc, 1, msgs)
+        self.assertIn("entry names starting with '@'", first(msgs, "X")[0])
         msgs, rc, _ = run(["delete", arc, "top.txt"], ["ppw7"], worker=WORKER_7Z)
         self.assertEqual(rc, 0, msgs)
         got = entries(run(["list", arc], ["ppw7"], worker=WORKER_7Z)[0])
         self.assertIn("docs/add.txt", got)
+        self.assertIn("@notes.txt", got)
         self.assertNotIn("top.txt", got)
         # Still encrypted: libarchive still cannot read its list.
         self.assertEqual(run(["list", arc])[1], 1)
@@ -410,13 +511,26 @@ class Worker(unittest.TestCase):
         arc = self.tmp / "s.rar"
         arc.write_bytes(b"Rar!\x1a\x07\x00" + (zlib.crc32(head) & 0xFFFF).to_bytes(2, "little") + head)
         dest = self.tmp / "w-out"
+        msgs, rc, _ = run(["extract", "-p", arc, dest, "@notes.txt"], ["ppw7"], worker=worker)
+        self.assertEqual(rc, 1, msgs)
+        self.assertIn("entry names starting with '@'", first(msgs, "X")[0])
+        self.assertEqual(list(dest.iterdir()) if dest.exists() else [], [])
         msgs, rc, asked = run(["extract", "-p", arc, dest], ["ppw7"], worker=worker)
-        self.assertEqual(rc, 0, msgs)
+        self.assertEqual(rc, WORKER_PARTIAL, msgs)
         self.assertEqual(asked, [["password"]])
         self.assertEqual((dest / "docs/a.txt").read_text(), "alpha\n")
         self.assertIn(("W", ["", "There are data after the end of archive"]), msgs)
         self.assertEqual(first(msgs, "D"), [str(dest)])
         self.assertEqual([p.name for p in dest.iterdir() if p.name.startswith(".")], [])
+        marker = Path(f"{stub}.list-warn")
+        marker.touch()
+        try:
+            msgs, rc, _ = run(["list", arc], ["ppw7"], worker=worker)
+            self.assertEqual(rc, 0, msgs)
+            self.assertIn("docs/a.txt", entries(msgs))
+            self.assertEqual(first(msgs, "W"), ["", "listing notes"])
+        finally:
+            marker.unlink()
         print("PASS 7-Zip status 1: the extracted files kept, its warnings reported (W), not a plain done")
 
 

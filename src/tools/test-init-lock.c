@@ -59,6 +59,7 @@ int apps_display_state(void) { return APPS_DISPLAY_ACTIVE; }
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_display_watch_open(void) { abort(); }
@@ -68,7 +69,8 @@ void apps_display_ready(void) {}
 int apps_reap(pid_t pid, int status) { (void)pid; (void)status; return 0; }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
-void apps_sessions_locked(int locked) { (void)locked; }
+static int sessions_locked;
+void apps_sessions_locked(int locked) { sessions_locked = locked; }
 int apps_sleep_inhibited(void) { return 0; }
 int apps_stop_program(const char *program) { (void)program; return 0; }
 
@@ -322,10 +324,11 @@ int main(int argc, char **argv)
      * not 0. Then a lock that exited 0 but whose status was taken where it
      * was not kept: gone() reads 255, never 0. Both times still locked,
      * nothing on the screen until the lock is started again. */
-    lock_enter(LOCK_FAIL_CLOSED);
+    lock_grace = 60;
+    lock_enter(LOCK_GRACE);
     assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
     message(&locker);
-    assert(locked && only(&locker));
+    assert(locked && only(&locker) && lock_grace_until > base_monotonic_ms());
     pid_t killed = locker.pid;
     cgroup_file(locker.cgroup, "cgroup.events", "populated 0\n");
     assert(kill(killed, SIGTERM) == 0);
@@ -335,7 +338,9 @@ int main(int argc, char **argv)
     }
     assert(locker.reaped && WIFSIGNALED(locker.status) && WTERMSIG(locker.status) == SIGTERM);
     lock_closes();
-    assert(locked && locker.pid == 0 && only(NULL) && home.frozen && lock_start_at > base_monotonic_ms());
+    assert(locked == LOCK_RETRY && locker.pid == 0 && only(NULL) && home.frozen &&
+           lock_start_at > base_monotonic_ms() && lock_grace_until < 0);
+    lock_grace = 0;
     lock_start(); /* the main loop, at lock_start_at */
     assert(locked && locker.pid > 0 && locker.pid != killed && only(&locker));
     pid_t lost = locker.pid;
@@ -349,7 +354,7 @@ int main(int argc, char **argv)
     assert(locked && locker.pid > 0 && locker.pid != lost && only(&locker));
     lock_ends(0);
     assert(!locked && only(&home) && !home.frozen);
-    puts("PASS the lock ending with its status kept by reap() or with its status lost: still locked, started again");
+    puts("PASS a failed lock clears grace and restarts; a lost exit status is not an unlock");
 
     frame(&tasks[0].f[0], "term", &tp);
     tasks[0].depth = 1;
@@ -365,6 +370,8 @@ int main(int argc, char **argv)
     drain(tp);
     from(&tasks[0].f[0], tp, (const char *[]){ "call", "/usr/bin/y", NULL });
     assert(strcmp(last_told(tp, "returned"), "returned /usr/bin/y -1") == 0 && tasks[0].depth == 1);
+    assert(!call_target_allowed("/usr/bin/y") && !call_target_allowed("/usr/local/bin/../bin/sh") &&
+           call_target_allowed("/usr/local/bin/settings") && call_target_allowed("/usr/local/lib/locachy/user-shell"));
     pid_t first = locker.pid;
     lock_ends(1);
     assert(locked && locker.pid == 0 && only(NULL) && lock_start_at > base_monotonic_ms());
@@ -396,12 +403,26 @@ int main(int argc, char **argv)
     do_switch(0, 1); /* a swipe from home */
     assert(display_front == &tasks[2] && only(&tasks[2].f[0]) && home.frozen);
     from(&tasks[2].f[0], dp, (const char *[]){ "lock", NULL }); /* seat, on key_lock in the shared display */
-    assert(locked && only(&locker) && !tasks[2].f[0].frozen && home.frozen);
+    assert(locked && only(&locker) && !tasks[2].f[0].frozen && home.frozen && lock_grace_until < 0);
+    /* A late idle-lock or second lock_enter(LOCK_GRACE) while already locked must
+     * NEVER attach a passwordless grace window, and REBOOT/POWEROFF are denied. */
+    lock_grace = 30;
+    lock_after = 2;
+    auto_lock = 1;
+    lock_enter(LOCK_GRACE);
+    assert(locked && lock_grace_until < 0);
+    from(&tasks[2].f[0], dp, (const char *[]){ "idle-lock", NULL });
+    assert(locked && lock_grace_until < 0);
+    input_seen();
+    assert(locked && only(&locker));
+    from(&tasks[2].f[0], dp, (const char *[]){ "reboot", NULL });
+    from(&tasks[2].f[0], dp, (const char *[]){ "poweroff", NULL });
+    assert(shutdown_how < 0 && locked && only(&locker));
     from(&tasks[2].f[0], dp, (const char *[]){ "switch", "next", NULL });
     assert(locked && only(&locker) && display_front == &tasks[2]);
     lock_ends(0);
     assert(!locked && only(&tasks[2].f[0]) && display_front == &tasks[2] && !tasks[2].f[0].frozen);
-    puts("PASS the shared display asks (seat): released, not frozen; no switch while locked; back to it after");
+    puts("PASS the shared display asks (seat): released, not frozen; no switch/reboot/poweroff/grace-downgrade while locked; back to it after");
 
     assert(base_monotonic_ms() - active_at < 1000); /* unlocking was input */
     lock_after = 2;
@@ -453,11 +474,11 @@ int main(int argc, char **argv)
     lock_argv[0] = "/nonexistent/lock";
     said[0] = 0;
     lock_enter(LOCK_FAIL_CLOSED);
-    assert(locked == LOCK_CLOSED && locker.pid == 0 && lock_start_at < 0 && only(NULL) && home.frozen);
+    assert(locked == LOCK_CLOSED && sessions_locked && locker.pid == 0 && lock_start_at < 0 && only(NULL) && home.frozen);
     assert(strstr(said, "SECURITY") && access(LOCK_STATE_FILE, F_OK) == 0);
     input_seen();
     assert(locked && only(NULL));
-    puts("PASS the lid without the lock program fails closed: locked, nothing on the screen, no lock started");
+    puts("PASS the lid without the lock program fails closed and revokes display sessions");
     close(hp);
     close(dp);
     puts("ALL PASSED");

@@ -35,7 +35,6 @@ SERVICE_PID_NAME = "service.pid"
 SERVICE_COMM = "battery-history"
 
 MAX_ARTIFACT_SIZE = 64 * 1024 * 1024
-READ_CHUNK = 65536
 DOWNLOAD_WALL_TIMEOUT = 150.0
 
 ARTIFACT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -155,23 +154,12 @@ def inspect_installation(manifest, target_dir):
                 if st.st_size != expected_size:
                     entry["reason"] = f"size mismatch (got {st.st_size}, expected {expected_size})"
                     continue
-                hasher, total = hashlib.sha512(), 0
-                while chunk := os.read(fd, READ_CHUNK):
-                    total += len(chunk)
-                    if total > expected_size:
-                        entry.update(size=total, reason=f"size mismatch (exceeded {expected_size} bytes while reading)")
-                        break
-                    hasher.update(chunk)
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    digest = entry["sha512"] = hashlib.file_digest(stream, "sha512").hexdigest()
+                if hmac.compare_digest(digest, manifest["artifacts"][key]["sha512"]):
+                    entry.update(state="ready", reason="")
                 else:
-                    entry["size"] = total
-                    if total != expected_size:
-                        entry["reason"] = f"size mismatch (got {total}, expected {expected_size})"
-                    else:
-                        digest = entry["sha512"] = hasher.hexdigest()
-                        if hmac.compare_digest(digest, manifest["artifacts"][key]["sha512"]):
-                            entry.update(state="ready", reason="")
-                        else:
-                            entry["reason"] = "sha512 mismatch"
+                    entry["reason"] = "sha512 mismatch"
             except OSError as exc:
                 entry.update(state="invalid", reason=exc.strerror or str(exc))
             finally:

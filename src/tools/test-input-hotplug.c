@@ -160,6 +160,7 @@ int apps_display_state(void) { return APPS_DISPLAY_STOPPED; }
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; (void)why; (void)size; abort(); }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_display_watch_open(void) { abort(); }
@@ -349,9 +350,10 @@ int main(void)
     assert(focused() == &locker && locked && !home.pointer && home.nkbd == 0);
     puts("PASS an already-running lock receives input-only hotplug, not a background frame");
 
-    /* The shared display in front: the lock, not on a screen, loses the
-     * pointer; the compositor gets no framebuffer pointer leases, but the
-     * keyboards, its bar's, follow hotplug like a direct program's. */
+    /* The shared display in front: the lock, no longer the focused program,
+     * loses the keyboards and the pointer; the compositor gets no framebuffer
+     * pointer leases, but the keyboards, its bar's, follow hotplug like a
+     * direct program's. */
     struct frame *display = &tasks[0].f[0];
     *display = (struct frame){ .shared_display = 1, .pid = 1, .ctl = -1, .screens = 1 };
     tasks[0].depth = 1;
@@ -359,8 +361,8 @@ int main(void)
     locked = 0;
     add(3, 0);
     input_refresh();
-    assert(count == 3 && display->nkbd == 3 && !display->pointer && focused() == display);
-    check(sync[0], 2, 0, 0, 0, 0);
+    assert(count == 3 && display->nkbd == 3 && !display->pointer && focused() == display && !locker.nkbd);
+    check(sync[0], 0, 0, 0, 0, 0);
     keys_take_back(display->kbd, display->nkbd); /* as reclaim does */
     display->nkbd = 0;
     display_front = NULL;

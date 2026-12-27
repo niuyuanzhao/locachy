@@ -22,6 +22,16 @@ struct wl_registry;
 /* Internal registry helpers; slots are addresses of protocol object pointers. */
 int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version,
                  const struct wl_interface *type, uint32_t max, void *slot, const void *listener, void *data);
+struct wl_binding {
+    const struct wl_interface *type;
+    uint32_t max, bit;
+    void *slot;
+    const void *listener;
+    uint32_t min;
+};
+/* Return the matching row on a successful bind (or existing object). */
+const struct wl_binding *wl_bind_table(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version,
+                                       const struct wl_binding *table, size_t count, unsigned want);
 /* Allocate linked dispatcher data, appending unless prepend is set. On failure,
  * the caller still owns the protocol handle. */
 void *wl_node_listen(void *head, size_t size, size_t next, int prepend, void *proxy, wl_dispatcher_func_t dispatch);
@@ -61,11 +71,13 @@ void wl_draw_round_rect(uint32_t *px, int W, int H, int x, int y, int w, int h, 
 void wl_draw_text_over(uint32_t *px, int W, int H, int x, int y, const char *s, uint32_t fg,
                        const struct panel_font *f, int ch, int maxw);
 
-/* A wl_buffer of w x h 4-byte pixels in format, from a sealed memfd named
- * label; its pixels mapped at *out_px (the caller munmaps w * h * 4 bytes;
- * NULL out_px: unmapped at once). auto_release: the buffer destroys itself
- * when the compositor releases it (a one-shot frame). NULL on error, with
- * nothing left made. */
+/* The bytes of a pixel of a wl_shm format used here: 3 (RGB888, BGR888) or 4. */
+int wl_shm_format_bytes(uint32_t format);
+/* A wl_buffer of w x h pixels in format, without gaps between its rows, from a
+ * sealed memfd named label; its pixels mapped at *out_px (the caller munmaps
+ * w * h * wl_shm_format_bytes; NULL out_px: unmapped at once). auto_release:
+ * the buffer destroys itself when the compositor releases it (a one-shot
+ * frame). NULL on error, with nothing left made. */
 struct wl_buffer *wl_shm_alloc_buffer(struct wl_shm *shm, int w, int h, uint32_t format, const char *label,
                                       int auto_release, uint32_t **out_px);
 

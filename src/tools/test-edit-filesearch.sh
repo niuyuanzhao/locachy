@@ -15,7 +15,7 @@ for kind in plain asan; do
     gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $extra $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
         $(pkg-config --cflags glib-2.0) \
         "$src/tools/test-edit-filesearch.c" "$src/progs/edit-buffer.c" "$src/progs/edit-file.c" \
-        "$src/progs/edit-search.c" $BASE_TEST_LINK $(pkg-config --libs glib-2.0) -lpcre2-8 -o "$out/$kind"
+        "$src/progs/edit-search.c" -Wl,--wrap=waitpid $BASE_TEST_LINK $(pkg-config --libs glib-2.0) -lpcre2-8 -o "$out/$kind"
     printf '%s\n' "== asynchronous file-search ($kind)"
     ASAN_OPTIONS=detect_leaks=0 "$out/$kind"
 done

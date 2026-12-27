@@ -12,6 +12,7 @@ import contextlib
 import errno
 import gettext
 import fcntl
+from functools import partial
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -24,11 +25,14 @@ import select
 import selectors
 import shutil
 import signal
+import socket
+import struct
 import stat
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 _ = gettext.gettext
@@ -61,14 +65,12 @@ def load_helper(name, script_file=None, *, module_name=None, extra_dirs=()):
             if not path.is_file():
                 continue
             stem = module_name or Path(name).stem.replace("-", "_")
-            cached = sys.modules.get(stem)
-            if getattr(cached, "__file__", None) and Path(cached.__file__).resolve() == path:
-                return cached
             # Distinct origins can coexist. A stable name lets dataclasses and
             # other code that looks itself up work during and after execution.
             key = f"{stem}_{hashlib.sha256(os.fsencode(path)).hexdigest()}"
-            if key in sys.modules:
-                return sys.modules[key]
+            for known in (sys.modules.get(key), sys.modules.get(stem)):  # the one given before stays the one
+                if getattr(known, "__file__", None) and Path(known.__file__).resolve() == path:
+                    return known
             loader = importlib.machinery.SourceFileLoader(key, str(path))
             spec = importlib.util.spec_from_loader(key, loader)
             module = sys.modules[key] = importlib.util.module_from_spec(spec)
@@ -92,6 +94,31 @@ def env_path(var: str, default: Union[str, os.PathLike[str]], *, must_be_abs=Fal
     return Path(val) if val else Path(default)
 
 
+PRIMARY_UID = 1000
+
+
+def primary_user(uid=PRIMARY_UID):
+    """Passwd entry of the primary account, or of an explicitly selected UID."""
+    return pwd.getpwuid(uid)
+
+
+def user_environment(user, *, xdg=False):
+    """Clean process environment for a named account, without inherited configuration."""
+    env = dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/bin", LANG="C.UTF-8",
+               HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name)
+    if xdg:
+        env.update(XDG_CONFIG_HOME=f"{user.pw_dir}/.config", XDG_CACHE_HOME=f"{user.pw_dir}/.cache")
+    return env
+
+
+def setpriv_argv(uid, gid, *, groups=(), nnp=False, env=None):
+    """A privilege-drop prefix; env supplies an entire, non-secret environment."""
+    groups = ",".join(map(str, groups))
+    return [*(["env", "-i", *(f"{k}={v}" for k, v in env.items())] if env is not None else []),
+            "setpriv", f"--reuid={uid}", f"--regid={gid}",
+            f"--groups={groups}" if groups else "--clear-groups", *(["--no-new-privs"] if nnp else []), "--"]
+
+
 def subid_ranges(path: str | os.PathLike[str]) -> list[tuple[str, int, int]]:
     """Read valid owner, start and count entries from a subordinate ID file."""
     try:
@@ -100,28 +127,23 @@ def subid_ranges(path: str | os.PathLike[str]) -> list[tuple[str, int, int]]:
         return []
     ranges = []
     for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split(":")
-        if len(fields) == 3 and fields[0] and all(f.isascii() and f.isdecimal() for f in fields[1:]):
-            start, count = int(fields[1]), int(fields[2])
-            if count > 0:
-                ranges.append((fields[0], start, count))
+        if match := re.fullmatch(r"([^#:][^:]*):([0-9]+):([0-9]+)", raw.strip()):
+            who, low, length = match.groups()
+            try:
+                start, count = int(low), int(length)
+            except ValueError:  # An overlong integer is not a valid entry either.
+                continue
+            if count:
+                ranges.append((who, start, count))
     return ranges
 
 
-def operator_subid_bounds(
-    uid: int, kind: str, *, path: str | os.PathLike[str] | None = None,
-) -> list[tuple[int, int]]:
+def operator_subid_bounds(uid: int, kind: str, *, path: str | os.PathLike[str] | None = None) -> list[tuple[int, int]]:
     """Return half-open subordinate ID intervals for this account name or UID."""
-    uid_text = str(uid)
-    try:
-        name = pwd.getpwuid(uid).pw_name
-    except KeyError:
-        name = uid_text
-    return [(start, start + count) for who, start, count in subid_ranges(path or f"/etc/sub{kind}")
-            if who in (name, uid_text)]
+    owners = {str(uid)}
+    with contextlib.suppress(KeyError):
+        owners.add(pwd.getpwuid(uid).pw_name)
+    return [(start, start + count) for who, start, count in subid_ranges(path or f"/etc/sub{kind}") if who in owners]
 
 
 def machines_dir(root: Union[str, os.PathLike[str]] = "/") -> Path:
@@ -148,6 +170,11 @@ def write_rc_key(key: str, value: Optional[str], *, root: Union[str, os.PathLike
     locachy_config.update(os.path.abspath(rc if rc is not None else Path(root) / "etc/locachy/rc.conf"), [(key, value)])
 
 
+def host_resources():
+    """Host memory in bytes and online CPU count."""
+    return max(0, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")), max(1, os.sysconf("SC_NPROCESSORS_ONLN"))
+
+
 def host_hash(short=False):
     """Canonical SHA-256 of `pacman -Q`, in full or as a 16-character prefix."""
     digest = hashlib.sha256(subprocess.check_output(["pacman", "-Q"])).hexdigest()
@@ -166,6 +193,35 @@ def update_manifest(*, add: Iterable[str] = (), remove: Iterable[str] = (), head
     import locachy_config
     return locachy_config.update_package_manifest(os.path.abspath(Path(root) / "etc/locachy/packages"),
                                                   add=add, remove=remove, header=header)
+
+
+def valid_mirror_url(url: str, *, schemes=("https",)) -> str:
+    """Validate a mirror URL without rewriting pacman's variables."""
+    if not isinstance(url, str) or not url.startswith(tuple(f"{scheme}://" for scheme in schemes)):
+        raise ValueError(_("mirror URL must use an allowed scheme: {schemes}").format(schemes=", ".join(schemes)))
+    if any(ch.isspace() or ord(ch) <= 0x20 or ord(ch) == 0x7f or ch in "#?\"'\\=" for ch in url):
+        raise ValueError(_("mirror URL contains whitespace, a control character or a forbidden delimiter"))
+    try:
+        parsed = urlsplit(url)
+        parsed.port  # Reject malformed ports and unbracketed IPv6 hosts.
+    except ValueError as exc:
+        raise ValueError(_("invalid mirror URL authority: {error}").format(error=exc)) from exc
+    if not parsed.hostname or not re.fullmatch(r"[A-Za-z0-9._:@\[\]-]+", parsed.netloc):
+        raise ValueError(_("mirror URL requires a host and an ASCII authority"))
+    return url
+
+
+def filter_pacman_mirrorlist(text: str, *, schemes=("https",)) -> list[str]:
+    """Return unique validated Server URLs, in input order."""
+    urls = {}
+    for line in text.split("\n"):
+        match = re.fullmatch(r"[ \t]*Server[ \t]*=[ \t]*(.+?)[ \t]*\r?", line)
+        if match:
+            try:
+                urls[valid_mirror_url(match[1], schemes=schemes)] = None
+            except ValueError:
+                continue
+    return list(urls)
 
 
 def in_target_netns(ns: str = DEFAULT_NETNS) -> bool:
@@ -208,8 +264,7 @@ def in_net(cmd: Iterable[Any], ns: str = DEFAULT_NETNS, *, disable_env: Optional
 def nobody_argv(cmd: Iterable[Any]) -> list[str]:
     """cmd run as nobody (NOBODY_ID) with no groups and no new privileges: how a
     root tool runs its network client (curl). The caller decides when (under root)."""
-    return ["setpriv", f"--reuid={NOBODY_ID}", f"--regid={NOBODY_ID}", "--clear-groups", "--no-new-privs", "--",
-            *[str(c) for c in cmd]]
+    return [*setpriv_argv(NOBODY_ID, NOBODY_ID, nnp=True), *map(str, cmd)]
 
 
 def run_cmd(cmd: Iterable[Any], *, check: bool = True, **kwargs):
@@ -243,12 +298,19 @@ def capture_command(argv, *, input_data=None, stdout=None, stderr_limit=8192, ma
         raise ValueError(_("negative command output limit"))
     if isinstance(input_data, str):
         input_data = input_data.encode("utf-8")
-    pending = memoryview(input_data if input_data is not None else b"")
+    pending = memoryview(b"" if input_data is None else input_data)
     out, err, total = bytearray(), bytearray(), 0
     capture = stdout in (None, subprocess.PIPE)
 
-    if deadline is not None and deadline - time.monotonic() <= 0:
-        raise subprocess.TimeoutExpired(argv, 0)
+    def remaining():
+        if deadline is None:
+            return None
+        wait = deadline - time.monotonic()
+        if wait <= 0:
+            raise subprocess.TimeoutExpired(argv, 0)
+        return wait
+
+    remaining()
     with selectors.DefaultSelector() as sel, subprocess.Popen(
         argv, stdin=subprocess.PIPE if pending else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
@@ -261,10 +323,7 @@ def capture_command(argv, *, input_data=None, stdout=None, stderr_limit=8192, ma
                     os.set_blocking(stream.fileno(), False)
                     sel.register(stream, event)
             while sel.get_map():
-                wait = None if deadline is None else deadline - time.monotonic()
-                if wait is not None and wait <= 0:
-                    raise subprocess.TimeoutExpired(argv, 0)
-                for key, event in sel.select(wait):
+                for key, event in sel.select(remaining()):
                     stream = key.fileobj
                     if event == selectors.EVENT_WRITE:
                         try:
@@ -300,21 +359,15 @@ def capture_command(argv, *, input_data=None, stdout=None, stderr_limit=8192, ma
                             continue
                     sel.unregister(stream)
                     stream.close()
-            wait = None if deadline is None else deadline - time.monotonic()
-            if wait is not None and wait <= 0:
-                raise subprocess.TimeoutExpired(argv, 0)
-            status = proc.wait(timeout=wait)
+            status = proc.wait(timeout=remaining())
         except BaseException:
             # A wrapper's child can keep the pipes open after the wrapper exits.
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
             raise
 
-    out_val = (out.decode("utf-8", errors="replace") if text else bytes(out)) if capture else None
-    err_val = None if merge else (err.decode("utf-8", errors="replace") if text else bytes(err))
-    result = subprocess.CompletedProcess(argv, status, out_val, err_val)
+    decode = partial(bytearray.decode, encoding="utf-8", errors="replace") if text else bytes
+    result = subprocess.CompletedProcess(argv, status, decode(out) if capture else None, None if merge else decode(err))
     if check:
         result.check_returncode()
     return result
@@ -338,11 +391,11 @@ def run_english(cmd, **kwargs):
                           env=dict(os.environ, LC_ALL="C"), **kwargs)
 
 
-def capture_tool(cmd, *, input_data=None, text=False, check=True, timeout=300, err_cls=RuntimeError):
+def capture_tool(cmd, *, input_data=None, text=False, check=True, timeout=300, err_cls=RuntimeError, env=None):
     """Run a system tool under LC_ALL=C, reporting the command on failure."""
     argv = [str(arg) for arg in cmd]
     try:
-        return capture_command(argv, input_data=input_data, env=dict(os.environ, LC_ALL="C"),
+        return capture_command(argv, input_data=input_data, env={**os.environ, **(env or {}), "LC_ALL": "C"},
                                text=text, timeout=timeout, check=check)
     except FileNotFoundError as exc:
         raise err_cls(_("required tool not found: {tool}").format(tool=argv[0])) from exc
@@ -380,6 +433,97 @@ def inotify_open(paths, mask):
         raise
     os.close(fd)
     return None
+
+
+@contextlib.contextmanager
+def owned_fd(fd):
+    """Own a raw descriptor for the lifetime of the context."""
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def SignalWakeup(handlers):
+    """Install handlers and yield the nonblocking signal pipe's read fd."""
+    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    with owned_fd(reader), owned_fd(writer), contextlib.ExitStack() as restore:
+        previous = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        restore.callback(signal.set_wakeup_fd, previous)
+        for sig, handler in handlers.items():
+            restore.callback(signal.signal, sig, signal.signal(sig, handler))
+        yield reader
+
+
+def file_identity(path, *, with_meta=False):
+    """Device and inode, optionally with mtime and size; None if missing."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) if with_meta else (info.st_dev, info.st_ino)
+
+
+def unix_peer(sock):
+    """Linux UNIX peer credentials (PID, UID, GID)."""
+    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+
+
+def seqpacket_request(path, payload, *, timeout=5.0, limit=65536):
+    """Exchange a single UNIX seqpacket; never accept a truncated reply."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(timeout)
+        conn.connect(os.fspath(path))
+        conn.sendall(payload)
+        data = conn.recv(limit + 1)
+    if len(data) > limit:
+        raise OSError(errno.EMSGSIZE, "control response too large", path)
+    return data
+
+
+@contextlib.contextmanager
+def seqpacket_listen(path, mode, *, owner=None, backlog=8, timeout=None):
+    """Bind and clean up a service socket in its private, locked directory."""
+    path = Path(path)
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as srv:
+        srv.bind(os.fspath(path))
+        try:
+            if owner is not None:
+                os.chown(path, *owner)
+            path.chmod(mode)
+            srv.listen(backlog)
+            srv.settimeout(timeout)
+            yield srv
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def connect_unix_socket(path, *, timeout, expected_uid=None):
+    """Pin an AF_UNIX stream socket without following its leaf, then connect to that inode."""
+    p = Path(path)
+    if not p.is_absolute():
+        raise ValueError(f"socket path must be absolute: {path!r}")
+    with owned_fd(open_dir_nofollow(p.parent, search_ancestors=True)) as parent:
+        before = os.stat(p.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISSOCK(before.st_mode):
+            raise OSError(errno.ENOTSOCK, "not a socket (a symlink or another file there is refused)", path)
+        fd = os.open(p.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    with owned_fd(fd):
+        current = os.fstat(fd)
+        if not stat.S_ISSOCK(current.st_mode) or not os.path.samestat(before, current):
+            raise OSError(f"socket changed before connect: {path}")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(f"/proc/self/fd/{fd}")
+            if expected_uid is not None and hasattr(socket, "SO_PEERCRED") and unix_peer(sock)[1] != expected_uid:
+                raise OSError(f"control socket peer uid mismatch: {path}")
+            return sock
+        except BaseException:
+            sock.close()
+            raise
 
 
 def sync_directory(path: Union[str, os.PathLike[str], int], *, nofollow=False, ignore_errno=()) -> None:
@@ -468,24 +612,61 @@ def ensure_dir(path, mode, *, owner=None):
     """Create a directory and set its ownership/mode without following its leaf."""
     path = Path(path).absolute()
     path.mkdir(mode=mode, parents=True, exist_ok=True)
-    fd = open_dir_nofollow(path, search_ancestors=True)
-    try:
+    with owned_fd(open_checked_dir(path, owner=None, forbidden_mode=0)) as fd:
         if owner is not None:
             os.fchown(fd, *owner)
         os.fchmod(fd, mode)
-    finally:
+
+
+def open_checked_dir(name, *, owner, dir_fd=None, forbidden_mode=0o022, create_mode=None, new=False) -> int:
+    """Open a no-follow directory and verify ownership/mode without repairing it.
+
+    With dir_fd, name must be one leaf. owner=None skips the UID check.
+    create_mode requests mkdir (honoring umask); new refuses an existing name.
+    The caller owns the descriptor.
+    """
+    name = os.fsdecode(name)
+    if dir_fd is not None and (name in ("", ".", "..") or "/" in name):
+        raise ValueError(_("not a directory name: {name!r}").format(name=name))
+    if create_mode is not None:
+        try:
+            os.mkdir(name, create_mode, dir_fd=dir_fd)
+        except FileExistsError:
+            if new:
+                raise
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        if owner is not None and info.st_uid != owner:
+            raise PermissionError(errno.EPERM, _("unexpected directory owner uid {uid}").format(uid=info.st_uid), name)
+        if mode & forbidden_mode:
+            raise PermissionError(errno.EPERM, _("unsafe directory mode {mode:04o}").format(mode=mode), name)
+        return fd
+    except BaseException:
         os.close(fd)
+        raise
 
 
 def check_trusted_path(path, *, want_dir=False, owners=(0,), forbid_mode=0o022, err_cls=ValueError,
                        label="path", diagnostic=None, gid=None):
     """Check a path without following its leaf, or inspect an already-open fd."""
     info = os.fstat(path) if isinstance(path, int) else os.lstat(path)
-    if (not (stat.S_ISDIR if want_dir else stat.S_ISREG)(info.st_mode)
-            or info.st_uid not in owners or (gid is not None and info.st_gid != gid)
-            or info.st_mode & forbid_mode):
-        raise err_cls(diagnostic(info) if diagnostic else f"unsafe {label}: {path}")
-    return info
+    mode = stat.S_IMODE(info.st_mode)
+    if stat.S_ISLNK(info.st_mode):
+        reason = _("must not be a symlink")
+    elif not (stat.S_ISDIR if want_dir else stat.S_ISREG)(info.st_mode):
+        reason = _("is not a directory") if want_dir else _("is not a regular file")
+    elif info.st_uid not in owners:
+        reason = _("is owned by untrusted uid {uid}").format(uid=info.st_uid)
+    elif gid is not None and info.st_gid != gid:
+        reason = _("has gid {actual}, expected {expected}").format(actual=info.st_gid, expected=gid)
+    elif mode & forbid_mode:
+        reason = _("has forbidden permission bits (mode {mode:04o}, forbidden {mask:04o})").format(
+            mode=mode, mask=forbid_mode)
+    else:
+        return info
+    raise err_cls(diagnostic(info) if diagnostic else f"{label} {path}: {reason}")
 
 
 def remove_path(path, *, missing_ok=True):
@@ -557,8 +738,15 @@ def flock_wait(fd: int, *, shared: bool = False, deadline: float | None = None):
                 raise
 
 
-def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None = None) -> LockedFD:
-    """Lock a stable regular file; mode is the creation mode, not chmod policy."""
+def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None = None,
+             mode=None, owner=None, write_pid=False) -> LockedFD:
+    """Lock a stable regular file, then optionally chown, chmod and record our PID.
+
+    spec.mode only controls creation; mode sets the exact permissions afterward.
+    PID writes require an exclusive, writable lock.
+    """
+    if write_pid and (spec.shared or not spec.writable):
+        raise ValueError(_("writing the PID requires an exclusive, writable lock"))
     leaf = os.fsdecode(name)
     if dirfd is not None and (leaf in ("", ".", "..") or "/" in leaf):
         raise ValueError(_("not a file name: {name!r}").format(name=name))
@@ -582,10 +770,25 @@ def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None 
             raise OSError(errno.ESTALE, _("lock file changed while acquiring it"), name) from exc
         if not os.path.samestat(info, current):
             raise OSError(errno.ESTALE, _("lock file changed while acquiring it"), name)
-        return LockedFD(fd, info)
+        if owner is not None:
+            os.fchown(fd, *owner)
+        if mode is not None and (owner is not None or stat.S_IMODE(info.st_mode) != mode):
+            os.fchmod(fd, mode)
+        if write_pid:
+            write_lock_pid(fd, os.getpid())
+        return LockedFD(fd, os.fstat(fd) if owner is not None or mode is not None or write_pid else info)
     except BaseException:
         os.close(fd)
         raise
+
+
+def write_lock_pid(fd: int, pid: int) -> None:
+    """Replace a held lock's diagnostic PID without replacing the lock inode."""
+    data = f"{pid}\n".encode("ascii")
+    os.lseek(fd, 0, os.SEEK_SET)
+    write_all(fd, data)
+    os.ftruncate(fd, len(data))
+    os.lseek(fd, 0, os.SEEK_SET)
 
 
 _CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
@@ -639,27 +842,129 @@ def cgroup_wait_empty(path, *, deadline: float, missing="error") -> bool:
     return events is None or events["populated"] == 0
 
 
-def subtrees_active(root, *, prefix=(), missing="error", fixture_active=None) -> bool:
-    """Check matching direct children; populated includes all their descendants.
+CGROUP_STOP_GRACE = 2.0  # Time for TERM to be handled before cgroup.kill.
+
+
+def pidfd_exited(fd):
+    """True once the pinned process has exited."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def pidfd_stop(pidfd, timeout):
+    """TERM+CONT, then KILL a pinned process; the caller still owns the fd."""
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    with contextlib.suppress(ProcessLookupError):
+        for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
+            signal.pidfd_send_signal(pidfd, sig)
+            if sig == signal.SIGTERM:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            if poller.poll(int(wait * 1000)):
+                return
+        raise OSError(errno.EBUSY, "process is still running")
+
+
+def cgroup_terminate(cg: Path, timeout: float, comm: str | None = None) -> bool:
+    """SIGTERM a cgroup tree's processes, or only those named comm, through pidfds; whether they ended in time."""
+    waiting, pending = select.poll(), set()
+    with contextlib.ExitStack() as fds:
+        for top, _dirs, _files in os.walk(cg):
+            procs, opened = Path(top) / "cgroup.procs", {}
+            try:
+                with contextlib.ExitStack() as group_fds:
+                    for pid in set(map(int, procs.read_text(encoding="ascii").split())):
+                        with contextlib.suppress(ProcessLookupError):
+                            opened[pid] = group_fds.enter_context(owned_fd(os.pidfd_open(pid)))
+                    # Recheck membership only after pinning the process identities.
+                    for pid in set(map(int, procs.read_text(encoding="ascii").split())) & opened.keys():
+                        fd = opened[pid]
+                        with contextlib.suppress(ProcessLookupError, FileNotFoundError, PermissionError):
+                            if comm is not None:
+                                actual = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+                                if actual != comm[:15] or pidfd_exited(fd):
+                                    continue
+                            signal.pidfd_send_signal(fd, signal.SIGTERM)
+                            signal.pidfd_send_signal(fd, signal.SIGCONT)
+                            if timeout:
+                                kept = fds.enter_context(owned_fd(os.dup(fd)))
+                                waiting.register(kept, select.POLLIN)
+                                pending.add(kept)
+            except OSError as exc:
+                if exc.errno not in _CGROUP_GONE:
+                    raise
+        deadline = time.monotonic() + timeout
+        while pending and (left := deadline - time.monotonic()) > 0:
+            for fd, _ev in waiting.poll(int(left * 1000) + 1):
+                waiting.unregister(fd)
+                pending.remove(fd)
+        return not pending
+
+
+def cgroup_kill(cg, *, missing="error"):
+    """SIGKILL an entire cgroup subtree; `gone` permits a concurrent removal."""
+    try:
+        write_sysfs_attr(Path(cg) / "cgroup.kill", "1\n")
+    except OSError as exc:
+        if missing != "gone" or exc.errno not in _CGROUP_GONE:
+            raise
+
+
+def cgroup_terminate_and_remove(cg: Path, timeout: float, *, comm: str | None = None) -> None:
+    """Stop and reap a cgroup tree: SIGTERM and a grace period to end, then cgroup.kill."""
+    deadline, grace = None, CGROUP_STOP_GRACE
+    while True:
+        if not cgroup_wait_empty(cg, deadline=time.monotonic(), missing="gone"):
+            if grace:
+                cgroup_terminate(cg, 0, comm)
+            if not cgroup_wait_empty(cg, deadline=time.monotonic() + grace, missing="gone"):
+                cgroup_kill(cg, missing="gone")
+                if not cgroup_wait_empty(cg, deadline=time.monotonic() + timeout, missing="gone"):  # a group that is gone counts as empty
+                    raise OSError(errno.EBUSY, f"processes are still in {cg} {timeout:g} s after cgroup.kill")
+        grace = 0
+        try:
+            for child in sorted(p for p in cg.iterdir() if not p.is_symlink() and p.is_dir()):
+                cgroup_terminate_and_remove(child, timeout)
+            cg.rmdir()
+            return
+        except OSError as exc:
+            if exc.errno in _CGROUP_GONE:
+                return
+            if deadline is None:
+                deadline = time.monotonic() + timeout
+            if exc.errno != errno.EBUSY or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
+def active_subtrees(root, *, prefix=(), missing="error", fixture_active=None) -> list[str]:
+    """List matching populated direct children, including activity in descendants.
 
     Only a caller that has identified a non-kernfs fixture may supply a procs
     fallback. The fallback is never consulted on permission or parse errors.
     """
     if missing not in ("gone", "error"):
         raise ValueError(_("invalid cgroup missing policy: {policy}").format(policy=missing))
+    names = []
     try:
         with os.scandir(root) as entries:
             for entry in entries:
-                if ((prefix and not entry.name.startswith(prefix)) or not entry.is_dir(follow_symlinks=False)):
+                if (prefix and not entry.name.startswith(prefix)) or not entry.is_dir(follow_symlinks=False):
                     continue
                 group = Path(entry.path)
                 events = cgroup_events(group, missing="gone" if fixture_active else missing)
                 if (events is not None and events["populated"]) or (fixture_active and fixture_active(group)):
-                    return True
+                    names.append(entry.name)
     except OSError as exc:
         if missing != "gone" or exc.errno not in _CGROUP_GONE:
             raise
-    return False
+    return sorted(names)
+
+
+def subtrees_active(root, **options) -> bool:
+    """The last release's locachy_storage calls it while an update replaces the modules; not in the next one."""
+    return bool(active_subtrees(root, **options))
 
 
 def write_sysfs_attr(path: Union[str, os.PathLike[str]], text: str, *, encoding: str = "utf-8") -> None:
@@ -690,6 +995,21 @@ def write_all(fd: int, data: Union[bytes, bytearray, memoryview], *, err_cls: ty
         view = view[n:]
 
 
+def copy_sha256(read, write, *, size=None, source="source"):
+    """Hash bytes as they are copied into caller-owned staging, optionally to an exact size."""
+    digest = hashlib.sha256()
+    while size is None or size > 0:
+        if not (chunk := read(1 << 20 if size is None else min(size, 1 << 20))):
+            if size is not None:
+                raise EOFError(f"{source} became shorter while reading it")
+            break
+        write(chunk)
+        digest.update(chunk)
+        if size is not None:
+            size -= len(chunk)
+    return digest.hexdigest()
+
+
 @contextlib.contextmanager
 def secret_pipe(secret):
     """Yield a private EOF-terminated stdin pipe, at most one Linux PIPE_BUF."""
@@ -718,8 +1038,8 @@ def read_text_or(path: Union[str, os.PathLike[str]], default: str = "") -> str:
         return default
 
 
-def detect_nvidia_pci(pci_dir: Union[str, os.PathLike[str]] = "/sys/bus/pci/devices") -> list[dict[str, str]]:
-    """Scan pci_dir for NVIDIA (0x10de) display/3D controllers (class 0x03xxxx)."""
+def detect_gpu_pci(vendor=None, pci_dir="/sys/bus/pci/devices") -> list[dict[str, str]]:
+    """Scan pci_dir for display/3D controllers, optionally filtering by PCI vendor ID."""
     pci = Path(pci_dir)
     if not pci.is_dir():
         return []
@@ -729,14 +1049,17 @@ def detect_nvidia_pci(pci_dir: Union[str, os.PathLike[str]] = "/sys/bus/pci/devi
         if not PCI_BDF_RE.fullmatch(bdf):
             continue
         try:
-            vendor, device, cls = ((dev / f).read_text(encoding="utf-8").strip().lower() for f in ("vendor", "device", "class"))
+            vendor_id, device, cls = ((dev / f).read_text(encoding="utf-8").strip().lower() for f in ("vendor", "device", "class"))
         except OSError:
             continue
-        if vendor == "0x10de" and cls.startswith("0x03"):
+        if (vendor is None or vendor_id == vendor) and cls.startswith("0x03"):
             drv_link = dev / "driver"
-            gpus.append({"bdf": bdf, "vendor": vendor, "device": device, "class": cls,
+            gpus.append({"bdf": bdf, "vendor": vendor_id, "device": device, "class": cls,
                          "driver": os.path.basename(os.readlink(drv_link)) if drv_link.is_symlink() else ""})
     return gpus
+
+
+detect_nvidia_pci = partial(detect_gpu_pci, "0x10de")
 
 
 def valid_branch_name(name: str) -> bool:
@@ -860,20 +1183,22 @@ def flatten_blockdevices(tree):
 
 
 def probe_sfdisk_parts(path, *, output=None):
-    """Read GPT partition UUIDs and names directly from the disk before udev."""
+    """Read partition UUIDs, names and types directly from the disk before udev."""
     if not path or not os.path.exists(path):
         return {}
     try:
         parts = (json.loads(_probe(["sfdisk", "--json", str(path)], output)).get("partitiontable") or {}).get("partitions") or []
     except ValueError:
         return {}
-    return {str(p["node"]): {"partuuid": str(p.get("uuid") or ""), "partlabel": str(p.get("name") or "")}
+    return {str(p["node"]): {"partuuid": str(p.get("uuid") or ""), "partlabel": str(p.get("name") or ""),
+                             "parttype": str(p.get("type") or "").lower()}
             for p in parts if p.get("node")}
 
 
 def enrich_blockdevices(tree, *, blkid=probe_blkid, sfdisk=probe_sfdisk_parts, sys_block="/sys/class/block"):
     """Fill metadata missing from lsblk before udev, without replacing populated fields."""
     cache, pending = {}, [(node, "") for node in reversed(tree)]
+    part_fields = ("partuuid", "partlabel", "parttype")
     while pending:
         node, disk = pending.pop()
         path = str(node.get("path") or node.get("name") or "")
@@ -883,22 +1208,22 @@ def enrich_blockdevices(tree, *, blkid=probe_blkid, sfdisk=probe_sfdisk_parts, s
         if not path.startswith("/dev/"):
             continue
         kind = node.get("type")
-        if (kind == "part" and any(not node.get(k) for k in ("uuid", "partuuid", "fstype"))
+        if (kind == "part" and any(not node.get(k) for k in ("uuid", "fstype", *part_fields))
                 or kind in ("disk", "crypt") and not node.get("children") and not (node.get("uuid") or node.get("fstype"))):
             props = blkid(path)
             for k, prop in (("uuid", "UUID"), ("fstype", "TYPE"), ("label", "LABEL"),
-                            ("partuuid", "PART_ENTRY_UUID"), ("partlabel", "PART_ENTRY_NAME")):
+                            ("partuuid", "PART_ENTRY_UUID"), ("partlabel", "PART_ENTRY_NAME"), ("parttype", "PART_ENTRY_TYPE")):
                 if not node.get(k) and props.get(prop):
-                    node[k] = props[prop]
+                    node[k] = props[prop].lower() if k == "parttype" else props[prop]
         if kind != "part":
             continue
-        if disk and (not node.get("partuuid") or not node.get("partlabel")):
+        if disk and any(not node.get(k) for k in part_fields):
             if disk not in cache:
                 cache[disk] = sfdisk(disk)
             props = cache[disk].get(path) or {}
-            for k in ("partuuid", "partlabel"):
+            for k in part_fields:
                 if not node.get(k) and props.get(k):
-                    node[k] = props[k]
+                    node[k] = props[k].lower() if k == "parttype" else props[k]
         if not node.get("partlabel"):
             kname = str(node.get("kname") or os.path.basename(path))
             for line in read_text_or(Path(sys_block) / kname / "uevent").splitlines():
@@ -919,11 +1244,16 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def format_kv(values):
+    """Plain single-line KEY=VALUE fields, in mapping order."""
+    return "".join(f"{key}={value}\n" for key, value in values.items())
+
+
 def clean_tsv(val: Any) -> str:
     """Format val as a single-line tab-free TSV field."""
     if val is None:
         return ""
-    return re.sub(r"\s+", " ", str(val).replace("\t", " ").replace("\r", " ").replace("\n", " ")).strip()
+    return re.sub(r"[\t\r\n\v\f]", " ", str(val)).strip()
 
 
 def print_json(obj: Any, *, indent: Optional[int] = 2, sort_keys: bool = True) -> None:
@@ -1070,6 +1400,79 @@ def assume_installed_args(arch: Optional[str] = None) -> list[str]:
     return [arg for item in arch_info(arch)["assume_installed"] for arg in ("--assume-installed", item)]
 
 
+BOOT_TARGET = Path("/var/lib/locachy/boot-target")
+TPM_TOOL = Path("/usr/local/bin/locachy-tpm")
+
+
+def boot_target(*given, target=None, tool=None):
+    """Publish the boot image and its kexec eligibility, or refresh just eligibility."""
+    import locachy_config
+    target = BOOT_TARGET if target is None else Path(target)
+    tool = TPM_TOOL if tool is None else tool
+    names = ("release", "version", "uki", "cmdline", "kexec", "kexec_reason")
+    devicetree = ("this boot image carries a DeviceTree, which kexec does not replace; "
+                  "a firmware restart loads the updated DeviceTree")
+    no_target = f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image"
+    if len(given) == 3:  # The last release's tools did not pass VERSION.
+        given = (given[0], "", *given[1:])
+    if given and (len(given) != 4 or not given[0] or any(c.isspace() for c in given[0])
+                  or not os.path.isabs(given[2]) or any(c in value for value in given for c in "\r\n")):
+        raise ValueError("give RELEASE (a kernel release), VERSION (its build, or empty), "
+                         "UKI (an absolute path) and CMDLINE (one line), or none")
+    if not given and not target.exists():
+        print(no_target)
+        return 0
+
+    def kexec():
+        """("1", "") or ("0", why kexec would not do what a firmware restart does)."""
+        if given and os.environ.get("LOCACHY_BOOT_DTB"):
+            return "0", devicetree
+        unread = "the disks' TPM unlock could not be read ({}); a firmware restart keeps any TPM unlock working"
+        try:
+            p = run_english([tool, "status", "--json"], timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            return "0", unread.format(f"{tool}: {e}")
+        if p.returncode:
+            lines = p.stderr.strip().splitlines()
+            return "0", unread.format("locachy-tpm status: " + (lines[-1] if lines else f"status {p.returncode}"))
+        try:
+            tokens = (t for toks in json.loads(p.stdout)["enrolled"].values() for t in toks)
+            sealed = any(11 in {int(x) for key in ("pcrs", "signed_pcrs") for x in t.get(key) or ()} for t in tokens)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            return "0", unread.format(f"locachy-tpm status gave no binding list: {e!r}")
+        if sealed:
+            return "0", ("a disk's TPM unlock is sealed to PCR 11, which kexec does not reset; "
+                         "a firmware restart keeps that unlock working")
+        return "1", ""
+
+    allowed, why = kexec()
+    why = " ".join(why.split())
+
+    def publish(original):
+        nonlocal allowed, why
+        if original is None and not given:
+            return locachy_config.UNCHANGED
+        values = {} if given else locachy_config.parse_kv_text(original.decode("utf-8", errors="replace"))
+        if not given and values.get("kexec_reason") == devicetree:
+            allowed, why = "0", devicetree
+        values.update(zip(names, given))
+        values.update(kexec=allowed, kexec_reason=why)
+        return format_kv({name: values[name] for name in names if name in values}).encode()
+
+    try:
+        if given:
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        written = locachy_config.transaction(target, publish, mode=0o644)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"{target} not written: {exc}") from exc
+    if not written:
+        print(no_target)
+    else:
+        print(f"locachy_boot_target: {target}: kexec={allowed}" + (f" ({why})" if why else "")
+              + "".join(f" {name}={value}" for name, value in zip(names, given) if name != "cmdline"))
+    return 0
+
+
 def _facts_cli(argv: Sequence[str]) -> int:
     """For a shell script: board-aliases, one per line, or arch [--level LEVEL] FACT: one fact of this
     machine's architecture, or LEVEL's; a list as words, a boolean as 1 or 0."""
@@ -1086,4 +1489,7 @@ def _facts_cli(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["boot-target"] and len(sys.argv) >= 4:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.exit(run_cli("locachy_boot_target", lambda: boot_target(*sys.argv[4:], target=sys.argv[2], tool=sys.argv[3])))
     sys.exit(run_cli("locachy_sys", _facts_cli, sys.argv[1:], exc_types=(ValueError, KeyError)))

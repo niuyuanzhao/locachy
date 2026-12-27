@@ -118,7 +118,7 @@
 #define MAX_LEAVES 512
 #define MAX_CPKGS 2048 /* the packages of all the containers' builds */
 #define VALUE_MAX 480 /* a value of a configuration: its line stays under conf_read's 512 */
-#define HIT_PROV_BASE (UI_APP_HIT_USER + 100) /* + provider index in pending_prov.items[] */
+#define HIT_PROV_BASE (UI_APP_HIT_USER + 100) /* + provider index */
 #define HIT_KEY (UI_APP_HIT_USER + 1000) /* + the key a button stands for */
 
 enum { UPDATES, CONTAINERS, HOST, PAGES };
@@ -179,7 +179,7 @@ struct cpkg {
 };
 static struct cpkg cpkgs[MAX_CPKGS];
 static int ncpkgs;
-static int details_from, details_total, details_rows; /* a container's details: first line shown, of how many, how many fit */
+static int details_from; /* top visible container detail */
 static char details_name[64];                         /* whose */
 
 /* The host's manifest: its leaves (their versions and sizes as installed),
@@ -197,8 +197,8 @@ static int status_failed;
  * while it has not ended, its state as the queue said it last (queued,
  * running, stopping). */
 static int job_result = -1;
-static char job_label[160], job_log[512], job_state[16];
-static struct jobs_watch job_watch = { .interval = 0.5 };
+static char job_label[160], job_log[512];
+static struct jobs_tracker job_tracker = { .watch.interval = 0.5 };
 /* Its kind and arguments (each followed by a NUL in job_args), to continue
  * it; job_kind "": it cannot be. */
 #define JOB_ARGV (MAX_TARGETS + 8)
@@ -207,11 +207,9 @@ static char job_kind[24], job_args[4096], *job_argv[JOB_ARGV + 1];
 /* The source signing keys the last job stopped for, in its output's order;
  * trusted: no longer in UNTRUSTED_KEYS. Dynamically grown so arbitrary key
  * counts are never silently dropped. */
-static struct aur_key *wanted;
-static int nwanted, wanted_cap;
 /* The AUR dependency providers the last job stopped to choose, in its output's
  * order; chosen: a candidate recorded in AUR_PROVIDERS_FILE. */
-static struct aur_prov_list pending_prov;
+static struct ui_aur_pause_state pause_state;
 static int prov_auto_open; /* one-shot: auto-open provider picker on live job->choices transition */
 static struct ui_log job_output;
 /* How the last update takes effect: the line above the plan ("" when nothing
@@ -475,14 +473,14 @@ static int update_refresh(void)
     return changed;
 }
 
-static void reset_job_view(int id, const char *state)
+static void reset_job_view(int id, int active)
 {
     jobs_log_path(id, job_log, sizeof job_log);
     ui_log_reset(&job_output);
-    if (!state) return;
+    if (!active) return;
     job_result = -1;
-    nwanted = pending_prov.count = prov_auto_open = 0;
-    base_copy_z(job_state, sizeof job_state, state);
+    ui_aur_pause_reset(&pause_state);
+    prov_auto_open = 0;
     update_job_running();
 }
 
@@ -522,8 +520,7 @@ static void job_describe(const char *kind, const char *a, char *out, size_t size
 static void submit_job(const char *kind, char *const args[], int continued)
 {
     char why[256] = "", label[sizeof job_label], text[sizeof job_args] = "";
-    int id = 0, position = 0;
-    if (job_watch.id) {
+    if (job_tracker.watch.id) {
         say_notice(1, _("Wait: %s is still running."), job_label);
         return;
     }
@@ -539,16 +536,15 @@ static void submit_job(const char *kind, char *const args[], int continued)
     for (int i = 0; args[i]; i++) base_append(text, sizeof text, " ", "%s", args[i]);
     if (continued) base_copy_z(label, sizeof label, job_label);
     else job_describe(kind, text, label, sizeof label);
-    if (jobs_submit(kind, (const char *const *)args, &id, &position, why, sizeof why) < 0) {
+    if (jobs_tracker_submit(&job_tracker, kind, (const char *const *)args, why, sizeof why) < 0) {
         say_notice(1, _("Cannot start %s: %s"), label, why);
         return;
     }
-    job_watch.id = id;
-    reset_job_view(id, position ? "queued" : "running");
+    reset_job_view(job_tracker.row.id, 1);
+    int position = job_tracker.row.position;
     log_from = 0;
     show_log = 1;
     base_copy_z(job_label, sizeof job_label, label);
-    job_watch.next = 0; /* a job just started or stopped: the next loop checks it */
     keep_args(kind, args);
     if (continued) say_notice(0, _("%s: continuing; it goes on if you leave."), label);
     else if (position) say_notice(0, _("%s: queued (%d before it); it goes on if you leave."), label, position);
@@ -561,9 +557,9 @@ static void submit_job(const char *kind, char *const args[], int continued)
  * truncated into false "trusted now" status. */
 static int wanted_keys_refresh(void)
 {
-    if (nwanted <= 0) return 0;
+    if (pause_state.nkeys <= 0) return 0;
     int changed = 0;
-    unsigned char *still_untrusted = calloc((size_t)nwanted, 1);
+    unsigned char *still_untrusted = calloc((size_t)pause_state.nkeys, 1);
     FILE *f = still_untrusted ? fopen(UNTRUSTED_KEYS, "re") : NULL;
     char *line = NULL;
     size_t cap = 0;
@@ -573,16 +569,16 @@ static int wanted_keys_refresh(void)
         while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
         char *fpr = line + len;
         while (fpr > line && fpr[-1] != ' ' && fpr[-1] != '\t') fpr--;
-        for (int i = 0; i < nwanted; i++)
-            if (!strcmp(fpr, wanted[i].fpr)) still_untrusted[i] = 1;
+        for (int i = 0; i < pause_state.nkeys; i++)
+            if (!strcmp(fpr, pause_state.keys[i].fpr)) still_untrusted[i] = 1;
     }
     int ok = f && !ferror(f) && feof(f);
     free(line);
     if (f) fclose(f);
-    for (int i = 0; i < nwanted; i++) {
+    for (int i = 0; i < pause_state.nkeys; i++) {
         int trusted = ok && !still_untrusted[i];
-        changed |= trusted != wanted[i].trusted;
-        wanted[i].trusted = trusted;
+        changed |= trusted != pause_state.keys[i].trusted;
+        pause_state.keys[i].trusted = trusted;
     }
     free(still_untrusted);
     return changed;
@@ -615,7 +611,7 @@ static void key_source(const char *name, char *out, size_t size)
 
 static void key_sources(void)
 {
-    for (int i = 0; i < nwanted; i++) key_source(wanted[i].name, wanted[i].origin, sizeof wanted[i].origin);
+    for (int i = 0; i < pause_state.nkeys; i++) key_source(pause_state.keys[i].name, pause_state.keys[i].origin, sizeof pause_state.keys[i].origin);
 }
 
 /* locachy-jobs cuts ROW.args at ROW_ARGS (400 bytes, copy_cut): if r->args is
@@ -627,16 +623,18 @@ static void key_sources(void)
  * Returns 1 if job/key state changed and the screen should redraw. */
 static int check_job(int force, int startup)
 {
-    int changed = !startup && !job_watch.id && nwanted ? wanted_keys_refresh() : 0;
-    if (!startup && !job_watch.id && pending_prov.count) changed |= aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
+    int changed = !startup && !job_tracker.watch.id && pause_state.nkeys ? wanted_keys_refresh() : 0;
+    if (!startup && !job_tracker.watch.id && pause_state.providers.count) changed |= aur_prov_refresh(&pause_state.providers, AUR_PROVIDERS_FILE);
+    char previous_state[sizeof job_tracker.row.state];
+    base_copy_z(previous_state, sizeof previous_state, job_tracker.row.state);
     struct jobs_watch_event ev;
-    if (force || startup) job_watch.next = 0;
-    if (jobs_watch_step(&job_watch, base_monotonic(), startup ? JOBS_WATCH_LAST_ENDED : 0, &ev) != 1)
+    if (force || startup) job_tracker.watch.next = 0;
+    if (jobs_tracker_step(&job_tracker, base_monotonic(), startup ? JOBS_WATCH_LAST_ENDED : 0, &ev) != 1)
         return changed;
     const struct jobs_row *r = &ev.row;
     if (ev.kind == JOBS_WATCH_ATTACH) {
         job_describe(r->kind, r->args, job_label, sizeof job_label);
-        reset_job_view(r->id, jobs_ended(r) ? NULL : r->state);
+        reset_job_view(r->id, !jobs_ended(r));
         if (strlen(r->args) >= JOBS_ROW_ARGS_SAFE) {
             job_kind[0] = '\0';
             job_argv[0] = NULL;
@@ -656,8 +654,7 @@ static int check_job(int force, int startup)
         if (!startup) return changed;
     }
     if (ev.kind == JOBS_WATCH_ACTIVE) {
-        changed |= strcmp(job_state, r->state) != 0;
-        base_copy_z(job_state, sizeof job_state, r->state);
+        changed |= strcmp(previous_state, r->state) != 0;
         update_job_running();
         return changed;
     }
@@ -681,34 +678,33 @@ static int check_job(int force, int startup)
         char *line = NULL;
         size_t cap = 0;
         FILE *f = job_log[0] ? fopen(job_log, "re") : NULL;
-        if (read_keys) nwanted = 0;
-        if (read_providers) pending_prov.count = 0;
+        if (read_keys) pause_state.nkeys = pause_state.key_error = 0;
+        if (read_providers) pause_state.providers.count = 0;
         while (f && getline(&line, &cap, f) > 0) {
-            if (read_keys) {
-                int result = aur_key_feed(&wanted, &nwanted, &wanted_cap, line);
-                if (result < 0) {
-                    say("packages: cannot read source signing keys: %s", strerror(errno));
-                    nwanted = read_keys = 0;
-                } else if (!result && nwanted && !strcmp(wanted[nwanted - 1].name, BOARD_KERNEL) &&
-                           sscanf(line, "  owner: %199[^\r\n]", board_key_owner) == 1) continue;
-            }
-            if (read_providers) { line[strcspn(line, "\r\n")] = '\0'; aur_prov_feed(&pending_prov, line); }
+            int result = ui_aur_pause_feed_line(&pause_state, line,
+                (read_keys ? UI_AUR_PAUSE_KEYS : 0) | (read_providers ? UI_AUR_PAUSE_PROVIDERS : 0));
+            if (result < 0) {
+                say("packages: cannot read source signing keys: %s", strerror(errno));
+                read_keys = 0;
+            } else if (read_keys && !(result & UI_AUR_PAUSE_KEYS) && pause_state.nkeys &&
+                       !strcmp(pause_state.keys[pause_state.nkeys - 1].name, BOARD_KERNEL))
+                sscanf(line, "  owner: %199[^\r\n]", board_key_owner);
         }
         free(line);
         if (f) fclose(f);
         key_sources();
-        has_providers = read_providers && aur_prov_finalize(&pending_prov, AUR_PROVIDERS_FILE);
+        has_providers = read_providers && aur_prov_finalize(&pause_state.providers, AUR_PROVIDERS_FILE);
     }
     if (has_providers) {
-        if (read_keys) nwanted = 0;
+        if (read_keys) pause_state.nkeys = 0;
         if (!live_end) job_result = show_log = 1;
-        else if (show_log && aur_prov_unresolved(&pending_prov) > 0) prov_auto_open = 1;
+        else if (show_log && aur_prov_unresolved(&pause_state.providers) > 0) prov_auto_open = 1;
         /* TRANSLATORS: p and g are key names; keep them. */
         say_notice(1, _("%s: stopped to choose AUR dependency providers (below); p chooses, then g continues."),
                    job_label);
-    } else if (read_keys && nwanted) {
+    } else if (read_keys && pause_state.nkeys) {
         if (!live_end) job_result = show_log = 1;
-        else pending_prov.count = prov_auto_open = 0;
+        else pause_state.providers.count = prov_auto_open = 0;
         wanted_keys_refresh();
         say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."), job_label);
     } else if (!live_end) return changed;
@@ -734,10 +730,13 @@ static int check_job(int force, int startup)
     return 1;
 }
 
-/* Scrolling bounds of the output pane as last drawn, after any key notices. */
-static int log_max_scroll, log_visible_rows;
-
 static const int *const page_counts[PAGES] = { [UPDATES] = &ntargets, [CONTAINERS] = &nconts, [HOST] = &nleaves };
+
+static void package_columns(char *out, size_t size, const char *name, const char *version, const char *bytes)
+{
+    char padded[96];
+    snprintf(out, size, "%-32.32s %s %10s", name, ui_pad(padded, sizeof padded, version, 28), bytes);
+}
 
 static void row_text(int i, char *line, size_t size, int *dim)
 {
@@ -788,50 +787,12 @@ static void row_text(int i, char *line, size_t size, int *dim)
         snprintf(line, size, "%-12.12s %s %s %s %s %s%s  %s %.200s", c->name, sbuf, nbuf, cbuf,
                  ui_pad(ppad, sizeof ppad, pbuf, 22), bbuf, c->prev ? _(" (previous kept)") : "", c->conf.package, c->conf.extras);
     } else {
-        char vbuf[96], bytes[32];
+        char bytes[32];
         text_human_size(leaf_bytes[i], bytes, sizeof bytes);
         *dim = !leaf_versions[i][0];
-        snprintf(line, size, "%-32.32s %s %10s", leaves[i],
-                 ui_pad(vbuf, sizeof vbuf, leaf_versions[i][0] ? leaf_versions[i] : _("not installed"), 28),
-                 leaf_versions[i][0] ? bytes : "");
+        package_columns(line, size, leaves[i], *dim ? _("not installed") : leaf_versions[i], *dim ? "" : bytes);
     }
 }
-
-static void pane_put(int *r, int bottom, int col, const char *text, uint32_t color)
-{
-    if (*r < bottom) textsel_put(col, (*r)++, text, color, PANE);
-}
-
-/* Shared textsel_put_command wraps commands with " \" continuations. */
-
-static int key_lines(int i, char *line, size_t lsize, char *origin, size_t osize)
-{
-    char fpr[96], pad[160];
-    const char *src = wanted[i].fpr;
-    size_t n = strlen(src), len = 0;
-    for (size_t k = 0; k < n && len + 3 < sizeof fpr; k++) {
-        if (k && k % 4 == 0) {
-            fpr[len++] = ' ';
-            if (k == n / 2) fpr[len++] = ' ';
-        }
-        fpr[len++] = src[k];
-    }
-    fpr[len] = '\0';
-    ui_pad(pad, sizeof pad, wanted[i].name, 24);
-    snprintf(line, lsize, "%s %s%s%s", pad, fpr, wanted[i].trusted ? "   " : "",
-             wanted[i].trusted ? _("trusted now") : "");
-    base_copy_z(origin, osize, wanted[i].origin);
-    return ui_cells(pad) + 1;
-}
-
-/* What the keys pane says around the keys (shared between display and whole-pane copy). */
-enum { KEYS_WAITING, KEYS_ALL_TRUSTED, KEYS_CHECK, KEYS_THEN };
-static const char *const keys_says[] = {
-    N_("Waiting for you: source signing keys to trust. None is trusted by itself."),
-    N_("All of them are trusted now: g continues where it stopped."),
-    N_("Check each with its upstream project; then run this in a terminal (sudo asks for your password):"),
-    N_("Ctrl+C copies the command; once they are trusted, g continues where it stopped."),
-};
 
 #define CONT_ITEMS 10 /* the lines of a container's configuration and build in its details */
 
@@ -860,7 +821,7 @@ static const char *detail_next(int *i, char *line, size_t size, uint32_t *color,
         const struct container *c = &conts[sel[page]];
         if (*i < CONT_ITEMS + 1 + (c->pkg_listed ? 1 + c->pkg_listed : 0)) {
             int row_i = (*i)++;
-            char kbuf[48], vbuf[96], bytes[32];
+            char kbuf[48], bytes[32];
             if (row_i < CONT_ITEMS) {
                 /* TRANSLATORS: r is the r key; keep it. */
                 const char *items[CONT_ITEMS][2] = {
@@ -893,12 +854,12 @@ static const char *detail_next(int *i, char *line, size_t size, uint32_t *color,
                          c->pkg_count, bytes);
                 *color = ACCENT_TEXT;
             } else if (row_i == CONT_ITEMS + 1) {
-                snprintf(line, size, "%-32.32s %s %10s", _("Package"), ui_pad(vbuf, sizeof vbuf, _("Version"), 28), _("Size"));
+                package_columns(line, size, _("Package"), _("Version"), _("Size"));
                 *color = DIM;
             } else {
                 const struct cpkg *p = &cpkgs[c->pkg_first + row_i - CONT_ITEMS - 2];
                 text_human_size(p->bytes, bytes, sizeof bytes);
-                snprintf(line, size, "%-32.32s %s %10s", p->name, ui_pad(vbuf, sizeof vbuf, p->version, 28), bytes);
+                package_columns(line, size, p->name, p->version, bytes);
                 *color = FG;
             }
             return line;
@@ -922,8 +883,8 @@ static const char *detail_next(int *i, char *line, size_t size, uint32_t *color,
 enum pkg_action {
     PK_NONE, PK_CHECK, PK_MARK, PK_DETAILS, PK_APPLY, PK_SEARCH, PK_NEW, PK_EDIT,
     PK_BUILD, PK_ROLLBACK, PK_REMOVE, PK_HOST_ADD, PK_HOST_REMOVE, PK_HOST_SYNC,
-    PK_SOURCE, PK_REBOOT, PK_PROVIDERS, PK_RESUME, PK_LOG, PK_COPY, PK_SELECT_ALL,
-    PK_PAGE, PK_PREV_PAGE, PK_QUIT, PK_HELP, PK_SCROLL_UP, PK_SCROLL_DOWN,
+    PK_SOURCE, PK_REBOOT, PK_PROVIDERS, PK_RESUME, PK_LOG, PK_COPY,
+    PK_PAGE, PK_PREV_PAGE, PK_QUIT, PK_HELP,
 };
 enum { ON_UPDATES = 1 << UPDATES, ON_CONTAINERS = 1 << CONTAINERS, ON_HOST = 1 << HOST, ON_ALL = (1 << PAGES) - 1 };
 /* TRANSLATORS: The part before the colon is the key name; keep it and ": ". */
@@ -940,8 +901,7 @@ static const struct pkg_command { int id, key; unsigned pages; const char *foote
     { PK_SOURCE, 'u', ON_UPDATES, NULL }, { PK_REBOOT, 'R', ON_UPDATES, NULL },
     { PK_LOG, 'l', ON_ALL, N_("l: output/details") }, { PK_COPY, K_ACT_COPY, ON_ALL, N_("Ctrl+C: copy") },
     { PK_PAGE, '\t', ON_ALL, N_("Tab: page") }, { PK_QUIT, 'q' & 0x1F, ON_ALL, N_("Ctrl+Q: quit") },
-    { PK_HELP, K_F1, ON_ALL, N_("F1: help") }, { PK_SELECT_ALL, K_ACT_SELECT_ALL, ON_ALL, NULL },
-    { PK_SCROLL_UP, K_PGUP, ON_ALL, NULL }, { PK_SCROLL_DOWN, K_PGDN, ON_ALL, NULL },
+    { PK_HELP, K_F1, ON_ALL, N_("F1: help") },
 };
 
 /* F1's own keys (ui_help; every program's follow them). */
@@ -967,12 +927,6 @@ static const struct ui_help_line packages_keys[] = {
 };
 
 /* F1 over the screen; Ctrl+Q or the window's close there quits. */
-static void help_screen(void *arg)
-{
-    (void)arg;
-    if (ui_help(_("Packages keys"), packages_keys) == ACT_QUIT) quit_asked = 1;
-}
-
 static struct ui_app main_app;
 
 static const char *pkg_tab_label(int i, char *buf, size_t size, void *arg)
@@ -1017,10 +971,8 @@ static void pkg_draw_header(struct ui_rect area, void *arg)
     }
     screen_text(1, r++, line, status_failed || installed < 0 ? ERROR : FG, BG);
     if (page == HOST && r < area.row + area.rows) {
-        char vbuf[96], hbuf[160];
-        snprintf(hbuf, sizeof hbuf, "%-32.32s %s %10s", _("Declared package"),
-                 ui_pad(vbuf, sizeof vbuf, _("Version"), 28), _("Size"));
-        screen_text(2, r++, hbuf, DIM, BG);
+        package_columns(line, 160, _("Declared package"), _("Version"), _("Size"));
+        screen_text(2, r++, line, DIM, BG);
     } else if (page == UPDATES && r + 1 < area.row + area.rows) {
         char fit[512];
         /* TRANSLATORS: u is the u key; keep it and ": ". */
@@ -1040,8 +992,10 @@ static void pkg_draw_header(struct ui_rect area, void *arg)
     }
 }
 
-static struct ui_pane pkg_pane;
+static struct ui_kv_row pkg_pane_line(int index, char *buf, size_t size, void *arg);
+static struct ui_pane pkg_pane = { .line = pkg_pane_line };
 static char lower_title[700];
+static int detail_cursor;
 
 static void pkg_draw_row(int i, struct ui_rect area, int selected, int focused, void *arg)
 {
@@ -1057,130 +1011,82 @@ static void pkg_sync(struct ui_app *app, void *arg)
 {
     (void)arg;
     app->bar_title = _("packages");
-    app->help = (struct ui_help_spec){ _("Packages keys"), packages_keys };
     app->tab_sel = page;
     app->header_rows = page == UPDATES ? 3 + !!update_line[0] : page == HOST ? 2 : 1;
     app->list_count = *page_counts[page];
     app->list_sel = sel[page] = base_clamp(sel[page], 0, app->list_count > 0 ? app->list_count - 1 : 0);
     app->empty_msg = page == CONTAINERS ? _("No container yet: n makes one.") : _("(nothing)");
-    app->timeout_ms = job_watch.id ? 500 : 2000;
+    app->timeout_ms = job_tracker.watch.id ? 500 : 2000;
     /* Keep the lower pane at the same midpoint across pages with different headers. */
     int rows_n = screen_rows(), avail = rows_n - 4 - app->header_rows, lower = (rows_n - 5) / 2;
     app->pane_pct = avail >= 5 ? (100 * lower + avail - 1) / avail : 50;
     pkg_pane.bg = PANE;
-    lower_title[0] = '\0';
-    if ((job_watch.id || show_log) && job_output.lines) {
+    if ((job_tracker.watch.id || show_log) && job_output.lines) {
         pkg_pane.top = (int)job_output.top;
-        pkg_pane.area.rows = log_visible_rows;
         ui_app_sync_log_pane(app, &job_output, job_log, lower_title);
-        pkg_pane.line = NULL; /* colored rows are drawn into the final rect below */
     }
 }
 
-static void pkg_post_paint(struct ui_app *app, void *arg)
+static struct ui_aur_pause pkg_key_pause(char **command, char *error, size_t size)
 {
-    (void)arg;
-    const struct ui_app_layout *l = &app->layout;
-    struct ui_rect area = l->pane;
-    int log = job_watch.id || show_log;
-    int pinned = !job_watch.id && show_log && (nwanted || pending_prov.count);
-    textsel_frame();
+    int status = aur_key_command(pause_state.keys, pause_state.nkeys, BUILD_TOOL, 1, command);
+    if (status < 0) snprintf(error, size, _("Cannot format the trust command: %s"), strerror(errno));
+    return (struct ui_aur_pause){
+        .keys = pause_state.keys, .nkeys = pause_state.nkeys, .key_width = 24, .elaborate_keys = 1,
+        .more = _("... and %d more (all %d keys are in the command below)"),
+        .intro = status > 0 ? _("Check each with its upstream project; then run this in a terminal (sudo asks for your password):") : NULL,
+        .ready = status < 0 ? error : status == 0 ? _("All of them are trusted now: g continues where it stopped.") : NULL,
+        .after = status > 0 ? _("Ctrl+C copies the command; once they are trusted, g continues where it stopped.") : NULL,
+        .command = *command,
+    };
+}
+
+static struct ui_rect pkg_pane_prepare(struct ui_app *app, struct ui_rect area, void *arg)
+{
+    (void)app; (void)arg;
+    int log = job_tracker.watch.id || show_log;
+    int pinned = !job_tracker.watch.id && show_log && (pause_state.nkeys || pause_state.providers.count);
     if (pinned && area.rows > 0) {
-        char line[600];
-        int r = area.row, bottom = r + area.rows, cols = area.cols;
-        if (nwanted) {
-            char origin[600], *command;
-            int cmd = aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &command), error = errno;
-            pane_put(&r, bottom, 2, _(keys_says[KEYS_WAITING]), WARN);
-            int cmd_rows = command && command[0] ? textsel_put_command(4, 6, 0, -1, cols, command, ACCENT_TEXT, PANE) : 0;
-            int keys_bottom = bottom - (cmd_rows ? cmd_rows + 2 : 1) > r ? bottom - (cmd_rows ? cmd_rows + 2 : 1) : r;
-            int shown_keys = 0;
-            for (int i = 0; i < nwanted && r < keys_bottom; i++) {
-                if (i < nwanted - 1 && r + 1 >= keys_bottom) break;
-                int at = key_lines(i, line, sizeof line, origin, sizeof origin);
-                pane_put(&r, keys_bottom, 4, line, wanted[i].trusted ? DIM : FG);
-                shown_keys++;
-                int col = 4 + at, width = cols - col - 1 > 8 ? cols - col - 1 : 8;
-                int origin_bottom = i < nwanted - 1 ? keys_bottom - 1 : keys_bottom;
-                for (const char *t = origin; *t && r < origin_bottom;) {
-                    size_t cut = ui_cut(t, width, sizeof line - 1);
-                    if (!cut) break;
-                    snprintf(line, sizeof line, "%.*s", (int)cut, t);
-                    pane_put(&r, origin_bottom, col, line, DIM);
-                    t += cut;
-                }
-            }
-            if (shown_keys < nwanted && r < keys_bottom) {
-                snprintf(line, sizeof line, _("... and %d more (all %d keys are in the command below)"),
-                         nwanted - shown_keys, nwanted);
-                pane_put(&r, keys_bottom, 4, line, DIM);
-            }
-            if (cmd < 0) {
-                snprintf(line, sizeof line, _("Cannot format the trust command: %s"), strerror(error));
-                pane_put(&r, bottom, 2, line, ERROR);
-            } else if (!cmd) pane_put(&r, bottom, 2, _(keys_says[KEYS_ALL_TRUSTED]), ACCENT_TEXT);
-            else {
-                pane_put(&r, bottom, 2, _(keys_says[KEYS_CHECK]), FG);
-                r = textsel_put_command(4, 6, r, bottom, cols, command, ACCENT_TEXT, PANE);
-                pane_put(&r, bottom, 2, _(keys_says[KEYS_THEN]), DIM);
-            }
-            free(command);
+        struct ui_aur_pause pause;
+        char line[600], *command = NULL, cmd[256] = "";
+        if (pause_state.nkeys) {
+            pause = pkg_key_pause(&command, line, sizeof line);
         } else {
-            int unresolved = aur_prov_unresolved(&pending_prov), tail = 1, shown_prov = 0;
-            char cmd[256] = "";
-            if (unresolved > 0) {
-                aur_prov_command(&pending_prov, BUILD_TOOL, cmd, sizeof cmd);
-                tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, ACCENT_TEXT, PANE);
-            }
+            int unresolved = aur_prov_unresolved(&pause_state.providers);
+            if (unresolved) aur_prov_command(&pause_state.providers, BUILD_TOOL, cmd, sizeof cmd);
             snprintf(line, sizeof line, _("Multiple AUR packages can satisfy a dependency. Choose one for each below (saved to %s):"),
                      AUR_PROVIDERS_FILE);
-            pane_put(&r, bottom, 2, line, WARN);
-            int prov_bottom = bottom - tail > r ? bottom - tail : r;
-            for (int i = 0; i < pending_prov.count && r < prov_bottom; i++) {
-                if (i < pending_prov.count - 1 && r + 1 >= prov_bottom) break;
-                const struct aur_prov_need *p = &pending_prov.items[i];
-                ui_aur_provider_format(p, line, sizeof line);
-                pane_put(&r, prov_bottom, 4, line, p->chosen[0] ? DIM : FG);
-                ui_hit(0, r - 1, cols, 1, HIT_PROV_BASE + i);
-                shown_prov++;
-            }
-            if (shown_prov < pending_prov.count && r < prov_bottom) {
-                snprintf(line, sizeof line, _("... and %d more (press p to choose all)"), pending_prov.count - shown_prov);
-                pane_put(&r, prov_bottom, 4, line, DIM);
-            }
-            if (!unresolved)
-                /* TRANSLATORS: g is the g key; keep it. */
-                pane_put(&r, bottom, 2, _("All providers chosen: g continues."), ACCENT_TEXT);
-            else {
-                /* TRANSLATORS: p is the p key; keep it. */
-                pane_put(&r, bottom, 2, _("Click a row or press p to choose and save provider(s) (or run in a terminal):"), DIM);
-                r = textsel_put_command(4, 6, r, bottom, cols, cmd, ACCENT_TEXT, PANE);
-            }
+            pause = (struct ui_aur_pause){
+                .providers = &pause_state.providers, .selected = -1, .hit_base = HIT_PROV_BASE,
+                .heading = line, .more = _("... and %d more (press p to choose all)"), .command = cmd,
+                .intro = unresolved ? _("Click a row or press p to choose and save provider(s) (or run in a terminal):") : NULL,
+                .ready = unresolved ? NULL : _("All providers chosen: g continues."),
+            };
         }
-        area.rows -= r - area.row;
-        area.row = r;
+        int next = ui_aur_pause_draw(&pause, area, PANE, NULL);
+        free(command);
+        area.rows -= next - area.row;
+        area.row = next;
     }
-    int has_copy = 0;
     if (log) {
         int total = (int)(job_output.count + !!job_output.used);
-        log_visible_rows = base_clamp(area.rows, 0, 64);
-        log_max_scroll = total > log_visible_rows ? total - log_visible_rows : 0;
+        area.rows = base_clamp(area.rows, 0, 64);
+        int log_max_scroll = total > area.rows ? total - area.rows : 0;
         log_from = base_clamp(log_from, 0, log_max_scroll);
-        int last = total - log_from, first = last > log_visible_rows ? last - log_visible_rows : 0;
+        int last = total - log_from, first = last > area.rows ? last - area.rows : 0;
         pkg_pane.top = first;
-        pkg_pane.nlines = last;
+        pkg_pane.nlines = total;
         job_output.top = (size_t)(first == total && total > 0 ? total - 1 : first);
-        const char *how = job_watch.id ? jobs_state_label(job_state[0] ? job_state : "running") :
-                          nwanted || pending_prov.count ? _("stopped") : job_result == 0 ? _("done") :
+        const char *how = job_tracker.watch.id ? jobs_state_label(job_tracker.row.state[0] ? job_tracker.row.state : "running") :
+                          pause_state.nkeys || pause_state.providers.count ? _("stopped") : job_result == 0 ? _("done") :
                           job_result == 1 ? _("failed") : job_result == 2 ? _("ended") : "";
         char where[64] = "";
-        if (first < last && log_visible_rows) snprintf(where, sizeof where, _("lines %d-%d of %d"), first + 1, last, total);
+        if (first < last && area.rows) snprintf(where, sizeof where, _("lines %d-%d of %d"), first + 1, last, total);
         /* TRANSLATORS: PgUp/PgDn and l are key names; keep them. */
-        int len = snprintf(lower_title, sizeof lower_title, _("Output: %s%s%s%s   %s   PgUp/PgDn: scroll   l: %s"),
-                           job_watch.id || job_result >= 0 ? job_label : total ? _("the last job") : _("no job yet"),
+        snprintf(lower_title, sizeof lower_title, _("Output: %s%s%s%s   %s   PgUp/PgDn: scroll   l: %s"),
+                           job_tracker.watch.id || job_result >= 0 ? job_label : total ? _("the last job") : _("no job yet"),
                            how[0] ? " (" : "", how, how[0] ? ")" : "", where,
                            page == HOST ? _("the manifest") : _("details"));
-        has_copy = total && len >= 0;
     } else {
         int n = 0;
         char name[64] = "";
@@ -1205,37 +1111,38 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
             base_copy_z(details_name, sizeof details_name, name);
             details_from = 0;
         }
-        details_total = n;
-        details_rows = area.rows;
-        int max = n > details_rows ? n - details_rows : 0;
+        int max = n > area.rows ? n - area.rows : 0;
         pkg_pane.nlines = n;
         pkg_pane.top = page == CONTAINERS ? (details_from = base_clamp(details_from, 0, max)) : 0;
-        if (page == CONTAINERS && max && details_rows > 0) {
-            base_append(lower_title, sizeof lower_title, "   ", _("lines %d-%d of %d"), details_from + 1, details_from + details_rows, n);
+        if (page == CONTAINERS && max && area.rows > 0) {
+            base_append(lower_title, sizeof lower_title, "   ", _("lines %d-%d of %d"), details_from + 1, details_from + area.rows, n);
             /* TRANSLATORS: PgUp/PgDn are key names; keep them. */
             base_append(lower_title, sizeof lower_title, "   ", "%s", _("PgUp/PgDn: scroll"));
         }
-        has_copy = n != 0;
     }
-    if (has_copy) base_append(lower_title, sizeof lower_title, "   ", "%s", _("Ctrl+A, Ctrl+C: copy all"));
-    int cursor = page == UPDATES ? 0 : pkg_pane.top;
-    for (int i = 0; i < area.rows && i < pkg_pane.nlines - pkg_pane.top; i++) {
-        char line[512];
-        uint32_t color = FG;
-        const char *text = log ? ui_log_line(&job_output, (size_t)(pkg_pane.top + i), NULL) :
-                                 detail_next(&cursor, line, sizeof line, &color, 0);
-        if (!text || !text[0]) continue;
-        if (log) color = (!strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
-                         (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
-                         strcasestr(text, "warning") ? WARN : FG;
-        textsel_put_fit(area.col + 2, area.row + i, text, area.cols - 2, 0, color, PANE);
-    }
-    if (l->pane_bar.rows > 0) {
-        struct ui_rect bar = l->pane_bar;
-        uint32_t bg = theme_rgb(THEME_PANEL, 0x203048);
-        if (pinned) screen_fill(bar.col, bar.row, bar.cols, 1, bg);
-        textsel_put_fit(bar.col + 1, bar.row, lower_title, bar.cols - 2, 0, ACCENT_TEXT, bg);
-    }
+    if (pkg_pane.nlines) base_append(lower_title, sizeof lower_title, "   ", "%s", _("Ctrl+A, Ctrl+C: copy all"));
+    detail_cursor = page == UPDATES ? 0 : pkg_pane.top;
+    return area;
+}
+
+static struct ui_kv_row pkg_pane_line(int index, char *buf, size_t size, void *arg)
+{
+    (void)arg;
+    const char *text;
+    pkg_pane.fg = FG;
+    if (job_tracker.watch.id || show_log) {
+        text = ui_log_line(&job_output, (size_t)index, NULL);
+        if (text) pkg_pane.fg = (!strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
+            (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
+            strcasestr(text, "warning") ? WARN : FG;
+    } else text = detail_next(&detail_cursor, buf, size, &pkg_pane.fg, 0);
+    return (struct ui_kv_row){ .value = text, .indent = 2 };
+}
+
+static void pkg_post_paint(struct ui_app *app, void *arg)
+{
+    (void)arg;
+    const struct ui_app_layout *l = &app->layout;
     /* The package actions precede the selectable status, retaining their historical hit IDs. */
     if (l->notice.rows > 0) {
         int x = 1, r = l->notice.row;
@@ -1243,8 +1150,8 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
         for (size_t i = 0; i < sizeof commands / sizeof *commands; i++) {
             const struct pkg_command *cmd = &commands[i];
             if (!cmd->footer || !(cmd->pages & (1u << page))) continue;
-            if (cmd->id == PK_PROVIDERS && (job_watch.id || !pending_prov.count)) continue;
-            if (cmd->id == PK_RESUME && (job_watch.id || !(nwanted || pending_prov.count))) continue;
+            if (cmd->id == PK_PROVIDERS && (job_tracker.watch.id || !pause_state.providers.count)) continue;
+            if (cmd->id == PK_RESUME && (job_tracker.watch.id || !(pause_state.nkeys || pause_state.providers.count))) continue;
             x = ui_button(x, r, _(cmd->footer), HIT_KEY + cmd->key);
         }
     }
@@ -1253,7 +1160,6 @@ static void pkg_post_paint(struct ui_app *app, void *arg)
         textsel_put_fit(1, l->footer.row, pkg_notice.text, l->cols - 2, 0,
                       pkg_notice.role == THEME_ERROR ? ERROR : ACCENT_TEXT, BG);
     }
-    textsel_draw(ON_ACCENT, ACCENT);
 }
 
 /* Modal helpers using base/ui-form.c primitives. */
@@ -1266,7 +1172,7 @@ static void modal_underlay(void *arg);
 static int prompt(const char *label, char *text, size_t size)
 {
     int result = ui_prompt_ask(&(struct ui_prompt){
-        .on_help = help_screen, .modal = { .underlay = modal_underlay }, .quit_flag = &quit_asked,
+        .modal = { .underlay = modal_underlay, .parent = &main_app, .quit_flag = &quit_asked },
     }, label, text, size, UI_LINE_NO_QUOTE);
     if (!active_form && !quit_asked) ui_app_draw(&main_app); /* Dismiss the overlay and restore its covered hit map. */
     return result == 1;
@@ -1280,8 +1186,7 @@ static int yes(const char *question)
     char line[560];
     snprintf(line, sizeof line, "%s [y/N]", question);
     return ui_ask_yes_run(&(struct ui_yes_spec){
-        .title = line, .on_help = help_screen, .quit_flag = &quit_asked,
-        .modal = { .underlay = modal_underlay },
+        .title = line, .modal = { .underlay = modal_underlay, .parent = &main_app, .quit_flag = &quit_asked },
     }) == 1;
 }
 
@@ -1294,10 +1199,9 @@ static int choose(const char *title, char items[][320], int n)
     int at = ui_pick_strings(&(struct ui_pick){
         .bar_title = _("packages"),
         .footer = _("Up/Down or the wheel   Enter or a double click: choose   Esc: back"),
-        .show_back = 1, .on_help = help_screen,
+        .show_back = 1, .modal = { .parent = &main_app, .quit_flag = &quit_asked },
     }, title, labels, n, -1);
-    if (at == UI_FORM_QUIT) { quit_asked = 1; return -1; }
-    return at;
+    return at < 0 ? -1 : at;
 }
 
 /* A preset: its name and its file (DIR/NAME.conf). */
@@ -1313,7 +1217,7 @@ static int add_preset(const char *name, const char *path, void *arg)
 {
     struct preset_list *list = arg;
     if (list->n == list->max) return 1;
-    for (int i = 0; i < list->n; i++) if (!strcmp(list->p[i].name, name)) return 0;
+    if (base_text_index(list->p, sizeof *list->p, list->n, name) >= 0) return 0;
     struct preset *p = &list->p[list->n];
     if (strlen(path) >= sizeof p->path) return 0;
     snprintf(p->name, sizeof p->name, "%s", name);
@@ -1340,7 +1244,6 @@ struct form {
     int ndirs;
     struct pkg_info info[MAX_PKGS];
     int ninfo;
-    int button; /* initial action choice for seed (B_SAVE / B_BUILD / B_CANCEL) */
     char header[448]; /* banner info[0], updated whenever name changes */
     /* The configuration as the form was filled from it: Save writes only
      * over these bytes. snapshot_state: 1 these, 0 none there, -1 unread. */
@@ -1348,8 +1251,6 @@ struct form {
     size_t snapshot_len;
     int snapshot_state, snapshot_host, snapshot_own_tor;
 };
-
-enum { B_SAVE, B_BUILD, B_CANCEL, BUTTONS };
 
 /* Stable ui_field.id encoding: (field_kind << 8) | index (always nonzero). */
 enum field { F_PRESET = 1, F_NAME, F_PACKAGE, F_EXTRAS, F_OPTIONAL, F_COMMAND, F_ARGUMENTS, F_NETWORK, F_TOR, F_TOR_PORT,
@@ -1583,7 +1484,7 @@ static int grant(const char *title, const char *const details[])
     return ui_ask_yes_run(&(struct ui_yes_spec){
         .bar_title = _("packages"), .title = title, .text = body,
         .footer = _("Y: allow and save   N, Esc or Enter: cancel without saving"),
-        .on_help = help_screen, .quit_flag = &quit_asked,
+        .modal = { .parent = &main_app, .quit_flag = &quit_asked },
     }) == 1;
 }
 
@@ -1635,10 +1536,9 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
                                                            : _("more packages, separated by spaces"));
             break;
         }
-        const struct pkg_info *p = NULL;
-        for (int i = 0; i < f->ninfo && !p; i++)
-            if (!strcmp(f->info[i].name, name)) p = &f->info[i];
-        if (!p) { base_copy_z(info, sizeof info, _("not looked up")); break; }
+        int found = base_text_index(f->info, sizeof *f->info, f->ninfo, name);
+        if (found < 0) { base_copy_z(info, sizeof info, _("not looked up")); break; }
+        const struct pkg_info *p = &f->info[found];
         char host[120] = "";
         if (p->host[0]) snprintf(host, sizeof host, _(", the host has %.80s"), p->host);
         const char *src = !strcmp(p->kind, "repo") ? p->repo : !strcmp(p->kind, "aur") ? "AUR" :
@@ -1863,7 +1763,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
         }
         base_copy_z(before, sizeof before, field.text);
         int result = ui_field_step(&field, UI_FIELD_ENTER, NULL, &(struct ui_prompt){
-            .on_help = help_screen, .modal = { .underlay = modal_underlay }, .quit_flag = &quit_asked,
+            .modal = { .underlay = modal_underlay, .parent = &main_app, .quit_flag = &quit_asked },
         });
         int edited = strcmp(before, field.text) != 0;
         if (fld == F_EXTRAS && kept[0]) {
@@ -2069,10 +1969,20 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
     return quit_asked ? UI_FORM_QUIT : 1;
 }
 
+static int pkg_quit(void *arg)
+{
+    (void)arg;
+    if (!active_form || !active_form->changed) return 1;
+    /* Do not delegate quit back to this callback while asking. */
+    return ui_ask_yes_run(&(struct ui_yes_spec){
+        .title = _("Quit without saving changes?"), .modal.underlay = modal_underlay,
+    }) == 1;
+}
+
 static int pkg_form_wait(void *arg)
 {
     (void)arg;
-    int key = key_poll_timeout(-1, job_watch.id ? 500 : 2000);
+    int key = key_poll_timeout(-1, job_tracker.watch.id ? 500 : 2000);
     check_job(key == 0 || key == K_SHOWN, 0);
     return key;
 }
@@ -2092,8 +2002,7 @@ static void edit_container_with(const char *name, const struct form *seed)
         form_lookup(&f);
         struct ui_field tmp[UI_FORM_MAX_FIELDS];
         int n0 = pkg_form_rebuild(tmp, UI_FORM_MAX_FIELDS, &f);
-        int want = f.button == B_BUILD ? FID(F_BUILD, 0) : FID(F_SAVE, 0);
-        for (int i = 0; i < n0; i++) if (tmp[i].id == want) init_sel = i;
+        for (int i = 0; i < n0; i++) if (tmp[i].id == FID(F_BUILD, 0)) init_sel = i;
     } else if (name) {
         snprintf(f.name, sizeof f.name, "%s", name);
         snprintf(path, sizeof path, "%s/%s.conf", CONF_DIR, name);
@@ -2122,7 +2031,7 @@ static void edit_container_with(const char *name, const struct form *seed)
         .bar_title = _("packages"), .info = { f.header }, .initial_sel = init_sel, .tab_nav = 1, .arg = &f,
         .footer = _("Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   Esc: back, not saved"),
         .notice = pkg_notice.text,
-        .rebuild = pkg_form_rebuild, .on_action = pkg_form_action, .on_help = help_screen, .modal = { .wait = pkg_form_wait },
+        .rebuild = pkg_form_rebuild, .on_action = pkg_form_action, .modal = { .wait = pkg_form_wait, .parent = &main_app, .quit_flag = &quit_asked },
     });
     active_form = NULL;
     if (r == UI_FORM_QUIT) quit_asked = 1;
@@ -2147,23 +2056,21 @@ static int pkg_save_provider(const char *cap, const char *pkg, char *err, size_t
     return 0;
 }
 
-static void pkg_refresh_providers(void *arg) { (void)arg; aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE); }
+static void pkg_refresh_providers(void *arg) { (void)arg; aur_prov_refresh(&pause_state.providers, AUR_PROVIDERS_FILE); }
 
 static int choose_providers(int focus_idx)
 {
     prov_auto_open = 0;
-    int r = ui_pick_aur_providers(&(struct ui_aur_prov_pick){
-        .bar_title = _("packages"), .list = &pending_prov, .focus_idx = focus_idx,
-        .save = pkg_save_provider, .refresh = pkg_refresh_providers, .on_help = help_screen,
-        .notice = pkg_notice.text,
-    });
-    if (r == UI_FORM_QUIT) { quit_asked = 1; return UI_APP_QUIT; }
-    aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
-    if (r < 0) { base_copy_z(said, sizeof said, pkg_notice.text); pkg_notice.role = THEME_ERROR; }
-    else if (r == 0) say_notice(0, "%s", _("Provider choice cancelled."));
-    else if (r == 1 && aur_prov_unresolved(&pending_prov) == 0)
-        /* TRANSLATORS: g is the g key; keep it. */
-        say_notice(0, _("Saved to %s; g continues."), AUR_PROVIDERS_FILE);
+    char saved[sizeof said];
+    /* TRANSLATORS: g is the g key; keep it. */
+    snprintf(saved, sizeof saved, _("Saved to %s; g continues."), AUR_PROVIDERS_FILE);
+    int r = ui_aur_pause_pick_providers_notice(&(struct ui_aur_prov_pick){
+        .bar_title = _("packages"), .list = &pause_state.providers, .focus_idx = focus_idx,
+        .save = pkg_save_provider, .refresh = pkg_refresh_providers,
+        .modal = { .parent = &main_app, .quit_flag = &quit_asked },
+    }, &pkg_notice, saved);
+    if (r == UI_FORM_QUIT) return UI_APP_QUIT;
+    if (r <= 0 || !aur_prov_unresolved(&pause_state.providers)) base_copy_z(said, sizeof said, pkg_notice.text);
     return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW;
 }
 
@@ -2174,87 +2081,66 @@ static int pkg_command_id(int key)
     return PK_NONE;
 }
 
-/* The pane's selection away: 1 if there was any. */
-static int pane_deselect(void)
+static char *pkg_copy_source(int all, void *arg)
 {
-    int had = textsel_active() || pane_all;
-    textsel_clear();
-    pane_all = 0;
-    return had;
+    (void)arg;
+    if (!all) {
+        char *command = NULL;
+        if (!job_tracker.watch.id && pause_state.nkeys) {
+            wanted_keys_refresh();
+            if (aur_key_command(pause_state.keys, pause_state.nkeys, BUILD_TOOL, 1, &command) < 0) {
+                say_notice(1, _("Cannot format the trust command: %s"), strerror(errno));
+                return NULL;
+            }
+            if (command) return command;
+        }
+        return ui_aur_pause_copy_text(job_tracker.watch.id || pause_state.nkeys ? NULL : &pause_state.providers, BUILD_TOOL, NULL, said);
+    }
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    if (out) {
+        if (job_tracker.watch.id || show_log) {
+            if (!job_tracker.watch.id && pause_state.nkeys) {
+                char *command = NULL, line[600];
+                wanted_keys_refresh();
+                struct ui_aur_pause pause = pkg_key_pause(&command, line, sizeof line);
+                ui_aur_pause_draw(&pause, (struct ui_rect){0}, 0, out);
+                free(command);
+            }
+            ui_log_tail_path(&job_output, job_log);
+            const char *raw = ui_log_text(&job_output, 1);
+            size_t len = strlen(raw);
+            fwrite(raw, 1, len - (len && raw[len - 1] == '\n'), out);
+        } else {
+            char line[512];
+            const char *value, *sep = "";
+            int cursor = 0;
+            uint32_t color;
+            while ((value = detail_next(&cursor, line, sizeof line, &color, 1))) {
+                fprintf(out, "%s%s", sep, value);
+                sep = "\n";
+            }
+        }
+        if (fclose(out) == 0 && text && text[0]) return text;
+    }
+    free(text);
+    ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("Nothing to copy here."));
+    return NULL;
 }
 
 static int pkg_dispatch(int cid, int clear)
 {
-    if (cid == PK_QUIT) return UI_APP_QUIT;
-    if (cid == PK_HELP) { help_screen(NULL); return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW; }
-    int dirty = clear && cid != PK_COPY && cid != PK_SELECT_ALL && pane_deselect();
-    if (cid == PK_COPY) {
-        const char *copy = NULL;
-        char *text = NULL, *command = NULL, prov_cmd[256] = "";
-        if (pane_all) {
-            size_t size = 0;
-            FILE *out = open_memstream(&text, &size);
-            if (out) {
-                if (job_watch.id || show_log) {
-                    if (!job_watch.id && nwanted) {
-                        char line[600], origin[600], *kcmd;
-                        wanted_keys_refresh();
-                        int cmd = aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &kcmd), error = errno;
-                        fprintf(out, "%s\n", _(keys_says[KEYS_WAITING]));
-                        for (int i = 0; i < nwanted; i++) {
-                            int at = key_lines(i, line, sizeof line, origin, sizeof origin);
-                            fprintf(out, "  %s\n  %*s%s\n", line, at, "", origin);
-                        }
-                        if (cmd > 0) fprintf(out, "%s\n  %s\n%s\n", _(keys_says[KEYS_CHECK]), kcmd, _(keys_says[KEYS_THEN]));
-                        else if (!cmd) fprintf(out, "%s\n", _(keys_says[KEYS_ALL_TRUSTED]));
-                        else { fprintf(out, _("Cannot format the trust command: %s"), strerror(error)); fputc('\n', out); }
-                        free(kcmd);
-                    }
-                    ui_log_tail_path(&job_output, job_log);
-                    const char *raw = ui_log_text(&job_output, 1);
-                    size_t len = strlen(raw);
-                    if (len && raw[len - 1] == '\n') len--;
-                    fwrite(raw, 1, len, out);
-                } else {
-                    char line[512];
-                    const char *value, *sep = "";
-                    int cursor = 0;
-                    uint32_t color;
-                    while ((value = detail_next(&cursor, line, sizeof line, &color, 1))) { fprintf(out, "%s%s", sep, value); sep = "\n"; }
-                }
-                if (fclose(out) == 0 && text[0]) copy = text;
-                else ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("Nothing to copy here."));
-            }
-        } else {
-            text = textsel_get();
-            if ((!text || !text[0]) && !job_watch.id && nwanted) {
-                wanted_keys_refresh();
-                if (aur_key_command(wanted, nwanted, BUILD_TOOL, 1, &command) < 0) {
-                    say_notice(1, _("Cannot format the trust command: %s"), strerror(errno));
-                    free(text);
-                    return UI_APP_REDRAW;
-                }
-            } else if (!job_watch.id && pending_prov.count && aur_prov_unresolved(&pending_prov) > 0)
-                aur_prov_command(&pending_prov, BUILD_TOOL, prov_cmd, sizeof prov_cmd);
-            copy = text && text[0] ? text : command && command[0] ? command : prov_cmd[0] ? prov_cmd : said[0] ? said : NULL;
-            if (!copy) ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
-        }
-        if (copy) textsel_copy_to_notice(0, copy, &pkg_notice);
-        free(command);
-        free(text);
-        pane_all = 0;
-        dirty = 1;
-    } else if (cid == PK_SELECT_ALL) {
-        textsel_clear();
-        pane_all = 1;
-        ui_notice_set(&pkg_notice, THEME_ACCENT_TEXT, "%s", _("The whole pane is selected: Ctrl+C copies it."));
-        dirty = 1;
-    } else if (cid == PK_PROVIDERS && !job_watch.id && pending_prov.count) {
+    if (cid == PK_QUIT) return UI_APP_QUIT; /* footer button */
+    if (cid == PK_HELP) return ui_app_step(&main_app, K_F1, 0);
+    if (cid == PK_COPY) return ui_app_copy_pane(&main_app);
+    int dirty = clear && ui_app_clear_pane_selection(&main_app);
+    if (cid == PK_PROVIDERS && !job_tracker.watch.id && pause_state.providers.count) {
         return choose_providers(-1);
-    } else if (cid == PK_RESUME && !job_watch.id && (nwanted || pending_prov.count)) {
-        if (pending_prov.count) {
-            aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
-            if (aur_prov_unresolved(&pending_prov) > 0) {
+    } else if (cid == PK_RESUME && !job_tracker.watch.id && (pause_state.nkeys || pause_state.providers.count)) {
+        if (pause_state.providers.count) {
+            aur_prov_refresh(&pause_state.providers, AUR_PROVIDERS_FILE);
+            if (aur_prov_unresolved(&pause_state.providers) > 0) {
                 /* TRANSLATORS: p is the p key; keep it. */
                 say_notice(1, "%s", _("Choose the remaining AUR provider(s) first (p)."));
                 return UI_APP_REDRAW;
@@ -2292,19 +2178,6 @@ static int pkg_dispatch(int cid, int clear)
         page = (page + (cid == PK_PREV_PAGE ? PAGES - 1 : 1)) % PAGES;
         main_app.list_top = 0;
         dirty = 1;
-    } else if (cid == PK_SCROLL_UP || cid == PK_SCROLL_DOWN) {
-        int up = cid == PK_SCROLL_UP;
-        if (job_watch.id || show_log) {
-            if (log_visible_rows > 0) {
-                int prev = log_from, step = log_visible_rows > 2 ? log_visible_rows - 2 : 1;
-                log_from = base_clamp(log_from + (up ? step : -step), 0, log_max_scroll);
-                dirty |= log_from != prev;
-            }
-        } else if (page == CONTAINERS && nconts && details_total > details_rows) {
-            int prev = details_from, step = details_rows > 1 ? details_rows - 1 : 1;
-            details_from += up ? -step : step;
-            dirty |= details_from != prev;
-        }
     } else if (cid == PK_LOG) { show_log = !show_log; dirty = 1; }
     else if (cid >= PK_CHECK && cid <= PK_REBOOT) {
         char text[512] = "";
@@ -2351,17 +2224,14 @@ static int pkg_dispatch(int cid, int clear)
             if (!app_search) {
                 if (hits[at].package[0]) submit_job("pkg-install", (char *[]){ hits[at].package, NULL }, 0);
             } else {
-                struct form seed = { .is_new = 1, .changed = 1, .button = B_BUILD };
+                struct form seed = { .is_new = 1, .changed = 1 };
                 base_copy_z(seed.name, sizeof seed.name, hits[at].name);
                 for (char *ch = seed.name; *ch; ch++)
                     if (!isalnum((unsigned char)*ch) && !strchr("_-.", *ch)) *ch = '-';
                 int ok = 1;
                 if (!strcmp(hits[at].kind, "recipe")) {
                     snprintf(seed.preset.path, sizeof seed.preset.path, "%s/%.63s.conf", APPS_CATALOG, hits[at].name);
-                    const char *base = strrchr(seed.preset.path, '/');
-                    base = base ? base + 1 : seed.preset.path;
-                    size_t len = strlen(base);
-                    snprintf(seed.preset.name, sizeof seed.preset.name, "%.*s", (int)(len > 5 ? len - 5 : len), base);
+                    base_copy_z(seed.preset.name, sizeof seed.preset.name, hits[at].name);
                     if (form_load_conf(seed.preset.path, &seed) < 0) {
                         say_notice(1, _("Cannot read %s; nothing saved or installed."), seed.preset.path);
                         ok = 0;
@@ -2447,48 +2317,32 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
     switch (ev) {
     case UI_APP_EV_SHOWN:
         load_all();
-        if (nwanted) {
+        if (pause_state.nkeys) {
             key_sources();
             wanted_keys_refresh();
         }
         return UI_APP_REDRAW;
     case UI_APP_EV_TAB:
     case UI_APP_EV_SELECT:
-        pane_deselect();
+        ui_app_clear_pane_selection(&main_app);
         if (ev == UI_APP_EV_TAB) { page = index; app->list_top = 0; }
         else sel[page] = index;
         return UI_APP_REDRAW;
     case UI_APP_EV_ACTIVATE:
         if (key == K_POINTER || !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR))) {
-            pane_deselect();
+            ui_app_clear_pane_selection(&main_app);
             sel[page] = index;
             return pkg_dispatch(pkg_command_id('\n'), 0);
         }
         return UI_APP_CONT;
-    case UI_APP_EV_CANCEL: return pane_deselect() ? UI_APP_REDRAW : UI_APP_CONT;
+    case UI_APP_EV_CANCEL: return ui_app_clear_pane_selection(&main_app) ? UI_APP_REDRAW : UI_APP_CONT;
     case UI_APP_EV_POINTER: {
         if (!ptr || !ptr->event) return UI_APP_CONT;
         const struct pointer_event *e = ptr->event;
-        int n = *page_counts[page];
-        if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? UI_APP_REDRAW : UI_APP_CONT;
-        if (e->wheel) {
-            int in_pane = ptr->hit == UI_APP_HIT_PANE ||
-                          (ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count);
-            if (!in_pane) sel[page] = base_clamp(sel[page] - e->wheel, 0, n > 0 ? n - 1 : 0);
-            else if (job_watch.id || show_log) log_from = base_clamp(log_from + 3 * e->wheel, 0, log_max_scroll);
-            else if (page == CONTAINERS) details_from -= 3 * e->wheel;
-            return UI_APP_REDRAW;
-        }
-        if (e->button == BTN_LEFT && e->pressed && !job_watch.id &&
-            ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count) {
-            pane_deselect();
+        if (e->button == BTN_LEFT && e->pressed && !job_tracker.watch.id &&
+            ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pause_state.providers.count) {
+            ui_app_clear_pane_selection(&main_app);
             return choose_providers(ptr->hit - HIT_PROV_BASE);
-        }
-        struct ui_notice copy_feedback = {0};
-        if (textsel_pointer_copy(e, ptr->hit == UI_APP_HIT_PANE || e->row == app->layout.footer.row,
-                                 textsel_copy_notice, &copy_feedback) != TEXTSEL_NONE) {
-            if (copy_feedback.text[0]) pkg_notice = copy_feedback;
-            return UI_APP_REDRAW;
         }
         if (e->button == BTN_LEFT && e->pressed && ptr->hit >= HIT_KEY)
             return pkg_dispatch(pkg_command_id(ptr->hit - HIT_KEY), 1);
@@ -2497,13 +2351,8 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
     case UI_APP_EV_KEY:
         if (key == K_ACT_HOME) return UI_APP_CONT;
         switch (key_list_action(key, mods)) {
-        case ACT_QUIT: return pkg_dispatch(PK_QUIT, 0);
-        case ACT_COPY: return pkg_dispatch(PK_COPY, 0);
-        case ACT_SELECT_ALL: return pkg_dispatch(PK_SELECT_ALL, 0);
         case ACT_FIND: key = '/'; break;
         case ACT_DELETE: case ACT_DELETE_PERMANENT: key = K_DEL; break;
-        case ACT_NEXT_FIELD: return pkg_dispatch(PK_PAGE, 1);
-        case ACT_PREV_FIELD: return pkg_dispatch(PK_PREV_PAGE, 1);
         case ACT_NONE: if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) key = 0; break;
         default: key = 0; break;
         }
@@ -2520,8 +2369,8 @@ static int pkg_tick(struct ui_app *app, void *arg)
 {
     (void)arg;
     if (quit_asked) return UI_APP_QUIT;
-    if (prov_auto_open && !job_watch.id && show_log && pending_prov.count &&
-        aur_prov_unresolved(&pending_prov) > 0) {
+    if (prov_auto_open && !job_tracker.watch.id && show_log && pause_state.providers.count &&
+        aur_prov_unresolved(&pause_state.providers) > 0) {
         int r = choose_providers(-1);
         if (r == UI_APP_QUIT || quit_asked) return UI_APP_QUIT;
         app->dirty = 1;
@@ -2542,29 +2391,50 @@ static int pkg_input(struct ui_app *app, const struct ui_input *in, void *arg)
     const struct pointer_event *e = in->pointer.event;
     if (changed || in->key == K_REPAINT) app->dirty = 1;
     int hit = in->pointer.hit;
-    int in_pane = hit == UI_APP_HIT_PANE || (hit >= HIT_PROV_BASE && hit < HIT_PROV_BASE + pending_prov.count);
-    int pointer = e && (e->wheel || e->cancelled || in_pane || e->row == app->layout.footer.row || textsel_active());
-    int page_scrolls_pane = (in->key == K_PGUP || in->key == K_PGDN) &&
-                            (job_watch.id || show_log || (page == CONTAINERS && details_total > details_rows));
+    int in_pane = hit == UI_APP_HIT_PANE || (hit >= HIT_PROV_BASE && hit < HIT_PROV_BASE + pause_state.providers.count);
+    int log = job_tracker.watch.id || show_log, max = pkg_pane.nlines - pkg_pane.area.rows;
+    if ((e && e->wheel) || ((in->key == K_PGUP || in->key == K_PGDN) && (log || (page == CONTAINERS && max > 0)))) {
+        int n = *page_counts[page];
+        if (e && !in_pane) sel[page] = base_clamp(sel[page] - e->wheel, 0, n > 0 ? n - 1 : 0);
+        else if (log || page == CONTAINERS) {
+            int step = pkg_pane.area.rows - (log ? 2 : 1);
+            int delta = e ? -3 * e->wheel : (in->key == K_PGDN ? 1 : -1) * (step > 0 ? step : 1);
+            int top = base_clamp(pkg_pane.top + delta, 0, max > 0 ? max : 0);
+            if (log) log_from = max > top ? max - top : 0;
+            else details_from = top;
+        }
+        ui_app_clear_pane_selection(app);
+        return UI_APP_REDRAW;
+    }
     if (in->action == ACT_NEXT_TAB || in->action == ACT_PREV_TAB)
         return changed ? UI_APP_REDRAW : UI_APP_TAKEN;
-    if (pointer || page_scrolls_pane || in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD) {
-        int r = pkg_app_event(app, pointer ? UI_APP_EV_POINTER : UI_APP_EV_KEY, hit, in->key, in->mods,
-                              pointer ? &in->pointer : NULL, NULL);
-        return r != UI_APP_CONT ? r : changed ? UI_APP_REDRAW : UI_APP_TAKEN;
+    if (in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD)
+        return pkg_dispatch(in->action == ACT_NEXT_FIELD ? PK_PAGE : PK_PREV_PAGE, 1);
+    if (e && (e->cancelled || in_pane)) {
+        int selection = ui_app_pane_input(app, in);
+        if (selection != UI_APP_PASS) return selection;
+        /* Keep pane clicks from changing the package list's keyboard focus. */
+        if (in_pane) {
+            int r = pkg_app_event(app, UI_APP_EV_POINTER, hit, in->key, in->mods, &in->pointer, NULL);
+            return r != UI_APP_CONT ? r : changed ? UI_APP_REDRAW : UI_APP_TAKEN;
+        }
     }
     if ((in->key == K_UP || in->key == K_DOWN || in->key == K_BOL || in->key == K_EOL ||
-         in->key == K_PGUP || in->key == K_PGDN) && pane_deselect()) app->dirty = 1;
+         in->key == K_PGUP || in->key == K_PGDN) && ui_app_clear_pane_selection(&main_app)) app->dirty = 1;
     return UI_APP_PASS;
 }
 
 static struct ui_app main_app = {
-    .tab_count = PAGES, .tab_label = pkg_tab_label,
+    .tab_count = PAGES, .tab_label = pkg_tab_label, .help = { N_("Packages keys"), packages_keys },
     .draw_header = pkg_draw_header, .draw_row = pkg_draw_row,
     .focus = UI_FOCUS_LIST, .reserve_notice = 1,
     .pane = &pkg_pane, .pane_visible = 1, .pane_title = lower_title,
-    .notice_buf = &pkg_notice,
-    .on_event = pkg_app_event, .on_tick = pkg_tick, .on_wake = pkg_wake, .on_input = pkg_input,
+    .notice_buf = &pkg_notice, .pane_textsel = 1, .pane_select_all = &pane_all,
+    .pane_select_footer = 1, .pane_copy_source = pkg_copy_source,
+    .pane_prepare = pkg_pane_prepare,
+    .pane_no_selection = N_("Nothing selected: drag over text, or double-click a word, or triple-click a line."),
+    .pane_all_selected = N_("The whole pane is selected: Ctrl+C copies it."),
+    .on_event = pkg_app_event, .on_tick = pkg_tick, .on_wake = pkg_wake, .on_input = pkg_input, .on_quit = pkg_quit,
     .on_sync = pkg_sync, .post_paint = pkg_post_paint,
 };
 

@@ -65,6 +65,30 @@ _locachy_alias() {
     done
 }
 
+_locachy_apply_patches() {
+    local directory=$1 file
+    shift
+    for file; do
+        patch --batch --forward --fuzz=0 -d "$directory" -Np1 -i "$srcdir/$file" || return
+    done
+}
+
+# Invoke an aliased hook in its original context, confining its side effects.
+_locachy_upstream_env=()
+_locachy_call_upstream() ( # HOOK [WORKDIR [PKGDIR]]
+    local hook=_locachy_upstream_$1
+    declare -F "$hook" >/dev/null || return 0
+    pkgname=$_locachy_upstream_pkgname pkgbase=$_locachy_upstream_pkgname
+    # Adapters which change the package version restore the upstream values here.
+    if [[ ${_locachy_restore_upstream_version:-} == 1 ]]; then
+        epoch=$_locachy_upstream_epoch pkgver=$_locachy_upstream_pkgver pkgrel=$_locachy_upstream_pkgrel
+    fi
+    [[ -z ${2:-} ]] || cd -- "$2" || exit 1
+    [[ $# -lt 3 ]] || pkgdir=$3
+    [[ ${#_locachy_upstream_env[@]} -eq 0 ]] || export "${_locachy_upstream_env[@]}"
+    "$hook"
+)
+
 _locachy_append_sources() {
     local original=${#source[@]} checksums=0 algorithm sumvar count
     source+=("${_locachy_extra_sources[@]}")

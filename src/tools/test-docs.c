@@ -198,7 +198,12 @@ static void portal_call(GDBusConnection *conn, const gchar *sender, const gchar 
         g_variant_get(params, "(&s)", &id);
         fprintf(portal_log, "delete %s\n", id);
         fflush(portal_log);
-        g_dbus_method_invocation_return_value(inv, NULL);
+        static int transient;
+        if (!strcmp(id, "d2") && !transient++)
+            g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.portal.Error.Failed", "try again");
+        else if (!strcmp(id, "d1") || !strcmp(id, "d2"))
+            g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.portal.Error.NotFound", "document missing");
+        else g_dbus_method_invocation_return_value(inv, NULL);
     }
 }
 
@@ -638,6 +643,11 @@ static int protocol(const char *top, const char *server)
     revoked = 0;
     for (int i = 0; i < 100 && !revoked; i++, usleep(20000)) revoked = log_count("delete ") == before + 1;
     check(revoked, "losing a watch revokes the finished drop's documents");
+
+    /* d1 was already absent during cleanup; d2 became absent before retry. */
+    for (int i = 0; i < 500 && log_count("delete d2\n") < 2; i++) usleep(20000);
+    check(log_count("delete d1\n") == 1 && log_count("delete d2\n") == 2,
+          "portal NotFound completes revocation; only the unconfirmed document is retried");
 
     /* view NAME: an O_PATH descriptor of the container's by-app view. */
     s = dial();

@@ -106,19 +106,16 @@ def private_snapshot(path, mode, suffix=""):
         snapshot = Path(name)
         try:
             os.fchmod(out_fd, 0o600)
-            h = hashlib.sha256()
             with os.fdopen(fd, "rb", closefd=False) as inp, os.fdopen(out_fd, "wb") as out:
-                for chunk in iter(lambda: inp.read(1024 * 1024), b""):
-                    h.update(chunk)
-                    out.write(chunk)
+                copied = lsys.copy_sha256(inp.read, out.write)
                 out.flush()
                 os.fsync(out.fileno())
             out_fd = -1
             if snapshot.stat().st_size != info.st_size:
                 raise RuntimeError(f"firmware input changed while copying: {source}")
-            if digest is not None and h.hexdigest() != digest:
+            if digest is not None and copied != digest:
                 raise RuntimeError(f"{source}: its content is not the input that was accepted "
-                                   f"(SHA-256 {h.hexdigest()}, not {digest}); nothing changed")
+                                   f"(SHA-256 {copied}, not {digest}); nothing changed")
             yield snapshot
         finally:
             if out_fd >= 0:
@@ -234,7 +231,8 @@ def cmd_fwupd_releases(args):
             continue
         kind = ("downgrade", "reinstall", "upgrade")[cmp_ver(rver, cur_ver) + 1] if cur_ver not in ("", "-") else "install"
         locs = rel.get("Locations") or ([rel["Uri"]] if rel.get("Uri") else [])
-        desc = lsys.clean_tsv(html.unescape(re.sub(r"<[^>]+>", " ", str(rel.get("Description") or rel.get("Summary") or ""))))
+        desc = html.unescape(re.sub(r"<[^>]+>", " ", str(rel.get("Description") or rel.get("Summary") or "")))
+        desc = lsys.clean_tsv(" ".join(desc.split()))
         print("\t".join([rver, kind, lsys.clean_tsv(rel.get("RemoteId") or "lvfs"),
                          lsys.clean_tsv(locs[0] if locs else ""), desc[:240]]))
     return 0
@@ -445,7 +443,7 @@ def cmd_spi_programmers(_args):
                 if row:
                     pair = (row[2].lower(), row[3].lower())
                     current[1].add(pair)
-                    current[2].setdefault(pair, lsys.clean_tsv(row[1]))
+                    current[2].setdefault(pair, " ".join(row[1].split()))
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"USB programmers not listed: {e}", file=sys.stderr)
         return 1
@@ -580,27 +578,11 @@ def _cmd_spi(op, args):
             dest = out_dir / f"spi-{safe_prog}{reg_tag}-{time.strftime('%Y%m%d-%H%M%S')}.bin"
             sha_file = Path(str(dest) + ".sha256")
             try:
-                dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                try:
-                    for path, mode in ((dest, 0o600), (sha_file, 0o644)):
-                        name = path.name
-                        data = ((tdir / "read1.bin").read_bytes() if path == dest
-                                else f"{digests[0]}  {dest.name}\n".encode())
-                        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                     mode, dir_fd=dir_fd)
-                        try:
-                            try:
-                                os.fchown(fd, uid, gid)
-                            except OSError as e:
-                                os.unlink(name, dir_fd=dir_fd)
-                                raise RuntimeError(f"could not give {name} to {uid}:{gid}: {e}") from e
-                            os.fchmod(fd, mode)
-                            lsys.write_all(fd, data)
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                finally:
-                    os.close(dir_fd)
+                with lsys.owned_fd(os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)) as dir_fd:
+                    for path, mode, data in ((dest, 0o600, (tdir / "read1.bin").read_bytes()),
+                                             (sha_file, 0o644, f"{digests[0]}  {dest.name}\n".encode())):
+                        locachy_config.atomic_write_bytes_at(dir_fd, path.name, data, mode,
+                                                             exclusive=True, owner=(uid, gid))
             except (OSError, RuntimeError) as e:
                 print(f"ERROR: the verified image was not saved as {dest}: {e}", file=sys.stderr)
                 if os.path.lexists(dest) and not os.path.lexists(sha_file):
@@ -647,16 +629,11 @@ cmd_spi_write = partial(_spi_dispatch, "write")
 
 
 def _check_trusted_path(path: Path, *, want_dir: bool, label: str) -> None:
-    check, kind = (stat.S_ISDIR, "directory") if want_dir else (stat.S_ISREG, "regular file")
-    diag = lambda info: (f"{label} must not be a symlink" if stat.S_ISLNK(info.st_mode) else
-                         f"{label} is not a {kind}" if not check(info.st_mode) else
-                         f"{label} is owned by untrusted uid {info.st_uid}" if info.st_uid not in DEVICE_FW_TRUST_OWNERS else
-                         f"{label} is group- or world-writable (mode {stat.S_IMODE(info.st_mode):04o})")
     try:
         lsys.check_trusted_path(path, want_dir=want_dir, owners=DEVICE_FW_TRUST_OWNERS,
-                                err_cls=ValueError, diagnostic=diag)
+                                label=label)
     except OSError as exc:
-        raise ValueError(f"{label} is not accessible ({exc})") from exc
+        raise ValueError(f"{label} {path} is not accessible ({exc})") from exc
 
 
 def _load_device_pkg(pkg: str, *, declared=False) -> dict:
@@ -666,22 +643,24 @@ def _load_device_pkg(pkg: str, *, declared=False) -> dict:
         if not _DEVICE_PKG_RE.fullmatch(pkg or "") or ".." in pkg:
             raise ValueError(f"invalid device firmware package name: {pkg!r}")
         pkg_dir = Path(MACHINES_DIR) / pkg
-        _check_trusted_path(pkg_dir, want_dir=True, label=f"firmware package directory {pkg_dir}")
+        _check_trusted_path(pkg_dir, want_dir=True, label="firmware package directory")
         conf_path = pkg_dir / "firmware.conf"
-        _check_trusted_path(conf_path, want_dir=False, label=f"firmware metadata {conf_path}")
+        _check_trusted_path(conf_path, want_dir=False, label="firmware metadata")
         raw = locachy_config.read_conf_file(conf_path)
 
-        description = raw.get("description", "").strip()
-        if not description:
-            raise ValueError("missing required key: description")
-        flasher_name = raw.get("flasher", "").strip()
-        if not flasher_name or "/" in flasher_name or flasher_name in (".", "..") or ".." in flasher_name:
-            raise ValueError(f"invalid flasher filename: {flasher_name!r}")
-        flasher_path = pkg_dir / flasher_name
-        _check_trusted_path(flasher_path, want_dir=False, label=f"flasher {flasher_path}")
+        def field(key, validate, *, default="", error="invalid {key}: {value!r}"):
+            value = raw.get(key, "").strip() or default
+            if not validate(value):
+                raise ValueError(error.format(key=key, value=value))
+            return value
 
-        default_size = raw.get("stock_size", "").strip()
-        ac_required = raw.get("ac_required", "1").strip() or "1"
+        positive = lambda val: not val or (val.isascii() and val.isdecimal() and int(val) > 0)
+        description = field("description", bool, error="missing required key: {key}")
+        flasher_path = pkg_dir / field("flasher", lambda val: bool(val) and val != "." and ".." not in val and "/" not in val,
+                                      error="invalid flasher filename: {value!r}")
+        _check_trusted_path(flasher_path, want_dir=False, label="flasher")
+        default_size = field("stock_size", positive)
+        ac_required = field("ac_required", ("0", "1").__contains__, default="1")
         multi_stocks = "stocks" in raw
         variants, stock_ids = raw.get("variants", "").split(), raw.get("stocks", "default").split()
         for key, tokens, label in (("variants", variants, "variant"), ("stocks", stock_ids, "stock revision")):
@@ -690,10 +669,6 @@ def _load_device_pkg(pkg: str, *, declared=False) -> dict:
             for token in tokens:
                 if not _DEVICE_VARIANT_RE.fullmatch(token):
                     raise ValueError(f"invalid {label} name: {token!r}")
-        if default_size and (not default_size.isascii() or not default_size.isdecimal() or int(default_size) <= 0):
-            raise ValueError(f"invalid stock_size: {default_size!r}")
-        if ac_required not in ("0", "1"):
-            raise ValueError(f"invalid ac_required: {ac_required!r}")
 
         if "stock" not in variants:
             raise ValueError("variants must include 'stock'")
@@ -719,15 +694,11 @@ def _load_device_pkg(pkg: str, *, declared=False) -> dict:
         for rev in stock_ids:
             suffix = f"_{rev}" if multi_stocks else ""
             sha_key = "stock_sha256" + suffix
-            stock_sha = raw.get(sha_key, "").strip()
-            if not _DEVICE_SHA256_RE.fullmatch(stock_sha):
-                raise ValueError(f"invalid or missing {sha_key}")
+            stock_sha = field(sha_key, _DEVICE_SHA256_RE.fullmatch, error="invalid or missing {key}")
             if stock_sha in stocks_by_sha:
                 raise ValueError(f"duplicate stock SHA-256 across stocks ({rev} and {stocks_by_sha[stock_sha]['id']})")
             size_key = "stock_size" + suffix
-            rev_size_raw = raw.get(size_key, "").strip() or default_size
-            if rev_size_raw and (not rev_size_raw.isascii() or not rev_size_raw.isdecimal() or int(rev_size_raw) <= 0):
-                raise ValueError(f"invalid {size_key}: {rev_size_raw!r}")
+            rev_size_raw = field(size_key, positive, default=default_size)
             rev_size = int(rev_size_raw) if rev_size_raw else None
             if multi_stocks and raw.get(f"patch_stock{suffix}", "").strip():
                 raise ValueError(f"patch_stock{suffix} is forbidden for the stock variant")
@@ -746,14 +717,10 @@ def _load_device_pkg(pkg: str, *, declared=False) -> dict:
                         if not _DEVICE_PATCH_RE.fullmatch(spec):
                             raise ValueError(f"invalid patch token in {pkey}: {spec!r}")
                     skey = f"sha256_{var}{suffix}"
-                    expected_sha = raw.get(skey, "").strip()
-                    if not _DEVICE_SHA256_RE.fullmatch(expected_sha):
-                        raise ValueError(f"invalid or missing {skey}")
+                    expected_sha = field(skey, _DEVICE_SHA256_RE.fullmatch, error="invalid or missing {key}")
                 hkey = f"hw_id_{var}{suffix}"
-                hw_id = raw.get(hkey, "").strip()
+                hw_id = field(hkey, lambda val: not val or _DEVICE_HW_ID_RE.fullmatch(val))
                 if hw_id:
-                    if not _DEVICE_HW_ID_RE.fullmatch(hw_id):
-                        raise ValueError(f"invalid {hkey}: {hw_id!r}")
                     if hw_id in hw_id_recovery:
                         raise ValueError(f"{hkey} ({hw_id!r}) collides with hw_id_recovery")
                     if hw_id in seen_hw_ids:
@@ -784,7 +751,7 @@ def _device_state_dir(pkg: str, *, create=False) -> Path | None:
         elif not os.path.lexists(dpath):
             return None
         else:
-            _check_trusted_path(dpath, want_dir=True, label=f"firmware state directory {dpath}")
+            _check_trusted_path(dpath, want_dir=True, label="firmware state directory")
     return pkg_dir
 
 

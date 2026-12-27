@@ -685,11 +685,11 @@ static void run(const char *what, const int *keys)
     show_log = details_from = 0;
     details_name[0] = '\0';
     /* As a new run of the program: what it knows of the last job, from its files. */
-    nwanted = 0;
-    pending_prov.count = 0;
+    pause_state.nkeys = 0;
+    pause_state.providers.count = 0;
     prov_auto_open = 0;
-    job_watch.id = 0;
-    job_watch.next = 0;
+    job_tracker.watch.id = 0;
+    job_tracker.watch.next = 0;
     job_kind[0] = job_log[0] = '\0';
     job_argv[0] = NULL;
     job_result = -1;
@@ -1032,7 +1032,7 @@ int main(int argc, char **argv)
     assert(snap_has(0, "[g: continue]") && snap_has(0, "[Ctrl+C: copy]"));
     snprintf(expect, sizeof expect, "Copied: %s", command);
     assert(snap_has(1, expect));
-    assert(has("calls", "pkg apply host locachy edge\n") && nwanted == 2);
+    assert(has("calls", "pkg apply host locachy edge\n") && pause_state.nkeys == 2);
 
     /* Another run of the program finds it stopped (its files). A drag over
      * two lines of the output: the primary selection; y copies it; a row
@@ -1062,7 +1062,7 @@ int main(int argc, char **argv)
     assert(strstr(copied[0], cell));
     snprintf(expect, sizeof expect, "\nTrust them: %s\n===> edge: not done\n===> not done: edge", printed);
     assert(strstr(copied[0], expect) && strcmp(copied[0] + strlen(copied[0]) - strlen(expect), expect) == 0);
-    assert(snap_has(1, "Copied 19 lines: Waiting for you: source signing keys to trust.") && nwanted == 2);
+    assert(snap_has(1, "Copied 19 lines: Waiting for you: source signing keys to trust.") && pause_state.nkeys == 2);
 
     /* Another run of the program finds it stopped (its files); narrow, the
      * command wraps, each line but the last ending in " \": one command to a
@@ -1115,7 +1115,7 @@ int main(int argc, char **argv)
     assert(has(stopped_log, "Trust them: ") && has(continued_log, "working\n") && !has(continued_log, "Trust them"));
     assert(has("submitted", "pkg-apply host locachy edge\npkg-apply locachy edge\n"));
     assert(queue[queued - 1].state[0] == 'k'); /* the one that stopped: the queue says keys, not failed */
-    assert(snap_has(2, "Output: Apply: host locachy edge (done)") && !snap_has(2, "[g: continue]") && nwanted == 0);
+    assert(snap_has(2, "Output: Apply: host locachy edge (done)") && !snap_has(2, "[g: continue]") && pause_state.nkeys == 0);
 
     /* A container's build stops so too; g builds it again (nothing was
      * built before its keys were checked). */
@@ -1140,7 +1140,7 @@ int main(int argc, char **argv)
     unlink(D("calls"));
     run("many source signing keys (>32) in short pane: command stays visible and uncut",
         (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, NARROW, SNAP, KEY('c' & 0x1F, KEYS_CTRL), END });
-    assert(nwanted == 35);
+    assert(pause_state.nkeys == 35);
     assert(snap_has(0, "sudo locachy-build --trust-key"));
     assert(snap_has(0, "0101010101010101010101010101010101010101"));
     assert(snap_has(1, "sudo locachy-build --trust-key \\"));
@@ -1156,7 +1156,7 @@ int main(int argc, char **argv)
     put("keys-board", "");
     run("stopped for the board kernel's key: its owner, what it allows, the whole fingerprint",
         (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, KEY('c' & 0x1F, KEYS_CTRL), NARROW, SNAP, END });
-    assert(nwanted == 1);
+    assert(pause_state.nkeys == 1);
     snprintf(expect, sizeof expect, "%-24s %s", "linux-board",
              "2FDB 7D28 2840 7F88 8583 F6CE 11A6 7EBD  0458 9257 D7F0 9130 3FB3 01B3 3CFB 034F");
     assert(snap_has(0, expect));
@@ -1266,9 +1266,9 @@ int main(int argc, char **argv)
     terminal_new(340, ROWS);
     screen_open(BASE_FONT);
     show_log = 1;
-    nwanted = 0;
-    pending_prov.count = 0;
-    job_watch.id = 0;
+    pause_state.nkeys = 0;
+    pause_state.providers.count = 0;
+    job_tracker.watch.id = 0;
     job_result = 0;
     ui_app_draw(&main_app);
     int long_row = -1;
@@ -1307,7 +1307,12 @@ int main(int argc, char **argv)
     assert(snap_has(0, "check for updates: queued (1 before it); it goes on if you leave."));
     assert(snap_has(1, "Output: check for updates (done)"));
 
-    run("containers: Ctrl+Q in a form quits", (const int[]){ '\t', '\n', KEY('q' & 0x1F, KEYS_CTRL), END });
+    run("containers: Ctrl+Q in an unchanged form quits", (const int[]){ '\t', '\n', KEY('q' & 0x1F, KEYS_CTRL), END });
+    run("containers: Ctrl+Q asks before discarding a changed form",
+        (const int[]){ '\t', '\n', K_DOWN, '\n', 'x', '\n', KEY('q' & 0x1F, KEYS_CTRL), SNAP,
+                       27, SNAP, KEY('q' & 0x1F, KEYS_CTRL), 'y', END });
+    assert(snap_has(0, "Quit without saving changes?") && snap_has(1, "microsoft-edge-stable-binx"));
+    assert(!has("conf/edge.conf", "microsoft-edge-stable-binx"));
     unlink(D("calls"));
     run("containers: edge, its form (looked up), back: the list",
         (const int[]){ '\t', '\n', SNAP, 27, END });
@@ -1362,7 +1367,7 @@ int main(int argc, char **argv)
 
     run("new: from the edge preset, saved as it is: there is an edge already",
         (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, END });
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 27, END });
     assert(snapped("There is a container edge already") && has("conf/edge.conf", "network=\"1\""));
 
     unlink(D("calls"));
@@ -1493,7 +1498,7 @@ int main(int argc, char **argv)
     run("host: Ctrl+A selects the line, what is typed replaces it; Home goes to the start",
         (const int[]){ '\t', '\t', 'i', 'x', 'y', KEY('a' & 0x1F, KEYS_CTRL), 'z', K_BOL, 'a', '\n', WAIT, WAIT, END });
     assert(has("calls", "pkg install az\n"));
-    /* The library's line editor (ui_line_edit_key, UI_LINE_NO_QUOTE): a quote
+    /* The library's line editor (ui_edit_step, UI_LINE_NO_QUOTE): a quote
      * is not typed; Ctrl+W takes the word before the cursor; Ctrl+A then
      * Ctrl+C copies the line, through packages' copy (the clipboard). */
     unlink(D("calls"));
@@ -1854,8 +1859,8 @@ int main(int argc, char **argv)
     mkdir(D("run"), 0700);
     mkdir(D("run/racer"), 0700);
     script = (const int[]){ TOUCH, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            '\n', K_DOWN, K_DOWN, '\n', END };
-    step = 0;
+                            '\n', K_DOWN, K_DOWN, '\n', KEY('q' & 0x1F, KEYS_CTRL), 'y', END };
+    step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "changed since this form was opened") &&
            has("conf/racer.conf", "command=\"/usr/bin/other\"") && !has("conf/racer.conf", "/usr/bin/sl\"\n"));
@@ -1865,8 +1870,8 @@ int main(int argc, char **argv)
     int busy = open(D("run/racer/control.lock"), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     assert(busy >= 0 && flock(busy, LOCK_EX) == 0);
     script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            '\n', K_DOWN, K_DOWN, '\n', END };
-    step = 0;
+                            '\n', K_DOWN, K_DOWN, '\n', KEY('q' & 0x1F, KEYS_CTRL), 'y', END };
+    step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "is being started or built") && has("conf/racer.conf", racer));
     assert(flock(busy, LOCK_UN) == 0 && close(busy) == 0);
@@ -1874,7 +1879,7 @@ int main(int argc, char **argv)
 
     script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
                             '\n', END };
-    step = 0;
+    step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role != THEME_ERROR && strstr(pkg_notice.text, "racer saved") && has("conf/racer.conf", "package=\"sl\""));
     puts("PASS an unchanged configuration saved over its snapshot");

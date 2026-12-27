@@ -245,6 +245,27 @@ locachy_bind_file() { # SOURCE TARGET [OPTIONS...]
     touch "$2" && mount --bind "$@"
 }
 
+# The sound servers' socket directories in RUN, a runtime directory of the
+# user's: under locachy-sound, linked at the standard client paths. One that
+# is not there is left out.
+locachy_bind_sound() { # RUN UID GID PIPEWIRE_DIR PULSE_DIR
+    local run=$1 kind link target dir
+    [ -d "$4" ] || [ -d "$5" ] || return 0
+    install -d -o "$2" -g "$3" -m 0700 "$run/locachy-sound" || return
+    for kind in pipewire pulse; do
+        case $kind in
+        pipewire) dir=$4 link=pipewire-0 target=locachy-sound/pipewire/pipewire-0 ;;
+        pulse) dir=$5 link=pulse/native target=../locachy-sound/pulse/native ;;
+        esac
+        [ -d "$dir" ] || continue
+        install -d -m 0755 "$run/locachy-sound/$kind" || return
+        mount --bind -o ro "$dir" "$run/locachy-sound/$kind" || return
+        [ "$kind" != pulse ] || install -d -o "$2" -g "$3" -m 0700 "$run/pulse" || return
+        ln -s "$target" "$run/$link" || return
+        chown -h "$2:$3" "$run/$link" || return
+    done
+}
+
 locachy_bind_devices() { # TARGET_DIR [EXTRA_DEV...]
     local dest=$1 d
     shift
@@ -340,82 +361,4 @@ LOCACHY_TPM_TOOL="/usr/local/bin/locachy-tpm"
 # bindings cannot be read, and when the image has a DeviceTree (locachy-boot
 # names it in LOCACHY_BOOT_DTB; locachy-tpm's call keeps that reason): kexec
 # hands the running one on. Status 1, said, when the file cannot be written.
-locachy_boot_target() {
-    python3 -I - "$(dirname -- "${BASH_SOURCE[0]}")" "$LOCACHY_BOOT_TARGET" "$LOCACHY_TPM_TOOL" "$@" <<'PY'
-import json
-import os
-import subprocess
-import sys
-
-sys.dont_write_bytecode = True
-sys.path.insert(0, sys.argv[1])
-import locachy_config  # noqa: E402
-
-NAMES = ("release", "version", "uki", "cmdline", "kexec", "kexec_reason")
-DEVICETREE = ("this boot image carries a DeviceTree, which kexec does not replace; "
-              "a firmware restart loads the updated DeviceTree")
-target, tool, given = sys.argv[2], sys.argv[3], sys.argv[4:]
-if len(given) == 3:  # the last release's tools, until the rebuild: no VERSION
-    given.insert(1, "")
-if given and (len(given) != 4 or not given[0] or any(c.isspace() for c in given[0])
-              or not os.path.isabs(given[2]) or any(c in value for value in given for c in "\r\n")):
-    sys.exit("locachy_boot_target: give RELEASE (a kernel release), VERSION (its build, or empty), "
-             "UKI (an absolute path) and CMDLINE (one line), or none")
-if not given and not os.path.exists(target):
-    print(f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image")
-    sys.exit(0)
-
-
-def kexec():
-    """("1", "") or ("0", why kexec would not do what a firmware restart does)."""
-    carried = (os.environ.get("LOCACHY_BOOT_DTB") if given
-               else locachy_config.read_kv_file(target).get("kexec_reason") == DEVICETREE)
-    if carried:
-        return "0", DEVICETREE
-    unread = "the disks' TPM unlock could not be read ({}); a firmware restart keeps any TPM unlock working"
-    try:
-        p = subprocess.run([tool, "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError) as e:
-        return "0", unread.format(f"{tool}: {e}")
-    if p.returncode:
-        lines = p.stderr.strip().splitlines()
-        return "0", unread.format("locachy-tpm status: " + (lines[-1] if lines else f"status {p.returncode}"))
-    try:
-        tokens = [t for toks in json.loads(p.stdout)["enrolled"].values() for t in toks]
-        sealed = any(11 in {int(x) for x in (t.get("pcrs") or []) + (t.get("signed_pcrs") or [])} for t in tokens)
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
-        return "0", unread.format(f"locachy-tpm status gave no binding list: {e!r}")
-    if sealed:
-        return "0", ("a disk's TPM unlock is sealed to PCR 11, which kexec does not reset; "
-                     "a firmware restart keeps that unlock working")
-    return "1", ""
-
-
-allowed, why = kexec()
-why = " ".join(why.split())
-
-
-def publish(original):
-    """The whole file in its order (locachy-tpm's call keeps the lines before
-    kexec= as they are); nothing when locachy-tpm finds no file."""
-    if original is None and not given:
-        return locachy_config.UNCHANGED
-    values = {} if given else locachy_config.read_kv_file(target)
-    values.update(zip(NAMES, given))
-    values.update(kexec=allowed, kexec_reason=why)
-    return "".join(f"{name}={values[name]}\n" for name in NAMES if name in values).encode()
-
-
-try:
-    if given:
-        os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
-    written = locachy_config.transaction(target, publish, mode=0o644)
-except (OSError, ValueError) as e:
-    sys.exit(f"locachy_boot_target: {target} not written: {e}")
-if not written:
-    print(f"locachy_boot_target: no {target} yet; locachy-boot writes it with its next image")
-else:
-    print(f"locachy_boot_target: {target}: kexec={allowed}" + (f" ({why})" if why else "")
-          + "".join(f" {name}={value}" for name, value in zip(NAMES, given) if name != "cmdline"))
-PY
-}
+locachy_boot_target() { python3 -IB "$(dirname -- "${BASH_SOURCE[0]}")/locachy_sys.py" boot-target "$LOCACHY_BOOT_TARGET" "$LOCACHY_TPM_TOOL" "$@"; }

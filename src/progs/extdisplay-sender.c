@@ -1,22 +1,26 @@
-/* The Linux extended-display sender. One session shows one output of the
- * shared display on another computer and takes its input: a LOCachy receiver
- * this program dials (paired TLS), or a viewer whose authenticated plain
- * stream it is given (--stream, started by extdisplay). */
+/* The Linux extended-display sender. One session shows this computer on
+ * another one and takes its input: to a viewer whose authenticated plain stream
+ * it is given (--stream, started by extdisplay) whatever is in front here, or
+ * to a LOCachy receiver this program dials (paired TLS) one more output of the
+ * shared display. */
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <linux/input-event-codes.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,8 +37,12 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "base.h"
+#include "tls.h"
+#include "net-util.h"
+#include "peers.h"
 #include "config.h"
 #include "exec.h"
+#include "extdisplay-audio.h"
 #include "extdisplay-broker-protocol.h"
 #include "extdisplay-encode.h"
 #include "extdisplay-pair.h"
@@ -43,11 +51,14 @@
 #include "json-helpers.h"
 #include "monitor-layout.h"
 #include "periph.h"
+#include "uinput.h"
+#include "view-screen.h"
 #include "wl-capture.h"
 #include "wl-client.h"
 #include "wl-output.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
@@ -56,22 +67,36 @@
 #define TAG "locachy-extdisplay-send"
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define PERIPH "/usr/local/bin/locachy-periph"
+/* So much more than agreed may go: else each picture of a source that is a little
+ * fast (a timer of whole milliseconds: 62.5 for 60) waits longer than the one before. */
+#define RATE_SLACK 1.05
 
 enum { HELLO_MS = 5000, PING_MS = 2000, IDLE_MS = 8000, QUEUE_MAX = 32, POINTER_EXTENT = 65535,
-       WHEEL_STEP = 15 }; /* pixels (base.h, scroll_dx) */
+       WHEEL_STEP = 15, /* pixels (base.h, scroll_dx) */
+       WHEEL_UNITS = 120, /* of a wheel step (REL_WHEEL_HI_RES) */
+       SOUNDS_MAX = 16, /* messages of sound that wait for the stream: some 40 ms */
+       REPORT_MS = 10000, REPORT_PICTURES = 10 /* fewer in that time are no flow to report */ };
 enum phase { WAIT_HELLO, HELD, STARTING, STREAMING };
-/* What the picture waits for: every step is taken when its event is there. */
+/* What the pictures wait for: every step is taken when its event is there. */
 enum stage {
     NO_PICTURE,     /* no hello yet */
     WAIT_DISPLAY,   /* process 1: the shared display runs, and whether it is locked */
     WAIT_OUTPUT,    /* the compositor: its globals, the output and that output's head */
+    WAIT_DEVICE,    /* the compositor: the GPU its pictures are on */
     WAIT_LAYOUT,    /* the compositor: its answer to the output's new size */
     PICTURE_READY,  /* nothing; a size asked for (asked) is set up at once */
 };
+/* What this computer has in front (process 1; not said yet: nothing). */
+enum front { FRONT_UNKNOWN, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING };
+static const char *const fronts[] = { "", "front host", "front desktop", "front gaming" };
+/* Where the pictures come from now: nowhere (locked, or a size is being set up), the
+ * memory screen, the shared display's output, or --synthetic's in its place. */
+enum source { SHOW_NOTHING, SHOW_SCREEN, SHOW_DESKTOP, SHOW_TEST };
 enum close_reason { RUNNING, PEER_CLOSING, STREAM_EOF, FRAME_LIMIT, REPLACED, NO_DESKTOP };
-/* What the receiver still lacks, cleared once an access unit is encoded: nothing,
- * the newest capture (wl.latest), or a keyframe ("kf"). */
+/* What the viewer still lacks, cleared once a picture is with the encoder:
+ * nothing, the newest picture, or a keyframe of it. */
 enum owed { OWE_NONE, OWE_LATEST, OWE_KEYFRAME };
+enum message { CONTROL_FRAME, PICTURE_FRAME, SOUND_FRAME };
 enum input_type { POINTER, BUTTON, SCROLL, TOUCH, KEY, CANCEL, MOTION, INPUT_COUNT };
 static const char *const input_names[INPUT_COUNT] = { "pointer", "button", "scroll", "touch", "key", "cancel",
                                                       EXTDISPLAY_CAP_MOTION_NAME };
@@ -95,13 +120,6 @@ struct credentials {
     unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES];
 };
 
-struct out_frame {
-    struct out_frame *next;
-    size_t size, sent;
-    int video;
-    unsigned char bytes[];
-};
-
 struct output {
     struct wl_output_watch watch;
     struct output *next;
@@ -111,6 +129,7 @@ struct desktop {
     struct wl_display *display;
     struct wl_shm *shm;
     struct wl_seat *seat;
+    struct zwp_linux_dmabuf_v1 *dmabuf;
     struct ext_output_image_capture_source_manager_v1 *sources;
     struct ext_image_copy_capture_manager_v1 *copier;
     struct zwlr_virtual_pointer_manager_v1 *pointer_manager;
@@ -122,9 +141,9 @@ struct desktop {
     struct wl_heads heads;
     struct output *outputs, *target;
     struct wl_capture capture;
-    struct wl_image image, scaled;
-    const struct wl_image *latest;
-    int64_t taken;    /* when latest was */
+    const struct wl_dmabuf *newest; /* the capture's last picture, held */
+    dev_t device;     /* the GPU its pictures are on; 0: in memory */
+    int in_memory;    /* they have to be: the encoder's GPU cannot read the compositor's buffers */
     const char *name; /* the output's: --output, or virtual_name */
     char virtual_name[LOCACHY_VOUT_NAME_MAX + 1];
     int control;      /* the virtual output lives as long as this connection to labwc-control */
@@ -138,22 +157,69 @@ struct desktop {
 /* What a hello or a displayConfig asks for. */
 struct picture { uint32_t width, height, fps; double scale; };
 
+/* The memory screen (view-screen.h): what home and the direct programs draw
+ * on. drawn: a picture has been on it. */
+struct screen {
+    struct picture is; /* as process 1 was given it */
+    int memfd, event, drawn, torn; /* torn: the last copy was left, for it was drawn on meanwhile */
+    const struct view_screen_header *map;
+    size_t size;
+};
+
+/* This computer's own keyboard and pointer for the viewer, for home and the
+ * direct programs. What is less than a unit of motion or of wheel is kept. */
+enum hand { KEYBOARD_HAND, POINTER_HAND, MOTION_HAND, HANDS };
+struct hands {
+    struct base_input_link link[HANDS];
+    struct input_event events[HANDS][32];
+    unsigned count[HANDS];
+    double moved[2];            /* right, down */
+    double turned[2];           /* by Wayland's axes, in WHEEL_UNITS */
+    int notches[2];             /* of these, what does not make a whole step yet */
+    int caps;                   /* the light of its Caps Lock key */
+};
+
+/* The one picture that is with the encoder. */
+struct encoding {
+    int busy, stale; /* stale: it does not go out (a new size, the lock) */
+    const struct wl_dmabuf *picture; /* the capture's, held; NULL: the sender's copy */
+};
+
+/* How many pictures may be under way (sent, not shown yet): what the path needs,
+ * measured on it by the time from sending to frameShown. shortest: of the last
+ * PATH_S seconds or less, and of those before (a path changes). */
+#define PATH_S 5.0
+#define HIDDEN_S 1.0 /* no path that carries pictures takes so long */
+struct pace { unsigned window, most; double shortest[2], turn; };
+
+/* When a picture under way was taken and sent. */
+struct way { int64_t taken; double sent; };
+
+/* For the log, since the last report: when, for how many pictures, how long, and what was dropped. */
+struct tally {
+    int64_t first, last, worst;
+    double encoding, copying;
+    unsigned pictures, shown, replaced, torn, sounds;
+    unsigned waits[1000]; /* pictures by the time from capture to shown; the last: that and more */
+};
+
 struct sender {
     struct options options;
     struct credentials credentials;
     enum phase phase;
     enum stage stage;
+    enum front front;
+    enum source source;
     enum close_reason closing;
     enum remember remember;
-    int fd, sig, hold, stop;
+    struct base_tls_io net;
+    int sig, hold, stop;
     int panel; /* --control: the panel that shows this view; -1 without one */
     char agreed[80]; /* the last streamConfig, as the panel's stats line begins */
-    SSL *ssl; /* NULL: the stream is plain (--stream) */
     struct extdisplay_parser parser;
-    struct out_frame *first, *last;
-    unsigned queued;
+    struct base_tx_queue tx;
     int video_pending;
-    short read_wait, write_wait;
+    unsigned sounds_pending;
     int64_t last_rx, next_ping;
     uint32_t caps, codecs;
     /* asked: want is not answered yet (streamConfig); current: config is what want led to. */
@@ -162,25 +228,36 @@ struct sender {
     struct extdisplay_encode_cfg config;
     struct extdisplay_encoder *encoder;
     int backend; /* the encoder's: enum extdisplay_enc_backend */
+    struct encoding encoding;
     enum owed owed;
-    /* Pictures are taken as the output makes them, or at next_picture when it is
-     * faster than the stream (timed). They go out from next_frame on. Seconds. */
-    int timed;
+    int64_t newest;       /* when the newest picture of the source was taken; 0: it has none yet */
+    struct wl_image copy; /* a picture that has to be copied or drawn for the encoder, which has none then */
+    /* --synthetic makes a picture at next_picture. Pictures go out from next_frame on. Seconds. */
     double next_picture, next_frame;
     /* From process 1 (base_display_hold): the display runs; it is locked (-1: not said yet). */
     int running, locked;
-    /* The receiver's hello had "frameAck":true: at most EXTDISPLAY_FRAME_WINDOW
-     * video frames go out without its frameShown (unacked). When their pictures
-     * were taken, by the frame's number, and how long the last one shown took (-1: none yet). */
+    int extend; /* extdisplay_send_screens: the view is one more screen and loudspeaker, not the only one */
+    /* The receiver's hello had "frameAck":true: no more than the pace's window go out
+     * without its frameShown (unacked). When they were taken and sent, by the frame's
+     * number, and how long the last one shown took (-1: none yet). */
     int frame_ack;
     unsigned unacked;
-    int64_t taken[EXTDISPLAY_FRAME_WINDOW], delay_ms;
+    struct pace pace;
+    struct way way[EXTDISPLAY_VIEW_WINDOW_MAX];
+    int64_t delay_ms;
     /* The video so far. --synthetic: pictures made, and the picture the last frame carried. */
     unsigned frames, pictures, last_picture;
     uint64_t bytes;
+    struct tally tally;
+    int sound;       /* the viewer asked for it */
+    int sound_watch; /* where the sound service says that it runs (again) */
+    struct extdisplay_audio *audio;
     struct desktop wl;
+    struct screen screen;
+    struct hands hands;
     struct { uint32_t device, code, injected; } keys[32];
     size_t nkeys;
+    uint32_t mods; /* KEYS_* of the last key message */
     unsigned buttons, scroll_axes;
     uint32_t pointer_x, pointer_y, scroll_source;
     double motion_scale; /* the output's logical pixels in one of the stream */
@@ -215,16 +292,6 @@ static int tls_error(const char *operation)
     if (code) ERR_error_string_n(code, detail, sizeof detail);
     else snprintf(detail, sizeof detail, "%s", errno ? strerror(errno) : "connection closed");
     return error("%s: %s", operation, detail);
-}
-
-static int unsigned_arg(const char *text, unsigned min, unsigned max, unsigned *out)
-{
-    if (!text[0] || text[strspn(text, "0123456789")]) return -1;
-    errno = 0;
-    unsigned long n = strtoul(text, NULL, 10);
-    if (errno || n < min || n > max) return -1;
-    *out = (unsigned)n;
-    return 0;
 }
 
 /* Deadline-based waits also notice stop requests before the main loop starts. */
@@ -263,7 +330,7 @@ static unsigned int psk_client(SSL *ssl, const char *hint, char *identity, unsig
     return sizeof cred->psk;
 }
 
-/* A nonblocking TCP connection to HOST:PORT in s->fd, within deadline. */
+/* A nonblocking TCP connection to HOST:PORT in s->net.fd, within deadline. */
 static int connect_tcp(struct sender *s, const struct base_deadline *deadline)
 {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV }, *list;
@@ -279,12 +346,15 @@ static int connect_tcp(struct sender *s, const struct base_deadline *deadline)
             socklen_t len = sizeof status;
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &status, &len) == 0) { errno = status; r = status ? -1 : 0; }
         }
-        if (!r) { s->fd = fd; break; }
+        /* What waits here can no longer be replaced by a newer picture. */
+        if (!r) r = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int)) < 0 ||
+                    setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){EXTDISPLAY_UNSENT_MAX}, sizeof(int)) < 0 ? -1 : 0;
+        if (!r) { s->net.fd = fd; break; }
         saved = errno;
         close(fd);
     }
     freeaddrinfo(list);
-    if (s->fd >= 0) return 0;
+    if (s->net.fd >= 0) return 0;
     return s->stop ? -1 : error("cannot connect to %s: %s", s->options.host, strerror(saved));
 }
 
@@ -294,10 +364,9 @@ static int connect_tls(struct sender *s)
     SSL_CTX *ctx = extdisplay_broker_tls_context(NULL, psk_client);
     if (!ctx) return tls_error("configure TLS 1.2 PSK");
     struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + HELLO_MS };
-    int r;
-    if (connect_tcp(s, &deadline) == 0) s->ssl = SSL_new(ctx);
+    if (connect_tcp(s, &deadline) == 0) s->net.ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
-    if (s->fd < 0) return -1;
+    if (s->net.fd < 0) return -1;
     if (s->options.peer) {
         unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES];
         if (RAND_bytes(nonce, sizeof nonce) != 1 ||
@@ -305,50 +374,43 @@ static int connect_tls(struct sender *s)
                                        s->credentials.identity) < 0)
             return tls_error("derive the paired TLS identity");
     } else strcpy(s->credentials.identity, EXTDISPLAY_BROKER_SESSION_IDENTITY);
-    if (!s->ssl || !SSL_set_fd(s->ssl, s->fd) || !SSL_set_app_data(s->ssl, &s->credentials)) return tls_error("set up TLS connection");
+    if (!s->net.ssl || !SSL_set_fd(s->net.ssl, s->net.fd) || !SSL_set_app_data(s->net.ssl, &s->credentials)) return tls_error("set up TLS connection");
     for (;;) {
-        ERR_clear_error();
-        errno = 0;
-        r = SSL_connect(s->ssl);
-        if (r == 1) break;
-        int e = SSL_get_error(s->ssl, r);
-        short wanted = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
-        if (!wanted || wait_socket(s, s->fd, wanted, &deadline) < 0)
+        short wanted;
+        int r = base_tls_handshake_step(s->net.ssl, 0, &wanted, NULL);
+        if (r == BASE_IO_OK) break;
+        if (r != BASE_IO_AGAIN || wait_socket(s, s->net.fd, wanted, &deadline) < 0)
             return s->stop ? -1 : tls_error("TLS handshake");
     }
-    if (extdisplay_broker_tls_check(s->ssl) < 0)
+    if (extdisplay_broker_tls_check(s->net.ssl) < 0)
         return error("Receiver did not negotiate the extended-display TLS profile");
     return 0;
 }
 
-static int queue_frame(struct sender *s, const void *data, size_t len, int video)
+static int queue_frame(struct sender *s, const void *data, size_t len, enum message kind)
 {
-    if (!video) len = strlen(data);
+    if (kind == CONTROL_FRAME) len = strlen(data);
     /* Leave room for release/closing even when the running queue is full. */
-    if (!len || len > (video ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX) ||
-        s->queued >= QUEUE_MAX + (unsigned)(s->stop || s->closing))
+    if (!len || len > (kind == PICTURE_FRAME ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX) ||
+        s->tx.count >= QUEUE_MAX + (unsigned)(s->stop || s->closing))
         return error("Invalid or backed-up outgoing frame queue");
-    struct out_frame *f = malloc(sizeof *f + 4 + len);
-    if (!f) return error("Cannot allocate outgoing frame");
-    *f = (struct out_frame){ .size = 4 + len, .video = video };
-    periph_put_be(f->bytes, 4, len);
-    memcpy(f->bytes + 4, data, len);
-    if (s->last) s->last->next = f;
-    else s->first = f;
-    s->last = f;
-    s->queued++;
-    s->video_pending |= video;
+    unsigned char header[4];
+    periph_put_be(header, sizeof header, len);
+    if (base_tx_push(&s->tx, header, sizeof header, data, len, (unsigned)kind) < 0)
+        return error("Cannot allocate outgoing frame");
+    if (kind == PICTURE_FRAME) s->video_pending = 1;
+    if (kind == SOUND_FRAME) s->sounds_pending++;
     return 0;
 }
 
 __attribute__((format(printf, 2, 3))) static int queue_json(struct sender *s, const char *format, ...)
 {
-    char text[256];
+    char text[320];
     va_list args;
     va_start(args, format);
     int n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
-    return n < 0 || (size_t)n >= sizeof text ? -1 : queue_frame(s, text, 0, 0);
+    return n < 0 || (size_t)n >= sizeof text ? -1 : queue_frame(s, text, 0, CONTROL_FRAME);
 }
 
 /* A line for the panel, which is never waited for: one that has gone or does not read is told no more. */
@@ -359,11 +421,12 @@ static void tell_panel(struct sender *s, const char *line)
     s->panel = -1;
 }
 
-/* stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS */
+/* stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY (1: the CPU did not touch the last picture) */
 static void tell_stats(struct sender *s)
 {
     char line[160];
-    snprintf(line, sizeof line, "stats %s %u %" PRIu64 " %" PRId64, s->agreed, s->frames, s->bytes / 1000, s->delay_ms);
+    snprintf(line, sizeof line, "stats %s %s %u %" PRIu64 " %" PRId64 " %d", s->agreed, extdisplay_enc_names[s->backend],
+             s->frames, s->bytes / 1000, s->delay_ms, extdisplay_encode_zero_copy(s->encoder));
     tell_panel(s, line);
 }
 
@@ -372,8 +435,8 @@ static int queue_config(struct sender *s, const struct extdisplay_encode_cfg *c)
     const char *codec = c->codec == EXTDISPLAY_CODEC_HEVC ? "hevc" : "h264";
     if (queue_json(s, "{\"type\":\"streamConfig\",\"codec\":\"%s\",\"width\":%u,\"height\":%u,\"framesPerSecond\":%u}",
                    codec, c->width, c->height, c->fps) < 0) return -1;
-    snprintf(s->agreed, sizeof s->agreed, "%u %u %u %u %s %s", c->width, c->height, (unsigned)(s->want.scale * 1000 + 0.5),
-             c->fps, codec, extdisplay_enc_names[s->backend]);
+    snprintf(s->agreed, sizeof s->agreed, "%u %u %u %u %s", c->width, c->height, (unsigned)(s->want.scale * 1000 + 0.5),
+             c->fps, codec);
     tell_stats(s);
     return 0;
 }
@@ -393,78 +456,54 @@ static int queue_screen_state(struct sender *s)
         queue_json(s, "{\"type\":\"screenState\",\"on\":%s}", s->locked ? "false" : "true") : 0;
 }
 
-static void remove_frame(struct sender *s)
+static void frame_written(const struct base_tx_node *frame, void *arg)
 {
-    struct out_frame *f = s->first;
-    if (f->video) s->video_pending = 0;
-    if (!(s->first = f->next)) s->last = NULL;
-    s->queued--;
-    free(f);
-}
-
-/* Read or write what the stream takes now: the bytes, 0 when it takes none
- * (read_wait or write_wait says what to wait for), STREAM_END when the other
- * side has ended it, or -1. All of TLS after the handshake is here. */
-enum { STREAM_END = -2 };
-static ssize_t stream_io(struct sender *s, void *data, size_t len, int writing)
-{
-    const char *operation = writing ? "send extended-display frame" : "receive extended-display frame";
-    short *wait = writing ? &s->write_wait : &s->read_wait;
-    *wait = writing ? POLLOUT : POLLIN;
-    errno = 0;
-    if (!s->ssl) {
-        ssize_t n = writing ? send(s->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT) : recv(s->fd, data, len, MSG_DONTWAIT);
-        if (n > 0) return n;
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-        return !n || errno == EPIPE || errno == ECONNRESET ? STREAM_END : error("%s: %s", operation, strerror(errno));
-    }
-    size_t done = 0;
-    ERR_clear_error();
-    int r = writing ? SSL_write_ex(s->ssl, data, len, &done) : SSL_read_ex(s->ssl, data, len, &done);
-    if (r == 1) return (ssize_t)done;
-    int e = SSL_get_error(s->ssl, r);
-    if (e == SSL_ERROR_ZERO_RETURN && !writing) return STREAM_END;
-    if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) return tls_error(operation);
-    *wait = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-    return 0;
+    struct sender *s = arg;
+    if (frame->tag == PICTURE_FRAME) s->video_pending = 0;
+    if (frame->tag == SOUND_FRAME) s->sounds_pending--;
 }
 
 static int write_stream(struct sender *s)
 {
-    while (s->first) {
-        struct out_frame *f = s->first;
-        ssize_t n = stream_io(s, f->bytes + f->sent, f->size - f->sent, 1);
-        if (n == STREAM_END) {
-            s->closing = STREAM_EOF;
-            return 0;
-        }
-        if (n <= 0) return (int)n;
-        if ((f->sent += (size_t)n) == f->size) remove_frame(s);
-    }
-    return 0;
+    int rc = base_tx_drain(&s->tx, &s->net, frame_written, s);
+    return rc < 0 ? tls_error("send extended-display frame") : 0;
 }
 
 /* A pairing or remember result, stored where --peer reads it:
- * DIR/client/PEER_ID/peer.json (private directories, written atomically). */
+ * DIR/client/PEER_ID/peer.json (private directories, written exclusively without
+ * overwriting an existing credential). */
 static int store_credential(const struct sender *s, const struct extdisplay_pair_credential *c)
 {
-    char dir[PATH_MAX], path[PATH_MAX], self[2 * EXTDISPLAY_BROKER_HOST_NAME + 2], host[sizeof self], text[1024];
-    int n = -1;
-    errno = ENAMETOOLONG;
-    if (s->options.peers[0] != '/') errno = EINVAL;
-    else if ((size_t)snprintf(dir, sizeof dir, "%s/client/%s", s->options.peers, c->peer) < sizeof dir &&
-             base_path_join(path, sizeof path, dir, "peer.json") == 0 &&
-             extdisplay_pair_quote(s->host_name, self, sizeof self) == 0 && extdisplay_pair_quote(c->name, host, sizeof host) == 0)
-        n = snprintf(text, sizeof text, "{\"version\":1,\"host_id\":\"%s\",\"host_cert_sha256\":\"\",\"peer_id\":\"%s\","
+    char self[2 * EXTDISPLAY_BROKER_HOST_NAME + 2], host[sizeof self], text[1024];
+    int rc = -1, root = -1, client = -1, dir = -1;
+    errno = EINVAL;
+    if (s->options.peers[0] == '/' && extdisplay_pair_quote(s->host_name, self, sizeof self) == 0 &&
+        extdisplay_pair_quote(c->name, host, sizeof host) == 0) {
+        int n = snprintf(text, sizeof text, "{\"version\":1,\"host_id\":\"%s\",\"host_cert_sha256\":\"\",\"peer_id\":\"%s\","
                      "\"name\":%s,\"scopes\":[\"extdisplay\"],\"extdisplay_identity\":\"locachy-peer-%s\","
                      "\"extdisplay_psk_hex\":\"%s\",\"extdisplay_code\":\"\",\"client_cert_sha256\":\"\",\"host_name\":%s}\n",
                      c->host, c->peer, self, c->peer, c->psk, host);
-    int rc = n > 0 && (size_t)n < sizeof text && base_mkdir_p(dir, 0700) == 0 &&
-             conf_write_atomic(path, text, (size_t)n, 0600) == 0 ? 0 : -1;
+        if (n <= 0 || (size_t)n >= sizeof text) errno = EOVERFLOW;
+        else if ((root = base_peer_mkdir(AT_FDCWD, s->options.peers)) >= 0 &&
+                 (client = base_peer_mkdir(root, "client")) >= 0 && (dir = base_peer_mkdir(client, c->peer)) >= 0) {
+            int fd = openat(dir, "peer.json", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                rc = fchmod(fd, 0600) == 0 && base_write_all(fd, text, (size_t)n, 0) == 0 && fsync(fd) == 0 ? 0 : -1;
+                int werr = errno;
+                if (close(fd) < 0 && rc == 0) { rc = -1; werr = errno; }
+                if (rc < 0) { unlinkat(dir, "peer.json", 0); errno = werr; }
+                else (void)fsync(dir);
+            }
+        }
+    }
+    base_close(dir);
+    base_close(client);
+    base_close(root);
     int saved = errno;
     OPENSSL_cleanse(text, sizeof text);
     return rc == 0 ? 0 : error("cannot store the credential under %s: %s", s->options.peers,
-                               saved == EINVAL ? "the peers directory must be an absolute path" : strerror(saved));
+                               saved == EINVAL ? "the peers directory must be an absolute path" :
+                               saved == EEXIST ? "a credential for this peer already exists" : strerror(saved));
 }
 
 static int number(struct json_object *j, const char *name, double min, double max, double *out)
@@ -477,120 +516,103 @@ static int number(struct json_object *j, const char *name, double min, double ma
     return 0;
 }
 
-/* The turn that follows turn, one picture of the stream's rate later. Up to half
- * of that is made up for when a turn is late, so that jitter does not add up to delay. */
-static double turn_after(const struct sender *s, double turn)
+/* A line in the log about the pictures since the last one. */
+static void report(struct sender *s)
 {
-    double period = 1.0 / s->config.fps, late = base_monotonic() - period / 2;
+    const struct tally *t = &s->tally;
+    if (!t->pictures) return;
+    const double seconds = (double)(t->last - t->first) / 1000;
+    unsigned median = 0;
+    for (unsigned seen = t->waits[0]; seen * 2 < t->shown && median + 1 < COUNT(t->waits);) seen += t->waits[++median];
+    char shown[96] = "none was said to be shown";
+    if (t->shown) snprintf(shown, sizeof shown, "from capture to shown %u ms, at worst %" PRId64 " ms", median, t->worst);
+    fprintf(stderr, TAG ": %u pictures in %.1f s (%.1f a second), %s %s, %s, copying %.1f ms, encoding %.1f ms, %s; dropped: "
+            "%u for newer ones, %u unfinished, %u of sound\n", t->pictures, seconds, seconds > 0 ? (t->pictures - 1) / seconds : 0,
+            extdisplay_enc_names[s->backend], s->config.codec == EXTDISPLAY_CODEC_HEVC ? "HEVC" : "H.264",
+            extdisplay_encode_zero_copy(s->encoder) ? "on the GPU alone" : "through the CPU", t->copying * 1000 / t->pictures,
+            t->encoding * 1000 / t->pictures, shown, t->replaced, t->torn, t->sounds);
+    s->tally = (struct tally){0};
+}
+
+/* A picture was shown after delay seconds, at a rate of one in period. More under way
+ * than fits into the shortest delay only waits somewhere on the path, and so
+ * does a picture that takes one picture's time longer than that. */
+static void pace_shown(struct pace *p, double now, double delay, double period)
+{
+    if (now >= p->turn) {
+        p->shortest[1] = p->turn ? p->shortest[0] : delay;
+        p->shortest[0] = delay;
+        p->turn = now + PATH_S;
+    } else if (delay < p->shortest[0]) p->shortest[0] = delay;
+    const double shortest = p->shortest[0] < p->shortest[1] ? p->shortest[0] : p->shortest[1];
+    const double needed = shortest / period + 2; /* rounded up, and one more */
+    const unsigned window = needed < p->most ? (unsigned)needed : p->most;
+    if (p->window > window || (p->window > EXTDISPLAY_FRAME_WINDOW && delay > shortest + period)) p->window--;
+    else if (p->window < window && delay <= shortest + period) p->window++;
+}
+
+/* The oldest picture under way has been shown (or dropped) there. A viewer whose
+ * window is hidden says so only when it can be seen again: that is not the path's time. */
+static void picture_shown(struct sender *s)
+{
+    const struct way *way = &s->way[(s->frames - s->unacked--) % COUNT(s->way)];
+    struct tally *t = &s->tally;
+    const double now = base_monotonic();
+    if (now - way->sent > HIDDEN_S) return;
+    s->delay_ms = s->last_rx - way->taken;
+    pace_shown(&s->pace, now, now - way->sent, 1.0 / s->config.fps);
+    t->shown++;
+    t->waits[base_clamp((int)(s->delay_ms > INT_MAX ? INT_MAX : s->delay_ms), 0, COUNT(t->waits) - 1)]++;
+    if (s->delay_ms > t->worst) t->worst = s->delay_ms;
+}
+
+/* The turn that follows turn, a period later. Up to half of that is made up for
+ * when a turn is late, so that jitter does not add up to delay. */
+static double turn_after(double turn, double period)
+{
+    const double late = base_monotonic() - period / 2;
     return (turn > late ? turn : late) + period;
 }
 
-/* Whether the owed picture may go once it is its turn (next_frame): none is being
- * written, the window has room, and the synthetic frame limit is not reached. */
-static int frame_waits(const struct sender *s)
+/* A new picture of what is shown. One before it that has not gone yet never does. */
+static void offer(struct sender *s, int64_t taken)
 {
-    return s->phase == STREAMING && s->owed && s->wl.latest && !s->video_pending &&
-           !(s->frame_ack && s->unacked >= EXTDISPLAY_FRAME_WINDOW) &&
+    if (s->newest && s->owed != OWE_NONE) s->tally.replaced++;
+    s->newest = taken;
+    if (s->owed == OWE_NONE) s->owed = OWE_LATEST;
+}
+
+/* Whether the owed picture may go once it is its turn (next_frame): there is one, the
+ * encoder has none, none is being written, the window has room, and the
+ * synthetic frame limit is not reached. */
+static int picture_waits(const struct sender *s)
+{
+    return s->newest && s->owed && !s->encoding.busy && !s->video_pending && !(s->frame_ack && s->unacked >= s->pace.window) &&
            !(s->options.frames && s->frames == s->options.frames);
 }
 
-/* The owed picture (the newest; a keyframe when one was asked for) is encoded and
- * queued when it may go, never above the stream's rate, however fast the output
- * is. Otherwise it stays owed, replaced by newer ones. */
-static int send_owed(struct sender *s)
+/* s->copy in the stream's size. */
+static int copy_ready(struct sender *s)
 {
-    const unsigned char *data;
-    size_t len;
-    if (!frame_waits(s) || base_monotonic() < s->next_frame) return 0;
-    s->next_frame = turn_after(s, s->next_frame);
-    int r = extdisplay_encode_frame(s->encoder, s->wl.latest->px, s->wl.latest->w, s->owed == OWE_KEYFRAME, &data, &len);
-    if (r <= 0) return r ? error("Video encoding failed") : 0;
-    s->owed = OWE_NONE;
-    if (queue_frame(s, data, len, 1) < 0) return -1;
-    if (s->frame_ack) s->unacked++;
-    s->taken[s->frames++ % EXTDISPLAY_FRAME_WINDOW] = s->wl.taken;
-    s->bytes += len;
-    s->last_picture = s->pictures;
+    struct wl_image *im = &s->copy;
+    const int w = (int)s->config.width, h = (int)s->config.height;
+    if (im->px && im->w == w && im->h == h) return 0;
+    wl_image_free(im);
+    /* swscale may read 16 bytes past the last row. */
+    if (!(im->px = malloc((size_t)w * (size_t)h * 4 + 16))) return error("Cannot allocate a picture: %s", strerror(errno));
+    im->w = w;
+    im->h = h;
     return 0;
 }
 
-/* A picture that may not go yet stays owed, until a newer one. */
-static int offer(struct sender *s, const struct wl_image *im)
-{
-    s->wl.latest = im;
-    if (s->owed == OWE_NONE) s->owed = OWE_LATEST;
-    return send_owed(s);
-}
-
 /* --synthetic: a numbered test picture in place of a capture. */
-static int make_picture(struct sender *s)
+static void draw_picture(struct sender *s)
 {
-    struct wl_image *im = &s->wl.image;
-    const int w = (int)s->config.width, h = (int)s->config.height;
-    s->wl.taken = base_monotonic_ms();
-    if (im->w != w || im->h != h) {
-        wl_image_free(im);
-        if (!(im->px = malloc((size_t)w * (size_t)h * 4))) return error("Cannot allocate synthetic frames");
-        im->w = w;
-        im->h = h;
-    }
-    unsigned shift = ++s->pictures * 5u;
-    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
-        im->px[(size_t)y * (size_t)w + (size_t)x] = 0xff000000u | ((((unsigned)x + shift) & 255u) << 16) |
-                                                    ((((unsigned)y + shift) & 255u) << 8) | ((unsigned)(x ^ y) & 255u);
-    return offer(s, im);
-}
-
-static void capture_ready(struct wl_capture *c, int resized)
-{
-    struct sender *s = c->ctx;
-    struct desktop *w = &s->wl;
-    const int width = (int)s->config.width, height = (int)s->config.height;
-    (void)resized;
-    w->taken = c->at_ms;
-    if (!s->timed) {
-        /* The output's own pace: the next picture is asked for before the
-         * encoder takes its time over this one. */
-        wl_capture_next_frame(c);
-        (void)wl_display_flush(w->display);
-    }
-    const struct wl_image *im = c->into;
-    if (im->w != width || im->h != height) {
-        const struct wl_blit blit = { .sw = im->w, .sh = im->h, .dw = width, .dh = height,
-                                      .filter = WL_IMAGE_BILINEAR, .alpha = 255, .flags = WL_BLIT_OPAQUE };
-        struct wl_image *scaled = &w->scaled;
-        if (scaled->w != width || scaled->h != height) {
-            wl_image_free(scaled);
-            *scaled = (struct wl_image){ malloc((size_t)width * (size_t)height * 4), width, height };
-        }
-        if (!scaled->px || wl_image_blit(im, scaled->px, width, height, width, &blit) < 0) {
-            w->failed = 1;
-            return;
-        }
-        im = scaled;
-    }
-    if (offer(s, im) < 0) w->failed = 1;
-}
-
-/* The next picture is a new one, and a keyframe. */
-static void start_capture(struct sender *s)
-{
-    static const struct wl_capture_ops ops = { .tag = TAG, .ready = capture_ready };
-    struct desktop *w = &s->wl;
-    s->owed = OWE_KEYFRAME;
-    s->next_picture = base_monotonic();
-    w->capturing = 1;
-    if (!s->options.synthetic)
-        wl_capture_start(&w->capture, w->copier, w->shm, ext_output_image_capture_source_manager_v1_create_source(
-            w->sources, w->target->watch.snapshot.output), &w->image, WL_CAPTURE_LIVE | WL_CAPTURE_CURSOR, s, &ops);
-}
-
-/* No picture goes out until the next start_capture, and none from before it then. */
-static void stop_capture(struct sender *s)
-{
-    wl_capture_free(&s->wl.capture);
-    s->wl.capturing = 0;
-    s->wl.latest = NULL;
+    const struct wl_image *im = &s->copy;
+    const unsigned shift = s->pictures * 5u;
+    for (int y = 0; y < im->h; y++) for (int x = 0; x < im->w; x++)
+        im->px[(size_t)y * (size_t)im->w + (size_t)x] = 0xff000000u | ((((unsigned)x + shift) & 255u) << 16) |
+                                                        ((((unsigned)y + shift) & 255u) << 8) | ((unsigned)(x ^ y) & 255u);
 }
 
 static void global_add(void *data, struct wl_registry *r, uint32_t id, const char *iface, uint32_t version)
@@ -598,6 +620,7 @@ static void global_add(void *data, struct wl_registry *r, uint32_t id, const cha
     struct desktop *w = data;
     const struct { const struct wl_interface *interface; void *slot; uint32_t min, max; } globals[] = {
         { &wl_shm_interface, &w->shm, 1, 1 }, { &wl_seat_interface, &w->seat, 1, 1 },
+        { &zwp_linux_dmabuf_v1_interface, &w->dmabuf, 3, 4 },
         { &ext_output_image_capture_source_manager_v1_interface, &w->sources, 1, 1 },
         { &ext_image_copy_capture_manager_v1_interface, &w->copier, 1, 1 },
         { &zwlr_virtual_pointer_manager_v1_interface, &w->pointer_manager, 2, 2 },
@@ -608,7 +631,7 @@ static void global_add(void *data, struct wl_registry *r, uint32_t id, const cha
                                                     globals[i].max, globals[i].slot, NULL, NULL)) return;
     if (wl_heads_bind(&w->heads, r, id, iface, version) || strcmp(iface, wl_output_interface.name) || version < 4) return;
     struct output *o = calloc(1, sizeof *o);
-    if (!o || wl_output_watch(&o->watch, r, id, version, NULL, NULL) < 0) {
+    if (!o || wl_output_watch(&o->watch, r, id, version) < 0) {
         w->failed = 1;
         free(o);
         return;
@@ -659,6 +682,39 @@ static struct wl_head *captured_head(const struct desktop *w)
     return h;
 }
 
+/* A picture of the output. While something else is shown the last one is kept: with no
+ * change since, no other comes when the desktop is in front again. */
+static void capture_ready(struct wl_capture *c, int resized)
+{
+    struct sender *s = c->ctx;
+    struct desktop *w = &s->wl;
+    (void)resized;
+    wl_capture_hold(c->newest);
+    if (w->newest) wl_capture_release(c, w->newest);
+    w->newest = c->newest;
+    if (s->source != SHOW_DESKTOP) return;
+    wl_capture_next_frame(c); /* at once, for the output's very next picture */
+    offer(s, c->at_ms);
+}
+
+static void start_capture(struct sender *s)
+{
+    static const struct wl_capture_ops ops = { .tag = TAG, .ready = capture_ready };
+    struct desktop *w = &s->wl;
+    wl_capture_start(&w->capture, w->copier, w->shm, ext_output_image_capture_source_manager_v1_create_source(
+        w->sources, w->target->watch.snapshot.output), NULL, WL_CAPTURE_LIVE | WL_CAPTURE_CURSOR, s, &ops);
+    if (!w->in_memory) wl_capture_dmabuf(&w->capture, w->dmabuf);
+    w->capturing = 1;
+}
+
+/* Its buffers go too: the encoder has none of them then. */
+static void stop_capture(struct desktop *w)
+{
+    wl_capture_free(&w->capture);
+    w->newest = NULL;
+    w->capturing = 0;
+}
+
 /* Connect to the compositor and ask for the output (WAIT_OUTPUT waits for both). */
 static int open_desktop(struct sender *s)
 {
@@ -673,13 +729,10 @@ static int open_desktop(struct sender *s)
         w->name = s->options.output;
         return 0;
     }
-    /* A view is the only screen unless the settings say otherwise; an extended display is one more. */
-    char path[sizeof ((struct sockaddr_un *)0)->sun_path], request[64], screens[16];
-    (void)rc_get("extdisplay_send_screens", screens, sizeof screens);
-    int extend = !s->options.viewer || !strcmp(screens, "extend");
+    char path[sizeof ((struct sockaddr_un *)0)->sun_path], request[64];
     snprintf(w->virtual_name, sizeof w->virtual_name, LOCACHY_VOUT_PREFIX "%x", (unsigned)getpid());
     w->name = w->virtual_name;
-    int n = snprintf(request, sizeof request, "virtual-add %s %s", w->name, extend ? "extend" : "only");
+    int n = snprintf(request, sizeof request, "virtual-add %s %s", w->name, s->extend ? "extend" : "only");
     if (base_runtime_socket("locachy-control.sock", path, sizeof path) < 0 ||
         (w->control = base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL)) < 0 ||
         base_packet_send(w->control, request, (size_t)n, NULL, 0, MSG_DONTWAIT) < 0)
@@ -727,12 +780,15 @@ static int open_input(struct desktop *w)
     w->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(w->pointer_manager, w->seat,
                                                                                    w->target->watch.snapshot.output);
     if (!w->pointer) return error("Cannot create an output-pinned virtual pointer");
+    /* This computer's layout, as its own keyboards have it (seat.c, keys.c). */
+    const struct xkb_rule_names names = { .layout = keys_layout_name("layout"), .model = keys_layout_name("model"),
+                                          .variant = keys_layout_name("variant"), .options = keys_layout_name("options") };
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    struct xkb_keymap *map = ctx ? xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    struct xkb_keymap *map = ctx ? xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
     if (!map && ctx) {
         const struct xkb_rule_names us = { .layout = "us" };
         map = xkb_keymap_new_from_names(ctx, &us, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if (map) fprintf(stderr, TAG ": default XKB map unavailable; using US layout\n");
+        if (map) fprintf(stderr, TAG ": the keyboard layout is not to be had; using the US one\n");
     }
     char *text = map ? xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
     size_t size = text ? strlen(text) + 1 : 0;
@@ -755,24 +811,6 @@ static int open_input(struct desktop *w)
     xkb_context_unref(ctx);
     if (!w->keyboard) return error("Cannot set up virtual keyboard and XKB keymap");
     return 0;
-}
-
-/* The virtual keyboard's modifiers, whenever any change: labwc gives the seat
- * the locks of a virtual keyboard with them (keyboard-locks.patch). */
-static void send_modifiers(struct sender *s)
-{
-    struct desktop *w = &s->wl;
-    if (w->keyboard) zwp_virtual_keyboard_v1_modifiers(w->keyboard, w->held, 0, s->caps_lock ? w->caps_mask : 0, 0);
-}
-
-/* Make the seat's Caps Lock what is said here. How it is cannot be read without
- * a window that has the focus, and only a change reaches it: so the other first. */
-static void assert_caps_lock(struct sender *s)
-{
-    for (int i = 0; i < 2 && (s->caps & EXTDISPLAY_INPUT_CAPS_LOCK); i++) {
-        s->caps_lock = !s->caps_lock;
-        send_modifiers(s);
-    }
 }
 
 static int layout_event(const void *implementation, void *target, uint32_t opcode, const struct wl_message *message,
@@ -828,6 +866,14 @@ static int ask_layout(struct sender *s)
     return 1;
 }
 
+static void close_encoder(struct sender *s)
+{
+    extdisplay_encode_close(s->encoder);
+    s->encoder = NULL;
+    if (s->encoding.picture) wl_capture_release(&s->wl.capture, s->encoding.picture);
+    s->encoding = (struct encoding){0};
+}
+
 /* What the sender can do of what was asked for: no more pictures than the
  * output makes (a virtual one takes any rate), then the codec's limits. */
 static struct extdisplay_encode_cfg fitted(const struct sender *s, enum extdisplay_codec codec)
@@ -835,16 +881,16 @@ static struct extdisplay_encode_cfg fitted(const struct sender *s, enum extdispl
     const struct wl_head *head = s->wl.fixed ? captured_head(&s->wl) : NULL;
     uint32_t rate = head && head->current ? (uint32_t)(head->current->refresh + 500) / 1000 : s->options.rate;
     struct extdisplay_encode_cfg cfg = {
-        .codec = codec, .width = s->want.width, .height = s->want.height,
-        .fps = rate && rate < s->want.fps ? rate : s->want.fps, .software_only = s->options.sw,
+        .codec = codec, .width = s->want.width, .height = s->want.height, .fps = rate && rate < s->want.fps ? rate : s->want.fps,
+        .software_only = s->options.sw, .device = s->wl.device,
     };
     extdisplay_encode_fit(&cfg);
     return cfg;
 }
 
-/* The stream's configuration for want, and an encoder for it: HEVC when the
- * receiver takes it, which also carries what is above H.264's level. The
- * codec that opened stays the stream's. */
+/* The stream's configuration for want, and an encoder for it on the pictures'
+ * GPU: HEVC when the receiver takes it, which also carries what is above H.264's
+ * level. The codec that opened stays the stream's. 1: another encoder, 0: the same goes on. */
 static int negotiate(struct sender *s)
 {
     static const struct { enum extdisplay_codec codec; uint32_t bit; const char *name; } order[] = {
@@ -853,23 +899,473 @@ static int negotiate(struct sender *s)
     for (size_t i = 0; i < COUNT(order); i++) {
         if (!(s->codecs & order[i].bit) || (s->options.codec && s->options.codec != order[i].codec)) continue;
         const struct extdisplay_encode_cfg cfg = fitted(s, order[i].codec), *old = &s->config;
-        if (!s->encoder || cfg.width != old->width || cfg.height != old->height || cfg.fps != old->fps) {
-            char why[256] = "encoder unavailable";
-            extdisplay_encode_close(s->encoder);
-            s->encoder = NULL;
-            if ((s->backend = extdisplay_encode_open(&cfg, &s->encoder, why, sizeof why)) < 0) {
-                fprintf(stderr, TAG ": %s encoder: %s\n", order[i].name, why);
-                continue;
-            }
-            if (cfg.width + 1 < s->want.width || cfg.height + 1 < s->want.height)
-                fprintf(stderr, TAG ": %ux%u is more than %s carries: %ux%u at %u a second\n", s->want.width, s->want.height,
-                        order[i].name, cfg.width, cfg.height, cfg.fps);
+        if (s->encoder && cfg.width == old->width && cfg.height == old->height && cfg.fps == old->fps && cfg.device == old->device)
+            return 0;
+        char why[256] = "encoder unavailable";
+        close_encoder(s);
+        const int backend = extdisplay_encode_open(&cfg, &s->encoder, why, sizeof why);
+        if (backend < 0) {
+            fprintf(stderr, TAG ": %s encoder: %s\n", order[i].name, why);
+            continue;
         }
+        if (cfg.width + 1 < s->want.width || cfg.height + 1 < s->want.height)
+            fprintf(stderr, TAG ": %ux%u is more than %s carries: %ux%u at %u a second\n", s->want.width, s->want.height,
+                    order[i].name, cfg.width, cfg.height, cfg.fps);
+        s->backend = backend;
         s->codecs = order[i].bit;
         s->config = cfg;
-        return 0;
+        return 1;
     }
     return error("No usable encoder for the receiver's codec offer");
+}
+
+static int position(struct json_object *j, uint32_t *x, uint32_t *y)
+{
+    double dx, dy;
+    if (number(j, "x", 0, 1, &dx) || number(j, "y", 0, 1, &dy)) return -1;
+    *x = dx == 1 ? POINTER_EXTENT - 1 : (uint32_t)(dx * POINTER_EXTENT);
+    *y = dy == 1 ? POINTER_EXTENT - 1 : (uint32_t)(dy * POINTER_EXTENT);
+    return 0;
+}
+
+static void hands_close(struct hands *h)
+{
+    for (int i = 0; i < HANDS; i++) { base_uinput_close(&h->link[i]); h->count[i] = 0; }
+}
+
+/* They stay for as long as the view does: programs take a moment to notice a new keyboard. */
+static void hands_open(struct hands *h)
+{
+    enum { LONG_BITS = 8 * sizeof(long) };
+    unsigned long keys[KEY_CNT / LONG_BITS] = {0}, buttons[KEY_CNT / LONG_BITS] = {0};
+    static const unsigned long repeats[1], light[] = { 1ul << LED_CAPSL }, moves[] = { 1ul << REL_X | 1ul << REL_Y },
+        wheels[] = { 1ul << REL_WHEEL | 1ul << REL_HWHEEL | 1ul << REL_WHEEL_HI_RES | 1ul << REL_HWHEEL_HI_RES },
+        places[ABS_CNT / LONG_BITS] = { 1ul << ABS_X | 1ul << ABS_Y };
+    static const struct input_absinfo place[] = {
+        [ABS_X] = { .maximum = POINTER_EXTENT - 1 }, [ABS_Y] = { .maximum = POINTER_EXTENT - 1 },
+    };
+    for (unsigned code = 1; code < BTN_TRIGGER_HAPPY; code++) {
+        const unsigned long bit = 1ul << (code % LONG_BITS);
+        /* A keyboard's keys, not the buttons whose codes lie between them, and without SysRq,
+         * which the kernel itself acts on (drivers/tty/sysrq.c). */
+        if ((code < BTN_MISC || code >= KEY_OK) && (code < BTN_DPAD_UP || code > BTN_DPAD_RIGHT) && code != KEY_SYSRQ)
+            keys[code / LONG_BITS] |= bit;
+        if (code >= BTN_LEFT && code <= BTN_TASK) buttons[code / LONG_BITS] |= bit;
+    }
+    /* udev takes what has buttons for a mouse, with places or with moves (udev-builtin-input_id.c). */
+    const struct base_uinput_spec specs[HANDS] = {
+        [KEYBOARD_HAND] = { .name = "LOCachy viewer's keyboard", .id = BASE_VIEW_INPUT_ID,
+                            .bits = { [EV_KEY] = keys, [EV_LED] = light, [EV_REP] = repeats } },
+        [POINTER_HAND] = { .name = "LOCachy viewer's pointer", .id = BASE_VIEW_INPUT_ID,
+                           .bits = { [EV_KEY] = buttons, [EV_REL] = wheels, [EV_ABS] = places }, .absinfo = place },
+        [MOTION_HAND] = { .name = "LOCachy viewer's mouse", .id = BASE_VIEW_INPUT_ID,
+                          .bits = { [EV_KEY] = buttons, [EV_REL] = moves } },
+    };
+    for (int i = 0; i < HANDS; i++) {
+        if (base_uinput_open(&h->link[i]) == 0 && base_uinput_create(&h->link[i], &specs[i]) == 0) continue;
+        (void)error("Cannot make a keyboard and a pointer here for the viewer (%s): home and the programs on it take no "
+                    "input from there", strerror(errno));
+        hands_close(h);
+        return;
+    }
+}
+
+/* What a hand did, as one report of its device. */
+static void hand_send(struct hands *h, enum hand hand)
+{
+    if (!h->count[hand]) return;
+    h->events[hand][h->count[hand]++] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+    if (base_input_link_write(&h->link[hand], h->events[hand], h->count[hand] * sizeof *h->events[hand]) < 0) {
+        (void)error("The viewer's keyboard and pointer are lost here: %s", strerror(errno));
+        hands_close(h);
+    } else h->count[hand] = 0;
+}
+
+static void hand_does(struct hands *h, enum hand hand, unsigned type, unsigned code, int value)
+{
+    if (h->link[hand].fd < 0) return;
+    h->events[hand][h->count[hand]++] = (struct input_event){ .type = (uint16_t)type, .code = (uint16_t)code, .value = value };
+    if (h->count[hand] == COUNT(h->events[hand]) - 1) hand_send(h, hand);
+}
+
+/* The whole units of value and what was left of the last ones; the rest is kept. */
+static int whole(double *rest, double value)
+{
+    *rest += value;
+    const int units = (int)*rest;
+    *rest -= units;
+    return units;
+}
+
+/* The viewer's input goes to what is in front: to home and the direct programs
+ * by devices of this computer, to the shared display by its virtual ones. */
+static int at_home(const struct sender *s) { return s->front == FRONT_HOST; }
+
+static void move_to(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
+{
+    s->pointer_x = x;
+    s->pointer_y = y;
+    s->positioned = 1;
+    s->relative = 0;
+    if (at_home(s)) {
+        hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_X, (int)x);
+        hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_Y, (int)y);
+    } else if (s->wl.pointer) zwlr_virtual_pointer_v1_motion_absolute(s->wl.pointer, t, x, y, POINTER_EXTENT, POINTER_EXTENT);
+}
+
+/* Relative, in the stream's pixels. The peer holds its pointer: buttons and scrolls stay where this leads. */
+static void move_by(struct sender *s, uint32_t t, double dx, double dy)
+{
+    s->relative = 1;
+    if (at_home(s)) {
+        const int x = whole(&s->hands.moved[0], dx), y = whole(&s->hands.moved[1], dy);
+        if (x) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_X, x);
+        if (y) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_Y, y);
+    } else if (s->wl.pointer)
+        zwlr_virtual_pointer_v1_motion(s->wl.pointer, t, wl_fixed_from_double(dx * s->motion_scale),
+                                       wl_fixed_from_double(dy * s->motion_scale));
+}
+
+/* Merge touch and physical button state before emitting changed edges. */
+static void apply_buttons(struct sender *s, uint32_t t, unsigned buttons, int touch)
+{
+    unsigned before = s->buttons | (s->touch >= 0 ? 1u : 0u);
+    unsigned after = buttons | (touch >= 0 ? 1u : 0u);
+    s->buttons = buttons;
+    s->touch = touch;
+    for (unsigned i = 0; i <= BTN_TASK - BTN_LEFT; i++) {
+        if (!((before ^ after) & (1u << i))) continue;
+        if (at_home(s)) hand_does(&s->hands, POINTER_HAND, EV_KEY, BTN_LEFT + i, (int)((after >> i) & 1u));
+        else if (s->wl.pointer) zwlr_virtual_pointer_v1_button(s->wl.pointer, t, BTN_LEFT + i, (after >> i) & 1u);
+    }
+}
+
+static void press_key(struct sender *s, uint32_t t, uint32_t code, int down)
+{
+    if (at_home(s)) {
+        hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, code, down);
+        hand_send(&s->hands, KEYBOARD_HAND);
+    } else if (s->wl.keyboard) zwp_virtual_keyboard_v1_key(s->wl.keyboard, t, code, (uint32_t)down);
+}
+
+/* What the pointer did so far belongs together. */
+static void input_frame(struct sender *s)
+{
+    if (at_home(s)) for (int i = POINTER_HAND; i < HANDS; i++) hand_send(&s->hands, (enum hand)i);
+    else if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
+}
+
+static void scroll_stop(struct sender *s, uint32_t t)
+{
+    if (s->wl.pointer && s->scroll_axes && !at_home(s)) {
+        zwlr_virtual_pointer_v1_axis_source(s->wl.pointer, s->scroll_source);
+        for (unsigned axis = 0; axis < 2; axis++)
+            if (s->scroll_axes & (1u << axis)) zwlr_virtual_pointer_v1_axis_stop(s->wl.pointer, t, axis);
+    }
+    s->scroll_axes = 0;
+}
+
+/* The virtual keyboard's modifiers, whenever any change: labwc gives the seat
+ * the locks of a virtual keyboard with them (keyboard-locks.patch). */
+static void send_modifiers(struct sender *s)
+{
+    struct desktop *w = &s->wl;
+    if (w->keyboard && !at_home(s)) zwp_virtual_keyboard_v1_modifiers(w->keyboard, w->held, 0, s->caps_lock ? w->caps_mask : 0, 0);
+}
+
+/* Everything the viewer holds is let go, where it was pressed: before the front changes. */
+static void release_input(struct sender *s, uint32_t t)
+{
+    s->released += (unsigned)s->nkeys + (unsigned)__builtin_popcount(s->buttons) + (s->touch >= 0);
+    if ((s->buttons || s->touch >= 0 || s->scroll_axes) && s->positioned && !s->relative)
+        move_to(s, t, s->pointer_x, s->pointer_y);
+    apply_buttons(s, t, 0, -1);
+    scroll_stop(s, t);
+    input_frame(s);
+    for (size_t i = 0; i < s->nkeys; i++) {
+        size_t k = 0;
+        while (k < i && s->keys[k].injected != s->keys[i].injected) k++;
+        if (k == i) press_key(s, t, s->keys[i].injected, 0);
+    }
+    s->mods = 0;
+    s->wl.held = 0;
+    send_modifiers(s);
+    s->nkeys = 0;
+}
+
+/* Make the seat's Caps Lock what is said here. How it is cannot be read without
+ * a window that has the focus, and only a change reaches it: so the other first. */
+static void assert_caps_lock(struct sender *s)
+{
+    for (int i = 0; i < 2 && (s->caps & EXTDISPLAY_INPUT_CAPS_LOCK); i++) {
+        s->caps_lock = !s->caps_lock;
+        send_modifiers(s);
+    }
+}
+
+static int toggle_caps_lock(struct sender *s, uint32_t t)
+{
+    if (!at_home(s) || s->hands.link[KEYBOARD_HAND].fd >= 0) s->caps_lock = !s->caps_lock;
+    if (at_home(s)) for (int down = 1; down >= 0; down--) press_key(s, t, KEY_CAPSLOCK, down);
+    send_modifiers(s);
+    return queue_caps_lock(s);
+}
+
+/* At home this computer's own Caps Lock counts: its programs show it by the light on every keyboard. */
+static int follow_caps_lock(struct sender *s)
+{
+    if (!at_home(s) || s->hands.link[KEYBOARD_HAND].fd < 0 || s->hands.caps == s->caps_lock) return 0;
+    s->caps_lock = s->hands.caps;
+    return s->phase == STREAMING ? queue_caps_lock(s) : 0;
+}
+
+static int keyboard_event(struct sender *s)
+{
+    struct input_event ev;
+    ssize_t n;
+    while ((n = base_input_link_read(&s->hands.link[KEYBOARD_HAND], &ev, sizeof ev)) == (ssize_t)sizeof ev)
+        if (ev.type == EV_LED && ev.code == LED_CAPSL) s->hands.caps = ev.value != 0;
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+        (void)error("The viewer's keyboard and pointer are lost here: %s", n < 0 ? strerror(errno) : "an invalid event");
+        hands_close(&s->hands);
+    }
+    return follow_caps_lock(s);
+}
+
+/* One scroll. Left and up are positive on the wire, right and down on Wayland's axes. */
+static void scroll_by(struct sender *s, uint32_t t, uint32_t source, double left, double up)
+{
+    const double delta[] = { [WL_POINTER_AXIS_VERTICAL_SCROLL] = -up, [WL_POINTER_AXIS_HORIZONTAL_SCROLL] = -left };
+    struct zwlr_virtual_pointer_v1 *pointer = at_home(s) ? NULL : s->wl.pointer;
+    if (s->scroll_axes && s->scroll_source != source) {
+        scroll_stop(s, t);
+        input_frame(s);
+    }
+    s->scroll_source = source;
+    if (pointer) zwlr_virtual_pointer_v1_axis_source(pointer, source);
+    for (unsigned axis = 0; axis < COUNT(delta); axis++) {
+        if (!delta[axis]) continue;
+        /* A wheel's whole steps are also counted as such, for programs that go by them. */
+        const double steps = source == WL_POINTER_AXIS_SOURCE_WHEEL ? delta[axis] / WHEEL_STEP : 0;
+        int count = (int)(steps + (steps < 0 ? -0.5 : 0.5));
+        if (steps - count > 0.01 || steps - count < -0.01) count = 0;
+        s->scrolled[axis] += delta[axis];
+        s->wheel_steps[axis] += count;
+        if (source != WL_POINTER_AXIS_SOURCE_WHEEL) s->scroll_axes |= 1u << axis;
+        if (pointer && count) zwlr_virtual_pointer_v1_axis_discrete(pointer, t, axis, wl_fixed_from_double(delta[axis]), count);
+        else if (pointer) zwlr_virtual_pointer_v1_axis(pointer, t, axis, wl_fixed_from_double(delta[axis]));
+        if (!at_home(s)) continue;
+        /* The device's wheel turns up and right (Documentation/input/event-codes.rst): its
+         * finer steps, and a whole one each time they add up to it. */
+        const int vertical = axis == WL_POINTER_AXIS_VERTICAL_SCROLL;
+        const int units = whole(&s->hands.turned[axis], (vertical ? -delta[axis] : delta[axis]) * WHEEL_UNITS / WHEEL_STEP);
+        int *notches = &s->hands.notches[axis];
+        *notches += units;
+        if (units) hand_does(&s->hands, POINTER_HAND, EV_REL, vertical ? REL_WHEEL_HI_RES : REL_HWHEEL_HI_RES, units);
+        if (*notches / WHEEL_UNITS)
+            hand_does(&s->hands, POINTER_HAND, EV_REL, vertical ? REL_WHEEL : REL_HWHEEL, *notches / WHEEL_UNITS);
+        *notches %= WHEEL_UNITS;
+    }
+}
+
+/* Whether a program has drawn on it since this was asked last. */
+static int screen_drawn(struct screen *v)
+{
+    uint64_t times;
+    if (read(v->event, &times, sizeof times) != (ssize_t)sizeof times) return 0;
+    v->drawn = 1;
+    return 1;
+}
+
+static void screen_close(struct screen *v)
+{
+    if (v->map) munmap((void *)v->map, v->size);
+    base_close(v->memfd);
+    base_close(v->event);
+    *v = (struct screen){ .memfd = -1, .event = -1 };
+}
+
+/* The memory screen in the size and scale asked for goes to process 1, which
+ * gives it to the program that is to be on it and says what is in front. */
+static int offer_screen(struct sender *s)
+{
+    struct screen *v = &s->screen, next = { .is = { s->config.width, s->config.height, 0, s->want.scale } };
+    if (!s->options.viewer || s->options.output || s->hold < 0) return 0;
+    const int first = v->memfd < 0;
+    if (!first && v->is.width == next.is.width && v->is.height == next.is.height && v->is.scale == next.is.scale) return 0;
+    const struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = next.is.width, .height = next.is.height,
+                                             .stride = next.is.width * 4 };
+    next.size = VIEW_SCREEN_PIXELS + (size_t)head.stride * head.height;
+    next.memfd = base_memfd_sealed(TAG "-screen", next.size, NULL);
+    next.event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    void *map = next.memfd < 0 || next.event < 0 || pwrite(next.memfd, &head, sizeof head, 0) != (ssize_t)sizeof head ?
+        MAP_FAILED : mmap(NULL, next.size, PROT_READ, MAP_SHARED, next.memfd, 0);
+    next.map = map == MAP_FAILED ? NULL : map;
+    char line[64];
+    const int n = snprintf(line, sizeof line, "view-screen %u %u %u%s", next.is.width, next.is.height,
+                           (unsigned)(next.is.scale * 1000 + 0.5), s->extend ? " extend" : "");
+    if (!next.map || base_packet_send(s->hold, line, (size_t)n, (const int[]){ next.memfd, next.event }, 2, MSG_DONTWAIT) < 0) {
+        (void)error("Cannot give process 1 a screen for this view: %s", strerror(errno));
+        screen_close(&next);
+        return -1;
+    }
+    screen_close(v);
+    *v = next;
+    if (first) {
+        s->front = FRONT_UNKNOWN;
+        hands_open(&s->hands);
+    }
+    return 0;
+}
+
+/* The memory screen's picture into s->copy. One that was drawn on meanwhile is left once: the
+ * writer's event brings it again. Not twice, for a pointer that moves draws all the time. */
+static int copy_screen(struct sender *s)
+{
+    struct screen *v = &s->screen;
+    const double began = base_monotonic();
+    uint32_t seq;
+    int good = view_screen_copy_begin(v->map, &seq);
+    if (good || v->torn) {
+        memcpy(s->copy.px, (const char *)v->map + VIEW_SCREEN_PIXELS, v->size - VIEW_SCREEN_PIXELS);
+        good = v->torn || view_screen_copy_end(v->map, seq);
+        s->tally.copying += base_monotonic() - began;
+    }
+    v->torn = !good;
+    if (good) return 1;
+    s->newest = 0;
+    s->tally.torn++;
+    return 0;
+}
+
+static enum source source_wanted(const struct sender *s)
+{
+    if (s->phase != STREAMING || s->asked || s->locked || s->front == FRONT_UNKNOWN) return SHOW_NOTHING;
+    return at_home(s) ? SHOW_SCREEN : s->options.synthetic ? SHOW_TEST : SHOW_DESKTOP;
+}
+
+/* What is shown follows what is in front, the lock and the size asked for. A source
+ * that takes another's place changes nothing about the stream; after an answer
+ * and after the lock it begins with a keyframe. */
+static void show(struct sender *s)
+{
+    const enum source next = source_wanted(s), last = s->source;
+    struct desktop *w = &s->wl;
+    if (next == last) return;
+    if (last == SHOW_SCREEN) (void)screen_drawn(&s->screen); /* what was drawn so far is no news later */
+    s->source = next;
+    s->newest = 0;
+    s->owed = last == SHOW_NOTHING || s->owed == OWE_KEYFRAME ? OWE_KEYFRAME : OWE_LATEST;
+    switch (next) {
+    case SHOW_NOTHING: s->encoding.stale = 1; break;
+    case SHOW_SCREEN: /* another program draws it anew; the same one after the lock need not */
+        if (last == SHOW_NOTHING && s->screen.drawn) s->newest = base_monotonic_ms();
+        break;
+    case SHOW_DESKTOP:
+        if (!w->capturing) start_capture(s);
+        else wl_capture_next_frame(&w->capture);
+        if (w->newest) s->newest = base_monotonic_ms();
+        break;
+    case SHOW_TEST: s->next_picture = base_monotonic(); break;
+    }
+}
+
+/* The owed picture (the newest; a keyframe when one was asked for) goes to the
+ * encoder when it may, never above the stream's rate however fast its source
+ * is. Otherwise it stays owed, replaced by newer ones. */
+static int send_newest(struct sender *s)
+{
+    struct desktop *w = &s->wl;
+    if (!picture_waits(s) || base_monotonic() < s->next_frame) return 0;
+    struct extdisplay_picture picture = { .w = (int)s->config.width, .h = (int)s->config.height,
+                                          .stride_px = (int)s->config.width };
+    if (s->source == SHOW_DESKTOP) {
+        if (w->capture.device && w->capture.device != s->config.device) { /* the compositor changed to another GPU */
+            w->device = w->capture.device;
+            if (negotiate(s) < 0) return -1;
+            s->owed = OWE_KEYFRAME;
+        }
+        picture = (struct extdisplay_picture){ .w = w->newest->w, .h = w->newest->h, .dma = w->newest };
+    } else {
+        if (copy_ready(s) < 0) return -1;
+        if (s->source == SHOW_TEST) draw_picture(s);
+        else if (!copy_screen(s)) return 0;
+        picture.px = s->copy.px;
+    }
+    if (extdisplay_encode_submit(s->encoder, &picture, s->owed == OWE_KEYFRAME, (uint64_t)s->newest) <= 0)
+        return error("The video encoder takes no picture");
+    s->encoding = (struct encoding){ .busy = 1, .picture = picture.dma };
+    if (picture.dma) wl_capture_hold(picture.dma);
+    s->last_picture = s->pictures;
+    s->owed = OWE_NONE;
+    s->next_frame = turn_after(s->next_frame, 1 / (s->config.fps * RATE_SLACK));
+    return 0;
+}
+
+/* The encoder's packet goes to the viewer, unless it is no longer wanted. */
+static int encoded(struct sender *s)
+{
+    struct desktop *w = &s->wl;
+    struct extdisplay_packet packet;
+    const struct encoding was = s->encoding;
+    const int r = extdisplay_encode_take(s->encoder, &packet);
+    if (!r) return 0;
+    if (r < 0) {
+        if (!was.picture || !was.picture->planes) return error("Video encoding failed");
+        (void)error("The encoder cannot read the compositor's pictures on the GPU: they go through memory");
+        close_encoder(s);
+        stop_capture(w);
+        w->in_memory = 1;
+        w->device = 0;
+        if (negotiate(s) < 0) return -1;
+        s->owed = OWE_KEYFRAME;
+        if (s->source == SHOW_DESKTOP) { s->newest = 0; start_capture(s); }
+        return 0;
+    }
+    s->encoding = (struct encoding){0};
+    if (was.picture) wl_capture_release(&w->capture, was.picture);
+    if (was.stale) return 0;
+    if (queue_frame(s, packet.data, packet.len, PICTURE_FRAME) < 0) return -1;
+    struct tally *t = &s->tally;
+    const int64_t now = base_monotonic_ms();
+    if (now - t->first >= REPORT_MS && t->pictures >= REPORT_PICTURES) report(s);
+    if (!t->pictures++) t->first = now;
+    t->last = now;
+    t->encoding += (double)packet.encode_us / 1e6;
+    s->way[s->frames++ % COUNT(s->way)] = (struct way){ (int64_t)packet.tag, base_monotonic() };
+    if (s->frame_ack) s->unacked++;
+    s->bytes += packet.len;
+    return 0;
+}
+
+/* The sound of this computer, for a viewer that asked for it, for as long as the view
+ * goes on. Its service may be started again: the socket's name in the runtime
+ * directory says when it is there (link/audio-client). Watched first, then tried. */
+static void open_sound(struct sender *s)
+{
+    const struct base_watch_spec runtime = { getenv("XDG_RUNTIME_DIR"), IN_CREATE | IN_MOVED_TO };
+    if (s->sound_watch < 0 && runtime.path && (s->sound_watch = base_inotify_open(&runtime, 1, NULL)) < 0)
+        (void)error("Cannot see when the sound service starts again: %s", strerror(errno));
+    s->audio = extdisplay_audio_open(!s->extend);
+}
+
+/* It goes out as it comes. What the stream has not taken for a while is dropped, for
+ * late it is of no use. A locked computer's goes nowhere; it stays open, for the
+ * speakers here would have it otherwise. */
+static int sound_event(struct sender *s)
+{
+    unsigned char message[EXTDISPLAY_AUDIO_MAX];
+    ssize_t n;
+    while ((n = extdisplay_audio_take(s->audio, message, sizeof message)) > 0) {
+        if (s->locked) continue;
+        if (s->sounds_pending >= SOUNDS_MAX) s->tally.sounds++;
+        else if (queue_frame(s, message, (size_t)n, SOUND_FRAME) < 0) return -1;
+    }
+    if (n < 0) {
+        extdisplay_audio_close(s->audio);
+        s->audio = NULL;
+    }
+    return 0;
 }
 
 static int start_gamepad(struct sender *s)
@@ -890,15 +1386,16 @@ static int start_gamepad(struct sender *s)
 }
 
 /* The one streamConfig that answers want (after the welcome, for a hello);
- * pictures of its size follow, from a capture begun after the output has it. */
+ * pictures of its size follow, begun after what they come from has it. */
 static int answer(struct sender *s)
 {
     const struct wl_head *head = s->wl.fixed ? captured_head(&s->wl) : NULL;
     const struct wl_head_mode *mode = head ? head->current : NULL;
     const int first = s->phase == STARTING;
-    if (first && (queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s,"
+    if (first && (queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s%s,"
                              "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"%s%s%s%s]}", EXTDISPLAY_SENDER_VERSION,
                              s->resizable ? ",\"displayConfig\":true" : "",
+                             s->sound ? ",\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_TOUCH ? ",\"" EXTDISPLAY_CAP_TOUCH_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_CAPS_LOCK ? ",\"" EXTDISPLAY_CAP_CAPS_LOCK_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_SCREEN_STATE ? ",\"" EXTDISPLAY_CAP_SCREEN_STATE_NAME "\"" : "",
@@ -906,8 +1403,6 @@ static int answer(struct sender *s)
                   queue_caps_lock(s) < 0)) return -1; /* a receiver takes no streamConfig before it knows Caps Lock */
     if (queue_config(s, &s->config) < 0) return -1;
     s->asked = 0;
-    s->timed = s->options.synthetic ||
-               (s->wl.fixed && (!mode || mode->refresh <= 0 || mode->refresh > (int)s->config.fps * 1000 + 500));
     s->motion_scale = 1 / s->want.scale;
     if (mode) {
         int width, height;
@@ -923,8 +1418,9 @@ static int answer(struct sender *s)
                                        s->config.width, s->config.height, s->config.fps);
         if (s->options.gamepad && start_gamepad(s) < 0)
             fprintf(stderr, TAG ": warning: cannot start gamepad attach: %s; video continues\n", strerror(errno));
+        if (s->sound) open_sound(s);
     }
-    if (!s->locked) start_capture(s);
+    show(s);
     return 1;
 }
 
@@ -951,9 +1447,15 @@ static int advance(struct sender *s)
         return s->options.synthetic || open_desktop(s) == 0 ? 1 : -1;
     case WAIT_OUTPUT:
         if ((r = find_output(w)) <= 0) return r;
-        s->stage = PICTURE_READY;
         if (open_input(w) < 0) return -1;
         assert_caps_lock(s);
+        start_capture(s);
+        s->stage = WAIT_DEVICE;
+        return 1;
+    case WAIT_DEVICE:
+        if (!w->capture.frame && !w->capture.params && !w->capture.done) return 0;
+        w->device = w->capture.device;
+        s->stage = PICTURE_READY;
         return 1;
     case WAIT_LAYOUT:
         if (w->layout == LAYOUT_ASKED) return 0;
@@ -967,96 +1469,13 @@ static int advance(struct sender *s)
         return 1;
     case PICTURE_READY:
         if (!s->asked || (w->display && !w->fixed && (w->heads.changed || w->heads.serial == w->stale_serial))) return 0;
-        stop_capture(s);
-        if (negotiate(s) < 0) return -1;
+        if ((r = negotiate(s)) < 0) return -1;
+        if (r && !w->fixed) stop_capture(w); /* its pictures were of another size */
+        if (offer_screen(s) < 0) return -1;
         s->current = 1;
         return s->options.synthetic || w->fixed ? answer(s) : ask_layout(s);
     }
     return 0;
-}
-
-static int position(struct json_object *j, uint32_t *x, uint32_t *y)
-{
-    double dx, dy;
-    if (number(j, "x", 0, 1, &dx) || number(j, "y", 0, 1, &dy)) return -1;
-    *x = dx == 1 ? POINTER_EXTENT - 1 : (uint32_t)(dx * POINTER_EXTENT);
-    *y = dy == 1 ? POINTER_EXTENT - 1 : (uint32_t)(dy * POINTER_EXTENT);
-    return 0;
-}
-
-static void move_to(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
-{
-    s->pointer_x = x;
-    s->pointer_y = y;
-    s->positioned = 1;
-    s->relative = 0;
-    if (s->wl.pointer) zwlr_virtual_pointer_v1_motion_absolute(s->wl.pointer, t, x, y, POINTER_EXTENT, POINTER_EXTENT);
-}
-
-/* Merge touch and physical button state before emitting changed Wayland edges. */
-static void apply_buttons(struct sender *s, uint32_t t, unsigned buttons, int touch)
-{
-    unsigned before = s->buttons | (s->touch >= 0 ? 1u : 0u);
-    unsigned after = buttons | (touch >= 0 ? 1u : 0u);
-    s->buttons = buttons;
-    s->touch = touch;
-    if (s->wl.pointer) for (unsigned i = 0; i <= BTN_TASK - BTN_LEFT; i++)
-        if ((before ^ after) & (1u << i)) zwlr_virtual_pointer_v1_button(s->wl.pointer, t, BTN_LEFT + i, (after >> i) & 1u);
-}
-
-static void scroll_stop(struct sender *s, uint32_t t)
-{
-    if (s->wl.pointer && s->scroll_axes) {
-        zwlr_virtual_pointer_v1_axis_source(s->wl.pointer, s->scroll_source);
-        for (unsigned axis = 0; axis < 2; axis++)
-            if (s->scroll_axes & (1u << axis)) zwlr_virtual_pointer_v1_axis_stop(s->wl.pointer, t, axis);
-    }
-    s->scroll_axes = 0;
-}
-
-static void release_input(struct sender *s, uint32_t t)
-{
-    s->released += (unsigned)s->nkeys + (unsigned)__builtin_popcount(s->buttons) + (s->touch >= 0);
-    if ((s->buttons || s->touch >= 0 || s->scroll_axes) && s->positioned && !s->relative)
-        move_to(s, t, s->pointer_x, s->pointer_y);
-    apply_buttons(s, t, 0, -1);
-    scroll_stop(s, t);
-    if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
-    if (s->wl.keyboard) {
-        for (size_t i = 0; i < s->nkeys; i++) {
-            size_t k = 0;
-            while (k < i && s->keys[k].injected != s->keys[i].injected) k++;
-            if (k == i) zwp_virtual_keyboard_v1_key(s->wl.keyboard, t, s->keys[i].injected, 0);
-        }
-    }
-    s->wl.held = 0;
-    send_modifiers(s);
-    s->nkeys = 0;
-}
-
-/* One scroll. Left and up are positive on the wire, right and down on Wayland's axes. */
-static void scroll_by(struct sender *s, uint32_t t, uint32_t source, double left, double up)
-{
-    const double delta[] = { [WL_POINTER_AXIS_VERTICAL_SCROLL] = -up, [WL_POINTER_AXIS_HORIZONTAL_SCROLL] = -left };
-    struct zwlr_virtual_pointer_v1 *pointer = s->wl.pointer;
-    if (s->scroll_axes && s->scroll_source != source) {
-        scroll_stop(s, t);
-        if (pointer) zwlr_virtual_pointer_v1_frame(pointer);
-    }
-    s->scroll_source = source;
-    if (pointer) zwlr_virtual_pointer_v1_axis_source(pointer, source);
-    for (unsigned axis = 0; axis < COUNT(delta); axis++) {
-        if (!delta[axis]) continue;
-        /* A wheel's whole steps are also counted as such, for programs that go by them. */
-        const double steps = source == WL_POINTER_AXIS_SOURCE_WHEEL ? delta[axis] / WHEEL_STEP : 0;
-        int whole = (int)(steps + (steps < 0 ? -0.5 : 0.5));
-        if (steps - whole > 0.01 || steps - whole < -0.01) whole = 0;
-        s->scrolled[axis] += delta[axis];
-        s->wheel_steps[axis] += whole;
-        if (source != WL_POINTER_AXIS_SOURCE_WHEEL) s->scroll_axes |= 1u << axis;
-        if (pointer && whole) zwlr_virtual_pointer_v1_axis_discrete(pointer, t, axis, wl_fixed_from_double(delta[axis]), whole);
-        else if (pointer) zwlr_virtual_pointer_v1_axis(pointer, t, axis, wl_fixed_from_double(delta[axis]));
-    }
 }
 
 /* There is no shared display (any more): stopped or gaming. Who views is told
@@ -1071,30 +1490,40 @@ static int desktop_gone(struct sender *s, const char *why)
     return queue_json(s, "{\"type\":\"unavailable\",\"reason\":\"%s\"}", why);
 }
 
-/* Process 1's words about the shared display (base_display_hold). A locked
- * computer shows nothing and takes no input; what was held is let go. */
+/* Process 1's words about what is in front and the lock (base_display_hold). A
+ * locked computer shows nothing and takes no input; what was held is let go. */
 static int hold_event(struct sender *s)
 {
-    char line[32];
+    char line[64];
     int r = read_line(s->hold, line, sizeof line);
     if (r <= 0) return r ? error("Process 1 no longer keeps the shared display running") : 0;
-    int gaming = !strcmp(line, "gaming");
+    int gaming = !strcmp(line, "gaming"); /* one before the view's screen: such a session cannot be shown */
     if (gaming || !strcmp(line, "stopped")) {
         (void)error(gaming ? "An exclusive gaming session has this computer" : "The shared display has ended or cannot start");
         return desktop_gone(s, line);
+    }
+    int front = base_text_index(fronts, 0, COUNT(fronts), line);
+    if (!strncmp(line, "error ", 6)) {
+        /* Or one that knows no such screen: an update has not replaced it yet. */
+        (void)error("Process 1 takes no screen for this view (%s): only the shared display is shown", line + 6);
+        front = FRONT_DESKTOP;
+    }
+    if (front > 0) {
+        if (front == (int)s->front) return 0;
+        release_input(s, (uint32_t)base_monotonic_ms());
+        s->front = (enum front)front;
+        if (!at_home(s)) assert_caps_lock(s); /* whoever had the seat meanwhile left its own */
+        show(s);
+        return follow_caps_lock(s);
     }
     int locked = !strcmp(line, "locked");
     if (!strcmp(line, "ready")) s->running = 1;
     if ((!locked && strcmp(line, "unlocked")) || locked == s->locked) return 0;
     s->locked = locked;
     if (s->phase != STREAMING) return 0;
-    if (locked) {
-        release_input(s, (uint32_t)base_monotonic_ms());
-        stop_capture(s);
-    } else {
-        assert_caps_lock(s); /* whoever had the seat meanwhile left its own */
-        if (!s->asked) start_capture(s);
-    }
+    if (locked) release_input(s, (uint32_t)base_monotonic_ms());
+    else assert_caps_lock(s);
+    show(s);
     return queue_screen_state(s);
 }
 
@@ -1120,11 +1549,40 @@ static int read_picture(struct json_object *j, struct picture *out)
     return 0;
 }
 
-/* An optional boolean: its value, 0 without it, -1 for anything else. */
-static int flag(struct json_object *j, const char *name)
+/* Keys that are this computer's own alone: the switch to another console
+ * (Ctrl+Alt+F1..F12, XF86Switch_VT_*) and SysRq. */
+static int guarded_key(const struct sender *s, uint32_t code, uint32_t sym, uint32_t mods)
 {
-    struct json_object *v = jobj_get(j, name);
-    return !v ? 0 : json_object_is_type(v, json_type_boolean) ? json_object_get_boolean(v) : -1;
+    const uint32_t both = KEYS_CTRL | KEYS_ALT;
+    uint32_t held = 0; /* the keys themselves */
+    for (size_t i = 0; i < s->nkeys; i++) {
+        const uint32_t key = s->keys[i].injected;
+        held |= key == KEY_LEFTCTRL || key == KEY_RIGHTCTRL ? KEYS_CTRL : key == KEY_LEFTALT || key == KEY_RIGHTALT ? KEYS_ALT : 0;
+    }
+    return code == KEY_SYSRQ || sym == XKB_KEY_Sys_Req || (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) ||
+           (((mods & both) == both || (s->mods & both) == both || held == both) &&
+            ((code >= KEY_F1 && code <= KEY_F10) || code == KEY_F11 || code == KEY_F12 ||
+             (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12)));
+}
+
+/* The key that types sym in this computer's layout with the modifiers held now
+ * (s->mods), which the virtual keyboard is told; else the one in code's place. */
+static uint32_t key_here(struct sender *s, uint32_t code, xkb_keysym_t sym)
+{
+    struct desktop *w = &s->wl;
+    if (!w->keysym_state) return code;
+    xkb_mod_mask_t mask = 0;
+    for (size_t k = 0; k < COUNT(w->mod_masks); k++) if (s->mods & (1u << k)) mask |= w->mod_masks[k];
+    /* The receiver's lock bits aren't the host's: only held modifiers travel, and capsLockToggle. */
+    xkb_state_update_mask(w->keysym_state, mask, 0, 0, 0, 0, 0);
+    w->held = mask;
+    send_modifiers(s);
+    if (!sym || xkb_state_key_get_one_sym(w->keysym_state, code + 8) == sym) return code;
+    struct xkb_keymap *map = xkb_state_get_keymap(w->keysym_state);
+    xkb_keycode_t lo = xkb_keymap_min_keycode(map), hi = xkb_keymap_max_keycode(map);
+    for (xkb_keycode_t k = lo < 9 ? 9 : lo; k <= hi && k <= KEY_MAX + 8; k++)
+        if (xkb_state_key_get_one_sym(w->keysym_state, k) == sym) return k - 8;
+    return code;
 }
 
 static int receive(void *data, const unsigned char *payload, size_t len)
@@ -1138,15 +1596,15 @@ static int receive(void *data, const unsigned char *payload, size_t len)
     int r = 0;
     s->last_rx = base_monotonic_ms();
     if (!type) r = -1;
-    else if (s->ssl && (!strcmp(type, "held") || !strcmp(type, "replaced"))) { /* the lobby of a receiver dialled */
+    else if (s->net.ssl && (!strcmp(type, "held") || !strcmp(type, "replaced"))) { /* the lobby of a receiver dialled */
         int held = !strcmp(type, "held");
         const char *name = jobj_str_strict(j, held ? "showing" : "by");
-        size_t n = name ? strlen(name) : 0;
+
         if (!name || !extdisplay_pair_name_valid(name, 0) || json_object_object_length(j) != 2 ||
             held != (s->phase < STARTING)) r = -1;
         if (!r && held) {
             /* TRANSLATORS: Leave the --request option name unchanged. */
-            if (n) fprintf(stderr, _("Receiver is showing %s; waiting (--request to take over)"), name);
+            if (*name) fprintf(stderr, _("Receiver is showing %s; waiting (--request to take over)"), name);
             /* TRANSLATORS: Leave the --request option name unchanged. */
             else fputs(_("Receiver is waiting to choose a host (--request to take over)"), stderr);
             fputc('\n', stderr);
@@ -1154,7 +1612,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 r = queue_frame(s, EXTDISPLAY_REQUEST_JSON, 0, 0);
             s->phase = HELD;
         } else if (!r) {
-            if (n) fprintf(stderr, _("Receiver switched to %s"), name);
+            if (*name) fprintf(stderr, _("Receiver switched to %s"), name);
             else fputs(_("Receiver switched to another host"), stderr);
             fputc('\n', stderr);
             s->closing = REPLACED;
@@ -1190,14 +1648,16 @@ static int receive(void *data, const unsigned char *payload, size_t len)
         if (json_object_object_length(j) != 1) r = error("Invalid frameShown from the receiver");
         else if (!s->frame_ack) r = error("Receiver sent frameShown without announcing frameAck in its hello");
         else if (!s->unacked) r = error("Receiver acknowledged more video frames than were sent");
-        else s->delay_ms = s->last_rx - s->taken[(s->frames - s->unacked--) % EXTDISPLAY_FRAME_WINDOW];
+        else picture_shown(s);
     } else if (s->phase < STARTING) {
         struct json_object *codecs = jobj_arr(j, "videoCaps");
-        s->frame_ack = flag(j, "frameAck");
-        s->resizable = flag(j, "displayConfig");
-        if (s->frame_ack < 0 || s->resizable < 0 || jobj_int_range(j, "pv", 3, 3, NULL) ||
+        const struct json_field flags[] = {
+            { "frameAck", JSON_F_BOOL, &s->frame_ack, 0, JSON_F_STRICT },
+            { "displayConfig", JSON_F_BOOL, &s->resizable, 0, JSON_F_STRICT },
+        };
+        if (jobj_decode_fields(j, flags, COUNT(flags)) || jobj_int_range(j, "pv", 3, 3, NULL) ||
             jobj_int_range(j, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, NULL) ||
-            read_picture(j, &s->want) < 0 || !codecs || extdisplay_hello_input_caps((const char *)payload, len, &s->caps) < 0)
+            read_picture(j, &s->want) < 0 || !codecs || strcmp(type, "hello") || extdisplay_input_caps(j, &s->caps) < 0)
             r = error("Invalid extended-display hello");
         for (size_t i = 0; !r && i < json_object_array_length(codecs); i++) {
             struct json_object *v = json_object_array_get_idx(codecs, i);
@@ -1207,6 +1667,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             else if (!strcmp(cname, "hevc") || !strcmp(cname, "hevc420") || !strcmp(cname, "hevc444"))
                 s->codecs |= EXTDISPLAY_VCAP_HEVC;
         }
+        s->sound = jobj_arr_has(jobj_arr(j, "audio"), EXTDISPLAY_SOUND_FORMAT);
         s->asked = 1;
         s->phase = STARTING;
     } else if (!strcmp(type, "displayConfig")) {
@@ -1216,7 +1677,6 @@ static int receive(void *data, const unsigned char *payload, size_t len)
         else {
             /* No picture of the old size goes out after an answer. A size still being
              * set up is answered here, in its turn, and gets no pictures. */
-            stop_capture(s);
             if (s->asked) {
                 const struct extdisplay_encode_cfg passed_over = fitted(s, s->config.codec);
                 r = queue_config(s, &passed_over);
@@ -1224,24 +1684,23 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             s->want = next;
             s->asked = 1;
             s->current = 0;
+            show(s);
         }
     } else if (!strcmp(type, "capsLockToggle")) {
-        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && s->phase == STREAMING && !s->locked) {
-            s->caps_lock = !s->caps_lock;
-            send_modifiers(s);
-            r = queue_caps_lock(s);
-        }
+        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && s->phase == STREAMING && !s->locked)
+            r = toggle_caps_lock(s, (uint32_t)s->last_rx);
     } else if (!strcmp(type, "closing")) s->closing = PEER_CLOSING;
     else if (!strcmp(type, "kf")) {
-        if (s->owed == OWE_NONE) s->wl.taken = s->last_rx; /* the last picture again, as the screen is now */
+        if (s->newest && s->owed == OWE_NONE) s->newest = s->last_rx; /* the last picture again, as the screen is now */
         s->owed = OWE_KEYFRAME;
     } else if (!strcmp(type, "ping") || !strcmp(type, "pong")) {
         int64_t t = 0;
         if (json_object_object_get_ex(j, "t", NULL)) r = jobj_int_range(j, "t", 0, INT64_MAX, &t);
         if (!r && !strcmp(type, "ping")) r = queue_json(s, "{\"type\":\"pong\",\"t\":%" PRId64 "}", t);
     } else if (!strcmp(type, "hello")) r = -1;
-    else if (s->phase == STREAMING && !s->locked) for (size_t i = 0; i < COUNT(input_names); i++) {
-        if (strcmp(type, input_names[i])) continue;
+    else if (s->phase == STREAMING && !s->locked && s->front != FRONT_UNKNOWN) {
+        int i = base_text_index(input_names, 0, COUNT(input_names), type);
+        if (i < 0) { json_object_put(j); return 0; }
         uint32_t t = (uint32_t)s->last_rx;
         switch (i) {
         case KEY: {
@@ -1253,27 +1712,12 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 !mapping || strcmp(mapping, "logical")) { r = -1; break; }
             /* Caps Lock itself comes as capsLockToggle where that was agreed on. */
             if (state == 2 || ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && sym == XKB_KEY_Caps_Lock)) break;
+            if (state && guarded_key(s, (uint32_t)code, (uint32_t)sym, (uint32_t)mods)) break;
             size_t ki = 0;
             while (ki < s->nkeys && (s->keys[ki].device != (uint32_t)dev || s->keys[ki].code != (uint32_t)code)) ki++;
             if ((!state && ki == s->nkeys) || (state && (ki < s->nkeys || s->nkeys == COUNT(s->keys)))) break;
-            uint32_t inject = (uint32_t)code;
-            if (s->wl.keyboard) {
-                xkb_mod_mask_t mask = 0;
-                for (size_t k = 0; k < COUNT(s->wl.mod_masks); k++) if (mods & (1u << k)) mask |= s->wl.mod_masks[k];
-                /* The receiver's lock bits aren't the host's: only held modifiers travel, and capsLockToggle. */
-                xkb_state_update_mask(s->wl.keysym_state, mask, 0, 0, 0, 0, 0);
-                if (state && sym && xkb_state_key_get_one_sym(s->wl.keysym_state, inject + 8) != (xkb_keysym_t)sym) {
-                    struct xkb_keymap *map = xkb_state_get_keymap(s->wl.keysym_state);
-                    xkb_keycode_t lo = xkb_keymap_min_keycode(map), hi = xkb_keymap_max_keycode(map);
-                    for (xkb_keycode_t k = lo < 9 ? 9 : lo; k <= hi && k <= KEY_MAX + 8; k++) {
-                        if (xkb_state_key_get_one_sym(s->wl.keysym_state, k) != (xkb_keysym_t)sym) continue;
-                        inject = k - 8;
-                        break;
-                    }
-                }
-                s->wl.held = mask;
-                send_modifiers(s);
-            }
+            s->mods = (uint32_t)mods;
+            uint32_t inject = key_here(s, (uint32_t)code, state ? (xkb_keysym_t)sym : 0);
             if (state) {
                 s->keys[ki].device = (uint32_t)dev;
                 s->keys[ki].code = (uint32_t)code;
@@ -1284,12 +1728,10 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 s->keys[ki] = s->keys[--s->nkeys];
             }
             r = 1;
-            if (s->wl.keyboard) {
-                int dup = 0;
-                for (size_t k = 0; k < s->nkeys; k++)
-                    if ((!state || k != ki) && s->keys[k].injected == inject) { dup = 1; break; }
-                if (!dup) zwp_virtual_keyboard_v1_key(s->wl.keyboard, t, inject, (uint32_t)state);
-            }
+            int dup = 0;
+            for (size_t k = 0; k < s->nkeys; k++)
+                if ((!state || k != ki) && s->keys[k].injected == inject) { dup = 1; break; }
+            if (!dup) press_key(s, t, inject, (int)state);
             break;
         }
         case TOUCH: {
@@ -1305,11 +1747,10 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 const char *state = jobj_str_strict(pt, "state");
                 int64_t id;
                 if (!state || jobj_int_range(pt, "id", 0, EXTDISPLAY_TOUCH_POINTS_MAX - 1, &id) || position(pt, &p[pi].x, &p[pi].y)) { r = -1; break; }
-                size_t k = 0;
-                while (k < COUNT(states) && strcmp(state, states[k])) k++;
-                if (k == COUNT(states)) { r = -1; break; }
+                int k = base_text_index(states, 0, COUNT(states), state);
+                if (k < 0) { r = -1; break; }
                 p[pi].id = (int)id;
-                p[pi].state = (int)k;
+                p[pi].state = k;
             }
             if (r < 0) break;
             for (size_t pi = 0; pi < count; pi++) {
@@ -1318,7 +1759,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 if (p[pi].state != EXTDISPLAY_TOUCH_CANCEL) move_to(s, t, p[pi].x, p[pi].y);
                 int touch = down ? p[pi].id : p[pi].state == EXTDISPLAY_TOUCH_MOVE ? s->touch : -1;
                 apply_buttons(s, t, s->buttons, touch);
-                if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
+                input_frame(s);
             }
             r = 1;
             break;
@@ -1329,26 +1770,14 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             else { release_input(s, t); r = 1; }
             break;
         }
-        case MOTION: {
+        case MOTION: case SCROLL: {
             double dx, dy;
-            if (!(s->caps & EXTDISPLAY_INPUT_MOTION)) break;
+            if (i == MOTION && !(s->caps & EXTDISPLAY_INPUT_MOTION)) break;
             if (number(j, "dx", -100000, 100000, &dx) || number(j, "dy", -100000, 100000, &dy)) { r = -1; break; }
-            /* The peer holds its pointer: until its next absolute position, buttons and scrolls stay where this leads. */
-            s->relative = 1;
-            if (s->wl.pointer) {
-                zwlr_virtual_pointer_v1_motion(s->wl.pointer, t, wl_fixed_from_double(dx * s->motion_scale),
-                                               wl_fixed_from_double(dy * s->motion_scale));
-                zwlr_virtual_pointer_v1_frame(s->wl.pointer);
-            }
-            r = 1;
-            break;
-        }
-        default: {
-            if (i == SCROLL) {
-                double dx, dy;
+            if (i == MOTION) move_by(s, t, dx, dy);
+            else {
                 int64_t phase, source;
-                if (number(j, "dx", -100000, 100000, &dx) || number(j, "dy", -100000, 100000, &dy) ||
-                    jobj_int_range(j, "phase", EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_CANCEL, &phase) ||
+                if (jobj_int_range(j, "phase", EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_CANCEL, &phase) ||
                     jobj_int_range(j, "source", EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_TOUCH, &source)) { r = -1; break; }
                 if (s->touch < 0) {
                     /* A local pointer can move the shared seat between remote events. */
@@ -1359,24 +1788,26 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                         source == EXTDISPLAY_SOURCE_FINGER || source == EXTDISPLAY_SOURCE_TOUCH ? WL_POINTER_AXIS_SOURCE_FINGER :
                         WL_POINTER_AXIS_SOURCE_CONTINUOUS, dx, dy);
                 }
-            } else {
-                uint32_t x, y;
-                int64_t button, state;
-                if (position(j, &x, &y) || (i == BUTTON && (jobj_int_range(j, "button", BTN_LEFT, BTN_TASK, &button) ||
-                                                            jobj_int_range(j, "state", 0, 1, &state)))) { r = -1; break; }
-                if (s->touch < 0 && (i == POINTER || !s->relative)) move_to(s, t, x, y);
-                if (i == BUTTON) {
-                    unsigned bit = 1u << (button - BTN_LEFT);
-                    apply_buttons(s, t, state ? s->buttons | bit : s->buttons & ~bit, s->touch);
-                }
             }
-            if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
+            goto pointer_frame;
+        }
+        case POINTER: case BUTTON: {
+            uint32_t x, y;
+            int64_t button = 0, state = 0;
+            if (position(j, &x, &y) || (i == BUTTON && (jobj_int_range(j, "button", BTN_LEFT, BTN_TASK, &button) ||
+                                                        jobj_int_range(j, "state", 0, 1, &state)))) { r = -1; break; }
+            if (s->touch < 0 && (i == POINTER || !s->relative)) move_to(s, t, x, y);
+            if (i == BUTTON) {
+                unsigned bit = 1u << (button - BTN_LEFT);
+                apply_buttons(s, t, state ? s->buttons | bit : s->buttons & ~bit, s->touch);
+            }
+        }
+        pointer_frame:
+            input_frame(s);
             r = 1;
             break;
         }
-        }
         if (r > 0 && s->options.synthetic) s->inputs[i]++;
-        break;
     }
     json_object_put(j);
     return r < 0 ? -1 : 0;
@@ -1388,11 +1819,12 @@ static void gamepad_step(struct sender *s, struct pollfd *fds, size_t n)
     int r = base_child_step(&s->gamepad, fds, n);
     if (!r) return;
     s->gamepad_out[strcspn(s->gamepad_out, "\r\n")] = '\0';
+    long long slot;
     if (r < 0 || !WIFEXITED(s->gamepad.status) || WEXITSTATUS(s->gamepad.status) ||
-        unsigned_arg(s->gamepad_out, 1, UINT16_MAX, &s->gamepad_slot)) {
+        (slot = base_parse_uint(s->gamepad_out, 1, UINT16_MAX, 0)) < 0) {
         const char *reason = *s->gamepad_err ? s->gamepad_err : r < 0 ? strerror(errno) : "no attachment slot received";
         fprintf(stderr, TAG ": warning: cannot attach gamepad (is periphd running?): %s; video continues\n", reason);
-    }
+    } else s->gamepad_slot = (unsigned)slot;
     base_child_close(&s->gamepad);
 }
 
@@ -1400,13 +1832,14 @@ static int read_stream(struct sender *s)
 {
     unsigned char buffer[16384];
     for (int i = 0; i < 16 && !s->closing; i++) {
-        ssize_t n = stream_io(s, buffer, sizeof buffer, 0);
-        if (n == STREAM_END) {
+        ssize_t n = base_tls_io_rw(&s->net, buffer, sizeof buffer, 0);
+        if (n == BASE_IO_EOF) {
             s->closing = STREAM_EOF;
-            return s->phase == WAIT_HELLO || extdisplay_parser_eof(&s->parser) < 0 ?
+            /* A local viewer that closes needs no more pictures; a receiver on the network ends what it asked for. */
+            return (s->net.ssl && s->tx.head) || s->phase == WAIT_HELLO || extdisplay_parser_eof(&s->parser) < 0 ?
                 error("Receiver closed an incomplete session") : 0;
         }
-        if (n <= 0) return (int)n;
+        if (n <= 0) return n < 0 ? tls_error("receive extended-display frame") : 0;
         if (extdisplay_parser_feed(&s->parser, buffer, (size_t)n, receive, s) < 0)
             return error("Malformed or unserviceable receiver frame");
     }
@@ -1425,26 +1858,28 @@ static int session_loop(struct sender *s)
 {
     struct desktop *w = &s->wl;
     int64_t hello_until = base_monotonic_ms() + HELLO_MS;
-    s->read_wait = POLLIN;
-    s->write_wait = POLLOUT;
     while (!s->closing && !s->stop) {
         enum stage stage = s->stage; /* advance can change it before failing */
         int r;
         /* Process 1 may report the display's end after Wayland does. */
         if ((w->display && wl_display_dispatch_pending(w->display) < 0 && error("Host Wayland connection failed")) ||
-            ((w->failed || (w->capturing && w->display && !w->capture.session)) &&
-             error("Host output capture or output was lost")) ||
-            ((r = advance(s)) < 0 && stage <= WAIT_OUTPUT)) {
+            ((w->failed || (w->capturing && !w->capture.session)) && error("Host output capture or output was lost")) ||
+            ((r = advance(s)) < 0 && stage <= WAIT_DEVICE)) {
             if (desktop_gone(s, "stopped") < 0) return -1;
             break;
         }
         if (r < 0) return -1;
         if (r > 0) continue;
-        if (send_owed(s) < 0) return -1;
-        enum { SIGNAL, STREAM, WAYLAND, HOLD, CONTROL, PANEL, CHILD };
+        if (send_newest(s) < 0) return -1;
+        enum { SIGNAL, STREAM, WAYLAND, HOLD, CONTROL, PANEL, ENCODER, SCREEN, SOUND, SOUND_SERVICE, KEYBOARD, CHILD };
         struct pollfd fds[CHILD + BASE_CHILD_POLL_MAX] = {
-            [SIGNAL] = { s->sig, POLLIN, 0 }, [STREAM] = { s->fd, 0, 0 }, [WAYLAND] = { -1, 0, 0 },
+            [SIGNAL] = { s->sig, POLLIN, 0 }, [STREAM] = { s->net.fd, 0, 0 }, [WAYLAND] = { -1, 0, 0 },
             [HOLD] = { s->hold, POLLIN, 0 }, [CONTROL] = { w->control, POLLIN, 0 }, [PANEL] = { s->panel, POLLIN, 0 },
+            [ENCODER] = { s->encoder ? extdisplay_encode_fd(s->encoder) : -1, POLLIN, 0 },
+            [SCREEN] = { s->source == SHOW_SCREEN ? s->screen.event : -1, POLLIN, 0 },
+            [SOUND] = { s->audio ? extdisplay_audio_fd(s->audio) : -1, POLLIN, 0 },
+            [SOUND_SERVICE] = { s->audio ? -1 : s->sound_watch, POLLIN, 0 },
+            [KEYBOARD] = { s->hands.link[KEYBOARD_HAND].fd, POLLIN, 0 },
         };
         int64_t now = base_monotonic_ms(), wake = hello_until;
         int timed = 0;
@@ -1452,7 +1887,7 @@ static int session_loop(struct sender *s)
             if (now >= hello_until) return error("Timed out waiting for receiver hello or lobby status");
         } else if (s->phase == STREAMING) {
             int at_limit = s->options.frames && s->frames == s->options.frames;
-            if (at_limit && !s->first) { s->closing = FRAME_LIMIT; break; }
+            if (at_limit && !s->tx.head) { s->closing = FRAME_LIMIT; break; }
             wake = s->last_rx + IDLE_MS;
             if (now >= wake) return error("No traffic from the receiver for 8 seconds");
             if (now >= s->next_ping) {
@@ -1460,19 +1895,16 @@ static int session_loop(struct sender *s)
                 s->next_ping = now + PING_MS;
             }
             if (s->next_ping < wake) wake = s->next_ping;
-            if (frame_waits(s)) wake = wake_by(wake, now, s->next_frame);
-            /* A new picture at the stream's rate, whether or not a frame may go now (a write
-             * or a full window): only the newest is kept, owed until it may. */
-            timed = w->capturing && s->timed && !at_limit &&
-                    (s->options.synthetic || (w->capture.done && !w->capture.frame));
+            if (picture_waits(s)) wake = wake_by(wake, now, s->next_frame);
+            /* --synthetic: a new picture at the stream's rate, whether or not one may go now. */
+            timed = s->source == SHOW_TEST && !at_limit;
             if (timed) wake = wake_by(wake, now, s->next_picture);
         }
         /* Held, or waiting for the picture: for as long as it takes. */
         int timeout = s->phase == HELD || s->phase == STARTING ? -1 : wake > now ? (int)(wake - now) : 0;
-        int retry_write = s->first && s->write_wait == POLLIN;
-        int retry_read = s->read_wait == POLLOUT;
-        fds[STREAM].events = retry_write ? POLLIN : retry_read ? POLLOUT : POLLIN | (s->first ? POLLOUT : 0);
-        int pending = !retry_read && s->ssl && SSL_pending(s->ssl) > 0;
+        int retry_write = s->tx.head && s->net.write_wait == POLLIN;
+        int pending;
+        const short wanted = fds[STREAM].events = base_tls_io_poll(&s->net, 1, s->tx.head != NULL, &pending);
         if (pending) timeout = 0;
         size_t nchild = 0;
         if (s->gamepad.phase != BC_DONE) {
@@ -1494,47 +1926,52 @@ static int session_loop(struct sender *s)
         if (s->stop) break;
         if (n < 0) return error("Polling extended-display session failed");
         gamepad_step(s, fds + CHILD, nchild);
-        /* The lock first: no input that comes with it is let in. */
+        /* The lock, and what is in front, first: no input that comes with them goes where it no longer belongs. */
         if (fds[HOLD].revents && hold_event(s) < 0) return -1;
         if (!s->closing && ((wl_result < 0 && error("Cannot read host Wayland events")) ||
                             (fds[CONTROL].revents && control_event(w) < 0)) && desktop_gone(s, "stopped") < 0) return -1;
         if (s->closing) break;
         if (fds[PANEL].revents) panel_event(s);
+        if (fds[KEYBOARD].revents && s->hands.link[KEYBOARD_HAND].fd >= 0 && keyboard_event(s) < 0) return -1;
+        if (fds[SOUND].revents && sound_event(s) < 0) return -1;
+        if (fds[SOUND_SERVICE].revents && base_inotify_name_changed(s->sound_watch, "pipewire-0")) open_sound(s);
+        if (fds[SCREEN].revents && s->source == SHOW_SCREEN && screen_drawn(&s->screen)) offer(s, base_monotonic_ms());
+        if (fds[ENCODER].revents && encoded(s) < 0) return -1;
         /* Read first on ordinary readiness so kf/input precede the next frame. */
         short ready = fds[STREAM].revents;
         if (ready & POLLNVAL) return error("Extended-display socket was lost");
-        if (retry_write && (pending || (ready & (POLLIN | POLLHUP | POLLERR))) && write_stream(s) < 0) return -1;
-        if ((!s->first || s->write_wait != POLLIN) &&
-            (pending || (ready & (s->read_wait | POLLHUP | POLLERR))) && read_stream(s) < 0) return -1;
+        if (retry_write && (ready & (POLLIN | POLLHUP | POLLERR)) && write_stream(s) < 0) return -1;
+        short read_events = s->net.read_wait ? s->net.read_wait : POLLIN;
+        if (s->net.write_wait != POLLIN &&
+            (pending || (ready & (read_events | POLLHUP | POLLERR))) && read_stream(s) < 0) return -1;
         if (s->closing) break;
-        if (s->first && s->write_wait == POLLOUT && s->read_wait != POLLOUT && (ready & POLLOUT) &&
-            write_stream(s) < 0) return -1;
-        /* Unless the capture has stopped meanwhile (a new size, the lock). */
-        if (!timed || !w->capturing || base_monotonic() < s->next_picture) continue;
-        s->next_picture = turn_after(s, s->next_picture);
-        if (!s->options.synthetic) wl_capture_next_frame(&w->capture); /* capture_ready sends or keeps it */
-        else if (make_picture(s) < 0) return -1;
+        /* What has come up only now is tried at once. */
+        if (s->tx.head && s->net.write_wait != POLLIN && s->net.read_wait != POLLOUT &&
+            ((ready & POLLOUT) || !(wanted & POLLOUT)) && write_stream(s) < 0) return -1;
+        if (timed && s->source == SHOW_TEST && base_monotonic() >= s->next_picture) {
+            s->next_picture = turn_after(s->next_picture, 1.0 / s->config.fps);
+            s->pictures++;
+            offer(s, base_monotonic_ms());
+        }
     }
     if (s->closing == REPLACED) return 0;
     if (s->phase != STREAMING && !s->stop && s->closing != NO_DESKTOP)
         return error("Receiver closed before the video stream started");
-    if (s->closing == STREAM_EOF) return 0;
-
-    if (s->phase >= STARTING || s->closing == NO_DESKTOP) {
+    if (s->closing != STREAM_EOF && (s->phase >= STARTING || s->closing == NO_DESKTOP)) {
         const char *end = s->stop ? "{\"type\":\"release\"}" : "{\"type\":\"closing\"}";
         struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 350 };
-        if (s->closing != NO_DESKTOP && queue_frame(s, end, 0, 0) < 0) return -1;
+        if (s->closing != NO_DESKTOP && queue_frame(s, end, 0, CONTROL_FRAME) < 0) return -1;
         /* Preserve any in-flight write; a latched stop must not prevent the final write. */
-        while (s->first) {
+        while (s->tx.head) {
             if (write_stream(s) < 0) return s->closing == PEER_CLOSING ? 0 : -1;
-            if (!s->first || s->closing == STREAM_EOF) break;
-            struct pollfd p = { s->fd, s->write_wait, 0 };
+            if (!s->tx.head) break;
+            struct pollfd p = { s->net.fd, s->net.write_wait, 0 };
             int left = base_deadline_left_ms(&d);
             if (left <= 0 || poll(&p, 1, left) <= 0)
                 return s->closing == PEER_CLOSING ? 0 : error("Cannot flush %s frame", s->stop ? "release" : "closing");
         }
     }
-    if (s->ssl) (void)SSL_shutdown(s->ssl);
+    if (s->net.ssl) (void)SSL_shutdown(s->net.ssl);
     return s->closing == NO_DESKTOP ? -1 : 0;
 }
 
@@ -1545,10 +1982,10 @@ static int pair_write(struct sender *s, const char *json, const struct base_dead
     ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json), sent = 0;
     if (n < 0) return error("Cannot encode a pairing frame");
     while (sent < n) {
-        ssize_t w = send(s->fd, frame + sent, (size_t)(n - sent), MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t w = send(s->net.fd, frame + sent, (size_t)(n - sent), MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w > 0) sent += w;
         else if (w < 0 && errno != EAGAIN && errno != EINTR) break;
-        else if (wait_socket(s, s->fd, POLLOUT, deadline) < 0) break;
+        else if (wait_socket(s, s->net.fd, POLLOUT, deadline) < 0) break;
     }
     if (sent == n) return 0;
     return s->stop ? -1 : error("cannot send to the receiver: %s", strerror(errno));
@@ -1558,25 +1995,21 @@ static int pair_write(struct sender *s, const char *json, const struct base_dead
 static struct json_object *pair_read(struct sender *s, const struct base_deadline *deadline)
 {
     unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX];
-    size_t want = sizeof(uint32_t), got = 0;
-    while (got < want) {
-        ssize_t n = recv(s->fd, frame + got, want - got, MSG_DONTWAIT);
-        if (n > 0 && (got += (size_t)n) == sizeof(uint32_t) && want == sizeof(uint32_t)) {
-            uint32_t length;
-            memcpy(&length, frame, sizeof length);
-            length = ntohl(length);
-            if (!length || length > EXTDISPLAY_PAIR_FRAME_MAX) break;
-            want += length;
-        } else if ((!n || (n < 0 && errno == ECONNRESET)) && !got) {
+    struct base_be_framer f = {0};
+    int done = 0;
+    while (!done) {
+        ssize_t n = base_tls_io_rw(&s->net, frame + f.used, base_be_frame_want(&f), 0);
+        if (n > 0) done = base_be_frame_take(&f, frame, (size_t)n, 1, EXTDISPLAY_PAIR_FRAME_MAX);
+        else if ((n == BASE_IO_EOF || n == BASE_IO_LOST) && !f.used) {
             error("The pairing window on the receiver closed");
             return NULL;
-        } else if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) break;
-        else if (n < 0 && wait_socket(s, s->fd, POLLIN, deadline) < 0) {
+        } else if (n != BASE_IO_AGAIN) break;
+        else if (wait_socket(s, s->net.fd, POLLIN, deadline) < 0) {
             if (!s->stop) error("%s", errno == ETIMEDOUT ? "The receiver did not answer the pairing in time" : strerror(errno));
             return NULL;
         }
     }
-    struct json_object *o = got == want ? extdisplay_pair_parse(frame + sizeof(uint32_t), want - sizeof(uint32_t), NULL, 0) : NULL;
+    struct json_object *o = done > 0 ? extdisplay_pair_parse(frame + sizeof(uint32_t), f.size - sizeof(uint32_t), NULL, 0) : NULL;
     if (!o) error("The receiver sent an invalid pairing frame");
     else if (!strcmp(jobj_str_strict(o, "type"), "pair-refused")) {
         const char *reason = json_object_object_length(o) == 2 ? jobj_str_strict(o, "reason") : NULL;
@@ -1631,8 +2064,7 @@ static void offer_resolved(AvahiSServiceResolver *r, AvahiIfIndex interface, Ava
         n && avahi_string_list_get_size(n) == 2 + sizeof hex - 1) {
         memcpy(hex, avahi_string_list_get_text(n) + 2, sizeof hex - 1);
         hex[sizeof hex - 1] = '\0';
-        l->found = strspn(hex, "0123456789abcdef") == sizeof hex - 1 &&
-                   base_hex_decode(hex, l->nonce, EXTDISPLAY_BROKER_NONCE_BYTES) == 0;
+        l->found = base_hex_decode_lower(hex, l->nonce, EXTDISPLAY_BROKER_NONCE_BYTES) == 0;
     }
     avahi_s_service_resolver_free(r);
 }
@@ -1770,9 +2202,7 @@ static int pair_with(struct sender *s)
         return error("No printable host name to pair as; use --name NAME");
     if (!s->options.nonce) {
         if (pair_offer(s, nonce) < 0) return -1;
-    } else if (strlen(s->options.nonce) != 2 * sizeof nonce ||
-               strspn(s->options.nonce, "0123456789abcdef") != 2 * sizeof nonce ||
-               base_hex_decode(s->options.nonce, nonce, sizeof nonce) < 0)
+    } else if (base_hex_decode_lower(s->options.nonce, nonce, sizeof nonce) < 0)
         return error("--pair-nonce needs the 32 lowercase hexadecimal digits of the receiver's n");
     int bad = !fgets(line, sizeof line, stdin);
     line[strcspn(line, "\r\n")] = '\0';
@@ -1800,34 +2230,17 @@ static int load_credentials(struct sender *s)
         return r < 0 ? error("Pairing code must be a 26-symbol Base32 PSK") : 0;
     }
     /* Only an absent record permits the other layout, not a broken/denied record. */
-    static const char *const forms[] = { "%s/peers/%s.json", "%s/client/%s/peer.json" };
-    char path[PATH_MAX], text[8192];
-    int fd = -1;
-    for (size_t i = 0; i < COUNT(forms); i++) {
-        if ((size_t)snprintf(path, sizeof path, forms[i], o->peers, o->peer) >= sizeof path)
-            return error("Peer record path is too long");
-        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        if (fd >= 0 || errno != ENOENT) break;
-    }
-    if (fd < 0) return error("cannot open peer record %s: %s", path, strerror(errno));
-    ssize_t n = base_read_regular_fd(fd, text, sizeof text);
-    close(fd);
-    struct json_object *obj = n > 0 ? jobj_parse_strict(text, (size_t)n, 16, 1) : NULL;
-    OPENSSL_cleanse(text, sizeof text);
-    if (!obj) return error("Peer record is not readable JSON");
-    const char *identity = jobj_str_strict(obj, "extdisplay_identity");
-    const char *hex = jobj_str_strict(obj, "extdisplay_psk_hex");
-    int valid = identity && *identity && strlen(identity) <= PSK_MAX_IDENTITY_LEN &&
-                hex && base_hex_decode(hex, s->credentials.psk, sizeof s->credentials.psk) == 0;
-    if (hex) OPENSSL_cleanse((char *)hex, strlen(hex));
-    json_object_put(obj);
-    return valid ? 0 : error("Peer record needs an extended-display identity and a 16-byte hexadecimal PSK");
+    int rc = base_peer_lookup_store(o->peers, o->peer, BASE_PEER_PSK, 0, NULL,
+                                    s->credentials.psk, sizeof s->credentials.psk, NULL);
+    return rc == 0 ? 0 : error("cannot read credential for peer %s under %s: %s", o->peer, o->peers, strerror(errno));
 }
 
 int main(int argc, char **argv)
 {
-    struct sender s = { .fd = -1, .sig = -1, .hold = -1, .panel = -1, .locked = -1, .touch = -1, .motion_scale = 1,
-                        .delay_ms = -1, .wl.control = -1, .gamepad.phase = BC_DONE };
+    struct sender s = { .net.fd = -1, .sig = -1, .hold = -1, .panel = -1, .locked = -1, .touch = -1, .motion_scale = 1,
+                        .delay_ms = -1, .wl.control = -1, .gamepad.phase = BC_DONE, .front = FRONT_DESKTOP, .sound_watch = -1,
+                        .screen = { .memfd = -1, .event = -1 }, .pace.window = EXTDISPLAY_FRAME_WINDOW };
+    for (int i = 0; i < HANDS; i++) s.hands.link[i].fd = -1;
     static const struct option opts[] = {
         { "peer", required_argument, NULL, 'p' }, { "code", required_argument, NULL, 'c' },
         { "output", required_argument, NULL, 'o' }, { "codec", required_argument, NULL, 'v' },
@@ -1843,7 +2256,7 @@ int main(int argc, char **argv)
     struct options *o = &s.options;
     o->peers = "/etc/locachy/peers";
     int opt, r = 0;
-    unsigned fd = 0;
+    long long fd, number_arg;
     while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
         switch (opt) {
         case 'p': o->peer = optarg; break;
@@ -1865,16 +2278,17 @@ int main(int argc, char **argv)
         case 'V': o->viewer = optarg; break;
         /* Descriptors: the viewer's stream, the panel, and (tests) a display hold in place of process 1's. */
         case 'S': case 'C': case 'H':
-            if (unsigned_arg(optarg, 3, INT_MAX, &fd) ||
+            if ((fd = base_parse_uint(optarg, 3, INT_MAX, 0)) < 0 ||
                 !base_socket_is((int)fd, AF_UNIX, opt == 'S' ? SOCK_STREAM : SOCK_SEQPACKET)) r = -1;
             else {
                 (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC);
-                *(opt == 'S' ? &s.fd : opt == 'C' ? &s.panel : &s.hold) = (int)fd;
+                *(opt == 'S' ? &s.net.fd : opt == 'C' ? &s.panel : &s.hold) = (int)fd;
             }
             break;
         case 'n': case 'R':
-            if (unsigned_arg(optarg, 0, UINT_MAX, opt == 'n' ? &o->frames : &o->rate)) r = -1;
-            else o->synthetic = 1;
+            number_arg = base_parse_uint(optarg, 0, UINT_MAX, 0);
+            if (number_arg < 0) r = -1;
+            else { *(opt == 'n' ? &o->frames : &o->rate) = (unsigned)number_arg; o->synthetic = 1; }
             break;
         case 's': o->synthetic = 1; break;
         case 'h': r = 1; break;
@@ -1882,7 +2296,7 @@ int main(int argc, char **argv)
         }
         if (r) break;
     }
-    const int streaming = s.fd >= 0;
+    const int streaming = s.net.fd >= 0;
     if (!r && streaming) {
         /* The connection is made and authenticated already. */
         if (argc != optind || o->peer || o->code || o->pair || o->nonce || o->name || o->gamepad || o->request || o->peers_given ||
@@ -1891,28 +2305,14 @@ int main(int argc, char **argv)
         /* Pairing only pairs: the code comes from standard input, never argv. */
         int pairing = o->pair != NULL;
         if (argc - optind != 1 || !!o->peer + !!o->code + pairing != 1 || (o->gamepad && !o->peer) ||
-            (o->peer && !base_valid_app_name(o->peer, 0)) || o->viewer || s.panel >= 0 ||
+            (o->peer && !base_peer_id_valid(o->peer)) || o->viewer || s.panel >= 0 ||
             (o->output && (!*o->output || o->synthetic)) ||
             (o->name && !extdisplay_pair_name_valid(o->name, 1)) || (o->nonce && !pairing) ||
             (pairing && (strcmp(o->pair, "-") || !o->peers_given || o->request || o->output || o->synthetic))) r = -1;
         else {
-            const char *text = argv[optind], *host = text, *end = text + strlen(text), *port = NULL;
-            if (*host == '[') {
-                end = strchr(++host, ']');
-                if (!end || (end[1] && end[1] != ':')) r = -1;
-                else if (end[1]) port = end + 2;
-            } else {
-                const char *colon = strchr(host, ':');
-                if (colon && !strchr(colon + 1, ':')) { end = colon; port = colon + 1; }
-            }
-            size_t n = !r ? (size_t)(end - host) : 0;
-            unsigned port_num = EXTDISPLAY_BROKER_PORT;
-            if (!r && (!n || n >= sizeof o->host || (port && unsigned_arg(port, 1, UINT16_MAX, &port_num)))) r = -1;
-            if (!r) {
-                memcpy(o->host, host, n);
-                o->host[n] = '\0';
-                snprintf(o->port, sizeof o->port, "%u", (unsigned)(uint16_t)port_num);
-            }
+            unsigned port;
+            if (base_net_endpoint(argv[optind], EXTDISPLAY_BROKER_PORT, 1, o->host, sizeof o->host, &port)) r = -1;
+            else snprintf(o->port, sizeof o->port, "%u", (unsigned)(uint16_t)port);
         }
     }
     if (r) {
@@ -1928,15 +2328,16 @@ int main(int argc, char **argv)
     }
     if (s.options.name && (s.options.pair || s.options.peers_given))
         base_copy_z(s.host_name, sizeof s.host_name, s.options.name);
+    /* A view is the only screen and loudspeaker unless the settings say otherwise; an extended display is one
+     * more, and its receiver takes EXTDISPLAY_FRAME_WINDOW pictures. The stream to the broker holds as little
+     * back as the network's sockets do (the kernel doubles this, for what it keeps beside the bytes). */
+    char screens[16];
+    (void)rc_get("extdisplay_send_screens", screens, sizeof screens);
+    s.extend = !streaming || !strcmp(screens, "extend");
+    s.pace.most = streaming ? EXTDISPLAY_VIEW_WINDOW_MAX : EXTDISPLAY_FRAME_WINDOW;
+    if (streaming) (void)setsockopt(s.net.fd, SOL_SOCKET, SO_SNDBUF, &(int){EXTDISPLAY_UNSENT_MAX / 2}, sizeof(int));
     /* Started without a terminal (by extdisplay): what is said here goes to the log. */
-    struct stat err;
-    if (fstat(STDERR_FILENO, &err) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == makedev(1, 3)) {
-        int kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
-        if (kmsg >= 0) {
-            (void)dup2(kmsg, STDERR_FILENO);
-            close(kmsg);
-        }
-    }
+    base_kmsg_redirect();
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return error("Cannot set up signal handling") < 0;
     const int sigs[] = { SIGINT, SIGTERM };
     s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
@@ -1945,8 +2346,12 @@ int main(int argc, char **argv)
     else r = !streaming && (load_credentials(&s) < 0 || connect_tls(&s) < 0) ? -1 : session_loop(&s);
     struct desktop *w = &s.wl;
     release_input(&s, (uint32_t)base_monotonic_ms());
+    report(&s);
+    extdisplay_audio_close(s.audio);
+    close_encoder(&s); /* before the pictures it reads */
+    hands_close(&s.hands);
     if (w->display) {
-        wl_capture_free(&w->capture);
+        stop_capture(w);
         if (w->keyboard) zwp_virtual_keyboard_v1_destroy(w->keyboard);
         if (w->pointer) zwlr_virtual_pointer_v1_destroy(w->pointer);
         while (w->outputs) {
@@ -1958,19 +2363,20 @@ int main(int argc, char **argv)
         (void)wl_display_flush(w->display);
         wl_display_disconnect(w->display);
     }
-    /* The virtual output goes with its connection, and the shared display may rest again without the hold. */
+    /* The virtual output goes with its connection; with the hold the view's screen goes, and the
+     * shared display may rest again. */
     base_close(w->control);
     base_close(s.hold);
     base_close(s.panel);
+    base_close(s.sound_watch);
     xkb_state_unref(w->keysym_state);
-    wl_image_free(&w->image);
-    wl_image_free(&w->scaled);
-    extdisplay_encode_close(s.encoder);
-    while (s.first) remove_frame(&s);
+    screen_close(&s.screen);
+    wl_image_free(&s.copy);
+    base_tx_clear(&s.tx);
     extdisplay_parser_clear(&s.parser);
-    SSL_free(s.ssl);
+    SSL_free(s.net.ssl);
     OPENSSL_cleanse(s.credentials.psk, sizeof s.credentials.psk);
-    if (s.fd >= 0) close(s.fd);
+    if (s.net.fd >= 0) close(s.net.fd);
     if (s.sig >= 0) close(s.sig);
     /* An attach racing with closing may already have obtained its slot. Let
      * the bounded command finish so that slot can also be detached. */

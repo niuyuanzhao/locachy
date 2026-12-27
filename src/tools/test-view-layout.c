@@ -58,7 +58,7 @@ int main(void)
         for (int i = 0; i < 2; i++) {
             double X, Y, px, py;
             vl_page_to_screen(&cp, &it[i], pw[i], ph[i], 120, 40, 0, 0, 300, 200, &X, &Y);
-            assert(vl_screen_to_page(&cp, 2, it, pw, ph, 120, 40, 0, 0, (int)X, (int)Y, 1, &px, &py) == i);
+            assert(vl_screen_to_page(&cp, 2, it, pw, ph, 120, 40, 0, 0, (int)X, (int)Y, PAGE_NEAREST, &px, &py) == i);
             assert(fabs(px - 300) <= 2 / it[i].zoom && fabs(py - 200) <= 2 / it[i].zoom);
         }
     }
@@ -218,14 +218,14 @@ int main(void)
             for (int i = 0; i < 6; i++) {
                 double X, Y;
                 vl_page_to_screen(&p, &it[i], pw[i], ph[i], 300, 50, sx, sy, 200.25, 333.5, &X, &Y);
-                int page = vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, (int)floor(X), (int)floor(Y), 0,
+                int page = vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, (int)floor(X), (int)floor(Y), PAGE_HIT,
                                              &px, &py);
                 assert(page == i && near(px, 200.25, 1 / 1.3) && near(py, 333.5, 1 / 1.3));
             }
             /* Between the pages: on none, or (nearest) on the nearest one. */
             int gap_y = 50 - sy + it[2].y - 3;
-            assert(vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, 300 - sx + it[2].x + 5, gap_y, 0, &px, &py) < 0);
-            int page = vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, 300 - sx + it[2].x + 5, gap_y, 1, &px, &py);
+            assert(vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, 300 - sx + it[2].x + 5, gap_y, PAGE_HIT, &px, &py) < 0);
+            int page = vl_screen_to_page(&p, 6, it, pw, ph, 300, 50, sx, sy, 300 - sx + it[2].x + 5, gap_y, PAGE_NEAREST, &px, &py);
             assert(page == 2 && py >= 0);
         }
     }
@@ -279,6 +279,23 @@ int main(void)
     for (int k = 0; k < 4; k++) total -= e[drop[k]].bytes;
     assert(total + 50 <= 65 && drop[3] == 2);
     puts("PASS cache: the byte bound kept, least recently used dropped first, what is on the screen kept");
+    /* Safe local addressing for extreme aspect ratios; reject a layout whose
+     * combined rows do not fit instead of returning wrapped coordinates. */
+    p = params(800, 600, 0, 0, VL_FIT_WIDTH, 1);
+    pw[0] = .01f; ph[0] = 1000000;
+    assert(vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh) == 0);
+    assert(it[0].w >= 1 && it[0].h <= VL_RASTER_EDGE && fh > 0);
+    const int large = 3000;
+    struct vl_item *many = calloc(large, sizeof *many);
+    float *dims = calloc(large, sizeof *dims);
+    assert(many && dims);
+    for (int i = 0; i < large; i++) dims[i] = VL_RASTER_EDGE;
+    p = params(800, 600, 0, 0, VL_FIXED, 1);
+    assert(vl_layout_crop(&p, large, dims, dims, NULL, many, &fw, &fh) < 0 && !fw && !fh);
+    p.paged = 1;
+    assert(vl_layout_crop(&p, large, dims, dims, NULL, many, &fw, &fh) == 0 && fh == VL_RASTER_EDGE + 12);
+    free(many); free(dims);
+    puts("PASS layout bounds the raster before conversion and rejects unrepresentable continuous row totals");
     puts("ALL PASSED");
     return 0;
 }

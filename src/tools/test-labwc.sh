@@ -7,11 +7,11 @@
 # results go to standard output; the programs' output goes to files in $out.
 #   1. locachy-0 (labwc-control) hides the privileged interfaces
 #   2. "show NAME" raises a minimized window of container NAME; "focused"
-#      names the container of the focused window
+#      names the container of the focused window; "raise" takes an app id too
 #   3. monitors.conf: fractional scales and placement, applied at start, on
 #      request, and by itself when the file changes; an output for a view:
-#      its mode and exact frame rate, the only screen while its client lives,
-#      and the others as they were once that is killed
+#      its mode and exact frame rate, no work while nothing changes, the only
+#      screen while its client lives, and the others as they were once that is killed
 #   4. locachy-bar: Ctrl+Space, "nihao" + 1 types its first candidate into a plain
 #      wl_keyboard client without resizing it; back in direct mode nothing is
 #      grabbed; released (home on screen) it ignores keys; key_home while
@@ -33,9 +33,9 @@
 #      with this LOCachy and labwc-locachy installed, the keys as they come
 #      with it, unlocked, with no program open; LOCACHY_TEST_PASSWORD is its
 #      user's password (letters and digits), without it the lock is left out.
-#      A stand-in for the program that sends the desktop (test-labwc-vout.c)
-#      is on the screen, a view holds the desktop, and keyboard and mouse work
-#      there without its screens
+#      A stand-in for the program that sends the picture (test-labwc-vout.c)
+#      is on the screen, a view's screen beside it, and keyboard and mouse work
+#      in what is in front there: home, a direct program, the desktop
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=/tmp/locachy-labwc-test
@@ -114,11 +114,18 @@ screens_part() {
         done
     }
     home_key() { key +125 1 -125; }
-    held() { [ "$(grep "^hold" panel.log | tail -n 1)" = "hold $1" ]; }
+    keys_are() { [ "$(grep "^keys" panel.log | tail -n 1)" = "keys $1" ]; }
+    here() { keys_are here; }
+    there() { keys_are there; }
+    front() { [ "$(grep "^front" view.out | tail -n 1)" = "front $1" ]; }
     # What gets the input opens its devices then: what is typed at once is nobody's.
-    to_panel() { home_key; waits 3 held 2 || return 1; sleep 0.5; }
-    to_desktop() { key 28; waits 3 held 3 || return 1; sleep 1; }
+    desktop() { ask testdesktop; waits 20 front desktop || return 1; sleep 1; }
+    leave() { home_key; waits 3 front host || return 1; sleep 0.5; } # from the desktop there: home there
+    to_panel() { home_key; waits 3 here || return 1; sleep 0.5; } # from home there
+    to_view() { key 28; waits 3 there || return 1; sleep 0.5; }
     shown() { grep -c "^shown" panel.log; }
+    pictures() { grep -c "^picture" view.out; }
+    more() { [ "$($1)" -gt "$2" ]; }
     typed() { grep -qx "$1" typed; }
     has() { grep -q "$2" "$1"; }
     unlocked() { [ ! -e /run/locachy/locked ]; }
@@ -153,19 +160,22 @@ screens_part() {
     tidy() {
         [ -z "$forced" ] || echo detect >"$forced"
         exec 6>&- 7>&- 8>&- 9>&-
-        for p in $view $client $hold $(sed -n "s/^pid //p" panel.log | tail -n 1); do kill -KILL "$p" 2>/dev/null; done
+        for p in $view $client $hold $(sed -n "s/^pid //p" panel.log direct.log); do kill -KILL "$p" 2>/dev/null; done
         rm -f "$spool/.tmp-test" "$spool"/req-*-$$-test
         if [ -e rc.conf.before ]; then cp -p rc.conf.before $conf.test && mv $conf.test $conf; fi
     }
     trap tidy EXIT
 
     : >panel.log
+    : >direct.log
     cp -p $conf rc.conf.before
     cp test-labwc-vout extdisplay # the name of the program for links: its hold is taken by that
     cp -p $conf $conf.test
     {
         grep -v "^program_test" rc.conf.before
         echo "program_testpanel=\"$out/extdisplay --panel $out/panel.log\""
+        echo "program_testdirect=\"$out/test-labwc-vout --panel $out/direct.log\""
+        echo "program_testseat=\"/usr/local/bin/locachy-seat /usr/bin/true\""
         echo "program_testdesktop=\"/usr/local/bin/locachy-seat /usr/bin/labwc\""
     } >$conf.test
     mv $conf.test $conf
@@ -174,58 +184,79 @@ screens_part() {
     home_key
     home_key
 
-    echo "== 6. the desktop's input without screens"
+    echo "== 6. a view's screen"
     ask testpanel
     check "home starts the stand-in for the sending program" "waits 20 has panel.log ^shown"
     key 30 # a
-    check "asked for before a view, the keyboard stays there" "has panel.log '^key a' && ! has panel.log ^hold"
-    mark first
-    check "a view of the desktop opens behind it" view_open
-    check "keyboard and mouse go to the desktop with it" "waits 5 held 3"
-    client_open
-    key 48 # b
-    check "keys are typed there, and not on the panel" "waits 3 typed b && ! has panel.log '^key b'"
-    check "the desktop has the view's output and no other ($(names | tr '\n' ' '))" "[ \"\$(names)\" = EXTD-test ]"
+    check "the keyboard is there before a view" "has panel.log '^key a' && here"
+    check "a view opens" view_open
+    check "keyboard and mouse go to it, and home is in front there" "waits 5 there && waits 5 front host"
+    check "home is in its picture" "waits 5 has view.out '^picture 1000 600 [1-9]'"
     check "the screens show the panel's pictures, undisturbed ($(drawn_by | tr -s ' \t\n' ' '))" \
         "drawn_by | grep -q . && dark && [ \$(shown) = 1 ]"
 
-    check "Super+Esc: back to the panel, which stays on the screen" "to_panel && [ \$(shown) = 1 ]"
-    key 46 # c
-    check "keys are the panel's again, once each" "[ \$(grep -c '^key c' panel.log) = 1 ] && typed b"
-    check "Enter there: the desktop again" to_desktop
-    key 17 # w: Super+w is the overview's, if Super stayed down
-    check "no modifier stayed down in the desktop" "waits 3 typed bw"
-    check "it went to and fro once each" \
-        "[ \$(logged first 'keyboard and mouse: the desktop') = 2 ] && [ \$(logged first 'keyboard and mouse: extdisplay') = 1 ]"
+    ask testdirect
+    check "home starts a direct program there" "waits 20 has direct.log ^shown"
+    sleep 1
+    before=$(pictures)
+    key 48 # b
+    check "it has the keys, once each, and the panel none" "[ \$(grep -c '^key b' direct.log) = 1 ] && ! has panel.log '^key b'"
+    check "a letter changes the picture" "waits 3 more pictures $before"
+    echo "800 500 60000" >&8
+    check "a new size: the program there is given it, and draws in it" \
+        "waits 10 has view.out '^picture 800 500 [1-9]' && [ \$(grep -c ^shown direct.log) = 2 ] && front host && there && [ \$(shown) = 1 ]"
 
+    before=$(pictures)
+    home_key
+    check "Super+Esc: home there" "waits 3 more pictures $before && there"
+    check "at home: the panel, which stayed on the screen" "to_panel && [ \$(shown) = 1 ]"
+    key 46 # c
+    check "keys are the panel's again, once each" "[ \$(grep -c '^key c' panel.log) = 1 ] && ! has direct.log '^key c'"
+    home_key
+    check "Super+Esc there leads back" "waits 3 there"
+    to_panel
+    check "and so does its Enter" to_view
+    check "the keys went to and fro once each" \
+        "[ \"\$(grep ^keys panel.log | cut -d' ' -f2 | tr '\n' ' ')\" = 'here there here there here there ' ]"
+
+    mark seat
+    ask testseat
+    refused() { [ "$(logged seat 'it cannot run as a window')" = 1 ]; }
+    check "an exclusive session that is no window is refused there" "waits 10 refused && front host && there && dark"
+
+    check "the desktop opens there" desktop
+    client_open
+    key 17 # w: Super+w is the overview's, if Super stayed down
+    check "it has the keys, and no modifier stayed down" "waits 3 typed w && ! has panel.log '^key w' && ! has direct.log '^key w'"
+    check "it has the view's output and no other ($(names | tr '\n' ' '))" "[ \"\$(names)\" = EXTD-test ] && dark"
     mark search
     key +125 57 -125
     sleep 2
     check "Super+Space: one search, a window of the desktop" \
-        "[ \$(logged search 'init: window search:') = 1 ] && [ \$(logged search 'init: started search') = 0 ] && held 3"
+        "[ \$(logged search 'init: window search:') = 1 ] && [ \$(logged search 'init: started search') = 0 ] && front desktop"
     key 1
     sleep 1
     key +56 59 -56 # Alt+F1: the launcher, for which the bar takes the keyboard from everybody
     sleep 1
-    check "Super+Esc while the bar has the keyboard: the panel, not home" "to_panel && [ \$(shown) = 1 ]"
-    to_desktop
+    check "Super+Esc while the bar has the keyboard: home there, not the panel" "leave && sleep 1 && there"
+    desktop
     key 35 # h
-    check "the desktop's window has the keyboard afterwards" "waits 3 typed bwh"
+    check "the desktop's window has the keyboard afterwards" "waits 3 typed wh"
     key +33 # f stays down
-    to_panel
+    leave
     key -33
-    to_desktop
+    desktop
     key 34 # g
-    check "a key held down on the way to the panel is let go in the desktop" "waits 3 typed bwhfg"
+    check "a key held down on the way home is let go in the desktop" "waits 3 typed whfg"
 
     keyboard second 7
     sleep 2
     echo 50 >&7 # m
-    check "a keyboard that comes meanwhile types in the desktop" "waits 3 typed bwhfgm"
+    check "a keyboard that comes meanwhile types in the desktop" "waits 3 typed whfgm"
     exec 7>&-
     sleep 1
     key 49 # n
-    check "one that goes takes nothing along" "waits 3 typed bwhfgmn && held 3"
+    check "one that goes takes nothing along" "waits 3 typed whfgmn"
     mkfifo mouse.in
     python3 -I mouse.py <mouse.in 2>>client.log &
     exec 9>mouse.in
@@ -234,12 +265,14 @@ screens_part() {
     echo "40 30" >&9
     check "a mouse that comes meanwhile moves the desktop's pointer, not the panel's" \
         "waits 3 has view.out ^pointer && ! has panel.log ^pointer"
+    leave
     to_panel
     moved=$(grep -c ^pointer view.out)
     echo "40 30" >&9
     echo "40 30" >&9
-    check "and the panel's after Super+Esc" "waits 3 has panel.log ^pointer && [ \$(grep -c ^pointer view.out) = $moved ]"
-    to_desktop
+    check "and the panel's when the keyboard is there" "waits 3 has panel.log ^pointer && [ \$(grep -c ^pointer view.out) = $moved ]"
+    to_view
+    desktop
     mark output
     for c in /sys/class/drm/card*-*/status; do
         [ "$(cat "$c")" = disconnected ] || continue
@@ -251,8 +284,8 @@ screens_part() {
     if [ -n "$forced" ] && waits 10 refreshed; then
         sleep 1
         key 24 # o
-        check "a screen that comes is set up, and the desktop has the keyboard afterwards" \
-            "waits 3 typed bwhfgmno && [ \"\$(names)\" = EXTD-test ]"
+        check "a screen that comes is set up, and the desktop keeps the keyboard" \
+            "waits 3 typed whfgmno && [ \"\$(names)\" = EXTD-test ]"
     else
         echo "SKIP a screen that comes: no connector is free here, or its driver reports no change"
     fi
@@ -270,27 +303,23 @@ screens_part() {
         word "$LOCACHY_TEST_PASSWORD"
         key 28
         check "the password unlocks, and reached no window of the desktop" "waits 10 unlocked && typed $before"
-        again() { [ "$(logged lock "keyboard and mouse: the desktop")" = 1 ]; }
-        check "the desktop has the keyboard again" "waits 5 again"
-        sleep 1
+        sleep 2
         key 25 # p
-        check "and types" "waits 3 typed ${before}p"
+        check "the desktop has the keyboard again" "waits 3 typed ${before}p"
     else
         echo "SKIP the lock: LOCACHY_TEST_PASSWORD is not set"
     fi
 
     kill -KILL "$view"
-    check "the view is killed: the panel has the keyboard, and hears it" "waits 5 held 2"
+    check "the view is killed: the panel has the keyboard" "waits 5 here"
     sleep 0.5
     key 23 # i
-    check "and gets the keys" "waits 3 has panel.log '^key i'"
-    check "the next view opens" view_open
+    check "and gets the keys" "waits 3 has panel.log '^key i' && dark"
+    check "the next view opens, with home in front" "view_open && waits 5 front host && waits 5 there"
+    check "its desktop opens" desktop
     client_open
-    key 36 # j
-    check "and takes no key before the panel asks" "has panel.log '^key j' && held 2"
-    check "Enter: the desktop of the new view" to_desktop
     key 37 # k
-    check "which has the keys" "waits 3 typed k"
+    check "and has the keys" "waits 3 typed k"
 
     # The display kept without a view: with its screens it is as ever.
     python3 -I hold.py 2>>client.log &
@@ -298,7 +327,7 @@ screens_part() {
     sleep 1
     kill -KILL "$view"
     waits 3 no_view
-    to_panel
+    waits 5 here
     home_key
     ask testdesktop
     check "opened from home the desktop has the screens as ever" "waits 20 lit"
@@ -312,16 +341,15 @@ screens_part() {
     for how in only extend; do
         before=$(shown)
         ask testpanel
-        again() { [ "$(shown)" -gt "$before" ]; }
-        check "$how: a view after that opens behind the panel" "waits 20 again && view_open $how && dark"
-        check "$how: the desktop has the keyboard again" to_desktop
+        check "$how: a view after that opens beside the panel" "waits 20 more shown $before && view_open $how && waits 5 there && dark"
+        check "$how: the desktop is in front there" "desktop && dark"
         kill -0 "$view" && echo "800 500 60000" >&8
-        check "$how: a new size is answered" "waits 10 sized 800 500"
+        check "$how: a new size is answered" "waits 10 sized 800 500 && waits 3 front desktop"
         key 46 # c
         check "$how: the window from before has the keys" "waits 3 has typed 'c$' && dark"
         kill -KILL "$view"
         waits 3 no_view
-        to_panel
+        check "$how: the panel is in front when it ends" "waits 5 here && dark"
         home_key
         ask testdesktop
         check "$how: opened from home the desktop has its screens" "waits 20 lit"
@@ -332,14 +360,11 @@ screens_part() {
         waits 3 dark
     done
 
-    check "only: a view opens while home is on the screen" "view_open only && dark"
-    ask testdesktop
-    hides_physical() {
-        outputs | awk '$1 !~ /^EXTD-/ && $2 == 0 { hidden = 1 } END { exit !hidden }'
-    }
-    check "only: labwc has a physical head but the view is still its only output" "waits 20 hides_physical"
+    before=$(shown)
+    check "only: a view opens while home is on the screen: the panel is there now" "view_open only && waits 5 more shown $before && dark"
+    check "only: the desktop in front there has the view's output and no other" "desktop && [ \"\$(names)\" = EXTD-test ]"
     kill -KILL "$view"
-    check "only: the physical screen lights when the view ends in front" "waits 20 lit"
+    check "only: the view ends: the desktop goes on in front, on this computer's screen" "waits 20 lit"
     home_key
     waits 3 dark
 }
@@ -517,6 +542,8 @@ check "show demo -> ok shown 1 ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
 check "the minimized window was activated" "grep -q activated $out/window.out"
 reply=$(request "show other")
 check "a container without .desktop files is an error ($reply)" "[ \"\${reply%% *}\" = error ]"
+reply=$(request "raise locachy-test-window")
+check "raise finds a window by its app id too ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
 reply=$(request focused)
 check "focused -> ok demo ($reply)" "[ \"$reply\" = \"ok demo\" ]"
 kill $window
@@ -556,7 +583,7 @@ alone() { [ "$(state | grep -c "^HEADLESS-[12] 0 ")" = 2 ] && state | grep -q "^
 view() { : >$out/view.out; $out/test-labwc-vout "$@" >>$out/view.out 2>>$out/client.log & view=$!; }
 prints() { for i in $(seq 100); do grep -q "^$1" $out/view.out && return 0; kill -0 $view || return 1; sleep 0.1; done; return 1; }
 gone() { kill -KILL $view; wait $view 2>/dev/null; for i in $(seq 50); do same && return 0; sleep 0.1; done; return 1; }
-for rate in 60000 144000 240000; do
+for rate in 60000 90000 120000 144000 240000; do
     view EXTD-test only 1000 600 $rate 2
     check "a view at $((rate / 1000)) Hz gets that many frames, and no more" "prints \"rate .* ok\""
     check "it is the only screen" "alone 1000 600"
@@ -565,6 +592,10 @@ for rate in 60000 144000 240000; do
 done
 view EXTD-test only 8192 4608 240000
 check "the largest mode is taken" "prints \"mode ok\" && alone 8192 4608"
+sleep 1
+woken() { sed -n "s/^voluntary_ctxt_switches:[^0-9]*//p" /proc/$labwc/status; }
+idle() { local n=$(woken); sleep 2; n=$(($(woken) - n)); [ $n -le 10 ]; }
+check "nothing changes on it: the compositor sleeps" idle
 gone
 view EXTD-test extend 800 600 60000
 check "extend: beside the others" "prints \"mode ok\" && beside"

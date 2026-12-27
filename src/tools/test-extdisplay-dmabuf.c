@@ -56,6 +56,7 @@ static int mock_fcntl(int fd, int cmd, ...);
 #define monitor_conf(n, o) test_monitor_conf(n, o)
 #define monitor_internal test_monitor_internal
 #define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
+#define control_fd test_control_fd
 #include "../base/screen.c"
 #include "../base/monitor-modes.c"
 #undef monitor_profiles_select_sysfs

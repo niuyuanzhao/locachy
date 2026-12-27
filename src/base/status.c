@@ -25,7 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "base.h"
+#include "status.h"
+#include "control-center.h"
 #ifdef CONFIG_PIPEWIRE
 #include "audio.h"
 #endif
@@ -115,20 +116,14 @@ static void update_battery(void)
 /* A NULL level clears the channel; otherwise format its percentage and mute state. */
 static void audio_format_fields(int which, const int *level, int muted)
 {
-    if (!which) {
-        /* TRANSLATORS: status bar: keep short. */
-        if (level) {
-            snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), *level);
-            snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), *level);
-        } else {
-            snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
-            snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
-        }
-    } else {
-        /* TRANSLATORS: status bar: keep short. */
-        if (level) snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), *level);
-        else snprintf(fields.mic, sizeof fields.mic, "%s", _("Mic --"));
+    /* TRANSLATORS: status bar: keep short. */
+    int pct = level ? *level : 0;
+    if (which) {
+        snprintf(fields.mic, sizeof fields.mic, !level ? _("Mic --") : muted ? _("Mic muted") : _("Mic %d%%"), pct);
+        return;
     }
+    snprintf(cached_audio, sizeof cached_audio, !level ? _("Vol: --") : muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
+    snprintf(fields.volume, sizeof fields.volume, !level ? _("Vol --") : muted ? _("Vol muted") : _("Vol %d%%"), pct);
 }
 
 #ifdef CONFIG_PIPEWIRE
@@ -161,6 +156,11 @@ static const struct audio_node *pw_default_node(enum audio_node_kind kind)
 
 static void pw_apply_status_fields(void)
 {
+    if (!pw_audio.connected) {
+        audio_format_fields(0, NULL, 0);
+        fields.mic[0] = '\0';
+        return;
+    }
     for (int mic = 0; mic <= !!want_fields; mic++) {
         const struct audio_node *n = pw_default_node(mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
         audio_format_fields(mic, n ? &(int){ audio_node_volume_pct(&pw_audio, n) } : NULL,
@@ -633,13 +633,9 @@ static void poll_status(void)
     if (pw_audio.connected || audio_dirty || now - last_audio_poll >= 5.0) {
         last_audio_poll = now;
         audio_dirty = 0;
-        if (pw_audio.connected || pw_ensure_conn() == 0) {
-            pw_apply_status_fields();
-            pw_maybe_drop();
-        } else {
-            audio_format_fields(0, NULL, 0);
-            fields.mic[0] = '\0';
-        }
+        if (!pw_audio.connected) (void)pw_ensure_conn();
+        pw_apply_status_fields();
+        if (pw_audio.connected) pw_maybe_drop();
     }
 #endif
 #ifdef CONFIG_NETWORKMANAGER
@@ -847,21 +843,7 @@ int base_audio_set_default(const char *name)
     if (pw_ensure_conn() < 0) return -1;
     int rc = audio_set_default(&pw_audio, AUDIO_NODE_SINK, name);
     if (rc == 0) {
-        (void)audio_sync_wait(&pw_audio, 150);
-        int64_t deadline = base_monotonic_ms() + 150;
-        while (pw_audio.connected) {
-            const char *cur = audio_default_name(&pw_audio, AUDIO_NODE_SINK);
-            if (cur && !strcmp(cur, name)) break;
-            int64_t left = deadline - base_monotonic_ms();
-            if (left <= 0) break;
-            int fd = audio_poll_fd(&pw_audio);
-            if (fd < 0) break;
-            struct pollfd pfd = { .fd = fd, .events = POLLIN };
-            int r = poll(&pfd, 1, (int)left);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            (void)audio_iterate(&pw_audio);
-        }
+        (void)audio_wait_default_sink(&pw_audio, 150, name);
         pw_apply_status_fields();
         audio_dirty = 1;
         pw_feedback(name); /* the chosen output sounds; a muted or 0% one stays silent */
@@ -898,32 +880,6 @@ void base_audio_set_persistent(int on)
     if (pw_audio.connected) audio_disconnect(&pw_audio);
 #else
     (void)on;
-#endif
-}
-
-int base_audio_fd(void)
-{
-#ifdef CONFIG_PIPEWIRE
-    if (pw_audio.connected) return audio_poll_fd(&pw_audio);
-#endif
-    return -1;
-}
-
-int base_audio_poll_step(void)
-{
-#ifdef CONFIG_PIPEWIRE
-    if (!pw_audio.connected) return 0;
-    int ch = audio_iterate(&pw_audio);
-    if (ch) {
-        if (pw_audio.connected) pw_apply_status_fields();
-        else {
-            audio_format_fields(0, NULL, 0);
-            fields.mic[0] = '\0';
-        }
-    }
-    return ch;
-#else
-    return 0;
 #endif
 }
 
@@ -1040,14 +996,11 @@ void base_status(const char *ime_tag, char *out, size_t size)
     if (cached_bt[0]) snprintf(bt_part, sizeof bt_part, "  |  %s", cached_bt);
     update_badge(top, sizeof top, detail, sizeof detail);
     if (top[0]) snprintf(update_part, sizeof update_part, "%s: %s  |  ", top, detail);
-    if (ime_tag && ime_tag[0]) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(out, size, "%s%s: [%s]  |  %s%s  |  %s  |  %s  |  %s",
-                 update_part, _("IME"), ime_tag, cached_audio, bt_part, cached_network, cached_bat, clk);
-    } else {
-        snprintf(out, size, "%s%s%s  |  %s  |  %s  |  %s",
-                 update_part, cached_audio, bt_part, cached_network, cached_bat, clk);
-    }
+    int tagged = ime_tag && ime_tag[0];
+    /* TRANSLATORS: status bar: keep short. */
+    snprintf(out, size, "%s%s%s%s%s%s%s  |  %s  |  %s  |  %s", update_part,
+             tagged ? _("IME") : "", tagged ? ": [" : "", tagged ? ime_tag : "", tagged ? "]  |  " : "",
+             cached_audio, bt_part, cached_network, cached_bat, clk);
 }
 
 int base_status_fields(struct status_fields *out)
@@ -1086,7 +1039,19 @@ static int status_ngfds, status_gctx_held;
 #ifdef CONFIG_PIPEWIRE
 static int status_audio_idx = -1;
 #endif
-static int status_run_fd = -1, status_run_idx = -1;
+static int status_run_fd = -1, status_run_idx = -1, status_run_changed;
+
+static void status_run_event(const struct inotify_event *ev, void *arg)
+{
+    int *changed = arg;
+    if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
+        *changed |= BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+        if (ev->mask & IN_IGNORED) status_run_idx = -1;
+    } else if (ev->len && !strcmp(ev->name, base_path_name(TABLET_STATE))) *changed |= BASE_STATUS_TABLET;
+    else if (ev->len && !strcmp(ev->name, base_path_name(KEEP_AWAKE_STATE))) *changed |= BASE_STATUS_AWAKE;
+    else if (ev->len && (!strcmp(ev->name, base_path_name(LOCACHY_PERIPH_STATE)) ||
+                          !strcmp(ev->name, base_path_name(UPDATE_STATE_FILE)))) *changed |= BASE_STATUS_CHANGED;
+}
 
 /* The status's event sources in a caller's poll, as bar.c's loop and the
  * direct screens' (screen_bar_poll_prepare) wait: GLib's main context
@@ -1099,14 +1064,17 @@ int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
     if (status_run_fd == -1 && max > 0) {
         char dir[sizeof LOCACHY_PERIPH_STATE];
         struct stat st;
-        const struct base_watch_spec watch = { dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_ONLYDIR };
+        const struct base_watch_spec watch = { dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_ONLYDIR |
+                                             IN_CREATE | IN_ATTRIB | IN_MOVED_FROM };
         /* Process 1 creates this directory before starting the session. */
         status_run_fd = -2;
         if (base_path_parent(LOCACHY_PERIPH_STATE, dir, sizeof dir) == 0 && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
             int fd = base_inotify_open(&watch, 1, NULL);
-            if (fd >= 0) status_run_fd = fd;
-            else fprintf(stderr, "locachy status: cannot watch %s (%s); sharing and the update state are checked "
-                         "on regular bar refreshes\n", dir, strerror(errno));
+            if (fd >= 0) {
+                status_run_fd = fd;
+                status_run_changed = BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+            } else fprintf(stderr, "locachy status: cannot watch %s (%s); runtime state is checked "
+                           "on regular bar refreshes\n", dir, strerror(errno));
         }
     }
     int run_ready = status_run_fd >= 0 && max > 0;
@@ -1118,43 +1086,46 @@ int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
     for (; n < status_ngfds; n++) fds[n] = (struct pollfd){ .fd = status_gfds[n].fd, .events = (short)status_gfds[n].events };
 #endif
 #ifdef CONFIG_PIPEWIRE
-    int afd = base_audio_fd();
+    int afd = pw_audio.connected ? audio_poll_fd(&pw_audio) : -1;
     status_audio_idx = afd >= 0 && n < max - run_ready ? n : -1;
     if (status_audio_idx >= 0) fds[n++] = (struct pollfd){ .fd = afd, .events = POLLIN };
 #endif
+    if (run_ready && status_run_changed) *timeout_ms = 0;
     status_run_idx = run_ready ? n : -1;
     if (run_ready) fds[n++] = (struct pollfd){ .fd = status_run_fd, .events = POLLIN };
     return n;
 }
 
 /* After the poll (polled: its result): always dispatch ready GLib sources;
- * return 1 when status fields changed (checked when check_status is set). */
+ * return the changed status bits (fields are checked when check_status is set). */
 int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int check_status)
 {
-    int changed = 0;
+    int changed = status_run_changed;
+    status_run_changed = 0;
 #if defined(CONFIG_NETWORKMANAGER) || defined(CONFIG_GIO)
     int ng = status_ngfds < n ? status_ngfds : n;
     for (int i = 0; i < ng; i++) status_gfds[i].revents = polled > 0 ? (gushort)fds[i].revents : 0;
     struct status_fields now;
     if (g_main_context_check(NULL, status_gmax, status_gfds, ng)) {
         g_main_context_dispatch(NULL);
-        changed = check_status && base_status_fields(&now);
+        if (check_status && base_status_fields(&now)) changed |= BASE_STATUS_CHANGED;
     }
 #endif
 #ifdef CONFIG_PIPEWIRE
     if (polled > 0 && status_audio_idx >= 0 && status_audio_idx < n &&
-        (fds[status_audio_idx].revents & (POLLIN | POLLERR | POLLHUP)) && base_audio_poll_step())
-        changed = 1;
+        (fds[status_audio_idx].revents & (POLLIN | POLLERR | POLLHUP)) &&
+        pw_audio.connected && audio_iterate(&pw_audio)) {
+        pw_apply_status_fields();
+        changed |= BASE_STATUS_CHANGED;
+    }
 #endif
     if (polled > 0 && status_run_idx >= 0 && status_run_idx < n) {
         short events = fds[status_run_idx].revents;
-        if (events & (POLLERR | POLLHUP | POLLNVAL)) {
+        if ((events & (POLLERR | POLLHUP | POLLNVAL)) ||
+            ((events & POLLIN) && (base_inotify_drain(status_run_fd, 8, status_run_event, &changed) < 0 || status_run_idx < 0))) {
             close(status_run_fd);
-            status_run_fd = -1;
-            changed = 1;
-        } else if (events & POLLIN) {
-            const char *names[] = { strrchr(LOCACHY_PERIPH_STATE, '/') + 1, strrchr(UPDATE_STATE_FILE, '/') + 1 };
-            changed |= base_inotify_names_changed(status_run_fd, names, sizeof names / sizeof *names);
+            status_run_fd = status_run_idx = -1;
+            changed |= BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
         }
     }
     (void)check_status;

@@ -6,7 +6,8 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mktemp -d /var/tmp/locachy-clipboard-freeze.XXXXXX)
 trap 'rm -rf "$out"' EXIT
 # Only definitions; never execute the launch/control dispatch of locachy-app.
-sed '/^operation=start/,$d' "$src/link/locachy-app" >"$out/functions.sh"
+# Its library is this source's, not one installed.
+sed -e '/^operation=start/,$d' -e "s|^LIB=\$(dirname.*|LIB=$src/link|" "$src/link/locachy-app" >"$out/functions.sh"
 cat >"$out/clipboard" <<'EOF'
 #!/bin/sh
 set -eu
@@ -49,7 +50,7 @@ for mode in fail-sync fail-check; do
 done
 export TEST_MODE=fail-sync
 echo 1 >"$TEST_CG/cgroup.kill"
-request_term() { echo terminated >"$out/terminated"; }
+find_reaper() { echo terminated >"$out/terminated"; return 1; }
 wait_event() { return 0; }
 do_stop demo >"$out/stop.log" 2>&1
 test -f "$out/terminated"

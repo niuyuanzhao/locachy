@@ -34,10 +34,11 @@ static char sysfs_input[256], keyboards_conf[256], keymap_tables[256];
 #define KEYS_DEVICES keyboards_conf
 #define KEYS_TABLES keymap_tables
 #include "../base/keys.c"
+#undef base_input_event_each
+#include "../base/input-match.c" /* its read of the keys held, through the same ioctl */
 #undef open
 #undef ioctl
 #undef write
-#undef base_input_event_each
 
 static int queues[3][2], present[3], owner[1024], mode[1024];
 /* Device 0's LEDs, as the input core keeps them (dev->led); the others have none. */

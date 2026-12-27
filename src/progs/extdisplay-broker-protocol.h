@@ -106,7 +106,6 @@
 
 /* Long-term paired peers loaded from /etc/locachy/peers/peers/ JSON files. */
 #define EXTDISPLAY_BROKER_MAX_PEERS 32
-#define EXTDISPLAY_BROKER_PEER_ID_MAX 48 /* "locachy-peer-" + up to 32 hex + NUL */
 #define EXTDISPLAY_BROKER_HOST_NAME 65 /* a paired host's name: 1..64 printable ASCII + NUL */
 
 /* Idle timeout: from listener start, or the last authenticated slot leaving. */

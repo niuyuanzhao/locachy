@@ -16,6 +16,7 @@
 #include "config.h"
 #include "extdisplay-pair.h"
 #include "json-helpers.h"
+#include "peers.h"
 
 #define REPLY_BYTES (EXTDISPLAY_PAIR_SHARE_BYTES + EXTDISPLAY_PAIR_CONFIRM_BYTES)
 #define CONTEXT_BYTES (sizeof EXTDISPLAY_PAIR_LABEL - 1 + EXTDISPLAY_BROKER_NONCE_BYTES)
@@ -214,8 +215,7 @@ int extdisplay_pair_box(const struct extdisplay_pair_session *s, int seal, const
         if (!len || len > EXTDISPLAY_PAIR_BOX_MAX || size <= 2 * total) return -1;
     } else {
         if (len % 2 || total <= EXTDISPLAY_PAIR_TAG_BYTES || total > sizeof box ||
-            total - EXTDISPLAY_PAIR_TAG_BYTES >= size || strspn(in, lower_hex) != len ||
-            base_hex_decode(in, box, total) < 0) return -1;
+            total - EXTDISPLAY_PAIR_TAG_BYTES >= size || base_hex_decode_lower(in, box, total) < 0) return -1;
         len = total - EXTDISPLAY_PAIR_TAG_BYTES;
     }
     /* The sender seals c2s, the receiver s2c. */
@@ -245,7 +245,7 @@ struct json_object *extdisplay_pair_parse(const void *payload, size_t len, const
 int extdisplay_pair_hex(struct json_object *obj, const char *key, unsigned char *out, size_t len)
 {
     const char *hex = jobj_str_strict(obj, key);
-    return hex && strlen(hex) == 2 * len && strspn(hex, lower_hex) == 2 * len && base_hex_decode(hex, out, len) == 0
+    return base_hex_decode_lower(hex, out, len) == 0
            ? 0 : -1;
 }
 
@@ -282,18 +282,10 @@ ssize_t extdisplay_pair_frame(void *out, size_t size, const char *format, ...)
     return (ssize_t)(sizeof length + (size_t)n);
 }
 
-static int hex_id(const char *text, size_t min, size_t max)
-{
-    size_t n = strlen(text);
-    return n >= min && n <= max && strspn(text, lower_hex) == n;
-}
-
 static int credential_valid(const struct extdisplay_pair_credential *c)
 {
-    return hex_id(c->host, EXTDISPLAY_PAIR_ID_MIN, EXTDISPLAY_PAIR_ID_MAX) &&
-           hex_id(c->peer, EXTDISPLAY_PAIR_ID_MIN, EXTDISPLAY_PAIR_ID_MAX) &&
-           hex_id(c->psk, 2 * EXTDISPLAY_BROKER_KEY_BYTES, 2 * EXTDISPLAY_BROKER_KEY_BYTES) &&
-           extdisplay_pair_name_valid(c->name, 1);
+    return base_peer_id_valid(c->host) && base_peer_id_valid(c->peer) &&
+           strspn(c->psk, lower_hex) == sizeof c->psk - 1 && extdisplay_pair_name_valid(c->name, 1);
 }
 
 int extdisplay_pair_credential_line(const char *text, struct extdisplay_pair_credential *c)
@@ -337,9 +329,7 @@ int extdisplay_pair_credential_parse(struct json_object *obj, struct extdisplay_
     int ok = json_object_is_type(obj, json_type_object) &&
              json_object_object_length(obj) == 1 + (int)(sizeof fields / sizeof *fields) &&
              jobj_decode_fields(obj, fields, sizeof fields / sizeof *fields) == 0;
-    struct json_object *psk = jobj_get(obj, "psk");
-    if (psk && json_object_is_type(psk, json_type_string))
-        OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
+    jobj_cleanse_keys(obj, (const char *const[]){ "psk" }, 1);
     if (ok && credential_valid(c)) return 0;
     OPENSSL_cleanse(c, sizeof *c);
     return -1;

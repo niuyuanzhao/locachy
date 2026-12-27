@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-25 04:11+0000\n"
+"POT-Creation-Date: 2026-12-27 16:37+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -198,6 +198,14 @@ msgstr "窗口概览"
 #: base/control-center-items.c
 msgid "Open the desktop window overview (shared Wayland display)."
 msgstr "打开桌面窗口概览（共享 Wayland 显示）。"
+
+#: base/control-center-items.c
+msgid "Capture a screenshot."
+msgstr "截取屏幕画面。"
+
+#: base/control-center-items.c base/control-center.c
+msgid "Screenshot"
+msgstr "截图"
 
 #: base/control-center-items.c
 msgid "Audio mixer"
@@ -483,6 +491,10 @@ msgstr "搜索"
 msgid "Extended display"
 msgstr "扩展屏"
 
+#: base/native.c progs/settings.c
+msgid "Gaming"
+msgstr "游戏模式"
+
 #: base/osk.c
 msgid "Dock"
 msgstr "停靠"
@@ -490,11 +502,6 @@ msgstr "停靠"
 #: base/osk.c
 msgid "Float"
 msgstr "浮动"
-
-#. TRANSLATORS: status bar: keep short.
-#: base/osk.c base/panel.c
-msgid "Kbd"
-msgstr "键盘"
 
 #. TRANSLATORS: top bar button: Do Not Disturb with unread count; keep very short.
 #: base/panel.c
@@ -539,6 +546,11 @@ msgstr "常亮"
 msgctxt "panel"
 msgid "Ctrl"
 msgstr "控制"
+
+#. TRANSLATORS: status bar: keep short.
+#: base/panel.c
+msgid "Kbd"
+msgstr "键盘"
 
 #: base/panel.c
 msgid "bar"
@@ -592,10 +604,6 @@ msgstr "共享手柄"
 msgid "home"
 msgstr "主页"
 
-#: base/screen.c progs/lock.c
-msgid "locked"
-msgstr "已锁屏"
-
 #: base/screen.c progs/settings.c
 msgid "settings"
 msgstr "设置"
@@ -616,6 +624,7 @@ msgid "Bat: --"
 msgstr "电池: --"
 
 #: base/status.c
+#, c-format
 msgid "Vol: --"
 msgstr "音量: --"
 
@@ -624,6 +633,7 @@ msgid "Bat --"
 msgstr "电池 --"
 
 #: base/status.c
+#, c-format
 msgid "Vol --"
 msgstr "音量 --"
 
@@ -709,6 +719,21 @@ msgstr "电池: %d%%"
 
 #: base/status.c
 #, c-format
+msgid "Mic %d%%"
+msgstr "麦克风 %d%%"
+
+#: base/status.c
+#, c-format
+msgid "Mic --"
+msgstr "麦克风 --"
+
+#: base/status.c
+#, c-format
+msgid "Mic muted"
+msgstr "麦克风 静音"
+
+#: base/status.c
+#, c-format
 msgid "Vol: %d%%"
 msgstr "音量: %d%%"
 
@@ -726,21 +751,6 @@ msgstr "音量 %d%%"
 #, c-format
 msgid "Vol muted"
 msgstr "音量 静音"
-
-#: base/status.c
-#, c-format
-msgid "Mic %d%%"
-msgstr "麦克风 %d%%"
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-#, c-format
-msgid "Mic muted"
-msgstr "麦克风 静音"
-
-#: base/status.c
-msgid "Mic --"
-msgstr "麦克风 --"
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
@@ -857,11 +867,24 @@ msgid "Copied %d line: %.*s ..."
 msgid_plural "Copied %d lines: %.*s ..."
 msgstr[0] "已复制 %d 行：%.*s ..."
 
+#: base/textsel.c
+msgid "Clear selection"
+msgstr "取消选中"
+
+#: base/textsel.c base/ui-form.c base/ui.c progs/edit-actions.inc progs/files.c
+#: progs/shot.c progs/term.c progs/view.c
+msgid "Copy"
+msgstr "复制"
+
+#: base/textsel.c
+msgid "Copy line"
+msgstr "复制整行"
+
 #: base/ui-app.c progs/installer.c progs/packages.c progs/rescue.c
 msgid "F1: help"
 msgstr "F1: 帮助"
 
-#: base/ui-app.c progs/installer.c
+#: base/ui-app.c
 #, c-format
 msgid "Cannot read %s: %s"
 msgstr "无法读取 %s：%s"
@@ -881,11 +904,11 @@ msgstr "Esc: 取消"
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr "左右键：选择   Enter：确定   Esc：取消"
 
-#: base/ui-form.c progs/files.c
+#: base/ui-form.c progs/extdisplay.c progs/files.c
 msgid "Y: yes"
 msgstr "Y: 是"
 
-#: base/ui-form.c progs/files.c
+#: base/ui-form.c progs/extdisplay.c progs/files.c
 msgid "N: no"
 msgstr "N: 否"
 
@@ -939,11 +962,6 @@ msgstr "开"
 msgid "Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"
 msgstr "上下键：移动   左右键：切换   Enter：编辑/保存   Esc：取消"
 
-#: base/ui-form.c progs/edit-actions.inc progs/files.c progs/shot.c
-#: progs/view.c
-msgid "Copy"
-msgstr "复制"
-
 #: base/ui-form.c
 msgid "Up/Down/PgUp/PgDn   Ctrl+C: copy   Esc: back"
 msgstr "Up/Down/PgUp/PgDn   Ctrl+C：复制   Esc：返回"
@@ -966,6 +984,15 @@ msgstr "%s：已记录的 %s 已失效（%d 个候选）：%s"
 #, c-format
 msgid "%s (%d options): %s"
 msgstr "%s（%d 个候选）：%s"
+
+#: base/ui-form.c
+msgid ""
+"Waiting for you: source signing keys to trust. None is trusted by itself."
+msgstr "等你决定：有源码签名密钥待信任。没有哪一把会被自动信任。"
+
+#: base/ui-form.c
+msgid "trusted now"
+msgstr "现已信任"
 
 #: base/ui-form.c
 msgid "[ Continue ]"
@@ -1005,6 +1032,22 @@ msgstr "在下方选择一个依赖项以指定其 AUR 软件包；Esc 返回输
 #: base/ui-form.c
 msgid "All providers chosen. Select [ Continue ] or press Esc to review."
 msgstr "所有依赖提供者均已选定。选择 [ 继续 ] 或按 Esc 返回查看。"
+
+#: base/ui-form.c
+msgid "Provider choice cancelled."
+msgstr "已取消选择提供者。"
+
+#: base/ui.c progs/edit-actions.inc progs/files.c
+msgid "Cut"
+msgstr "剪切"
+
+#: base/ui.c progs/edit-actions.inc progs/files.c progs/term.c
+msgid "Paste"
+msgstr "粘贴"
+
+#: base/ui.c progs/edit-actions.inc
+msgid "Select All"
+msgstr "全选"
 
 #: base/ui.c
 msgid "Copy is disabled for this field."
@@ -1488,6 +1531,10 @@ msgid "Another name:"
 msgstr "另起名称："
 
 #: progs/archive.c
+msgid "Too many files were selected."
+msgstr "选择的文件过多。"
+
+#: progs/archive.c
 msgid "archive"
 msgstr "归档管理"
 
@@ -1616,6 +1663,10 @@ msgid "Any key: back"
 msgstr "任意键：返回"
 
 #: progs/archive.c
+msgid "Extraction incomplete."
+msgstr "解压未完成。"
+
+#: progs/archive.c
 #, c-format
 msgid "Loading %s..."
 msgstr "正在载入 %s…"
@@ -1623,6 +1674,11 @@ msgstr "正在载入 %s…"
 #: progs/archive.c
 msgid "no password: not opened."
 msgstr "没有密码：未打开。"
+
+#: progs/archive.c
+msgid ""
+"The archive listing is incomplete: too large, invalid, or out of memory."
+msgstr "归档列表不完整：内容过大、数据无效或内存不足。"
 
 #: progs/archive.c
 msgid "Opened with warnings."
@@ -1802,16 +1858,16 @@ msgid "Extract to: o chooses the selected folder."
 msgstr "解压到：o 选择选中的文件夹。"
 
 #: progs/archive.c
+msgid "Create in: o chooses the selected folder."
+msgstr "创建于：o 选择选中的文件夹。"
+
+#: progs/archive.c
 msgid "Destination:"
 msgstr "目标位置："
 
 #: progs/archive.c
 msgid "Subfolder:"
 msgstr "子文件夹："
-
-#: progs/archive.c
-msgid "Create in: o chooses the selected folder."
-msgstr "创建于：o 选择选中的文件夹。"
 
 #: progs/archive.c progs/lock.c
 msgid "Password:"
@@ -1828,6 +1884,10 @@ msgstr "两次密码不一致。"
 #: progs/archive.c
 msgid "Volume size (MB):"
 msgstr "分卷大小（MB）："
+
+#: progs/archive.c
+msgid "Invalid volume size."
+msgstr "分卷大小无效。"
 
 #: progs/archive.c
 msgid "Where to? No destination."
@@ -1895,6 +1955,11 @@ msgstr "没有密码：未解压任何内容。"
 
 #: progs/archive.c
 #, c-format
+msgid "Extraction incomplete: some files were extracted to %s."
+msgstr "解压未完成：部分文件已解压到 %s。"
+
+#: progs/archive.c
+#, c-format
 msgid "Extracted to %s (%d warning)."
 msgid_plural "Extracted to %s (%d warnings)."
 msgstr[0] "已解压到 %s（%d 条警告）。"
@@ -1929,6 +1994,10 @@ msgid "Create"
 msgstr "创建"
 
 #: progs/archive.c
+msgid "The archive could not be made."
+msgstr "无法创建归档。"
+
+#: progs/archive.c
 #, c-format
 msgid "Compressing into %s..."
 msgstr "正在压缩为 %s…"
@@ -1936,10 +2005,6 @@ msgstr "正在压缩为 %s…"
 #: progs/archive.c
 msgid "Archive made with warnings."
 msgstr "归档已创建，但有警告。"
-
-#: progs/archive.c
-msgid "The archive could not be made."
-msgstr "无法创建归档。"
 
 #: progs/archive.c
 msgid "Add a file..."
@@ -2417,6 +2482,226 @@ msgstr "会话"
 msgid "Tools"
 msgstr "工具"
 
+#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
+msgid "Open..."
+msgstr "打开..."
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Save As..."
+msgstr "另存为..."
+
+#: progs/edit-actions.inc
+msgid "Save All"
+msgstr "全部保存"
+
+#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
+msgid "Reload"
+msgstr "重新加载"
+
+#: progs/edit-actions.inc
+msgid "Close All"
+msgstr "全部关闭"
+
+#: progs/edit-actions.inc progs/extdisplay.c progs/view.c
+msgid "Quit"
+msgstr "退出"
+
+#: progs/edit-actions.inc progs/files.c progs/shot.c progs/view.c
+msgid "Undo"
+msgstr "撤销"
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Redo"
+msgstr "重做"
+
+#: progs/edit-actions.inc
+msgid "Paste Selection"
+msgstr "粘贴所选内容"
+
+#: progs/edit-actions.inc
+msgid "Overwrite Mode"
+msgstr "改写模式"
+
+#: progs/edit-actions.inc
+msgid "Read Only Mode"
+msgstr "只读模式"
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Find..."
+msgstr "查找..."
+
+#: progs/edit-actions.inc
+msgid "Find Variants"
+msgstr "其他查找方式"
+
+#: progs/edit-actions.inc progs/edit.c
+msgid "Replace..."
+msgstr "替换..."
+
+#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
+msgid "Find in Files..."
+msgstr "在文件中查找..."
+
+#: progs/edit-actions.inc
+msgid "Find in Files Results..."
+msgstr "在文件中查找结果..."
+
+#: progs/edit-actions.inc
+msgid "Deselect"
+msgstr "取消选择"
+
+#: progs/edit-actions.inc
+msgid "Block Selection Mode"
+msgstr "块选择模式"
+
+#: progs/edit-actions.inc
+msgid "Toggle Comment"
+msgstr "切换注释"
+
+#: progs/edit-actions.inc
+msgid "Comment"
+msgstr "注释"
+
+#: progs/edit-actions.inc
+msgid "Uncomment"
+msgstr "取消注释"
+
+#: progs/edit-actions.inc
+msgid "Add Caret above Cursor"
+msgstr "在上方添加光标"
+
+#: progs/edit-actions.inc
+msgid "Add Caret below Cursor"
+msgstr "在下方添加光标"
+
+#: progs/edit-actions.inc
+msgid "Add Cursors to Line Ends"
+msgstr "在各行末尾添加光标"
+
+#: progs/edit-actions.inc
+msgid "Find and Select Next Occurrence"
+msgstr "查找并选择下一处匹配"
+
+#: progs/edit-actions.inc
+msgid "Find and Select All Occurrences"
+msgstr "查找并选择全部匹配"
+
+#: progs/edit-actions.inc
+msgid "Mark Currently Selected Occurrence as Skipped"
+msgstr "将当前所选匹配标记为跳过"
+
+#: progs/edit-actions.inc
+msgid "Remove Cursors from Empty Lines"
+msgstr "移除空行上的光标"
+
+#: progs/edit-actions.inc
+msgid "Remove Additional Cursors"
+msgstr "移除额外光标"
+
+#: progs/edit-actions.inc progs/edit-quickopen.inc
+msgid "Quick Open"
+msgstr "快速打开"
+
+#: progs/edit-actions.inc
+msgid "Last Used Views"
+msgstr "最近使用的视图"
+
+#: progs/edit-actions.inc
+msgid "Last Used Views (Reverse)"
+msgstr "最近使用的视图 (反向)"
+
+#: progs/edit-actions.inc
+msgid "Go to Line..."
+msgstr "转到行..."
+
+#: progs/edit-actions.inc
+msgid "Previous Document"
+msgstr "上一个文档"
+
+#: progs/edit-actions.inc
+msgid "Next Document"
+msgstr "下一个文档"
+
+#: progs/edit-actions.inc
+msgid "Next Tab"
+msgstr "下一个标签页"
+
+#: progs/edit-actions.inc
+msgid "Previous Tab"
+msgstr "上一个标签页"
+
+#: progs/edit-actions.inc
+msgid "Go to Previous Modified Line"
+msgstr "转到上一个修改行"
+
+#: progs/edit-actions.inc
+msgid "Go to Next Modified Line"
+msgstr "转到下一个修改行"
+
+#: progs/edit-actions.inc
+msgid "Go to Matching Bracket"
+msgstr "转到匹配括号"
+
+#: progs/edit-actions.inc
+msgid "Select to Matching Bracket"
+msgstr "选择到匹配括号"
+
+#: progs/edit-actions.inc progs/view.c
+msgid "Bookmarks"
+msgstr "书签"
+
+#: progs/edit-actions.inc
+msgid "Split View"
+msgstr "拆分视图"
+
+#: progs/edit-actions.inc
+msgid "Tool Views"
+msgstr "工具视图"
+
+#: progs/edit-actions.inc
+msgid "Enlarge Font"
+msgstr "放大字体"
+
+#: progs/edit-actions.inc
+msgid "Shrink Font"
+msgstr "缩小字体"
+
+#: progs/edit-actions.inc
+msgid "Reset Font Size"
+msgstr "重置字体大小"
+
+#: progs/edit-actions.inc
+msgid "Word Wrap"
+msgstr "自动换行"
+
+#: progs/edit-actions.inc
+msgid "Borders"
+msgstr "边框"
+
+#: progs/edit-actions.inc
+msgid "Code Folding"
+msgstr "代码折叠"
+
+#: progs/edit-actions.inc
+msgid "Language Server..."
+msgstr "语言服务器..."
+
+#: progs/edit-actions.inc
+msgid "Reopen with Encoding..."
+msgstr "以编码重新打开..."
+
+#: progs/edit-actions.inc
+msgid "Indent"
+msgstr "缩进"
+
+#: progs/edit-actions.inc
+msgid "Unindent"
+msgstr "取消缩进"
+
+#: progs/edit-actions.inc
+msgid "Manage Sessions..."
+msgstr "管理会话..."
+
 #: progs/edit-actions.inc progs/view.c
 msgid "Find Next"
 msgstr "查找下一个"
@@ -2532,238 +2817,6 @@ msgstr "递归折叠全部"
 #: progs/edit-actions.inc
 msgid "Unfold All Recursively"
 msgstr "递归展开全部"
-
-#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
-msgid "Open..."
-msgstr "打开..."
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Save As..."
-msgstr "另存为..."
-
-#: progs/edit-actions.inc
-msgid "Save All"
-msgstr "全部保存"
-
-#: progs/edit-actions.inc progs/edit-documents.inc progs/view.c
-msgid "Reload"
-msgstr "重新加载"
-
-#: progs/edit-actions.inc
-msgid "Close All"
-msgstr "全部关闭"
-
-#: progs/edit-actions.inc progs/extdisplay.c progs/view.c
-msgid "Quit"
-msgstr "退出"
-
-#: progs/edit-actions.inc progs/files.c progs/shot.c progs/view.c
-msgid "Undo"
-msgstr "撤销"
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Redo"
-msgstr "重做"
-
-#: progs/edit-actions.inc progs/files.c
-msgid "Cut"
-msgstr "剪切"
-
-#: progs/edit-actions.inc progs/files.c
-msgid "Paste"
-msgstr "粘贴"
-
-#: progs/edit-actions.inc
-msgid "Paste Selection"
-msgstr "粘贴所选内容"
-
-#: progs/edit-actions.inc
-msgid "Overwrite Mode"
-msgstr "改写模式"
-
-#: progs/edit-actions.inc
-msgid "Read Only Mode"
-msgstr "只读模式"
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Find..."
-msgstr "查找..."
-
-#: progs/edit-actions.inc
-msgid "Find Variants"
-msgstr "其他查找方式"
-
-#: progs/edit-actions.inc progs/edit.c
-msgid "Replace..."
-msgstr "替换..."
-
-#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
-msgid "Find in Files..."
-msgstr "在文件中查找..."
-
-#: progs/edit-actions.inc
-msgid "Find in Files Results..."
-msgstr "在文件中查找结果..."
-
-#: progs/edit-actions.inc
-msgid "Select All"
-msgstr "全选"
-
-#: progs/edit-actions.inc
-msgid "Deselect"
-msgstr "取消选择"
-
-#: progs/edit-actions.inc
-msgid "Block Selection Mode"
-msgstr "块选择模式"
-
-#: progs/edit-actions.inc
-msgid "Toggle Comment"
-msgstr "切换注释"
-
-#: progs/edit-actions.inc
-msgid "Comment"
-msgstr "注释"
-
-#: progs/edit-actions.inc
-msgid "Uncomment"
-msgstr "取消注释"
-
-#: progs/edit-actions.inc
-msgid "Add Caret above Cursor"
-msgstr "在上方添加光标"
-
-#: progs/edit-actions.inc
-msgid "Add Caret below Cursor"
-msgstr "在下方添加光标"
-
-#: progs/edit-actions.inc
-msgid "Add Cursors to Line Ends"
-msgstr "在各行末尾添加光标"
-
-#: progs/edit-actions.inc
-msgid "Find and Select Next Occurrence"
-msgstr "查找并选择下一处匹配"
-
-#: progs/edit-actions.inc
-msgid "Find and Select All Occurrences"
-msgstr "查找并选择全部匹配"
-
-#: progs/edit-actions.inc
-msgid "Mark Currently Selected Occurrence as Skipped"
-msgstr "将当前所选匹配标记为跳过"
-
-#: progs/edit-actions.inc
-msgid "Remove Cursors from Empty Lines"
-msgstr "移除空行上的光标"
-
-#: progs/edit-actions.inc
-msgid "Remove Additional Cursors"
-msgstr "移除额外光标"
-
-#: progs/edit-actions.inc
-msgid "Quick Open"
-msgstr "快速打开"
-
-#: progs/edit-actions.inc
-msgid "Last Used Views"
-msgstr "最近使用的视图"
-
-#: progs/edit-actions.inc
-msgid "Last Used Views (Reverse)"
-msgstr "最近使用的视图 (反向)"
-
-#: progs/edit-actions.inc
-msgid "Go to Line..."
-msgstr "转到行..."
-
-#: progs/edit-actions.inc
-msgid "Previous Document"
-msgstr "上一个文档"
-
-#: progs/edit-actions.inc
-msgid "Next Document"
-msgstr "下一个文档"
-
-#: progs/edit-actions.inc
-msgid "Next Tab"
-msgstr "下一个标签页"
-
-#: progs/edit-actions.inc
-msgid "Previous Tab"
-msgstr "上一个标签页"
-
-#: progs/edit-actions.inc
-msgid "Go to Previous Modified Line"
-msgstr "转到上一个修改行"
-
-#: progs/edit-actions.inc
-msgid "Go to Next Modified Line"
-msgstr "转到下一个修改行"
-
-#: progs/edit-actions.inc
-msgid "Go to Matching Bracket"
-msgstr "转到匹配括号"
-
-#: progs/edit-actions.inc
-msgid "Select to Matching Bracket"
-msgstr "选择到匹配括号"
-
-#: progs/edit-actions.inc progs/view.c
-msgid "Bookmarks"
-msgstr "书签"
-
-#: progs/edit-actions.inc
-msgid "Split View"
-msgstr "拆分视图"
-
-#: progs/edit-actions.inc
-msgid "Tool Views"
-msgstr "工具视图"
-
-#: progs/edit-actions.inc
-msgid "Enlarge Font"
-msgstr "放大字体"
-
-#: progs/edit-actions.inc
-msgid "Shrink Font"
-msgstr "缩小字体"
-
-#: progs/edit-actions.inc
-msgid "Reset Font Size"
-msgstr "重置字体大小"
-
-#: progs/edit-actions.inc
-msgid "Word Wrap"
-msgstr "自动换行"
-
-#: progs/edit-actions.inc
-msgid "Borders"
-msgstr "边框"
-
-#: progs/edit-actions.inc
-msgid "Code Folding"
-msgstr "代码折叠"
-
-#: progs/edit-actions.inc
-msgid "Language Server..."
-msgstr "语言服务器..."
-
-#: progs/edit-actions.inc
-msgid "Reopen with Encoding..."
-msgstr "以编码重新打开..."
-
-#: progs/edit-actions.inc
-msgid "Indent"
-msgstr "缩进"
-
-#: progs/edit-actions.inc
-msgid "Unindent"
-msgstr "取消缩进"
-
-#: progs/edit-actions.inc
-msgid "Manage Sessions..."
-msgstr "管理会话..."
 
 #: progs/edit-actions.inc
 msgid "Code Completion"
@@ -3018,11 +3071,6 @@ msgstr[0] "%.*s：%zu 处匹配"
 msgid "Start a Find in Files search first."
 msgstr "请先启动“在文件中查找”搜索。"
 
-#: progs/edit-filesearch-ui.inc progs/packages.c progs/settings-compute.inc
-#: progs/shot.c
-msgid "Cancel"
-msgstr "取消"
-
 #: progs/edit-filesearch-ui.inc
 msgid "Open result"
 msgstr "打开结果"
@@ -3030,6 +3078,11 @@ msgstr "打开结果"
 #: progs/edit-filesearch-ui.inc
 msgid "Toggle checked"
 msgstr "切换勾选"
+
+#: progs/edit-filesearch-ui.inc progs/packages.c progs/settings-compute.inc
+#: progs/shot.c
+msgid "Cancel"
+msgstr "取消"
 
 #: progs/edit-filesearch-ui.inc
 #, c-format
@@ -3210,6 +3263,10 @@ msgid "Format on Typing"
 msgstr "输入时格式化"
 
 #: progs/edit-language.inc
+msgid "it is not a JSON object"
+msgstr "内容不是 JSON 对象"
+
+#: progs/edit-language.inc
 #, c-format
 msgid ""
 "Language catalog %s is not an object with \"languages\" and \"servers\"; no "
@@ -3228,9 +3285,13 @@ msgstr "文件为空"
 
 #: progs/edit-language.inc
 #, c-format
-msgid ""
-"%s is not a JSON object; its language settings are not used. Fix or move it."
-msgstr "%s 不是 JSON 对象，其中的语言设置未被使用。请修正或移走该文件。"
+msgid "Cannot use language settings from %s: %s. Fix or move it."
+msgstr "无法使用 %s 中的语言设置：%s。请修正或移走该文件。"
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Language settings were written to %s, but could not be read back: %s"
+msgstr "语言设置已写入 %s，但无法读回：%s"
 
 #: progs/edit-language.inc
 #, c-format
@@ -3334,11 +3395,6 @@ msgstr "服务器返回的位置不再与此文档匹配。"
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot edit %s: not a local file."
-msgstr "无法编辑 %s：不是本地文件。"
-
-#: progs/edit-language.inc
-#, c-format
 msgid "Cannot edit %s: %s."
 msgstr "无法编辑 %s：%s。"
 
@@ -3348,13 +3404,13 @@ msgstr "它不存在"
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot edit %s: unavailable or read-only."
-msgstr "无法编辑 %s：不可用或为只读。"
+msgid "Stale edit for %s; no changes applied."
+msgstr "%s 的编辑已过期；未应用任何更改。"
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Stale edit for %s; no changes applied."
-msgstr "%s 的编辑已过期；未应用任何更改。"
+msgid "Cannot edit %s: unavailable or read-only."
+msgstr "无法编辑 %s：不可用或为只读。"
 
 #: progs/edit-language.inc
 #, c-format
@@ -3369,10 +3425,6 @@ msgstr "无效编辑"
 #, c-format
 msgid "Cannot delete %s: %s."
 msgstr "无法删除 %s：%s。"
-
-#: progs/edit-language.inc
-msgid "the folder is not empty"
-msgstr "文件夹非空"
 
 #: progs/edit-language.inc
 #, c-format
@@ -3445,6 +3497,14 @@ msgid "Cannot create %s: it is open with unsaved changes."
 msgstr "无法创建 %s：它已打开且有未保存的更改。"
 
 #: progs/edit-language.inc
+msgid "the new name was linked, but the original could not be removed"
+msgstr "新名称已建立，但无法删除原文件"
+
+#: progs/edit-language.inc
+msgid "this drive cannot rename without overwriting another file"
+msgstr "此驱动器不支持在不覆盖其他文件的前提下重命名"
+
+#: progs/edit-language.inc
 #, c-format
 msgid "Cannot rename %s: the new name of %s is too long."
 msgstr "无法重命名 %s：%s 的新名称过长。"
@@ -3502,6 +3562,21 @@ msgid "The user did not apply the edit."
 msgstr "用户未应用该编辑。"
 
 #: progs/edit-language.inc
+#, c-format
+msgid "Cannot resolve workspace change %u: %s."
+msgstr "无法确定工作区更改 %u 的路径：%s。"
+
+#: progs/edit-language.inc
+#, c-format
+msgid ""
+"Workspace change %u no longer names the file shown; request the edit again."
+msgstr "工作区更改 %u 指向的已不是所显示的文件；请重新请求此编辑。"
+
+#: progs/edit-language.inc
+msgid "the folder is not empty"
+msgstr "文件夹非空"
+
+#: progs/edit-language.inc
 msgid "Workspace edit failed; all changed documents were rolled back."
 msgstr "工作区编辑失败；所有已更改的文档均已回滚。"
 
@@ -3524,6 +3599,11 @@ msgstr " %s 未能重命名回 %s。"
 #, c-format
 msgid " %s is kept as %s."
 msgstr " %s 已保留为 %s。"
+
+#: progs/edit-language.inc
+#, c-format
+msgid " Temporary folder %s could not be removed: %s."
+msgstr " 无法删除临时文件夹 %s：%s。"
 
 #: progs/edit-language.inc
 #, c-format
@@ -3628,12 +3708,32 @@ msgid "process exited"
 msgstr "进程已退出"
 
 #: progs/edit-language.inc
+msgid "No language server is attached to this document."
+msgstr "此文档没有连接语言服务器。"
+
+#: progs/edit-language.inc
 msgid "New symbol name:"
 msgstr "新符号名称："
 
 #: progs/edit-language.inc
 msgid "Project symbol:"
 msgstr "项目符号："
+
+#: progs/edit-language.inc
+msgid "No diagnostics."
+msgstr "无诊断信息。"
+
+#: progs/edit-language.inc
+msgid "Diagnostics"
+msgstr "诊断"
+
+#: progs/edit-language.inc
+msgid "Language server command (argv, no shell):"
+msgstr "语言服务器命令（参数列表，不经 shell）："
+
+#: progs/edit-language.inc
+msgid "Invalid command"
+msgstr "无效命令"
 
 #: progs/edit-language.inc
 msgid "Complete"
@@ -3691,25 +3791,17 @@ msgstr "重启当前服务器"
 msgid "Restart All Servers"
 msgstr "重启全部服务器"
 
-#: progs/edit-language.inc
-msgid "Language Server"
-msgstr "语言服务器"
+#: progs/edit-lsp.c
+msgid "NUL in JSON-RPC body"
+msgstr "JSON-RPC 消息体中含有 NUL"
 
-#: progs/edit-language.inc
-msgid "No diagnostics."
-msgstr "无诊断信息。"
+#: progs/edit-lsp.c
+msgid "JSON must be valid UTF-8"
+msgstr "JSON 必须是有效的 UTF-8"
 
-#: progs/edit-language.inc
-msgid "Diagnostics"
-msgstr "诊断"
-
-#: progs/edit-language.inc
-msgid "Language server command (argv, no shell):"
-msgstr "语言服务器命令（参数列表，不经 shell）："
-
-#: progs/edit-language.inc
-msgid "Invalid command"
-msgstr "无效命令"
+#: progs/edit-lsp.c
+msgid "Duplicate JSON object key"
+msgstr "JSON 对象中有重复的键"
 
 #: progs/edit-lsp.c
 msgid "Invalid or stale text edit"
@@ -3796,16 +3888,16 @@ msgid "Invalid UTF-8 request range"
 msgstr "无效的 UTF-8 请求范围"
 
 #: progs/edit-lsp.c
-msgid "Resolve requires an object payload"
-msgstr "解析请求需要对象载荷"
-
-#: progs/edit-lsp.c
 msgid "Command is required"
 msgstr "需要指定命令"
 
 #: progs/edit-lsp.c
 msgid "Command arguments must be an array"
 msgstr "命令参数必须是数组"
+
+#: progs/edit-lsp.c
+msgid "Resolve requires an object payload"
+msgstr "解析请求需要对象载荷"
 
 #: progs/edit-lsp.c
 msgid "Rename requires a new name"
@@ -3848,10 +3940,6 @@ msgid "Invalid or oversized Content-Length"
 msgstr "无效或过大的 Content-Length"
 
 #: progs/edit-lsp.c
-msgid "NUL in JSON-RPC body"
-msgstr "JSON-RPC 消息体中含有 NUL"
-
-#: progs/edit-lsp.c
 msgid "Malformed JSON-RPC body"
 msgstr "JSON-RPC 消息体格式错误"
 
@@ -3884,8 +3972,9 @@ msgid "Language server stdout closed"
 msgstr "语言服务器标准输出已关闭"
 
 #: progs/edit-quickopen.inc
-msgid "Quick Open: not enough memory to list the project's files."
-msgstr "快速打开：内存不足，无法列出项目文件。"
+#, c-format
+msgid "Quick Open: could not list the project's files: %s"
+msgstr "快速打开：无法列出项目文件：%s"
 
 #: progs/edit-quickopen.inc
 #, c-format
@@ -4279,6 +4368,17 @@ msgstr "转到"
 
 #: progs/edit.c
 #, c-format
+msgid "Skipped %d project entry that could not be inspected."
+msgid_plural "Skipped %d project entries that could not be inspected."
+msgstr[0] "已跳过项目中 %d 个无法检查的条目。"
+
+#: progs/edit.c
+#, c-format
+msgid "Cannot read the project: %s"
+msgstr "无法读取项目：%s"
+
+#: progs/edit.c
+#, c-format
 msgid "Projects: %s"
 msgstr "项目：%s"
 
@@ -4435,6 +4535,77 @@ msgstr ""
 "仍要启用编辑吗？"
 
 #: progs/edit.c
+msgid ""
+"This document contains invalid encoded bytes or lines wrapped while "
+"loading.\n"
+"The saved copy may differ from the original. Reopen with the correct "
+"encoding or raise the line limit for an intact copy. Continue?"
+msgstr ""
+"此文档包含无效的编码字节或在加载时折行的行。\n"
+"保存的副本可能与原文件不同。如需完整副本，请使用正确的编码重新打开或提高行长"
+"度限制。要继续吗？"
+
+#: progs/edit.c
+msgid "&Save Copy"
+msgstr "保存副本(&S)"
+
+#. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
+#: progs/edit.c
+msgid "Save As: choose the folder (o), then type the name."
+msgstr "另存为：选择文件夹（o），然后输入文件名。"
+
+#: progs/edit.c
+msgid "File name:"
+msgstr "文件名："
+
+#: progs/edit.c
+msgid "This document is already being saved. Choose another name."
+msgstr "此文档正在保存。请换一个名称。"
+
+#: progs/edit.c
+#, c-format
+msgid ""
+"The file %s is already open in another document.\n"
+"\n"
+"Saving this document there would leave two documents for the same file, "
+"saving one of them would overwrite the changes of the other one.\n"
+"\n"
+"Close the other document and save?"
+msgstr ""
+"文件 %s 已在另一文档中打开。\n"
+"\n"
+"将此文档保存到该处会导致同一文件有两个打开的文档，保存其中一个将覆盖另一个的"
+"更改。\n"
+"\n"
+"要关闭另一文档并保存吗？"
+
+#: progs/edit.c
+msgid "Close Other && Save"
+msgstr "关闭其他并保存"
+
+#: progs/edit.c
+msgid "File Already Open"
+msgstr "文件已打开"
+
+#: progs/edit.c
+#, c-format
+msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
+msgstr "文件“%s”已存在。您要覆盖它吗？"
+
+#: progs/edit.c
+msgid "&Overwrite"
+msgstr "覆盖(&O)"
+
+#: progs/edit.c
+msgid "Overwrite File?"
+msgstr "覆盖文件？"
+
+#: progs/edit.c
+#, c-format
+msgid "Could not check %s before saving: %s"
+msgstr "保存前无法检查 %s：%s"
+
+#: progs/edit.c
 #, c-format
 msgid ""
 "The file '%s' was deleted or moved on disk.\n"
@@ -4506,66 +4677,8 @@ msgstr ""
 "原文件可能已丢失或损坏。在文件成功写入前，请勿退出程序。"
 
 #: progs/edit.c
-msgid ""
-"This document contains invalid encoded bytes or lines wrapped while "
-"loading.\n"
-"The saved copy may differ from the original. Reopen with the correct "
-"encoding or raise the line limit for an intact copy. Continue?"
-msgstr ""
-"此文档包含无效的编码字节或在加载时折行的行。\n"
-"保存的副本可能与原文件不同。如需完整副本，请使用正确的编码重新打开或提高行长"
-"度限制。要继续吗？"
-
-#: progs/edit.c
-msgid "&Save Copy"
-msgstr "保存副本(&S)"
-
-#. TRANSLATORS: (o) is the key to choose a folder in the file picker; keep it.
-#: progs/edit.c
-msgid "Save As: choose the folder (o), then type the name."
-msgstr "另存为：选择文件夹（o），然后输入文件名。"
-
-#: progs/edit.c
-msgid "File name:"
-msgstr "文件名："
-
-#: progs/edit.c
-#, c-format
-msgid ""
-"The file %s is already open in another document.\n"
-"\n"
-"Saving this document there would leave two documents for the same file, "
-"saving one of them would overwrite the changes of the other one.\n"
-"\n"
-"Close the other document and save?"
-msgstr ""
-"文件 %s 已在另一文档中打开。\n"
-"\n"
-"将此文档保存到该处会导致同一文件有两个打开的文档，保存其中一个将覆盖另一个的"
-"更改。\n"
-"\n"
-"要关闭另一文档并保存吗？"
-
-#: progs/edit.c
-msgid "Close Other && Save"
-msgstr "关闭其他并保存"
-
-#: progs/edit.c
-msgid "File Already Open"
-msgstr "文件已打开"
-
-#: progs/edit.c
-#, c-format
-msgid "The file \"%s\" already exists. Do you wish to overwrite it?"
-msgstr "文件“%s”已存在。您要覆盖它吗？"
-
-#: progs/edit.c
-msgid "&Overwrite"
-msgstr "覆盖(&O)"
-
-#: progs/edit.c
-msgid "Overwrite File?"
-msgstr "覆盖文件？"
+msgid "Not enough memory to save all documents."
+msgstr "内存不足，无法保存所有文档。"
 
 #: progs/edit.c
 #, c-format
@@ -4674,6 +4787,10 @@ msgstr "“文件”菜单；其他菜单按各自的字母键"
 #: progs/edit.c
 msgid "Edit keys"
 msgstr "编辑器快捷键"
+
+#: progs/extdisplay-audio.c
+msgid "Viewing computer"
+msgstr "正在观看的电脑"
 
 #. TRANSLATORS: Leave the --request option name unchanged.
 #: progs/extdisplay-sender.c
@@ -4870,12 +4987,14 @@ msgid "Connect the selected link, or show this screen on the selected computer"
 msgstr "使用选中的连接，或把这个屏幕显示到选中的电脑上"
 
 #: progs/extdisplay.c
-msgid "While it is shown there: the keyboard and mouse go to the desktop"
-msgstr "画面显示在那边时：把键盘和鼠标交给桌面"
+msgid "While it is shown there: the keyboard and mouse go to what is shown"
+msgstr "画面显示在那边时：把键盘和鼠标交给显示的内容"
 
 #: progs/extdisplay.c
-msgid "On the desktop: back to this panel; here: home, and the sending goes on"
-msgstr "在桌面上：回到这个面板；在面板上：回主页，画面继续发送"
+msgid ""
+"There: home, and from home back to this panel; here: home, and the sending "
+"goes on"
+msgstr "在那边：回到主页，再按一次回到这个面板；在这里：回到主页，画面继续发送"
 
 #: progs/extdisplay.c
 msgid "Connect a paired computer by Thunderbolt/USB4 or network cable."
@@ -5057,6 +5176,10 @@ msgid "not known yet (at most %u a second)"
 msgstr "还不知道（每秒最多 %u 张）"
 
 #: progs/extdisplay.c
+msgid " (copied by the CPU)"
+msgstr "（经 CPU 复制）"
+
+#: progs/extdisplay.c
 #, c-format
 msgid "%.1f Mb/s"
 msgstr "%.1f Mb/s"
@@ -5073,6 +5196,15 @@ msgstr "屏幕没有变化"
 #: progs/extdisplay.c
 msgid "Waiting until the other mode has ended here"
 msgstr "正在等这台电脑上的另一种方式退出"
+
+#: progs/extdisplay.c
+msgid "Stop sending and quit?"
+msgstr "停止发送并退出？"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "%s shows this computer's screen. Quitting ends that."
+msgstr "%s 正在显示这台电脑的屏幕。退出后就会结束。"
 
 #: progs/extdisplay.c
 #, c-format
@@ -5293,8 +5425,8 @@ msgid "The keyboard and mouse work here."
 msgstr "键盘和鼠标现在用于这个面板。"
 
 #: progs/extdisplay.c
-msgid "The keyboard and mouse work on the desktop."
-msgstr "键盘和鼠标现在用于桌面。"
+msgid "The keyboard and mouse work there."
+msgstr "键盘和鼠标现在用于那边显示的内容。"
 
 #: progs/extdisplay.c
 #, c-format
@@ -5409,12 +5541,12 @@ msgid "Esc don't   F1 help   Ctrl+Q quit"
 msgstr "Esc 不记住   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
-msgid "Super+Esc back to this panel"
-msgstr "Super+Esc 回到这个面板"
+msgid "Super+Esc at home there: back to this panel"
+msgstr "在那边的主页按 Super+Esc：回到这个面板"
 
 #: progs/extdisplay.c
-msgid "Enter to the desktop   P pair by code   F1 help   Ctrl+Q quit"
-msgstr "Enter 交给桌面   P 用配对码配对   F1 帮助   Ctrl+Q 退出"
+msgid "Enter to that screen   P pair by code   F1 help   Ctrl+Q quit"
+msgstr "Enter 交给那边的画面   P 用配对码配对   F1 帮助   Ctrl+Q 退出"
 
 #: progs/extdisplay.c
 msgid "Enter show it there   P pair by code   F1 help   Ctrl+Q quit"
@@ -5474,23 +5606,10 @@ msgid "Rescan cable interfaces and listen on the network again"
 msgstr "重新扫描线缆接口并恢复网络监听"
 
 #: progs/extdisplay.c
-msgid "The keyboard and mouse cannot go to the desktop."
-msgstr "无法把键盘和鼠标交给桌面。"
-
-#: progs/extdisplay.c
 msgid ""
 "The program that sends the picture is not installed. It comes with the "
 "desktop: Settings, Software & Updates."
 msgstr "没有安装发送画面的程序。它随桌面一起安装：“设置”→“软件与更新”。"
-
-#: progs/extdisplay.c
-#, c-format
-msgid "%s shows this computer's screen. Quitting ends that."
-msgstr "%s 正在显示这台电脑的屏幕。退出后就会结束。"
-
-#: progs/extdisplay.c
-msgid "Stop sending and quit?"
-msgstr "停止发送并退出？"
 
 #: progs/extdisplay.c
 msgid "Could not save the option. Try again in Settings."
@@ -5548,6 +5667,10 @@ msgstr "类型"
 msgid "Type / Location"
 msgstr "类型 / 位置"
 
+#: progs/files.c
+msgid "Trash"
+msgstr "回收站"
+
 #: progs/files.c progs/settings.c
 msgid "sign in again"
 msgstr "需重新登录"
@@ -5594,6 +5717,11 @@ msgstr "要停止复制吗？"
 
 #: progs/files.c
 #, c-format
+msgid "Cannot use the user's file permissions: %s."
+msgstr "无法使用用户的文件权限：%s。"
+
+#: progs/files.c
+#, c-format
 msgid "Copying %s: %s of %s. Esc: stop."
 msgstr "正在复制 %s：%s / %s。Esc：停止。"
 
@@ -5623,6 +5751,17 @@ msgid ""
 "This drive cannot move within itself without overwrite protection: nothing "
 "was moved."
 msgstr "此驱动器不支持在不覆盖已有文件的前提下在其内部移动：未移动任何项目。"
+
+#: progs/files.c
+#, c-format
+msgid "The source %s was kept; a copy remains at %s: %s."
+msgstr "源文件 %s 已保留；%s 处留有一份副本：%s。"
+
+#: progs/files.c
+#, c-format
+msgid ""
+"A complete copy is at %2$s; removing the source %1$s did not finish: %3$s."
+msgstr "完整副本在 %2$s；未能删完源文件 %1$s：%3$s。"
 
 #: progs/files.c progs/firmware.c
 #, c-format
@@ -5717,6 +5856,17 @@ msgid "the %d item"
 msgid_plural "the %d items"
 msgstr[0] "这 %d 项"
 
+#. TRANSLATORS: first %s is a file name or "the N items", second %s is the system error.
+#: progs/files.c
+#, c-format
+msgid "Cannot move %s to Trash: %s."
+msgstr "无法将 %s 移入回收站：%s。"
+
+#: progs/files.c
+#, c-format
+msgid "Could not finish moving %s; its copy and record are in Trash: %s."
+msgstr "未能完成 %s 的移动；副本及其还原记录在回收站中：%s。"
+
 #. TRANSLATORS: %s is a file name or "the N items"; Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
@@ -5729,12 +5879,6 @@ msgstr "已将 %s 移入回收站（按 Ctrl+Z 撤销）。"
 msgid "Moved %d of %s to Trash (Ctrl+Z to undo); the others could not be: %s."
 msgstr ""
 "已将 %2$s 中的 %1$d 项移入回收站（按 Ctrl+Z 撤销）；其余未能移入：%3$s。"
-
-#. TRANSLATORS: first %s is a file name or "the N items", second %s is the system error.
-#: progs/files.c
-#, c-format
-msgid "Cannot move %s to Trash: %s."
-msgstr "无法将 %s 移入回收站：%s。"
 
 #. TRANSLATORS: r is the key; keep it.
 #: progs/files.c
@@ -5819,10 +5963,6 @@ msgstr[0] "%d 项（隐藏 %d 项）| 可用 %s"
 msgid "%d item | %s free"
 msgid_plural "%d items | %s free"
 msgstr[0] "%d 项 | 可用 %s"
-
-#: progs/files.c
-msgid "Trash"
-msgstr "回收站"
 
 #: progs/files.c
 msgid "Location"
@@ -6113,6 +6253,10 @@ msgstr "已压缩。"
 #: progs/files.c
 msgid "Extracted."
 msgstr "已解压。"
+
+#: progs/files.c
+msgid "Extraction incomplete; the original archives were kept."
+msgstr "解压未完成；已保留原归档。"
 
 #: progs/files.c
 msgid "Cancelled."
@@ -6591,6 +6735,17 @@ msgstr "回收站中的项目请还原（r），不能复制。"
 
 #. TRANSLATORS: Ctrl+V is the key; keep it.
 #: progs/files.c
+msgid ""
+"Available only in this window: not all selected items are in shared folders. "
+"Press Ctrl+V to paste."
+msgstr "仅在当前窗口内有效：所选项目并非全部位于共享目录中。按 Ctrl+V 粘贴。"
+
+#: progs/files.c
+#, c-format
+msgid "Available only in this window: %s"
+msgstr "仅在当前窗口内有效：%s"
+
+#: progs/files.c
 #, c-format
 msgid "Cut %d item; Ctrl+V puts it in the folder shown."
 msgid_plural "Cut %d items; Ctrl+V puts them in the folder shown."
@@ -6606,6 +6761,12 @@ msgstr[0] "已复制 %d 项；按 Ctrl+V 放入当前文件夹。"
 #: progs/files.c
 msgid "Nothing is pasted into the Trash: Delete moves items there."
 msgstr "不能向回收站粘贴：按 Delete 将项目移入回收站。"
+
+#: progs/files.c
+msgid ""
+"The clipboard file list is too large or contains an inaccessible or non-"
+"shared path."
+msgstr "剪贴板文件列表过大，或包含无法访问或未共享的路径。"
 
 #: progs/files.c
 msgid "moved back from the Trash"
@@ -6733,7 +6894,6 @@ msgstr "已重命名为 %s（按 Ctrl+Z 撤销）。"
 msgid "%s is there already: not restored"
 msgstr "%s 已存在：未还原"
 
-#. TRANSLATORS: first %s is a path, second %s is the system error.
 #: progs/files.c
 #, c-format
 msgid "cannot restore %s: %s"
@@ -6795,18 +6955,22 @@ msgid "Wallpaper: %s; the shared display shows it when it is next shown."
 msgstr "壁纸：%s；共享桌面下次显示时生效。"
 
 #: progs/files.c
+msgid "The Trash is emptied, but for what could not be deleted."
+msgstr "已清空回收站，但有部分项目无法删除。"
+
+#: progs/files.c
 msgid "The Trash is empty."
 msgstr "回收站已空。"
+
+#: progs/files.c
+msgid "Could not read the Trash."
+msgstr "无法读取回收站。"
 
 #: progs/files.c
 #, c-format
 msgid "Empty the Trash: delete its %d item permanently?"
 msgid_plural "Empty the Trash: delete its %d items permanently?"
 msgstr[0] "清空回收站：永久删除其中的 %d 项吗？"
-
-#: progs/files.c
-msgid "The Trash is emptied, but for what could not be deleted."
-msgstr "已清空回收站，但有部分项目无法删除。"
 
 #: progs/files.c
 #, c-format
@@ -7207,10 +7371,6 @@ msgstr " [USB 已连接]"
 #: progs/firmware.c
 msgid "Failed to probe SPI programmers (press c for custom -p)"
 msgstr "探测 SPI 编程器失败（按 c 自定义 -p）"
-
-#: progs/firmware.c
-msgid "none detected (press c for custom -p)"
-msgstr "未检测到（按 c 自定义 -p）"
 
 #: progs/firmware.c
 msgid "auto-detect (Enter to specify)"
@@ -9097,31 +9257,6 @@ msgid ""
 "LOCachy is installed (%s). Take the installation medium out, then reboot."
 msgstr "LOCachy 已安装（%s）。拔出安装介质，然后重启。"
 
-#: progs/installer.c progs/packages.c
-msgid ""
-"Waiting for you: source signing keys to trust. None is trusted by itself."
-msgstr "等你决定：有源码签名密钥待信任。没有哪一把会被自动信任。"
-
-#: progs/installer.c progs/packages.c
-#, c-format
-msgid "... and %d more (all %d keys are in the command below)"
-msgstr "……其余 %d 个已省略（全部 %d 个密钥都在下方命令中）"
-
-#: progs/installer.c
-#, c-format
-msgid "... and %d more (see the output for fingerprints)"
-msgstr "……另有 %d 个（指纹见输出）"
-
-#: progs/installer.c
-msgid ""
-"Waiting for you: AUR dependency providers to choose. None is guessed by "
-"itself."
-msgstr "等你决定：有 AUR 依赖提供者待选择，系统不会自行猜测。"
-
-#: progs/installer.c
-msgid "All providers chosen: c continues where the installation stopped."
-msgstr "依赖提供者已全部选定：按 c 从安装停下的地方继续。"
-
 #: progs/installer.c
 msgid ""
 "The installation failed. Nothing more is written; the output below says why."
@@ -9132,6 +9267,36 @@ msgid ""
 "Deal with the cause (t: a terminal); then c continues where the installation "
 "stopped."
 msgstr "先排除原因（t：终端）；然后按 c 从安装停下的地方继续。"
+
+#: progs/installer.c
+msgid "Nothing was written to a disk: b goes back to the choices."
+msgstr "没有写入任何磁盘：按 b 返回选择。"
+
+#: progs/installer.c
+#, c-format
+msgid "LOCachy source: %s"
+msgstr "LOCachy 源码：%s"
+
+#: progs/installer.c
+#, c-format
+msgid "%s %8s   fetched %d, installed %d of %d"
+msgstr "%s %8s   已下载 %d，已安装 %d / %d"
+
+#: progs/installer.c
+msgid ""
+"Waiting for you: AUR dependency providers to choose. None is guessed by "
+"itself."
+msgstr "等你决定：有 AUR 依赖提供者待选择，系统不会自行猜测。"
+
+#: progs/installer.c progs/packages.c
+#, c-format
+msgid "... and %d more (all %d keys are in the command below)"
+msgstr "……其余 %d 个已省略（全部 %d 个密钥都在下方命令中）"
+
+#: progs/installer.c
+#, c-format
+msgid "... and %d more (see the output for fingerprints)"
+msgstr "……另有 %d 个（指纹见输出）"
 
 #: progs/installer.c
 msgid ""
@@ -9155,18 +9320,8 @@ msgid ""
 msgstr "Ctrl+C 复制这条命令；之后按 c 从安装停下的地方继续。"
 
 #: progs/installer.c
-msgid "Nothing was written to a disk: b goes back to the choices."
-msgstr "没有写入任何磁盘：按 b 返回选择。"
-
-#: progs/installer.c
-#, c-format
-msgid "LOCachy source: %s"
-msgstr "LOCachy 源码：%s"
-
-#: progs/installer.c
-#, c-format
-msgid "%s %8s   fetched %d, installed %d of %d"
-msgstr "%s %8s   已下载 %d，已安装 %d / %d"
+msgid "All providers chosen: c continues where the installation stopped."
+msgstr "依赖提供者已全部选定：按 c 从安装停下的地方继续。"
 
 #: progs/installer.c
 #, c-format
@@ -9368,14 +9523,6 @@ msgstr "%s 已加入 Btrfs 阵列 %s。"
 msgid "AUR providers saved; c continues."
 msgstr "AUR 依赖提供者已保存；按 c 继续。"
 
-#: progs/installer.c progs/packages.c
-msgid "Provider choice cancelled."
-msgstr "已取消选择提供者。"
-
-#: progs/installer.c
-msgid "The whole output is selected: Ctrl+C copies it."
-msgstr "已选中全部输出：按 Ctrl+C 复制。"
-
 #: progs/installer.c
 msgid "There is no output to copy yet."
 msgstr "还没有可复制的输出。"
@@ -9384,6 +9531,10 @@ msgstr "还没有可复制的输出。"
 #: progs/installer.c
 msgid "Choose the remaining AUR provider(s) first (s)."
 msgstr "请先按 s 选完剩余的 AUR 依赖提供者。"
+
+#: progs/installer.c
+msgid "The whole output is selected: Ctrl+C copies it."
+msgstr "已选中全部输出：按 Ctrl+C 复制。"
 
 #: progs/installer.c
 msgid ""
@@ -9408,6 +9559,10 @@ msgstr "正在等待系统总线"
 #: progs/lock.c
 msgid "cannot start (PAM)"
 msgstr "无法启动 (PAM)"
+
+#: progs/lock.c
+msgid "locked"
+msgstr "已锁屏"
 
 #: progs/lock.c
 msgid "New password:"
@@ -10135,26 +10290,6 @@ msgid "not installed"
 msgstr "未安装"
 
 #: progs/packages.c
-msgid "trusted now"
-msgstr "现已信任"
-
-#: progs/packages.c
-msgid "All of them are trusted now: g continues where it stopped."
-msgstr "现已全部信任：按 g 从暂停处继续。"
-
-#: progs/packages.c
-msgid ""
-"Check each with its upstream project; then run this in a terminal (sudo asks "
-"for your password):"
-msgstr "逐一与其上游项目核对；然后在终端里运行（sudo 会要求输入你的密码）："
-
-#: progs/packages.c
-msgid ""
-"Ctrl+C copies the command; once they are trusted, g continues where it "
-"stopped."
-msgstr "Ctrl+C 复制该命令；信任之后，按 g 从暂停处继续。"
-
-#: progs/packages.c
 #, c-format
 msgid "install %-36.100s declared, not installed"
 msgstr "安装 %-36.100s 已声明，未安装"
@@ -10408,10 +10543,6 @@ msgid "Show the output or the details"
 msgstr "显示输出或详情"
 
 #: progs/packages.c
-msgid "Packages keys"
-msgstr "软件包快捷键"
-
-#: progs/packages.c
 msgid "plan unavailable (locachy-pkg failed)"
 msgstr "无法获取更新计划（locachy-pkg 失败）"
 
@@ -10472,6 +10603,22 @@ msgid "Cannot format the trust command: %s"
 msgstr "无法生成信任命令：%s"
 
 #: progs/packages.c
+msgid ""
+"Check each with its upstream project; then run this in a terminal (sudo asks "
+"for your password):"
+msgstr "逐一与其上游项目核对；然后在终端里运行（sudo 会要求输入你的密码）："
+
+#: progs/packages.c
+msgid "All of them are trusted now: g continues where it stopped."
+msgstr "现已全部信任：按 g 从暂停处继续。"
+
+#: progs/packages.c
+msgid ""
+"Ctrl+C copies the command; once they are trusted, g continues where it "
+"stopped."
+msgstr "Ctrl+C 复制该命令；信任之后，按 g 从暂停处继续。"
+
+#: progs/packages.c
 #, c-format
 msgid ""
 "Multiple AUR packages can satisfy a dependency. Choose one for each below "
@@ -10483,16 +10630,14 @@ msgstr "有多个 AUR 包可以满足同一依赖，请为以下各项选择一�
 msgid "... and %d more (press p to choose all)"
 msgstr "……还有 %d 项（按 p 选择全部）"
 
-#. TRANSLATORS: g is the g key; keep it.
-#: progs/packages.c
-msgid "All providers chosen: g continues."
-msgstr "所有依赖提供者均已选定：按 g 继续。"
-
-#. TRANSLATORS: p is the p key; keep it.
 #: progs/packages.c
 msgid ""
 "Click a row or press p to choose and save provider(s) (or run in a terminal):"
 msgstr "点击对应行或按 p 选择并保存提供者（或在终端中运行）："
+
+#: progs/packages.c
+msgid "All providers chosen: g continues."
+msgstr "所有依赖提供者均已选定：按 g 继续。"
 
 #: progs/packages.c progs/settings-compute.inc progs/settings.c
 msgid "stopped"
@@ -11039,6 +11184,10 @@ msgid "The new container"
 msgstr "新容器"
 
 #: progs/packages.c
+msgid "Quit without saving changes?"
+msgstr "不保存更改就退出？"
+
+#: progs/packages.c
 msgid ""
 "Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   "
 "Esc: back, not saved"
@@ -11051,10 +11200,6 @@ msgstr ""
 #, c-format
 msgid "Saved to %s; g continues."
 msgstr "已保存到 %s；按 g 继续。"
-
-#: progs/packages.c
-msgid "The whole pane is selected: Ctrl+C copies it."
-msgstr "已选中整个窗格：按 Ctrl+C 复制。"
 
 #. TRANSLATORS: p is the p key; keep it.
 #: progs/packages.c
@@ -11166,6 +11311,14 @@ msgstr "从宿主卸载 %s（及其独占依赖）？"
 #: progs/packages.c
 msgid "Install what the manifest names and remove what it does not?"
 msgstr "安装软件清单中列出的软件包，并卸载未列出的软件包？"
+
+#: progs/packages.c
+msgid "Packages keys"
+msgstr "软件包快捷键"
+
+#: progs/packages.c
+msgid "The whole pane is selected: Ctrl+C copies it."
+msgstr "已选中整个窗格：按 Ctrl+C 复制。"
 
 #: progs/packages.c
 msgid ""
@@ -11686,18 +11839,18 @@ msgid "Target terminal is open. Exit it to return to Rescue."
 msgstr "目标系统终端已打开，退出终端会回到救援界面。"
 
 #: progs/rescue.c
-msgid ""
-"Select status or output text with the pointer; a copies SSH, f copies the "
-"fingerprint."
-msgstr "用指针选择状态或输出文本；a 复制 SSH，f 复制指纹。"
-
-#: progs/rescue.c
 msgid "desktop window layout"
 msgstr "桌面窗口布局"
 
 #: progs/rescue.c
 msgid "Rescue keys"
 msgstr "救援快捷键"
+
+#: progs/rescue.c
+msgid ""
+"Select status or output text with the pointer; a copies SSH, f copies the "
+"fingerprint."
+msgstr "用指针选择状态或输出文本；a 复制 SSH，f 复制指纹。"
 
 #: progs/search.c
 msgid "All"
@@ -11921,6 +12074,39 @@ msgstr "搜索快捷键"
 #: progs/settings-compute.inc
 msgid "Compute storage is not mounted."
 msgstr "计算存储卷未挂载。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Invalid sshd port: %.32s (use 1-65535)."
+msgstr "无效的 sshd 端口：%.32s（请使用 1-65535）。"
+
+#: progs/settings-compute.inc
+msgid "The port must be a number from 1 to 65535."
+msgstr "端口必须是 1 到 65535 之间的数字。"
+
+#: progs/settings-compute.inc
+msgid "Compute HTTPS API port (1..65535): "
+msgstr "计算 HTTPS API 端口（1..65535）："
+
+#: progs/settings-compute.inc
+msgid "sshd port (1-65535): "
+msgstr "sshd 端口（1-65535）："
+
+#: progs/settings-compute.inc
+msgid "sshd port unchanged."
+msgstr "sshd 端口未修改。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid ""
+"Compute HTTPS API port set to %ld (served from the API's next start); "
+"updating firewall..."
+msgstr "计算 HTTPS API 端口已设为 %ld（API 下次启动时生效）；正在更新防火墙…"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "sshd port set to %d."
+msgstr "sshd 端口已设为 %d。"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -12188,6 +12374,17 @@ msgid "Invalid name: letters, digits, . _ - only."
 msgstr "名称无效：仅允许字母、数字及 . _ -。"
 
 #: progs/settings-compute.inc
+#, c-format
+msgid "Base rootfs image:  < %.48s >  (%d available, d: download)"
+msgstr "基础 rootfs 镜像：  < %.48s >  （共 %d 个可用，d：下载）"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%llu core (%s)"
+msgid_plural "%llu cores (%s)"
+msgstr[0] "%llu 核（%s）"
+
+#: progs/settings-compute.inc
 msgid "not listed by storage"
 msgstr "存储未列出此卷"
 
@@ -12240,17 +12437,6 @@ msgstr "存储卷 '%.32s' 将以%s方式挂载到 %.60s（按“保存”生效�
 #, c-format
 msgid "Volume '%.32s' is not mounted yet — press m to mount it before saving."
 msgstr "存储卷 '%.32s' 尚未挂载——请先按 m 挂载后再保存。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Base rootfs image:  < %.48s >  (%d available, d: download)"
-msgstr "基础 rootfs 镜像：  < %.48s >  （共 %d 个可用，d：下载）"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%llu core (%s)"
-msgid_plural "%llu cores (%s)"
-msgstr[0] "%llu 核（%s）"
 
 #: progs/settings-compute.inc
 msgid "Invalid container name."
@@ -12696,8 +12882,13 @@ msgstr "HTTPS API 端口：%d  （rc.conf compute_port；Enter：修改）"
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Default working container set to '%.40s'."
-msgstr "默认工作容器已设为 '%.40s'。"
+msgid "Start VM failed: %.120s"
+msgstr "启动虚拟机失败：%.120s"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Started VM '%.32s'."
+msgstr "已启动虚拟机 '%.32s'。"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -12718,16 +12909,6 @@ msgstr "镜像 '%.32s' [%s, sha256=%.16s]（导入于 %.20s，来源 %.50s）。
 #, c-format
 msgid "Image '%.32s' [%s] (imported %.20s, from %.60s)."
 msgstr "镜像 '%.32s' [%s]（导入于 %.20s，来源 %.60s）。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Start VM failed: %.120s"
-msgstr "启动虚拟机失败：%.120s"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Started VM '%.32s'."
-msgstr "已启动虚拟机 '%.32s'。"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -12856,21 +13037,6 @@ msgid "Paired compute client %.40s."
 msgstr "已配对计算客户端 %.40s。"
 
 #: progs/settings-compute.inc
-msgid "Compute HTTPS API port (1..65535): "
-msgstr "计算 HTTPS API 端口（1..65535）："
-
-#: progs/settings-compute.inc
-msgid "The port must be a number from 1 to 65535."
-msgstr "端口必须是 1 到 65535 之间的数字。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid ""
-"Compute HTTPS API port set to %ld (served from the API's next start); "
-"updating firewall..."
-msgstr "计算 HTTPS API 端口已设为 %ld（API 下次启动时生效）；正在更新防火墙…"
-
-#: progs/settings-compute.inc
 msgid "Compute Node status unavailable."
 msgstr "无法获取计算节点状态。"
 
@@ -12981,6 +13147,11 @@ msgstr "已将虚拟机 '%.32s' 导出到 Home（见 计算与虚拟机 > 虚拟
 #, c-format
 msgid "Stop VM '%.32s' (s) before removing it."
 msgstr "删除前请先停止虚拟机 '%.32s'（按 s）。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Default working container set to '%.40s'."
+msgstr "默认工作容器已设为 '%.40s'。"
 
 #: progs/settings-compute.inc progs/settings.c
 msgid "Compute Node Manager"
@@ -13483,6 +13654,10 @@ msgid "%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"
 msgstr "%d.%d%%（%s），健康度 %.1f%%（%.1f / %.1f Wh）"
 
 #: progs/settings-hwinfo.inc
+msgid "Copied system summary to clipboard."
+msgstr "已将系统摘要复制到剪贴板。"
+
+#: progs/settings-hwinfo.inc
 msgid "System Overview"
 msgstr "系统概览"
 
@@ -13580,10 +13755,6 @@ msgid "Firmware & DMI"
 msgstr "固件与 DMI"
 
 #: progs/settings-hwinfo.inc
-msgid "Copied system summary to clipboard."
-msgstr "已将系统摘要复制到剪贴板。"
-
-#: progs/settings-hwinfo.inc
 #, c-format
 msgid "Live curve: %.28s / %.36s = %.1f %s  (min %.1f, max %.1f %s)"
 msgstr "实时曲线：%.28s / %.36s = %.1f %s  （最低 %.1f，最高 %.1f %s）"
@@ -13663,8 +13834,16 @@ msgid "Could not apply charging limits"
 msgstr "无法应用充电限制"
 
 #: progs/settings-power.inc
+msgid "Charging control paused for sleep"
+msgstr "睡眠期间暂停充电控制"
+
+#: progs/settings-power.inc
 msgid "Charging status unavailable"
 msgstr "无法获取充电控制状态"
+
+#: progs/settings-power.inc
+msgid "Charging allowed at the restored current"
+msgstr "已恢复原充电电流，允许充电"
 
 #: progs/settings-power.inc
 #, c-format
@@ -13675,6 +13854,11 @@ msgstr "%s：%s（当前上限 %d%%，目标 %d%%）"
 #, c-format
 msgid "%s: %s (limit %d%%)"
 msgstr "%s：%s（上限 %d%%）"
+
+#: progs/settings-power.inc
+#, c-format
+msgid "%s: %s (requested %d%%, not confirmed)"
+msgstr "%s：%s（已请求 %d%%，尚未确认）"
 
 #. TRANSLATORS: r is the r key; keep it.
 #: progs/settings-power.inc
@@ -13890,6 +14074,35 @@ msgid "not reported"
 msgstr "未上报"
 
 #: progs/settings-power.inc
+msgid "Battery longevity"
+msgstr "延长电池寿命"
+
+#: progs/settings-power.inc
+msgid "Standard charging"
+msgstr "标准充电"
+
+#: progs/settings-power.inc
+msgid "Charging profile"
+msgstr "充电模式"
+
+#: progs/settings-power.inc
+msgid "Charge start threshold"
+msgstr "充电起始阈值"
+
+#: progs/settings-power.inc
+msgid "Charge stop threshold"
+msgstr "充电停止阈值"
+
+#: progs/settings-power.inc
+msgid "not set for manual charging"
+msgstr "未设置手动充电阈值"
+
+#: progs/settings-power.inc
+#, c-format
+msgid "%d%% saved for manual charging"
+msgstr "已保存手动充电阈值 %d%%"
+
+#: progs/settings-power.inc
 #, c-format
 msgid " (%dh %02dm remaining)"
 msgstr "（预计剩余 %d 小时 %02d 分）"
@@ -13986,6 +14199,16 @@ msgstr "充电阈值"
 #, c-format
 msgid "start %d%%, stop %d%%"
 msgstr "起始 %d%%，停止 %d%%"
+
+#: progs/settings-power.inc
+#, c-format
+msgid "stop %d%%"
+msgstr "停充 %d%%"
+
+#: progs/settings-power.inc
+#, c-format
+msgid "requested %d%%, not confirmed"
+msgstr "已请求 %d%%，尚未确认"
 
 #: progs/settings-power.inc
 msgid "inhibited"
@@ -14232,6 +14455,11 @@ msgstr "颜色已保存，但部分桌面设置无法应用。"
 #: progs/settings-theme.inc
 msgid "Colors saved and applied. Reopen foot windows for the new colors."
 msgstr "颜色已保存并应用。重新打开 foot 窗口即可使用新颜色。"
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Could not list VM configurations: %.100s"
+msgstr "无法列出虚拟机配置：%.100s"
 
 #: progs/settings-vm.inc
 #, c-format
@@ -14589,6 +14817,10 @@ msgid "Tip: Left/Right toggles options, Enter edits or saves, Esc cancels."
 msgstr "提示：左右键切换选项，Enter 编辑或保存，Esc 取消。"
 
 #: progs/settings-vm.inc
+msgid "Create the Maintenance Windows partition first."
+msgstr "请先创建维护用 Windows 分区。"
+
+#: progs/settings-vm.inc
 #, c-format
 msgid "Stop VM '%.40s' (press s) before removing it."
 msgstr "删除前请先停止虚拟机 '%.40s'（按 s）。"
@@ -14609,10 +14841,6 @@ msgstr "无法删除虚拟机应用 '%.40s'：%.100s"
 #, c-format
 msgid "Removing VM app '%.40s'..."
 msgstr "正在删除虚拟机应用 '%.40s'…"
-
-#: progs/settings-vm.inc
-msgid "Create the Maintenance Windows partition first."
-msgstr "请先创建维护用 Windows 分区。"
 
 #: progs/settings-vm.inc progs/settings.c
 msgid "Maintenance Windows is not created yet."
@@ -14792,23 +15020,23 @@ msgstr "扩展屏仅使用纯 CPU 沙箱解码；下次连接生效。"
 
 #: progs/settings.c
 msgid ""
-"While this computer is shown elsewhere, its own screens are off; they come "
-"back when that ends."
-msgstr "在别处显示期间，本机屏幕关闭，结束后恢复。"
+"While this computer is shown elsewhere, its own screens show the panel and "
+"its speakers are silent."
+msgstr "在别处显示时，本机屏幕显示面板，扬声器不出声。"
 
 #: progs/settings.c
-msgid "off: the picture is only there"
-msgstr "关闭：画面只在对方那里"
+msgid "the panel: picture and sound only there"
+msgstr "显示面板：画面和声音只在对方那里"
 
 #: progs/settings.c
 msgid ""
-"While this computer is shown elsewhere, that is one more screen beside its "
-"own."
-msgstr "在别处显示期间，对方那里是多出来的一块屏幕。"
+"While this computer is shown elsewhere, its desktop and sound are here too; "
+"there is one more screen of it."
+msgstr "在别处显示时，本机也显示桌面并出声；对方那里是多出来的一块屏幕。"
 
 #: progs/settings.c
-msgid "on: one more screen there"
-msgstr "开启：对方那里多一块屏幕"
+msgid "the desktop too: one more screen there"
+msgstr "也显示桌面：对方那里多一块屏幕"
 
 #: progs/settings.c
 msgid "Auto (battery power-saving)"
@@ -14841,10 +15069,6 @@ msgstr "桌面"
 #: progs/settings.c
 msgid "Start the shared Wayland desktop after boot."
 msgstr "开机后直接进入共享 Wayland 桌面。"
-
-#: progs/settings.c
-msgid "Gaming"
-msgstr "游戏模式"
 
 #: progs/settings.c
 msgid "Start the full-screen gaming session after boot."
@@ -15766,6 +15990,34 @@ msgstr "输入法切换键"
 msgid "Punctuation width key"
 msgstr "标点全半角键"
 
+#: progs/settings.c
+msgid "No lock key."
+msgstr "已取消锁屏快捷键。"
+
+#: progs/settings.c
+msgid "No lock key: auto-lock still locks."
+msgstr "已取消锁屏快捷键：自动锁屏仍会锁屏。"
+
+#: progs/settings.c
+#, c-format
+msgid "%s: none, saved; not in effect: %s."
+msgstr "%s：无，已保存；未生效：%s。"
+
+#: progs/settings.c
+#, c-format
+msgid "%s: saved; not in effect: %s."
+msgstr "%s：已保存，但尚未生效：%s。"
+
+#: progs/settings.c
+#, c-format
+msgid "%s: none, saved and applied."
+msgstr "%s：无，已保存并生效。"
+
+#: progs/settings.c
+#, c-format
+msgid "%s: saved and applied."
+msgstr "%s：已保存并生效。"
+
 #. TRANSLATORS: %s is a row's label (Lock key); Ctrl, Alt, Super and Esc are key names; keep them.
 #: progs/settings.c
 #, c-format
@@ -15826,6 +16078,7 @@ msgstr "无规则"
 msgid "(a file of its own)"
 msgstr "（独立文件）"
 
+#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid ""
 "Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: "
@@ -16138,6 +16391,15 @@ msgid "Making the boot image (locachy-boot)..."
 msgstr "正在生成启动镜像（locachy-boot）……"
 
 #: progs/settings.c
+msgid "Boot image made: the next start uses it."
+msgstr "启动镜像已生成：下次开机即使用。"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not make the boot image; see %s."
+msgstr "无法生成启动镜像；见 %s。"
+
+#: progs/settings.c
 msgid ""
 "High threat level: only the password unlocks. Set the threat level to low "
 "first."
@@ -16239,24 +16501,6 @@ msgid "Stop command completed."
 msgstr "停止命令已完成。"
 
 #: progs/settings.c
-msgid "sshd port (1-65535): "
-msgstr "sshd 端口（1-65535）："
-
-#: progs/settings.c
-msgid "sshd port unchanged."
-msgstr "sshd 端口未修改。"
-
-#: progs/settings.c
-#, c-format
-msgid "Invalid sshd port: %.32s (use 1-65535)."
-msgstr "无效的 sshd 端口：%.32s（请使用 1-65535）。"
-
-#: progs/settings.c
-#, c-format
-msgid "sshd port set to %d."
-msgstr "sshd 端口已设为 %d。"
-
-#: progs/settings.c
 msgid ""
 "Enter again: regenerate sshd host key (clients must remove the old "
 "known_hosts entry)."
@@ -16314,14 +16558,6 @@ msgstr "[ + 添加公钥 ]"
 #: progs/settings.c
 msgid "No authorized public keys yet."
 msgstr "尚未添加授权公钥。"
-
-#: progs/settings.c
-msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
-msgstr "粘贴 SSH 公钥（ssh-ed25519 / ssh-rsa ...）："
-
-#: progs/settings.c
-msgid "No key added."
-msgstr "未添加公钥。"
 
 #: progs/settings.c
 msgid "No pending keys in ~/.ssh/authorized_keys."
@@ -16455,6 +16691,14 @@ msgid "Imported SSH public key (%.48s)."
 msgstr "已导入 SSH 公钥（%.48s）。"
 
 #: progs/settings.c
+msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
+msgstr "粘贴 SSH 公钥（ssh-ed25519 / ssh-rsa ...）："
+
+#: progs/settings.c
+msgid "No key added."
+msgstr "未添加公钥。"
+
+#: progs/settings.c
 msgid "Receive SSH public key"
 msgstr "接收 SSH 公钥"
 
@@ -16509,48 +16753,6 @@ msgid_plural "sshd AuthorizedKeys: %d keys."
 msgstr[0] "sshd 授权公钥：%d 条。"
 
 #: progs/settings.c
-msgid "Enter again: cancel the armed offline shrink plan."
-msgstr "再按一次 Enter：取消待执行的离线压缩计划。"
-
-#: progs/settings.c
-msgid "Cancelling the armed shrink plan..."
-msgstr "正在取消待执行的离线压缩计划……"
-
-#: progs/settings.c
-#, c-format
-msgid "Could not cancel the shrink plan: %s"
-msgstr "无法取消压缩计划：%s"
-
-#: progs/settings.c
-#, c-format
-msgid "Finishing Maintenance Windows setup on %.40s..."
-msgstr "正在完成 %.40s 上的维护用 Windows 配置……"
-
-#: progs/settings.c
-#, c-format
-msgid "Creating Maintenance Windows partition (%d GiB)..."
-msgstr "正在创建维护用 Windows 分区（%d GiB）..."
-
-#: progs/settings.c
-#, c-format
-msgid "Could not create Maintenance Windows: %s"
-msgstr "无法创建维护用 Windows：%s"
-
-#: progs/settings.c
-msgid ""
-"Enter again: reclaim the Windows partition (the second Enter removes it)"
-msgstr "再按一次 Enter：回收 Windows 分区（第二次 Enter 将移除它）"
-
-#: progs/settings.c
-#, c-format
-msgid "Could not reclaim Maintenance Windows: %s"
-msgstr "无法回收维护用 Windows：%s"
-
-#: progs/settings.c
-msgid "Reclaiming Maintenance Windows partition..."
-msgstr "正在回收维护用 Windows 分区..."
-
-#: progs/settings.c
 #, c-format
 msgid "Could not heal UEFI boot order: %s"
 msgstr "无法修复 UEFI 启动顺序：%s"
@@ -16596,6 +16798,48 @@ msgstr "无法重启进入 Windows：%s"
 #: progs/settings.c
 msgid "Restarting into Windows..."
 msgstr "正在重启进入 Windows..."
+
+#: progs/settings.c
+msgid ""
+"Enter again: reclaim the Windows partition (the second Enter removes it)"
+msgstr "再按一次 Enter：回收 Windows 分区（第二次 Enter 将移除它）"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not reclaim Maintenance Windows: %s"
+msgstr "无法回收维护用 Windows：%s"
+
+#: progs/settings.c
+msgid "Reclaiming Maintenance Windows partition..."
+msgstr "正在回收维护用 Windows 分区..."
+
+#: progs/settings.c
+msgid "Enter again: cancel the armed offline shrink plan."
+msgstr "再按一次 Enter：取消待执行的离线压缩计划。"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not cancel the shrink plan: %s"
+msgstr "无法取消压缩计划：%s"
+
+#: progs/settings.c
+msgid "Cancelling the armed shrink plan..."
+msgstr "正在取消待执行的离线压缩计划……"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not create Maintenance Windows: %s"
+msgstr "无法创建维护用 Windows：%s"
+
+#: progs/settings.c
+#, c-format
+msgid "Finishing Maintenance Windows setup on %.40s..."
+msgstr "正在完成 %.40s 上的维护用 Windows 配置……"
+
+#: progs/settings.c
+#, c-format
+msgid "Creating Maintenance Windows partition (%d GiB)..."
+msgstr "正在创建维护用 Windows 分区（%d GiB）..."
 
 #: progs/settings.c
 msgid ""
@@ -16860,15 +17104,6 @@ msgstr "部分镜像列表未能排序；见 %s。"
 #: progs/settings.c
 msgid "Wait: the repositories' job is still running."
 msgstr "请稍候：仓库任务仍在运行。"
-
-#: progs/settings.c
-msgid "Boot image made: the next start uses it."
-msgstr "启动镜像已生成：下次开机即使用。"
-
-#: progs/settings.c
-#, c-format
-msgid "Could not make the boot image; see %s."
-msgstr "无法生成启动镜像；见 %s。"
 
 #: progs/settings.c
 #, c-format
@@ -17237,12 +17472,6 @@ msgstr "无   Enter: 配置 (rclone config)"
 
 #: progs/settings.c
 msgid ""
-"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
-"the boot lock on first."
-msgstr "未绑定：开机不锁屏时，谁开机都能直接进入。请先打开开机锁屏。"
-
-#: progs/settings.c
-msgid ""
 "Secure Boot keys enrolled. At the next start the passphrase is asked once; "
 "the TPM is bound to the new keys then."
 msgstr "安全启动密钥已写入。下次启动时会询问一次口令，届时 TPM 绑定到新密钥。"
@@ -17430,12 +17659,21 @@ msgid "This machine has no tablet mode"
 msgstr "本机不支持平板模式"
 
 #: progs/settings.c
+msgid "This machine has no tablet mode."
+msgstr "本机不支持平板模式。"
+
+#: progs/settings.c
 msgid "Automatic rotation"
 msgstr "自动旋转"
 
 #: progs/settings.c
 msgid "No built-in devices are declared"
 msgstr "未声明内置设备"
+
+#: progs/settings.c
+msgid ""
+"No built-in devices are declared in the machine profile (internal_input)."
+msgstr "机型配置中未声明内置设备（internal_input）。"
 
 #: progs/settings.c
 msgid "Ignore the lid in tablet mode"
@@ -17574,6 +17812,19 @@ msgid "Bluetooth devices"
 msgstr "蓝牙设备"
 
 #: progs/settings.c
+msgid "Enter: open bluetui"
+msgstr "Enter: 打开 bluetui"
+
+#: progs/settings.c
+msgid "service off"
+msgstr "服务已关"
+
+#: progs/settings.c
+msgid ""
+"Bluetooth tools are not installed: the Bluetooth tools line installs them."
+msgstr "蓝牙工具未安装：可在“蓝牙工具已安装”行安装。"
+
+#: progs/settings.c
 msgid "Bluetooth devices: bluetui closed."
 msgstr "蓝牙设备：bluetui 已关闭。"
 
@@ -17582,16 +17833,12 @@ msgid "Bluetooth devices: bluetui did not finish."
 msgstr "蓝牙设备：bluetui 未正常结束。"
 
 #: progs/settings.c
+msgid "Bluetooth service is off: switch it on above before opening devices."
+msgstr "蓝牙服务已关闭：请先在上方开启服务再打开设备列表。"
+
+#: progs/settings.c
 msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
 msgstr "Enter: 在 bluetui 中打开蓝牙设备（需先开启服务）。"
-
-#: progs/settings.c
-msgid "Enter: open bluetui"
-msgstr "Enter: 打开 bluetui"
-
-#: progs/settings.c
-msgid "service off"
-msgstr "服务已关"
 
 #: progs/settings.c
 msgid "Paired devices"
@@ -18402,6 +18649,12 @@ msgid "Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"
 msgstr "Enter: 将 LUKS2 自动解密绑定到 TPM（1.2 或 2.0）   Delete: 解除绑定"
 
 #: progs/settings.c
+msgid ""
+"Not bound: with no lock at boot, anyone who turns it on would be in. Turn "
+"the boot lock on first."
+msgstr "未绑定：开机不锁屏时，谁开机都能直接进入。请先打开开机锁屏。"
+
+#: progs/settings.c
 msgid "TPM disk auto-unlock"
 msgstr "TPM 磁盘自动解密"
 
@@ -19192,16 +19445,18 @@ msgstr "检查中：%s"
 
 #: progs/settings.c
 #, c-format
+msgid "ranking: %s"
+msgstr "排序中：%s"
+
+#: progs/settings.c
+#, c-format
 msgid "rebuilding: %s"
 msgstr "重建中：%s"
 
 #: progs/settings.c
-msgid "(Enter: rebuild & verify)"
-msgstr "（Enter：重建并校验）"
-
-#: progs/settings.c
-msgid "not verified here yet"
-msgstr "尚未在本机校验"
+#, c-format
+msgid "ranked %s"
+msgstr "排序于 %s"
 
 #: progs/settings.c
 #, c-format
@@ -19209,22 +19464,20 @@ msgid "verified %s"
 msgstr "校验于 %s"
 
 #: progs/settings.c
-#, c-format
-msgid "ranking: %s"
-msgstr "排序中：%s"
+msgid "not ranked here yet"
+msgstr "尚未在本机排序"
+
+#: progs/settings.c
+msgid "not verified here yet"
+msgstr "尚未在本机校验"
 
 #: progs/settings.c
 msgid "(Enter: rank them again)"
 msgstr "（Enter：重新排序）"
 
 #: progs/settings.c
-msgid "not ranked here yet"
-msgstr "尚未在本机排序"
-
-#: progs/settings.c
-#, c-format
-msgid "ranked %s"
-msgstr "排序于 %s"
+msgid "(Enter: rebuild & verify)"
+msgstr "（Enter：重建并校验）"
 
 #: progs/settings.c
 #, c-format
@@ -19271,23 +19524,6 @@ msgstr "正在删除模型…"
 #: progs/settings.c
 msgid "Enter: request full charge"
 msgstr "Enter：请求临时充满"
-
-#: progs/settings.c
-msgid "Charge start threshold"
-msgstr "充电起始阈值"
-
-#: progs/settings.c
-msgid "Charge stop threshold"
-msgstr "充电停止阈值"
-
-#: progs/settings.c
-msgid "not set for manual charging"
-msgstr "未设置手动充电阈值"
-
-#: progs/settings.c
-#, c-format
-msgid "%d%% saved for manual charging"
-msgstr "已保存手动充电阈值 %d%%"
 
 #: progs/settings.c
 msgid "Enter: rebuild"
@@ -19437,6 +19673,11 @@ msgid "%s: not in %.200s%s%.160s."
 msgstr "%s：不在 %.200s 中%s%.160s。"
 
 #: progs/settings.c
+#, c-format
+msgid "Optional components: %s."
+msgstr "可选组件：%s。"
+
+#: progs/settings.c
 msgid ""
 "No camera: face recognition needs one (an infrared one, as for Windows "
 "Hello)."
@@ -19551,6 +19792,11 @@ msgid ""
 "Tor through bridges: all the network goes through Tor, Tor through the "
 "bridges."
 msgstr "Tor 经由网桥：全系统流量经由 Tor，Tor 经由网桥连接。"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change %.60s (invalid UUID)."
+msgstr "无法修改 %.60s（UUID 无效）。"
 
 #: progs/settings.c
 #, c-format
@@ -19699,11 +19945,6 @@ msgstr "正在按仓库检查声明的软件包……"
 
 #: progs/settings.c
 #, c-format
-msgid "Optional components: %s."
-msgstr "可选组件：%s。"
-
-#: progs/settings.c
-#, c-format
 msgid "NVIDIA driver: %s. Press Enter to apply."
 msgstr "NVIDIA 驱动：%s。按 Enter 应用。"
 
@@ -19776,10 +20017,6 @@ msgstr "已仅在 Tailscale 上启用 SSH 服务器（sshd）。"
 #: progs/settings.c
 msgid "SSH server (sshd) set to Tailscale only (blocked while Tor is on)."
 msgstr "SSH 服务器（sshd）已设为仅 Tailscale（开启 Tor 时不可用）。"
-
-#: progs/settings.c
-msgid "This machine has no tablet mode."
-msgstr "本机不支持平板模式。"
 
 #: progs/settings.c
 msgid ""
@@ -19871,11 +20108,6 @@ msgid "Windows 11 ISO download language set to %s."
 msgstr "Windows 11 镜像下载语言已设为 %s。"
 
 #: progs/settings.c
-msgid ""
-"No built-in devices are declared in the machine profile (internal_input)."
-msgstr "机型配置中未声明内置设备（internal_input）。"
-
-#: progs/settings.c
 msgid "Enter: choose the time zone."
 msgstr "Enter: 选择时区。"
 
@@ -19924,49 +20156,12 @@ msgid "Delete again: remove it, with what only it needs."
 msgstr "再按一次 Delete：卸载它，以及只为它装的依赖。"
 
 #: progs/settings.c
-msgid "No lock key."
-msgstr "已取消锁屏快捷键。"
-
-#: progs/settings.c
-msgid "No lock key: auto-lock still locks."
-msgstr "已取消锁屏快捷键：自动锁屏仍会锁屏。"
-
-#: progs/settings.c
-#, c-format
-msgid "%s: none, saved; not in effect: %s."
-msgstr "%s：无，已保存；未生效：%s。"
-
-#: progs/settings.c
-#, c-format
-msgid "%s: saved; not in effect: %s."
-msgstr "%s：已保存，但尚未生效：%s。"
-
-#: progs/settings.c
-#, c-format
-msgid "%s: none, saved and applied."
-msgstr "%s：无，已保存并生效。"
-
-#: progs/settings.c
-#, c-format
-msgid "%s: saved and applied."
-msgstr "%s：已保存并生效。"
-
-#: progs/settings.c
 msgid "Left/Right: change   Enter or Esc: done"
 msgstr "Left/Right: 修改   Enter 或 Esc: 完成"
 
 #: progs/settings.c
 msgid "Left/Right: choose   Enter: do it   Esc: leave it"
 msgstr "Left/Right: 选择   Enter: 执行   Esc: 不做"
-
-#: progs/settings.c
-msgid ""
-"Bluetooth tools are not installed: the Bluetooth tools line installs them."
-msgstr "蓝牙工具未安装：可在“蓝牙工具已安装”行安装。"
-
-#: progs/settings.c
-msgid "Bluetooth service is off: switch it on above before opening devices."
-msgstr "蓝牙服务已关闭：请先在上方开启服务再打开设备列表。"
 
 #: progs/settings.c
 #, c-format
@@ -20376,6 +20571,10 @@ msgstr "无法分配粘贴内存"
 msgid "Cannot queue paste"
 msgstr "无法将粘贴内容加入队列"
 
+#: progs/term.c
+msgid "Select line"
+msgstr "选中整行"
+
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Color: %s"
@@ -20508,6 +20707,10 @@ msgid ""
 "Discard, Esc: Cancel"
 msgstr "是否要保存对“%.300s”的更改？s: 保存，d: 放弃，Esc: 取消"
 
+#: progs/view-pdf-ui.inc
+msgid "The target changed; choose the name again to confirm it."
+msgstr "目标文件已变化；请重新选择名称以确认。"
+
 #. TRANSLATORS: the first %.200s is the file path; the second is the reason.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -20516,8 +20719,12 @@ msgid ""
 "location."
 msgstr "无法将文件保存到“%.200s”：%.200s。请尝试保存到其他位置。"
 
-#. TRANSLATORS: %.200s is the file name.
-#: progs/view-pdf-ui.inc progs/view.c
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "Cannot save %.200s: %.200s"
+msgstr "无法保存 %.200s：%.200s"
+
+#: progs/view-pdf-ui.inc
 #, c-format
 msgid "Saved %.200s."
 msgstr "已保存 %.200s。"
@@ -20541,12 +20748,6 @@ msgstr "文件未保存：%.200s 不能作为此处的文件名。"
 msgid "%.200s cannot be a file's name here."
 msgstr "%.200s 不能作为此处的文件名。"
 
-#. TRANSLATORS: %.200s is the file path; %s is the system error message.
-#: progs/view-pdf-ui.inc
-#, c-format
-msgid "File not saved: %.200s: %s."
-msgstr "文件未保存：%.200s：%s。"
-
 #. TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -20563,16 +20764,16 @@ msgstr "未保存。"
 msgid "Image [%d x %d] saved to PNG file."
 msgstr "图像 [%d x %d] 已保存为 PNG 文件。"
 
-#. TRANSLATORS: %.200s is the file path.
-#: progs/view-pdf-ui.inc
-#, c-format
-msgid "The path %.200s is too long."
-msgstr "路径 %.200s 过长。"
-
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Exporting to %.200s ..."
 msgstr "正在导出至 %.200s ..."
+
+#. TRANSLATORS: %.200s is the file path; %s is the system error message.
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "File not saved: %.200s: %s."
+msgstr "文件未保存：%.200s：%s。"
 
 #: progs/view-pdf-ui.inc
 msgid "This document does not allow filling in its forms."
@@ -20693,11 +20894,16 @@ msgstr "黑色"
 msgid "Gray"
 msgstr "灰色"
 
-#. TRANSLATORS: %s is the system error message (strerror).
+#: progs/view.c
+msgid "Out of memory drawing the document."
+msgstr "内存不足，无法绘制文档。"
+
 #: progs/view.c
 #, c-format
-msgid "Cannot start the document renderer: %s."
-msgstr "无法启动文档渲染器：%s。"
+msgid ""
+"Cannot display the document layout: %s. Try a smaller zoom or turn off "
+"Continuous."
+msgstr "无法显示文档排版：%s。请缩小显示比例或关闭“连续”。"
 
 #: progs/view.c
 msgid ""
@@ -20716,11 +20922,21 @@ msgstr "文档渲染器反复停止，已关闭文档。"
 msgid "The document renderer stopped; it was started again."
 msgstr "文档渲染器已停止，已重新启动。"
 
+#. TRANSLATORS: %s is the system error message (strerror).
+#: progs/view.c
+#, c-format
+msgid "Cannot start the document renderer: %s."
+msgstr "无法启动文档渲染器：%s。"
+
 #. TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer.
 #: progs/view.c
 #, c-format
 msgid "Could not open %.200s. Reason: %.200s"
 msgstr "无法打开 %.200s。原因：%.200s"
+
+#: progs/view.c
+msgid "Out of memory."
+msgstr "内存不足。"
 
 #: progs/view.c
 msgid "Continuing search from beginning"
@@ -20841,12 +21057,20 @@ msgstr "请输入阅读此文档所需的密码：%.300s"
 msgid "it has no pages"
 msgstr "文档没有页面"
 
+#: progs/view.c
+msgid "the document exceeds the page limit"
+msgstr "文档超出页数上限"
+
 #. TRANSLATORS: %.200s is the file name; %d is the page count.
 #: progs/view.c
 #, c-format
 msgid "Could not open %.200s. Reason: no memory for %d page"
 msgid_plural "Could not open %.200s. Reason: no memory for %d pages"
 msgstr[0] "无法打开 %.200s。原因：内存不足，无法容纳 %d 页"
+
+#: progs/view.c
+msgid "Markdown formatting is unavailable. Opened as plain text."
+msgstr "Markdown 排版不可用，已按纯文本打开。"
 
 #. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
 #: progs/view.c
@@ -20858,11 +21082,25 @@ msgstr "第 %d 页无法显示：%.200s"
 msgid "invalid page size"
 msgstr "页面尺寸无效"
 
+#: progs/view.c
+msgid "the visible images exceed the raster cache limit"
+msgstr "可见图像超出图像缓存上限"
+
 #. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
 #: progs/view.c
 #, c-format
 msgid "Cannot find the margins of page %d: %.200s"
 msgstr "无法计算第 %d 页的边距：%.200s"
+
+#: progs/view.c
+#, c-format
+msgid "Cannot search page %d: %.200s"
+msgstr "无法搜索第 %d 页：%.200s"
+
+#: progs/view.c
+#, c-format
+msgid "Cannot collect the selected text: %s."
+msgstr "无法获取选中的文本：%s。"
 
 #: progs/view.c
 #, c-format
@@ -20878,14 +21116,6 @@ msgstr "无属性：%.200s"
 msgid "This document has no embedded files."
 msgstr "此文档没有嵌入文件。"
 
-#: progs/view.c
-msgid "The document list is too large."
-msgstr "文档列表太大。"
-
-#: progs/view.c
-msgid "Out of memory."
-msgstr "内存不足。"
-
 #. TRANSLATORS: the first %s is the embedded file's name; the second is its size in bytes.
 #: progs/view.c
 #, c-format
@@ -20896,34 +21126,17 @@ msgstr "%s   （%s 字节）"
 msgid "Fonts"
 msgstr "字体"
 
-#: progs/view.c
-#, c-format
-msgid "Cannot export: %.200s"
-msgstr "无法导出：%.200s"
-
-#. TRANSLATORS: %.200s is the file name.
-#: progs/view.c
-#, c-format
-msgid "Exported to %.200s."
-msgstr "已导出至 %.200s。"
-
-#. TRANSLATORS: %.200s is the file path; %s is the system error message.
-#: progs/view.c
-#, c-format
-msgid "Cannot write %.200s: %s."
-msgstr "无法写入 %.200s：%s。"
-
-#. TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer.
-#: progs/view.c
-#, c-format
-msgid "Cannot save %.200s: %.200s"
-msgstr "无法保存 %.200s：%.200s"
-
-#. TRANSLATORS: %.200s is the reason from the renderer.
+#. TRANSLATORS: %.200s is the reason the renderer kept the old layout.
 #: progs/view.c
 #, c-format
 msgid "Cannot lay the document out again: %.200s"
 msgstr "无法重新排版文档：%.200s"
+
+#. TRANSLATORS: %.200s is why the new layout is unusable.
+#: progs/view.c
+#, c-format
+msgid "Cannot lay the document out again: %.200s. The document was closed."
+msgstr "无法重新排版文档：%.200s。文档已关闭。"
 
 #: progs/view.c
 #, c-format
@@ -20936,6 +21149,16 @@ msgstr[0] "内存不足，无法容纳 %d 页。"
 #, c-format
 msgid "Cannot follow the link %.200s."
 msgstr "无法打开链接 %.200s。"
+
+#: progs/view.c
+#, c-format
+msgid "Cannot anchor the bookmark on page %d: %.200s"
+msgstr "无法在第 %d 页定位书签：%.200s"
+
+#: progs/view.c
+#, c-format
+msgid "Only the first %d entries are listed."
+msgstr "仅列出前 %d 个条目。"
 
 #. TRANSLATORS: %.80s is the rejected value; %.200s is the reason from the renderer.
 #: progs/view.c
@@ -20956,6 +21179,10 @@ msgstr "无法修改批注：%.200s"
 #: progs/view.c
 msgid "No matches found"
 msgstr "未找到匹配项"
+
+#: progs/view.c
+msgid "Some pages could not be searched"
+msgstr "部分页面无法搜索"
 
 #: progs/view.c
 msgid "Previous Page"
@@ -21209,12 +21436,40 @@ msgstr "%.100s 不是有效的颜色 (#RRGGBB)。"
 msgid "%.100s is not a value in the range."
 msgstr "%.100s 不在有效范围内。"
 
+#: progs/view.c
+#, c-format
+msgid "Refused link with unsupported scheme: %.200s."
+msgstr "已拒绝不支持的链接类型：%.200s。"
+
 #. TRANSLATORS: %.200s is the external URL or target.
 #. TRANSLATORS: %.200s is the folder path.
 #: progs/view.c
 #, c-format
 msgid "Cannot open %.200s."
 msgstr "无法打开 %.200s。"
+
+#: progs/view.c
+msgid "Select zooming area. Right-click to zoom out."
+msgstr "框选缩放区域。右键点击缩小。"
+
+#: progs/view.c
+msgid "Draw a rectangle around the text/graphics to copy."
+msgstr "框选要复制的文本或图形。"
+
+#: progs/view.c
+msgid "Select text"
+msgstr "选择文本"
+
+#. TRANSLATORS: Esc is the Escape key; keep it.
+#: progs/view.c
+msgid ""
+"Draw a rectangle around the table, then click near edges to divide up; press "
+"Esc to clear."
+msgstr "框选表格区域，再点击边缘附近划分行列；按 Esc 清除。"
+
+#: progs/view.c
+msgid "Click to see the magnified view."
+msgstr "点击查看放大视图。"
 
 #: progs/view.c
 msgid "Open Recent..."
@@ -21453,6 +21708,10 @@ msgid "Only a PDF's changes can be saved."
 msgstr "仅可保存 PDF 的更改。"
 
 #: progs/view.c
+msgid "This document has no forms."
+msgstr "此文档没有表单。"
+
+#: progs/view.c
 msgid "Choose a document to open."
 msgstr "选择要打开的文档。"
 
@@ -21465,6 +21724,10 @@ msgstr "清空列表"
 #, c-format
 msgid "Opening %.200s in the file manager."
 msgstr "正在文件管理器中打开 %.200s。"
+
+#: progs/view.c
+msgid "Wait for the document to finish reflowing before adding a bookmark."
+msgstr "请等文档重新排版完成后再添加书签。"
 
 #. TRANSLATORS: %d is the page number (default bookmark title).
 #: progs/view.c
@@ -21500,33 +21763,22 @@ msgid "Go to page (1 to %d):"
 msgstr "转到页（1 至 %d）："
 
 #: progs/view.c
-msgid "Select text"
-msgstr "选择文本"
+msgid "Image copying is unavailable: PNG support is not built in."
+msgstr "无法复制图片：未编入 PNG 支持。"
 
-#: progs/view.c
-msgid "Select zooming area. Right-click to zoom out."
-msgstr "框选缩放区域。右键点击缩小。"
-
-#: progs/view.c
-msgid "Draw a rectangle around the text/graphics to copy."
-msgstr "框选要复制的文本或图形。"
-
-#. TRANSLATORS: Esc is the Escape key; keep it.
-#: progs/view.c
-msgid ""
-"Draw a rectangle around the table, then click near edges to divide up; press "
-"Esc to clear."
-msgstr "框选表格区域，再点击边缘附近划分行列；按 Esc 清除。"
-
-#: progs/view.c
-msgid "Click to see the magnified view."
-msgstr "点击查看放大视图。"
-
-#. TRANSLATORS: the two %d values are the image width and height in pixels.
 #: progs/view.c
 #, c-format
-msgid "The clipboard takes text only: the image [%d x %d] was not copied."
-msgstr "剪贴板仅支持文本：未复制图像 [%d x %d]。"
+msgid "Could not capture the image: %s"
+msgstr "无法截取图片：%s"
+
+#: progs/view.c
+msgid "Image copied to the clipboard."
+msgstr "已将图片复制到剪贴板。"
+
+#: progs/view.c
+#, c-format
+msgid "Image not copied: %s"
+msgstr "未复制图片：%s"
 
 #. TRANSLATORS: o is the key in the file manager; keep it.
 #: progs/view.c
@@ -21569,10 +21821,6 @@ msgstr "没有可重做的操作。"
 #: progs/view.c
 msgid "There is nothing to undo."
 msgstr "没有可撤销的操作。"
-
-#: progs/view.c
-msgid "This document has no forms."
-msgstr "此文档没有表单。"
 
 #: progs/view.c
 msgid "This annotation cannot be deleted."
@@ -21780,12 +22028,24 @@ msgid "Thumbs"
 msgstr "缩略图"
 
 #: progs/view.c
-msgid "Information"
-msgstr "信息"
+msgid "No bookmarks"
+msgstr "无书签"
+
+#: progs/view.c
+msgid "No annotations"
+msgstr "无批注"
+
+#: progs/view.c
+msgid "No signatures"
+msgstr "无签名"
 
 #: progs/view.c
 msgid "Signatures"
 msgstr "签名"
+
+#: progs/view.c
+msgid "Information"
+msgstr "信息"
 
 #. TRANSLATORS: an image's size in pixels and its megapixels.
 #: progs/view.c
@@ -21834,14 +22094,6 @@ msgid "Not a PDF"
 msgstr "不是 PDF 文档"
 
 #: progs/view.c
-msgid "No bookmarks"
-msgstr "无书签"
-
-#: progs/view.c
-msgid "No signatures"
-msgstr "无签名"
-
-#: progs/view.c
 msgid "Reading the signatures..."
 msgstr "正在读取签名..."
 
@@ -21850,52 +22102,61 @@ msgid "Looking for annotations..."
 msgstr "正在查找批注..."
 
 #: progs/view.c
-msgid "No annotations"
-msgstr "无批注"
+msgid "The document list is too large."
+msgstr "文档列表太大。"
 
-#: base/control-center-items.c base/control-center.c
-msgid "Screenshot"
-msgstr "截图"
+#: progs/view.c
+msgid "The renderer result exceeds the viewer's limits."
+msgstr "渲染结果超出查看器的限制。"
 
-#: base/control-center-items.c
-msgid "Capture a screenshot."
-msgstr "截取屏幕画面。"
+#: progs/view.c
+msgid "The renderer returned invalid data."
+msgstr "渲染器返回了无效数据。"
 
-msgid "Available only in this window: not all selected items are in shared folders. Press Ctrl+V to paste."
-msgstr "仅在当前窗口内有效：所选项目并非全部位于共享目录中。按 Ctrl+V 粘贴。"
+#: progs/view.c
+#, c-format
+msgid "Cannot export: %.200s"
+msgstr "无法导出：%.200s"
+
+#: progs/view.c
+#, c-format
+msgid "Exported to %.200s."
+msgstr "已导出至 %.200s。"
+
+#: progs/view.c
+#, c-format
+msgid "Cannot write %.200s: %s."
+msgstr "无法写入 %.200s：%s。"
+
+#~ msgid "The keyboard and mouse work on the desktop."
+#~ msgstr "键盘和鼠标现在用于桌面。"
+
+#~ msgid "The keyboard and mouse cannot go to the desktop."
+#~ msgstr "无法把键盘和鼠标交给桌面。"
 
 #, c-format
-msgid "Available only in this window: %s"
-msgstr "仅在当前窗口内有效：%s"
-
-msgid "The clipboard file list is too large or contains an inaccessible path."
-msgstr "剪贴板文件列表过大或包含无法访问的路径。"
-
-msgid "Image copying is unavailable: PNG support is not built in."
-msgstr "无法复制图片：未编入 PNG 支持。"
+#~ msgid ""
+#~ "%s is not a JSON object; its language settings are not used. Fix or move "
+#~ "it."
+#~ msgstr "%s 不是 JSON 对象，其中的语言设置未被使用。请修正或移走该文件。"
 
 #, c-format
-msgid "Could not capture the image: %s"
-msgstr "无法截取图片：%s"
+#~ msgid "Cannot edit %s: not a local file."
+#~ msgstr "无法编辑 %s：不是本地文件。"
 
-msgid "Image copied to the clipboard."
-msgstr "已将图片复制到剪贴板。"
+#~ msgid "Language Server"
+#~ msgstr "语言服务器"
+
+#~ msgid "none detected (press c for custom -p)"
+#~ msgstr "未检测到（按 c 自定义 -p）"
 
 #, c-format
-msgid "Image not copied: %s"
-msgstr "未复制图片：%s"
+#~ msgid "The path %.200s is too long."
+#~ msgstr "路径 %.200s 过长。"
 
-#: base/textsel.c
-msgid "Clear selection"
-msgstr "取消选中"
-
-#: base/textsel.c
-msgid "Copy line"
-msgstr "复制整行"
-
-#: progs/term.c
-msgid "Select line"
-msgstr "选中整行"
+#, c-format
+#~ msgid "The clipboard takes text only: the image [%d x %d] was not copied."
+#~ msgstr "剪贴板仅支持文本：未复制图像 [%d x %d]。"
 
 #, c-format
 #~ msgid "Cannot start %s."

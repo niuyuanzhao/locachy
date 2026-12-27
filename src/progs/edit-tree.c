@@ -46,8 +46,6 @@ int projects_poll_fd(void)
     return project_fd;
 }
 
-int projects_changed(void) { return project_fd >= 0 && base_inotify_drain(project_fd, 0, NULL, NULL) > 0; }
-
 static void watch_folder(const char *path)
 {
     int fd = projects_poll_fd();
@@ -58,21 +56,32 @@ static void watch_folder(const char *path)
 static struct node *new_node(struct node *parent, const char *name, size_t len, int dir)
 {
     struct node *n = calloc(1, sizeof *n);
-    if (!n || !(n->name = strndup(name, len))) { free(n); return NULL; }
+    if (!n) return NULL;
+    if (!(n->name = strndup(name, len))) { int error = errno; free(n); errno = error; return NULL; }
     n->dir = dir; n->parent = parent;
     if (parent) {
-        struct node **kids = realloc(parent->kids, (size_t)(parent->nkids + 1) * sizeof *kids);
-        if (!kids) { free(n->name); free(n); return NULL; }
-        parent->kids = kids;
-        kids[parent->nkids++] = n;
+        if (!base_grow(&parent->kids, &parent->capacity, (size_t)parent->nkids + 1, sizeof *parent->kids)) {
+            int error = errno;
+            free(n->name); free(n); errno = error; return NULL;
+        }
+        parent->kids[parent->nkids++] = n;
     }
     return n;
 }
 
+static void free_node(struct node *n);
+
+static void free_children(struct node *n)
+{
+    for (int i = 0; i < n->nkids; i++) if (n->kids[i]) free_node(n->kids[i]);
+    free(n->kids);
+    n->kids = NULL; n->nkids = n->capacity = 0;
+}
+
 static void free_node(struct node *n)
 {
-    for (int i = 0; i < n->nkids; i++) free_node(n->kids[i]);
-    free(n->kids); free(n->name); free(n);
+    free_children(n);
+    free(n->name); free(n);
 }
 
 void projects_free(void)
@@ -108,35 +117,62 @@ void node_path(const struct project *p, const struct node *n, char *out, size_t 
 /* The folder at path read into n's children, with the caller's permissions:
  * its folders and regular files, folders first; watched for changes before
  * it is read when watch is set. */
-static void read_folder(struct node *n, const char *path, int watch)
+static int read_folder(struct node *n, const char *path, int watch)
 {
     DIR *d = opendir(path);
-    if (d && watch) watch_folder(path);
-    struct dirent *e;
-    while (d && (e = readdir(d)) != NULL) {
+    if (!d) return -1;
+    if (watch) watch_folder(path);
+    int error, skipped = 0;
+    for (;;) {
+        errno = 0;
+        const struct dirent *e = readdir(d);
+        if (!e) { error = errno; break; }
         if (e->d_name[0] == '.') continue; /* hidden files: Kate's default leaves them out */
-        char full[PATH_MAX];
         struct stat st;
-        if (base_path_join(full, sizeof full, path, e->d_name) < 0 || stat(full, &st) < 0) continue;
-        if (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) new_node(n, e->d_name, strlen(e->d_name), S_ISDIR(st.st_mode));
+        if (fstatat(dirfd(d), e->d_name, &st, 0) < 0) {
+            if (errno == ENOMEM) { error = errno; break; }
+            skipped++; continue;
+        }
+        if ((S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) &&
+            !new_node(n, e->d_name, strlen(e->d_name), S_ISDIR(st.st_mode))) { error = errno; break; }
     }
-    if (d) closedir(d);
+    if (closedir(d) < 0 && !error) error = errno;
+    if (error) { errno = error; return -1; }
     sort_tree(n);
+    n->skipped = skipped;
+    return 0;
 }
 
-void node_expand(struct project *p, struct node *n)
+static int read_node_folder(struct project *p, struct node *n)
 {
-    if (!n->dir) return;
-    n->expanded = 1;
-    if (n->loaded) return;
-    if (file_as_user(1) < 0) { say("edit: cannot access project: %s", strerror(errno)); return; }
-    n->loaded = 1;
     char path[PATH_MAX];
     node_path(p, n, path, sizeof path);
-    read_folder(n, path, 1); file_as_user(0);
+    if (file_as_user(1) < 0) return -1;
+    int error = read_folder(n, path, 1) < 0 ? errno : 0;
+    if (file_as_user(0) < 0) error = errno;
+    if (error) { free_children(n); errno = error; return -1; }
+    n->loaded = 1;
+    return 0;
 }
 
-static int project_git_feed(const void *data, size_t n, void *arg) { return conf_buf_add(arg, data, n); }
+int node_expand(struct project *p, struct node *n)
+{
+    if (!n->dir) return 0;
+    if (!n->loaded && read_node_folder(p, n) < 0) return -1;
+    n->expanded = 1;
+    return 0;
+}
+
+struct project_git_output { struct conf_buf text; int error; };
+
+static int project_git_feed(const void *data, size_t n, void *arg)
+{
+    struct project_git_output *out = arg;
+    /* Bound the raw index listing before allocating a node for each entry. */
+    if (n > 32u * 1024 * 1024 - out->text.len) out->error = EFBIG;
+    else if (conf_buf_add(&out->text, data, n) < 0) out->error = ENOMEM;
+    return out->error;
+}
 
 /* The output of git ARGS in root, run as the user: malloc'd, or NULL. */
 char *project_git(const char *root, char *const args[], size_t *len)
@@ -147,13 +183,17 @@ char *project_git(const char *root, char *const args[], size_t *len)
     char *env[] = { home, "PATH=/usr/local/bin:/usr/bin", "LC_ALL=C", NULL };
     const struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = EDIT_USER, .cwd = root,
         .flags = geteuid() == 0 ? BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP : 0 };
-    struct conf_buf out = { 0 };
+    struct project_git_output out = { 0 };
     const struct base_child_spec child = { .path = EDIT_GIT, .argv = args, .envp = env,
         .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_DEFAULT_NULL, .sandbox = &sandbox,
         .out = { .feed = project_git_feed, .arg = &out } };
-    if (base_child_run(&child) != 0) { free(out.data); return NULL; }
-    *len = out.len;
-    return out.data ? out.data : strdup("");
+    int status = base_child_run(&child);
+    if (status != 0) {
+        int error = out.error ? out.error : status < 0 ? errno : EIO;
+        free(out.text.data); errno = error; return NULL;
+    }
+    *len = out.text.len;
+    return out.text.data ? out.text.data : strdup("");
 }
 
 /* The node of path (relative to at, its parts split at '/'). With p, each
@@ -169,7 +209,7 @@ static struct node *node_walk(struct project *p, struct node *at, const char *pa
         for (int i = 0; i < at->nkids && !next; i++)
             if (strlen(at->kids[i]->name) == len && strncmp(at->kids[i]->name, s, len) == 0) next = at->kids[i];
         if (!next && (p || !(next = new_node(at, s, len, slash != NULL)))) return NULL;
-        if (slash && p) node_expand(p, next);
+        if (slash && p) { if (node_expand(p, next) < 0) return NULL; }
         else if (slash) next->loaded = 1;
         at = next;
         s = slash ? slash + 1 : s + len;
@@ -180,67 +220,72 @@ static struct node *node_walk(struct project *p, struct node *at, const char *pa
 /* Kate's git listing: what git tracks and what is new, not ignored. */
 static int git_files(struct project *p)
 {
-    char *const tracked[] = { "git", "ls-files", "-t", "-z", "--recurse-submodules", "--deduplicate", ".", NULL };
-    char *const others[] = { "git", "ls-files", "-t", "-z", "--others", "--exclude-standard", "--deduplicate", ".", NULL };
-    size_t n1, n2;
-    char *a = project_git(p->root, tracked, &n1);
-    if (!a) return -1;
-    char *b = project_git(p->root, others, &n2);
+    char *args[] = {
+        "git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "protocol.ext.allow=never",
+        "ls-files", "-t", "-z", "--deduplicate", "--recurse-submodules", ".", NULL, NULL
+    };
     for (int pass = 0; pass < 2; pass++) {
-        char *s = pass ? b : a;
-        size_t n = pass ? n2 : n1;
-        for (size_t i = 0; s && i < n;) {
+        if (pass) { args[11] = "--others"; args[12] = "--exclude-standard"; args[13] = "."; }
+        size_t n;
+        char *s = project_git(p->root, args, &n);
+        if (!s) return -1;
+        int error = 0;
+        for (size_t i = 0; i < n;) {
             size_t len = strnlen(s + i, n - i);
             const char *entry = s + i;
+            if (len < 3 || len == n - i || entry[1] != ' ') { error = EIO; break; }
             i += len + 1;
-            /* "T path": the tag, of which S (not checked out) is left out */
-            if (len < 3 || entry[1] != ' ' || entry[0] == 'S') continue;
+            if (entry[0] == 'S') continue; /* not checked out */
             char full[PATH_MAX];
             struct stat st;
-            if (base_path_join(full, sizeof full, p->root, entry + 2) < 0) continue;
-            if (file_as_user(1) < 0) { say("edit: cannot check %s: %s", full, strerror(errno)); break; }
-            int there = stat(full, &st) == 0 && S_ISREG(st.st_mode); file_as_user(0);
-            if (there) node_walk(NULL, p->top, entry + 2);
+            if (base_path_join(full, sizeof full, p->root, entry + 2) < 0 || base_user_stat(full, &st, 0) < 0) {
+                if (errno == ENOMEM) { error = errno; break; }
+                p->top->skipped++; continue;
+            }
+            if (S_ISREG(st.st_mode) && !node_walk(NULL, p->top, entry + 2)) { error = errno; break; }
         }
+        free(s);
+        if (error) { errno = error; return -1; }
     }
-    free(a); free(b);
     sort_tree(p->top);
     return 0;
 }
 
 /* Reconcile a snapshot with existing nodes: pointers and expansion state of
  * surviving entries remain valid. Deleted entries are freed only here. */
-static void merge_children(struct node *old, struct node *fresh, int recursive)
+static struct node **matching_child(struct node *from, const struct node *child)
+{
+    for (int i = 0; i < from->nkids; i++) {
+        struct node *n = from->kids[i];
+        if (n && n->dir == child->dir && !strcmp(n->name, child->name)) return &from->kids[i];
+    }
+    return NULL;
+}
+
+static void merge_children(struct node *old, struct node *fresh)
 {
     for (int i = 0; i < fresh->nkids; i++) {
-        struct node *next = fresh->kids[i];
-        for (int j = 0; j < old->nkids; j++) {
-            struct node *keep = old->kids[j];
-            if (!keep || keep->dir != next->dir || strcmp(keep->name, next->name) != 0) continue;
-            if (recursive && keep->dir) merge_children(keep, next, 1);
+        struct node *next = fresh->kids[i], **match = matching_child(old, next);
+        if (match) {
+            if (next->loaded) merge_children(*match, next);
             free_node(next);
-            fresh->kids[i] = keep; keep->parent = old; old->kids[j] = NULL;
-            break;
+            fresh->kids[i] = *match; *match = NULL;
         }
         fresh->kids[i]->parent = old;
     }
-    for (int i = 0; i < old->nkids; i++) if (old->kids[i]) free_node(old->kids[i]);
-    free(old->kids);
-    old->kids = fresh->kids; old->nkids = fresh->nkids;
-    fresh->kids = NULL; fresh->nkids = 0;
+    free_children(old);
+    old->kids = fresh->kids; old->nkids = fresh->nkids; old->capacity = fresh->capacity; old->skipped = fresh->skipped;
+    fresh->kids = NULL; fresh->nkids = fresh->capacity = 0;
 }
 
-static void refresh_folder(struct project *p, struct node *n)
+static int snapshot_folders(struct project *p, struct node *old, struct node *fresh)
 {
-    if (!n->dir || !n->loaded) return;
-    struct node *fresh = new_node(NULL, n->name, strlen(n->name), 1);
-    if (!fresh) return;
-    fresh->parent = n->parent;
-    node_expand(p, fresh);
-    merge_children(n, fresh, 0);
-    fresh->parent = NULL;
-    free_node(fresh);
-    for (int i = 0; i < n->nkids; i++) refresh_folder(p, n->kids[i]);
+    if (read_node_folder(p, fresh) < 0) return -1;
+    for (int i = 0; i < fresh->nkids; i++) {
+        struct node *next = fresh->kids[i], **match = next->dir ? matching_child(old, next) : NULL;
+        if (match && (*match)->loaded && snapshot_folders(p, *match, next) < 0) return -1;
+    }
+    return 0;
 }
 
 /* Git lists files, not empty directories. Watch the actual directory tree
@@ -265,19 +310,22 @@ static void watch_git_path(const char *path, int root)
     if (root) file_as_user(0);
 }
 
-void project_refresh(struct project *p)
+int project_refresh(struct project *p)
 {
-    if (!p || !p->top) return;
-    if (p->git) {
-        struct project fresh = *p;
-        fresh.top = new_node(NULL, p->top->name, strlen(p->top->name), 1);
-        if (!fresh.top) return;
-        if (git_files(&fresh) == 0) merge_children(p->top, fresh.top, 1);
-        free_node(fresh.top);
-        watch_git_path(p->root, 1);
-    } else {
-        refresh_folder(p, p->top);
+    if (!p || !p->top || !p->top->loaded) return 0;
+    struct node fresh = { .name = p->top->name, .dir = 1 };
+    struct project snapshot = *p;
+    snapshot.top = &fresh;
+    int result = p->git ? git_files(&snapshot) : snapshot_folders(p, p->top, &fresh);
+    if (result < 0) {
+        int error = errno;
+        free_children(&fresh);
+        errno = error;
+        return -1;
     }
+    merge_children(p->top, &fresh);
+    if (p->git) watch_git_path(p->root, 1);
+    return 0;
 }
 
 struct project *project_for(const char *path)
@@ -316,7 +364,13 @@ struct project *project_for(const char *path)
     const char *name = strrchr(p->root, '/'), *top_name = name && name[1] ? name + 1 : p->root;
     p->top = new_node(NULL, top_name, strlen(top_name), 1);
     if (!p->top) { free(p); return NULL; }
-    if (p->git && git_files(p) == 0) p->top->loaded = 1; else p->git = 0;
+    if (p->git) {
+        if (git_files(p) < 0) {
+            say("edit: cannot list project %s: %s; showing the folder instead", p->root, strerror(errno));
+            free_children(p->top);
+            p->top->skipped = p->git = 0;
+        } else p->top->loaded = 1;
+    }
     p->top->expanded = 1;
     if (p->git) watch_git_path(p->root, 1);
     projects[nprojects++] = p;
@@ -326,8 +380,8 @@ struct project *project_for(const char *path)
 struct node *node_find(struct project *p, const char *path)
 {
     size_t n = strlen(p->root);
-    if (strncmp(path, p->root, n) != 0 || path[n] != '/') return NULL;
-    node_expand(p, p->top);
+    errno = 0;
+    if (strncmp(path, p->root, n) != 0 || path[n] != '/' || node_expand(p, p->top) < 0) return NULL;
     return node_walk(p, p->top, path + n + 1);
 }
 
@@ -347,7 +401,7 @@ int tree_rows(struct project *p, struct node **rows, int *depth, int max)
 }
 
 /* The files of a project, for Quick Open (Kate's projectFiles property). */
-struct file_list { char **paths; int n, size, max, truncated; };
+struct file_list { char **paths; int n, size, max, truncated, skipped; };
 
 /* Walk either a pre-loaded git tree (node != NULL) or a directory on disk
  * (node == NULL, read without hidden entries or watches, not following folder
@@ -355,12 +409,16 @@ struct file_list { char **paths; int n, size, max, truncated; };
 static int list_tree(const struct node *node, const char *path, int depth, struct file_list *l)
 {
     struct node temp = { 0 };
-    if (!node) { read_folder(&temp, path, 0); node = &temp; }
     int r = 1;
+    if (!node) {
+        if (read_folder(&temp, path, 0) < 0) r = -1;
+        node = &temp;
+    }
+    l->skipped += node->skipped;
     for (int i = 0; i < node->nkids && r > 0; i++) {
         const struct node *k = node->kids[i];
         char full[PATH_MAX];
-        if (base_path_join(full, sizeof full, path, k->name) < 0) continue;
+        if (base_path_join(full, sizeof full, path, k->name) < 0) { l->skipped++; continue; }
         if (!k->dir) {
             if (l->n == l->max) { l->truncated = 1; r = 0; }
             else if (!base_grow(&l->paths, &l->size, (size_t)l->n + 1, sizeof *l->paths) ||
@@ -369,20 +427,21 @@ static int list_tree(const struct node *node, const char *path, int depth, struc
         } else if (node != &temp) r = list_tree(k, full, depth + 1, l);
         else {
             struct stat st;
-            if (depth < 64 && lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) r = list_tree(NULL, full, depth + 1, l);
+            if (depth < 64) {
+                if (lstat(full, &st) < 0) {
+                    if (errno == ENOMEM) r = -1; else l->skipped++;
+                } else if (S_ISDIR(st.st_mode)) r = list_tree(NULL, full, depth + 1, l);
+            }
         }
     }
-    if (node == &temp) {
-        for (int i = 0; i < temp.nkids; i++) free_node(temp.kids[i]);
-        free(temp.kids);
-    }
+    free_children(&temp);
     return r;
 }
 
-int project_files(struct project *p, char ***paths, int max, int *truncated)
+int project_files(struct project *p, char ***paths, int max, int *truncated, int *skipped)
 {
     struct file_list l = { .max = max };
-    *paths = NULL; *truncated = 0;
+    *paths = NULL; *truncated = *skipped = 0;
     if (!p || !p->top) return 0;
     int r;
     if (p->git) r = list_tree(p->top, p->root, 0, &l);
@@ -391,7 +450,7 @@ int project_files(struct project *p, char ***paths, int max, int *truncated)
         r = list_tree(NULL, p->root, 0, &l); file_as_user(0);
     }
     if (r < 0) { project_files_free(l.paths, l.n); return -1; }
-    *paths = l.paths; *truncated = l.truncated;
+    *paths = l.paths; *truncated = l.truncated; *skipped = l.skipped;
     return l.n;
 }
 

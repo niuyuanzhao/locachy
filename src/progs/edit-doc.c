@@ -44,10 +44,8 @@ static int group_kind(const struct undo_group *g)
 static void free_item(struct undo_item *it)
 {
     free(it->text);
-    if (it->r) {
-        for (size_t i = 0; i < it->n; i++) free((char *)it->r[i].text);
-        free(it->r);
-    }
+    for (size_t i = 0; it->r && i < it->n; i++) free((char *)it->r[i].text);
+    free(it->r);
 }
 
 static void free_group(struct undo_group *g)
@@ -79,7 +77,7 @@ int doc_set_text(struct doc *d, const char *text, size_t len, enum doc_text_owne
     size_t old = buffer_length(&d->buf);
     if (buffer_set(&d->buf, text, len, ownership == DOC_TEXT_TAKE) < 0) return -1;
     d->done = 0; drop_redo(d); d->saved = 0;
-    syntax_reset(d->syntax);
+    syntax_edit(d->syntax, NULL);
     if (d->moved) d->moved(d, 0, old, len);
     return 0;
 }
@@ -170,7 +168,7 @@ static int splice(struct doc *d, size_t at, size_t removed, const char *text, si
     for (size_t i = 0; i < len; i++) {
         if (text[i] == '\n') { new_line++; new_col = 0; } else new_col++;
     }
-    syntax_edit(d->syntax, at, at + removed, at + len, line, col, old_line, old_col, new_line, new_col);
+    syntax_edit(d->syntax, &(struct syntax_edit){at, at + removed, at + len, line, col, old_line, old_col, new_line, new_col});
     if (d->moved) d->moved(d, at, removed, len);
     return 0;
 }
@@ -196,39 +194,30 @@ static int raw_many(struct doc *d, struct replacement *r, size_t n, int owns_tex
         r[i] = (struct replacement){ new_at, new_len, old[i], old_len };
     }
     free(old);
-    syntax_reset(d->syntax);
+    syntax_edit(d->syntax, NULL);
     for (size_t i = 0; d->moved && i < n; i++) d->moved(d, r[i].at, r[i].new_len, r[i].len);
     return 0;
 }
 
-int doc_insert(struct doc *d, size_t at, const char *text, size_t len)
+int doc_edit(struct doc *d, size_t at, const char *text, size_t len)
 {
-    if (len == 0) return 0;
-    int alone = !d->open;
-    if (alone) doc_begin(d, at, at);
-    struct undo_item it = { UNDO_INSERT, at, len, malloc(len), NULL, 0 };
-    if (!it.text || splice(d, at, 0, text, len) < 0) {
-        free(it.text); if (alone) doc_end(d, at, at); return -1;
+    int insert = text != NULL, alone = !d->open;
+    if (!insert) {
+        size_t total = buffer_length(&d->buf);
+        if (at >= total) return 0;
+        if (len > total - at) len = total - at;
     }
-    memcpy(it.text, text, len);
-    if (d->open) add_item(d->open, &it); else free(it.text);
-    if (alone) doc_end(d, at + len, at + len);
-    return 0;
-}
-
-void doc_remove(struct doc *d, size_t at, size_t len)
-{
-    size_t total = buffer_length(&d->buf);
-    if (at >= total || len == 0) return;
-    len = len > total - at ? total - at : len;
-    int alone = !d->open;
-    if (alone) doc_begin(d, at + len, at + len);
-    struct undo_item it = { UNDO_REMOVE, at, len, buffer_dup(&d->buf, at, len), NULL, 0 };
-    if (it.text) {
-        splice(d, at, len, NULL, 0);
-        if (d->open) add_item(d->open, &it); else free(it.text);
-    }
-    if (alone) doc_end(d, at, at);
+    if (!len) return 0;
+    size_t before = insert ? at : at + len, after = insert ? at + len : at;
+    if (alone) doc_begin(d, before, before);
+    struct undo_item it = { insert ? UNDO_INSERT : UNDO_REMOVE, at, len,
+        insert ? malloc(len) : buffer_dup(&d->buf, at, len), NULL, 0 };
+    int ok = it.text && splice(d, at, insert ? 0 : len, text, insert ? len : 0) == 0;
+    if (ok && insert) memcpy(it.text, text, len);
+    if (d->open && it.text && (ok || !insert)) add_item(d->open, &it);
+    else free(it.text);
+    if (alone) { size_t cursor = !ok && insert ? at : after; doc_end(d, cursor, cursor); }
+    return ok ? 0 : -1;
 }
 
 int doc_replace_many(struct doc *d, struct replacement *r, size_t n)

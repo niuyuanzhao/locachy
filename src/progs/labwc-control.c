@@ -14,7 +14,8 @@
  *                    program from its tray item, or asks whether to start
  *                    its program again ("ok shown 0, ..."), or "error ..."
  *   raise NAME       the same, without locachy-bar: for a window that is
- *                    still coming (a file just handed to the program)
+ *                    still coming (a file just handed to the program). NAME
+ *                    may also be the app id of a host program's window
  *   close NAME       ask the windows of container NAME to close cleanly:
  *                    "ok closed N" (0 when none is open)
  *   reload-monitors  apply MONITORS_CONF: "ok monitors" or "error ..."
@@ -70,6 +71,7 @@
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
 #include "base.h"
+#include "daemon-helpers.h"
 #include "control-center.h" /* KEEP_AWAKE_STATE */
 #include "exec.h"
 #include "file-io.h"
@@ -123,25 +125,8 @@ static void window_done(struct wl_toplevel *t)
 
 /* New windows first; a closed one's handle and memory go with it. */
 static const struct wl_toplevel_ops window_ops = {
-    .elem_size = sizeof(struct window), .prepend = 1, .on_done = window_done,
+    .elem_size = sizeof(struct window), .prepend = 1, .resolve_owner = 1, .on_done = window_done,
 };
-
-/* The container of window w: the first whose app ids name its own, else its
- * parent window's (a dialog another program draws for it, as a portal's
- * file chooser); "" when none. */
-static void window_container(const struct window *w, char *name, size_t size)
-{
-    struct base_window_ref chain[8];
-    size_t n = 0;
-    for (; w && n < sizeof chain / sizeof *chain; n++) {
-        chain[n] = (struct base_window_ref){ .app_id = w->tl.app_id, .title = w->tl.title };
-        if (n) chain[n - 1].parent = &chain[n];
-        struct zwlr_foreign_toplevel_handle_v1 *parent = w->tl.parent;
-        w = parent ? (struct window *)windows.first : NULL;
-        while (w && w->tl.handle != parent) w = (struct window *)w->tl.next;
-    }
-    (void)base_window_owner(n ? chain : NULL, name, size);
-}
 
 enum window_action { WINDOW_SHOW, WINDOW_RAISE, WINDOW_CLOSE };
 
@@ -154,15 +139,14 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
         return;
     }
     int native = !close && base_native_window_name(name);
+    char ids[MAX_IDS][OPEN_WINDOW_ID];
+    int nids = native || open_vm(name) || open_window_ids(name, ids, MAX_IDS);
+    int by_app_id = native || (action == WINDOW_RAISE && !nids);
     int count = 0;
     for (struct window *w = (struct window *)windows.first; w; w = (struct window *)w->tl.next) {
-        if (native) {
-            if (strcmp(w->tl.app_id, name)) continue;
-        } else if (!open_window_matches(name, w->tl.app_id, w->tl.title)) {
-            char owner[OPEN_NAME];
-            window_container(w, owner, sizeof owner);
-            if (strcmp(owner, name)) continue;
-        }
+        if ((!by_app_id || strcmp(w->tl.app_id, name)) &&
+            (native || (strcmp(wl_toplevel_container(&w->tl, windows.first), name) &&
+                        !open_window_matches(name, w->tl.app_id, w->tl.title)))) continue;
         if (close) zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
         else wl_toplevel_activate(&w->tl, seat);
         count++;
@@ -181,9 +165,7 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
             return;
         }
     }
-    char ids[MAX_IDS][OPEN_WINDOW_ID];
-    int nids = native || open_vm(name) || open_window_ids(name, ids, MAX_IDS);
-    snprintf(reply, size, nids ? "error no window of %.63s is open" :
+    snprintf(reply, size, nids || by_app_id ? "error no window of %.63s is open" :
              "error %.63s has no .desktop file to match its windows", name);
 }
 
@@ -539,13 +521,11 @@ static void view_report(const char *text)
     view_link = -1;
 }
 
-static int keep_awake_active(void) { return access(KEEP_AWAKE_STATE, F_OK) == 0; }
-
 static void idled(void *data, struct ext_idle_notification_v1 *n)
 {
     (void)data;
     if (n == view_idle) { view_report("view-idle"); return; }
-    if (!seat_active || keep_awake_active()) return; /* a timer may end before the file's event is read */
+    if (!seat_active || access(KEEP_AWAKE_STATE, F_OK) == 0) return; /* a timer may end before the file's event is read */
     if (n == input_idle) {
         say("labwc-control: no input for %d minutes", idle_minutes);
     } else if (n == blank_idle) {
@@ -586,42 +566,41 @@ static void watch_idle(int activity)
         struct rc_idle_policy rc;
         if (rc_idle_policy_read(&rc) < 0)
             say("labwc-control: cannot read idle policy: %s; using default timers", strerror(errno));
-        int available = seat_active && seat_requests >= 0 && idle_notifier && seat && !keep_awake_active();
+        int available = seat_active && seat_requests >= 0 && idle_notifier && seat && access(KEEP_AWAKE_STATE, F_OK) != 0;
         minutes = available && rc.auto_lock ? rc.lock_minutes : 0;
         blank = available && rc.auto_blank && power_manager && !power_inventory_failed ? rc.blank_minutes : 0;
     }
-    if (activity ? blank > 0 : blank != blank_minutes) {
-        if (!activity) power_batch(POWER_ON, 0);
-        reset_idle(&blank_idle, blank * 60000, 0);
-        blank_minutes = blank;
-    }
-    if (activity ? minutes > 0 : minutes != idle_minutes) {
-        reset_idle(&idle, minutes * 60000, 0);
-        int log_input = minutes > 0 && ext_idle_notifier_v1_get_version(idle_notifier) >= 2;
-        reset_idle(&input_idle, log_input ? minutes * 60000 : 0, 1);
-        idle_minutes = minutes;
+    const struct { int *old, next; struct ext_idle_notification_v1 **notification, **input_only; } timers[] = {
+        { &blank_minutes, blank, &blank_idle, NULL }, { &idle_minutes, minutes, &idle, &input_idle },
+    };
+    for (size_t i = 0; i < sizeof timers / sizeof *timers; i++) {
+        int next = timers[i].next;
+        if (activity ? next <= 0 : next == *timers[i].old) continue;
+        if (!i && !activity) power_batch(POWER_ON, 0);
+        reset_idle(timers[i].notification, next * 60000, 0);
+        if (timers[i].input_only) {
+            int supported = next > 0 && ext_idle_notifier_v1_get_version(idle_notifier) >= 2;
+            reset_idle(timers[i].input_only, supported ? next * 60000 : 0, 1);
+        }
+        *timers[i].old = next;
     }
 }
 
 /* Pauses in typing shorter than this are not reported one by one. */
 #define VIEW_IDLE_MS 5000
 
-static void watch_view(void)
+static void heads_changed(struct wl_heads *event)
 {
     int views = 0;
     for (const struct wl_head *hd = inventory.first; hd; hd = hd->next) views |= hd->enabled && transient(hd->name);
-    if ((views != 0) == (view_idle != NULL) || !idle_notifier || !seat) return;
-    reset_idle(&view_idle, views ? VIEW_IDLE_MS : 0, 0);
-    if (view_link >= 0) close(view_link); /* the last input counts until here */
-    view_link = views ? base_unix_connect(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL) : -1;
-    if (views && view_link < 0) say("labwc-control: cannot reach process 1 for a view's input: %s", strerror(errno));
-    view_report("view-active");
-    if (!views) watch_idle(1); /* the screens that come back count from now */
-}
-
-static void heads_changed(struct wl_heads *event)
-{
-    watch_view();
+    if ((views != 0) != (view_idle != NULL) && idle_notifier && seat) {
+        reset_idle(&view_idle, views ? VIEW_IDLE_MS : 0, 0);
+        base_close(view_link); /* the last input counts until here */
+        view_link = views ? base_unix_connect(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL) : -1;
+        if (views && view_link < 0) say("labwc-control: cannot reach process 1 for a view's input: %s", strerror(errno));
+        view_report("view-active");
+        if (!views) watch_idle(1); /* the screens that come back count from now */
+    }
     apply_monitors(event);
 }
 
@@ -644,23 +623,23 @@ static void seat_request(void)
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
         close(seat_requests);
         seat_requests = -1;
-        /* If still active, restore what we switched off before parking the timers. */
+        watch_idle(0); /* restore what we switched off before parking the timers */
+        return;
+    }
+    enum { RELEASE, TAKE, WAKE, ACTIVITY };
+    static const char *const commands[] = { "seat-release", "seat-take", "wake-screen", "bar-activity" };
+    size_t op = 0;
+    while (op < sizeof commands / sizeof *commands &&
+           ((size_t)n != strlen(commands[op]) || memcmp(msg, commands[op], (size_t)n))) op++;
+    if (op > ACTIVITY) return;
+    if (op == RELEASE || op == TAKE) seat_active = op == TAKE;
+    if (op != TAKE) power_batch(POWER_ON, 0);
+    if (op == TAKE || op == RELEASE) {
+        if (op == TAKE) idle_minutes = blank_minutes = -1;
         watch_idle(0);
-    } else if (n == 12 && memcmp(msg, "seat-release", 12) == 0) {
-        seat_active = 0;
-        power_batch(POWER_ON, 0);
-        watch_idle(0);
-    } else if (n == 9 && memcmp(msg, "seat-take", 9) == 0) {
-        seat_active = 1;
-        idle_minutes = blank_minutes = -1;
-        watch_idle(0); /* also restores any retained OFF controls */
-        if (layout.reload && power_phase == POWER_AWAKE) layout.scheduled = uptime() + 0.1;
-    } else if (n == 11 && memcmp(msg, "wake-screen", 11) == 0) {
-        power_batch(POWER_ON, 0);
-    } else if (n == 12 && memcmp(msg, "bar-activity", 12) == 0) {
-        power_batch(POWER_ON, 0);
-        /* Idle timers restart at most every 2 s: rapid activity never makes
-         * labwc destroy and create its notifications for each message. */
+        if (op == TAKE && layout.reload && power_phase == POWER_AWAKE) layout.scheduled = uptime() + 0.1;
+    } else if (op == ACTIVITY) {
+        /* Debounce a burst of activity so it cannot repeatedly re-arm Wayland timers. */
         static double last_reset = -10.0;
         double now = uptime();
         if (seat_active && idle_notifier && seat && now - last_reset >= 2.0) {
@@ -686,7 +665,7 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
     }
     if (strcmp(interface, wl_output_interface.name) == 0) {
         struct power_output *o = calloc(1, sizeof *o);
-        if (o && wl_output_watch(&o->watch, registry, name, version, NULL, NULL) == 0) {
+        if (o && wl_output_watch(&o->watch, registry, name, version) == 0) {
             o->next = power_outputs; power_outputs = o;
         } else {
             free(o);
@@ -783,19 +762,24 @@ static void virtual_output_request(const char *action, const char *args, int cli
     if (only && n > 0 && !strncmp(reply, "ok", 2) && power_phase != POWER_AWAKE) power_finish();
 }
 
-/* Real-time signals may be computed by libc, not integer constants. */
-static const struct { const char *name; int signal, rt_offset; } actions[] = {
-    { "home", SIGUSR1, 0 }, { "lock", SIGUSR2, 0 },
-    { "next", 0, 0 }, { "prev", 0, 1 }, { "tablet", 0, 2 },
-};
+/* Signal order matches the real-time offsets for next, prev and tablet. */
+static const char *const actions[] = { "home", "lock", "next", "prev", "tablet" };
 
 static void serve(int listener)
 {
-    int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (client < 0) return;
+    struct base_unix_peer peer;
+    int ok = base_unix_host_peer(client, 0, NULL, &peer) != BASE_PEER_UNKNOWN;
+    if (!ok)
+        say("labwc-control: pid %d (%s) refused: %s%s", (int)peer.id.pid, peer.comm[0] ? peer.comm : "?",
+            peer.cgroup[0] ? "0::" : "", peer.cgroup[0] ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno));
+    base_unix_peer_close(&peer);
+    if (!ok) { close(client); return; }
     char request[16 + 64 + 1024], reply[160] = "error unknown request";
     struct pollfd wait = { .fd = client, .events = POLLIN };
-    ssize_t n = poll(&wait, 1, 200) > 0 ? recv(client, request, sizeof request - 1, 0) : -1;
+    ssize_t n = poll(&wait, 1, 200) > 0 && (wait.revents & POLLIN) ?
+        recv(client, request, sizeof request - 1, MSG_DONTWAIT) : -1;
     if (n <= 0) { close(client); return; }
     request[n] = '\0';
 
@@ -806,13 +790,9 @@ static void serve(int listener)
         { "focused", FOCUSED, 0 }, { "reload-monitors", MONITORS, 0 },
         { "virtual-add", VIRTUAL, 1 }, { "virtual-remove", VIRTUAL, 1 },
     };
-    int sig = 0;
-    for (size_t i = 0; i < sizeof actions / sizeof *actions; i++) {
-        if (strcmp(request, actions[i].name)) continue;
-        snprintf(reply, sizeof reply, "ok %s", actions[i].name);
-        sig = actions[i].signal ? actions[i].signal : SIGRTMIN + actions[i].rt_offset;
-        break;
-    }
+    int action = base_text_index(actions, 0, sizeof actions / sizeof *actions, request);
+    int sig = action < 0 ? 0 : action == 0 ? SIGUSR1 : action == 1 ? SIGUSR2 : SIGRTMIN + action - 2;
+    if (sig) snprintf(reply, sizeof reply, "ok %s", actions[action]);
     for (size_t i = 0; !sig && i < sizeof commands / sizeof *commands; i++) {
         const char *name = commands[i].name;
         size_t len = strlen(name);
@@ -835,8 +815,7 @@ static void serve(int listener)
             wl_display_roundtrip(display);
             const struct window *w = (struct window *)windows.first;
             while (w && !w->tl.activated) w = (struct window *)w->tl.next;
-            char owner[OPEN_NAME] = "";
-            if (w) window_container(w, owner, sizeof owner);
+            const char *owner = wl_toplevel_container(w ? &w->tl : NULL, windows.first);
             snprintf(reply, sizeof reply, owner[0] ? "ok %.63s" : "ok", owner);
             break;
         }
@@ -849,7 +828,12 @@ static void serve(int listener)
         }
         break;
     }
-    send(client, reply, strlen(reply), MSG_NOSIGNAL);
+    size_t reply_len = strlen(reply);
+    if (send(client, reply, reply_len, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct pollfd out = { .fd = client, .events = POLLOUT };
+        if (poll(&out, 1, 100) > 0 && (out.revents & POLLOUT))
+            (void)send(client, reply, reply_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
     close(client);
     if (sig) kill(getppid(), sig); /* The seat asks process 1 after the reply. */
 }
@@ -861,11 +845,7 @@ static int cli_request(const char *arg, int close_window)
         if (!base_valid_app_name(arg, 1)) return 2;
         snprintf(request, sizeof request, "close %.63s", arg);
         arg = request;
-    } else {
-        size_t i = 0;
-        while (i < sizeof actions / sizeof *actions && strcmp(arg, actions[i].name)) i++;
-        if (i == sizeof actions / sizeof *actions) return 2;
-    }
+    } else if (base_text_index(actions, 0, sizeof actions / sizeof *actions, arg) < 0) return 2;
     char path[sizeof control_path];
     if (base_runtime_socket("locachy-control.sock", path, sizeof path) < 0 ||
         base_unix_exchange(path, arg, strlen(arg), reply, sizeof reply, 1000) <= 0 || strncmp(reply, "ok ", 3)) return 1;

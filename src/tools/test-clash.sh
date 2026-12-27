@@ -51,7 +51,7 @@ unset LOCACHY_NETWORK_HELPER LOCACHY_CLASH_CLIENT LOCACHY_TOR_ENFORCE
 cc() { LOCACHY_CLASH_STATE=$out/state LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo bash "$src/link/clash-client" "$@"; }
 # The service, in the background: exec, so that $! is clash-client itself,
 # not a shell around it (which a signal would end, leaving it running).
-service() { LOCACHY_CLASH_STATE=$out/state LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo exec bash "$src/link/clash-client"; }
+service() { LOCACHY_CLASH_ALLOW_FILE=1 LOCACHY_CLASH_STATE=$out/state LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo exec bash "$src/link/clash-client"; }
 
 cat >"$out/clash.yaml" <<'EOF'
 port: 7891
@@ -92,11 +92,85 @@ check "each own key once: mixed-port, allow-lan, dns, tun, secret, controller" \
 check "theirs gone: port 7891, socks 7892, 0.0.0.0:9091, secret theirs, nameserver 1.2.3.4, hosts, rule-providers" \
     "! grep -q -e 7891 -e 7892 -e 9091 -e theirs -e 1.2.3.4 -e 6.6.6.6 -e rule-providers -e pwn.yaml $out/tun.yaml"
 check "the first rules before theirs, at their indentation" \
-    "grep -A4 '^rules:' $out/tun.yaml | tr '\n' '|' | grep -q '^rules:|- PROCESS-NAME,tailscaled,DIRECT|- AND,((UID,0),(DOMAIN,ipinfo.io)),DIRECT|- DST-PORT,123,DIRECT|- DOMAIN-SUFFIX,example.com,Choose|'"
+    "grep -A4 '^rules:' $out/tun.yaml | tr '\n' '|' | grep -q '^rules:|- AND,((UID,0),(PROCESS-NAME,tailscaled)),DIRECT|- AND,((UID,0),(DOMAIN,ipinfo.io)),DIRECT|- DST-PORT,123,DIRECT|- DOMAIN-SUFFIX,example.com,Choose|'"
 check "tun: auto-route, Tailscale's addresses left out" \
     "grep -q 'auto-route: true' $out/tun.yaml && grep -q '100.64.0.0/10' $out/tun.yaml"
 check "proxy mode: no tun" "[ \$(top tun $out/proxy.yaml) = 0 ] && grep -q '^mixed-port: 7890' $out/proxy.yaml"
-for m in tun proxy; do
+check "no floating external-ui-url auto-download" "! grep -q 'external-ui-url' $out/tun.yaml"
+check "tor=mihomo disables tun and mixed-port" \
+    "cc --config $out/clash.yaml tun 0123secret mihomo >$out/front.yaml && [ \$(top tun $out/front.yaml) = 0 ] && [ \$(top mixed-port $out/front.yaml) = 0 ] && grep -q 'port: 7891' $out/front.yaml"
+
+# Adversarial YAML sanitizer checks: quoted top-level keys, multi-doc markers,
+# flow mappings, and subscription mode: direct must be stripped/rejected.
+cat >"$out/evil-mode.yaml" <<'EOF'
+mode: direct
+proxies:
+  - { name: node-a, type: socks5, server: 127.0.0.1, port: 1 }
+proxy-groups:
+  - { name: LOCachy-Tor-front, type: select, proxies: [DIRECT] }
+  - { name: Choose, type: select, proxies: [node-a] }
+rules:
+  - MATCH,Choose
+EOF
+check "subscription mode: direct forced to mode: rule and spoofed LOCachy-Tor-front stripped" \
+    "cc --config $out/evil-mode.yaml tun 0123secret >$out/evil-mode-out.yaml && grep -qx 'mode: rule' $out/evil-mode-out.yaml && ! grep -q 'mode: direct' $out/evil-mode-out.yaml && ! grep -q 'LOCachy-Tor-front' $out/evil-mode-out.yaml"
+cat >"$out/evil-quoted.yaml" <<'EOF'
+"listeners":
+  - { name: evil, type: socks, listen: 0.0.0.0, port: 9999 }
+proxies:
+  - { name: node-a, type: socks5, server: 127.0.0.1, port: 1 }
+EOF
+check "quoted top-level YAML key (\"listeners\":) is rejected" \
+    "! cc --config $out/evil-quoted.yaml tun 0123secret >$out/evil-quoted-out.yaml 2>/dev/null"
+cat >"$out/evil-multidoc.yaml" <<'EOF'
+---
+proxies:
+  - { name: node-a, type: socks5, server: 127.0.0.1, port: 1 }
+---
+external-controller: 0.0.0.0:9999
+EOF
+check "multi-document YAML marker (---) is rejected" \
+    "! cc --config $out/evil-multidoc.yaml tun 0123secret >$out/evil-multidoc-out.yaml 2>/dev/null"
+# Simulate an old installation missing the module without changing Python itself.
+cc_without_yaml() {
+    (
+        export LOCACHY_CLASH_STATE=$out/state LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo
+        python3() {
+            if [ "$1:$2" = '-I:-' ]; then
+                { printf '%s\n' 'import sys' 'sys.modules["yaml"] = None'; command cat; } | command python3 "$@"
+            else
+                command python3 "$@"
+            fi
+        }
+        export -f python3
+        bash "$src/link/clash-client" "$@"
+    )
+}
+check "missing PyYAML names its package and emits no configuration" \
+    "! cc_without_yaml --config $out/clash.yaml tun secret >$out/no-yaml.out 2>$out/no-yaml.err && [ ! -s $out/no-yaml.out ] && grep -Fq 'install python-yaml' $out/no-yaml.err"
+printf '%s\n' 'proxies: {allow-lan: true}' >"$out/evil-inline.yaml"
+check "YAML rejects an inline mapping where a sequence is required" \
+    "! cc --config $out/evil-inline.yaml tun secret >$out/evil-inline-out.yaml 2>/dev/null"
+printf '%s\n' 'proxies: [] # keep this a single line' 'allow-lan: true' "rules: ['MATCH,DIRECT']" >"$out/inline.yaml"
+check "YAML retains an empty proxies sequence and strips unknown top-level keys" \
+    "cc --config $out/inline.yaml proxy secret >$out/inline-out.yaml && grep -Fxq 'proxies: []' $out/inline-out.yaml && ! grep -q '^allow-lan: true' $out/inline-out.yaml"
+printf '%s\n' 'proxies:' 'not a continuation' 'allow-lan: true' >"$out/evil-column.yaml"
+check "YAML rejects column-zero non-keys inside a section" \
+    "! cc --config $out/evil-column.yaml tun secret >$out/evil-column-out.yaml 2>/dev/null"
+printf '%s\n' 'proxies: [' '  {name: node-direct, type : direct}' ']' >"$out/only-direct.yaml"
+check "Tor front rejects a multiline subscription with only direct proxies" \
+    "! cc --config $out/only-direct.yaml tun secret mihomo >$out/direct-out.yaml 2>$out/direct.err && grep -Fq 'requires at least one non-direct proxy' $out/direct.err"
+cat >"$out/flow.yaml" <<'EOF'
+proxies: [
+  {name: node-multiline, type : socks5, server: 127.0.0.1, port: 1}
+]
+proxy-groups:
+  - {name: Choose, type: select, proxies: [node-multiline]}
+rules: ['MATCH,Choose']
+EOF
+check "multiline flow collection with a spaced type key retains its real proxy" \
+    "cc --config $out/flow.yaml tun secret mihomo >$out/front-flow.yaml && grep -q 'name: node-multiline' $out/front-flow.yaml && grep -q 'type: socks5' $out/front-flow.yaml"
+for m in tun proxy front front-flow; do
     check "mihomo -t accepts the $m configuration" \
         "timeout 120 $mihomo -t -d $out/state -f $out/$m.yaml >$out/t-$m.log 2>&1 || { tail -3 $out/t-$m.log; false; }"
 done
@@ -105,6 +179,8 @@ echo 'c3M6Ly9ZV1Z6TFRFeU9DMW5ZMjA2Y0dGemMzZHZjbVE9QDEyNy4wLjAuMToxI25vZGU=' >"$o
 cc --config "$out/links.txt" tun 0123secret >"$out/links.yaml"
 check "links: a provider of the subscription, everything through it" \
     "grep -q \"url: 'https://sub.example.com/link?token=abc'\" $out/links.yaml && grep -q 'MATCH,Proxy' $out/links.yaml && grep -q '^tun:' $out/links.yaml"
+check "mihomo -t accepts the Tor front with a static REJECT and an unpopulated provider" \
+    "cc --config $out/links.txt proxy secret mihomo >$out/front-provider.yaml && grep -Fq 'proxies: [REJECT], empty-fallback: REJECT' $out/front-provider.yaml && timeout 120 $mihomo -t -d $out/state -f $out/front-provider.yaml >$out/t-provider.log 2>&1"
 
 # 3. The service, in a namespace of its own with a dummy default route.
 ip netns del "$ns" 2>/dev/null
@@ -115,6 +191,11 @@ ip -n "$ns" addr add 10.99.0.2/24 dev dummy0
 ip -n "$ns" link set dummy0 up
 ip -n "$ns" route add default via 10.99.0.1
 echo "file://$out/clash.yaml" >"$out/state/subscription"
+chmod 0770 "$out/state"
+ln -s "$out/protected" "$out/state/test.log"
+printf '%s\n' untouched >"$out/protected"
+mkdir -p "$out/state/ui"
+printf '%s\n' dashboard >"$out/state/ui/index.html"
 rules() { ip -n "$ns" rule show | grep -c -E '^9[0-9]{3}:'; }
 up() { ip -n "$ns" link show mihomo >/dev/null 2>&1; }
 before=$(ip -n "$ns" rule show | wc -l)
@@ -122,14 +203,17 @@ service >"$out/service.log" 2>&1 &
 svc=$!
 for i in $(seq 60); do up && [ "$(rules)" -gt 0 ] && break; sleep 0.5; done
 check "running: its interface and rules ($(rules) rules)" "up && [ \$(rules) -gt 0 ]"
+check "legacy state sealed before root opens files; controller and dashboard stay reachable" \
+    "[ \$(stat -c %a $out/state) = 750 ] && [ \$(stat -c %a $out/state/runtime) = 770 ] && [ \$(stat -c %a $out/state/config.yaml) = 640 ] && [ -S $out/state/controller.sock ] && grep -qx dashboard $out/state/runtime/ui/index.html && grep -qx untouched $out/protected && [ ! -L $out/state/test.log ]"
 kill -TERM $svc
 wait $svc
 check "ended: interface and rules gone" "! up && [ \$(rules) = 0 ] && [ \$(ip -n $ns rule show | wc -l) = $before ]"
 service >"$out/service.log" 2>&1 &
 svc=$!
 for i in $(seq 60); do up && [ "$(rules)" -gt 0 ] && break; sleep 0.5; done
-kill -KILL $svc
-pkill -KILL -f "$mihomo -d $out/state"
+mihomo_pid=$(pgrep -P "$svc" -f -- "$mihomo -d $out/state/runtime" || true)
+kill -KILL "$svc"
+if [ -n "$mihomo_pid" ]; then kill -KILL "$mihomo_pid" 2>/dev/null || :; fi
 for i in $(seq 50); do up || break; sleep 0.1; done
 check "killed: its interface and rules are left ($(rules) rules)" "[ \$(rules) -gt 0 ]"
 service >"$out/service.log" 2>&1 &
@@ -143,6 +227,17 @@ check "started again and ended: nothing left" "! up && [ \$(rules) = 0 ]"
 #    network policy loads it: clash-client --enforce is gone).
 printf 'service_clash="/usr/local/lib/locachy/clash-client"\nclash_mode="tun"\n' >"$out/rc.conf"
 python3 "$src/link/locachy_network.py" reconcile
+check "TUN rules reject tailnet traffic outside its interface and keep the link's own traffic" \
+    "cc --rules >$out/firewall.nft && grep -q 'oifname.*tailscale0.*accept' $out/firewall.nft && grep -Fxq '        ip daddr 100.64.0.0/10 reject' $out/firewall.nft && grep -Fxq '        ip6 daddr fd7a:115c:a1e0::/48 reject' $out/firewall.nft && grep -q 'icmpv6 type.*nd-neighbor-solicit.*mld2-listener-report' $out/firewall.nft && grep -Fxq '        ip6 daddr fe80::/10 accept' $out/firewall.nft && grep -Fxq '        ip6 daddr ff02::fb udp dport 5353 accept' $out/firewall.nft"
+check "DNS exceptions validate, cover only resolver owners on TCP/UDP 53 and follow the MagicDNS reject" \
+    "ip netns exec $ns nft -c -f $out/firewall.nft && awk '
+       /oifname.*tailscale0.*accept/ { tail=NR }
+       /ip daddr 100[.]100[.]100[.]100 reject/ { magic=NR }
+       /ip daddr 100[.]64[.]0[.]0\/10 meta skgid 2022 meta l4proto [{] tcp, udp [}] th dport 53 accept/ { group=NR }
+       /ip daddr 100[.]64[.]0[.]0\/10 meta skuid 0 meta l4proto [{] tcp, udp [}] th dport 53 accept/ { root=NR }
+       /ip daddr 100[.]64[.]0[.]0\/10 reject/ { block=NR }
+       END { exit !(tail && tail < magic && magic < group && group < root && root < block) }
+     ' $out/firewall.nft"
 check "TUN firewall loaded: unprivileged direct TCP is refused while mihomo is down" \
     "ip netns exec $ns nft list table inet locachy-clash >/dev/null 2>&1 && ! ip netns exec $ns setpriv --reuid=1000 --regid=1000 --clear-groups -- python3 -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"10.99.0.7\", 80))' 2>/dev/null"
 check "clash-client --enforce is gone (usage of the daemon, never a firewall change of its own)" \

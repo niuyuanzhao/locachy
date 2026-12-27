@@ -80,7 +80,7 @@ class LocalBuild(unittest.TestCase):
                                 'mkdir -p "$TEST_HOME/.cache/pikaur/pkg"; '
                                 'echo dependency >"$TEST_HOME/.cache/pikaur/pkg/aur-tool-1-1-x86_64.pkg.tar.zst"')
         # aur_keys (the AUR's .SRCINFO of the AUR dependencies): TEST_AUR_KEYS.
-        # Real python3 runs plan.json helpers and publish_untrusted (writing untrusted-keys).
+        # Real python3 runs plan.json helpers and the locked key notice updates.
         self.command("python3", 'case "$*" in '
                      '*"locachy_transaction.py"*|*"locachy_sys.py arch "*|*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*|*"untrusted-keys"*) exec "$TEST_PYTHON" "$@" ;; '
                      '*"locachy_aur.py resolve-deps"*) '
@@ -215,6 +215,7 @@ class LocalBuild(unittest.TestCase):
         self.assertIn(other + ": not trusted", result.stdout)
         self.assertEqual(self.keyring.read_text().split(), [key])
         self.assertEqual((self.bdir / "untrusted-keys").read_text(), f"lyrebird-proxy {other}\n")
+        self.assertEqual((self.bdir / "untrusted-keys.lock").stat().st_mode & 0o777, 0o600)
         calls = self.log.read_text()
         for server in ("keys.openpgp.org", "keyserver.ubuntu.com"):  # every copy, merged
             self.assertIn(f"--keyserver hkps://{server} --recv-keys {key}", calls)
@@ -723,7 +724,7 @@ class LocalBuild(unittest.TestCase):
         calls = self.log.read_text()
         self.assertIn("pikaur --version", calls)
         self.assertNotIn("pikaur -Sw", calls)
-        self.assertIn("git clone -q --depth=1 https://aur.archlinux.org/pikaur.git", calls)
+        self.assertIn("git clone -q --depth=1 -- https://aur.archlinux.org/pikaur.git", calls)
         self.assertIn("makepkg -f --noconfirm --nocheck", calls)
         self.assertTrue((self.handover / "pikaur-1.34-1-any.pkg.tar.zst").is_file())
 

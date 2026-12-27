@@ -105,7 +105,7 @@ static struct {
     /* Terminal geometry */
     int term_cols, term_rows;
     int px_w, px_h;
-    int cell_w_px, cell_h_px;
+    int cell_h_px;
     int canvas_w, canvas_h;
     double scale;
 
@@ -470,10 +470,10 @@ static int apply_geometry(void)
         int rows = T.term_rows > 0 ? T.term_rows : 24, cols = T.term_cols > 0 ? T.term_cols : 80;
         int ch = h / rows, cw = w / cols;
         if (ch >= 8 && cw >= 4 && rows <= MAX_STRIP_ROWS) {
-            T.cell_h_px = ch; T.cell_w_px = cw;
+            T.cell_h_px = ch;
             h = rows * ch; /* exact alignment with terminal rows */
         } else {
-            T.cell_h_px = T.cell_w_px = 0;
+            T.cell_h_px = 0;
         }
         double raw_scale = T.cell_h_px > 0 ? (double)T.cell_h_px / (double)TEXT_H : 1.0;
         double s = floor(raw_scale * 4.0 + 0.5) / 4.0;
@@ -630,7 +630,7 @@ void tty_backend_close(void)
     T.rgb_buf = T.z_buf = T.idx_buf = NULL;
     T.rgb_cap = T.z_cap = T.idx_cap = 0;
     T.active = TTY_MODE_NONE;
-    T.canvas_w = T.canvas_h = T.px_w = T.px_h = T.cell_w_px = T.cell_h_px = 0;
+    T.canvas_w = T.canvas_h = T.px_w = T.px_h = T.cell_h_px = 0;
     T.scale = 1.0;
     sig_have_tio = sig_alt_screen = 0; sig_owner_pid = 0;
 }
@@ -695,9 +695,7 @@ int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y
             }
             *image = (uint8_t)next;
         }
-        out_puts("\x1b[?2026l");
-        out_flush();
-        return 0;
+        goto done;
     }
 
     /* Sixel: align dirty band vertically to a cell-row multiple that is also a multiple of 6 px. */
@@ -832,7 +830,9 @@ int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y
         }
         if (band + 6 < bh) out_append("-", 1);
     }
-    out_puts("\x1b\\\x1b[?2026l");
+    out_puts("\x1b\\");
+done:
+    out_puts("\x1b[?2026l");
     out_flush();
     return 0;
 }
@@ -1221,30 +1221,25 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
             while (read(winch_pipe[0], drain, sizeof drain) > 0) {}
             int old_cols = T.term_cols, old_rows = T.term_rows, old_pxw = T.px_w, old_pxh = T.px_h;
             query_winsize();
-            if (tty_backend_pixel_mode()) {
-                if (T.px_w <= 0 || T.px_h <= 0 ||
-                    (T.px_w == old_pxw && T.px_h == old_pxh && (T.term_cols != old_cols || T.term_rows != old_rows))) {
-                    /* Some terminals update TIOCGWINSZ cells but answer pixel size via CSI 14 t. */
-                    out_puts("\x1b[14t");
-                    out_flush();
-                }
+            int cells_changed = T.term_cols != old_cols || T.term_rows != old_rows;
+            int pixels_changed = T.px_w != old_pxw || T.px_h != old_pxh;
+            if (tty_backend_pixel_mode() && (T.px_w <= 0 || T.px_h <= 0 || (!pixels_changed && cells_changed))) {
+                /* Some terminals update TIOCGWINSZ cells but answer pixel size via CSI 14 t. */
+                out_puts("\x1b[14t");
+                out_flush();
             }
             apply_geometry();
         }
         if (in_rev & POLLIN) {
-            if (T.in_len < IN_BUF_CAP) {
-                ssize_t n = read(T.in_fd, T.in_buf + T.in_len, IN_BUF_CAP - T.in_len);
-                if (n == 0) goto eof;
-                if (n > 0) {
-                    T.in_len += (size_t)n;
-                    parse_input(0);
-                }
+            if (T.in_len >= IN_BUF_CAP) continue;
+            ssize_t n = read(T.in_fd, T.in_buf + T.in_len, IN_BUF_CAP - T.in_len);
+            if (n != 0) {
+                if (n > 0) { T.in_len += (size_t)n; parse_input(0); }
+                continue;
             }
-        } else if (in_rev & (POLLHUP | POLLERR | POLLNVAL)) {
-        eof:
-            if (T.in_len > 0) parse_input(1);
-            T.eof = 1;
-        }
+        } else if (!(in_rev & (POLLHUP | POLLERR | POLLNVAL))) continue;
+        if (T.in_len) parse_input(1);
+        T.eof = 1;
     }
 }
 
@@ -1331,10 +1326,13 @@ int tty_backend_run(char *const argv[])
     return result;
 }
 
+#endif
+
 /* --- Root programs started unprivileged in a terminal --- */
 
 void tty_backend_maybe_sudo(int argc, char **argv)
 {
+#ifdef CONFIG_TTY
     /* An explicit LOCACHY_BACKEND is kept as given: sudo drops it (sudoers keeps only
      * COLORTERM and LOCACHY_TTY_MODE), and root would then pick the physical display. */
     const char *forced = getenv("LOCACHY_BACKEND");
@@ -1360,12 +1358,7 @@ void tty_backend_maybe_sudo(int argc, char **argv)
     execv("/usr/bin/sudo", sargv);
     say("tty: cannot run %s through /usr/bin/sudo: %s; continuing without root", prog, strerror(errno));
     free(sargv);
-}
 #else
-/* Without the terminal backend no program draws in a terminal: nothing to re-run. */
-void tty_backend_maybe_sudo(int argc, char **argv)
-{
-    (void)argc;
-    (void)argv;
-}
+    (void)argc; (void)argv;
 #endif
+}

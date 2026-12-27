@@ -65,7 +65,7 @@ for mode in normal sanitizer; do
     fi
     gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" -Iprogs \
         -DVIEW_RENDER_TEST_PATH="\"$b/view-render\"" -o "$b/test-view-$mode" \
-        tools/test-view.c progs/view-layout.c progs/view-client.c $BASE_TEST_LINK
+        tools/test-view.c progs/view-layout.c progs/view-client.c $IME_LINK
     if env $run_env "$b/test-view-$mode" "$b/samples" "$b/work-$mode" "$b/pdf"; then
         echo "PASS test-view ($mode)"
     else
@@ -77,13 +77,9 @@ done
 # Exercise the same handle() path with the real Rime engine, not a commit
 # stub. Its schema/user data are this disposable development root's only.
 if [ -n "$IME_CFLAGS" ] && [ -e /etc/locachy/rc.conf ]; then
-    echo "SKIP real Rime IME: the base library's rc_read reads this root's /etc/locachy/rc.conf; test-view.c's own startup file cannot replace it"
+    echo "SKIP real Rime IME: this root has a configuration that may disable Chinese input"
 elif [ -n "$IME_CFLAGS" ]; then
-    # The state file's locked writer is the library's conf_transaction, in
-    # rc.c with rc_read: the input method reads this root's rc.conf (it has
-    # none) with the library's rc_read, so test-view.c's own, kept for its
-    # CONFIG_IME build, is renamed out of the way.
-    gcc -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS $IME_CFLAGS -Drc_read=test_view_rc_read \
+    gcc -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS $IME_CFLAGS \
         -I"$src/base/include" -I"$src/base" -Iprogs \
         -DVIEW_RENDER_TEST_PATH="\"$b/view-render\"" -o "$b/test-view-ime" \
         tools/test-view.c progs/view-layout.c progs/view-client.c $IME_LINK

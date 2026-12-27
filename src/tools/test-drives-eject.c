@@ -609,6 +609,19 @@ int main(int argc, char **argv)
     assert(mounted_at("MY DISK") && mounted_at("DATA") && mounted_at("LUN1"));
     puts("PASS powering off waits for the same USB device's other LUNs (udisks2 sibling rule)");
 
+    /* The same physical device can expose its other disk on another interface. */
+    x = disk_named("sdx"); y = disk_named("sdy");
+    assert(x && y);
+    char sibling_interface[PATH_MAX];
+    base_copy_z(sibling_interface, sizeof sibling_interface, y->usb_interface);
+    assert(!strcmp(x->usb_device, y->usb_device));
+    base_copy_z(y->usb_interface, sizeof y->usb_interface, "/other-usb-interface");
+    answer = eject_answers("MY DISK");
+    assert(strncmp(answer, "error\tMY DISK\tsdy1, of the same USB device, is mounted at ", 58) == 0);
+    assert(unmounts == before && ncdbs == 0 && mounted_at("LUN1"));
+    base_copy_z(y->usb_interface, sizeof y->usb_interface, sibling_interface);
+    puts("PASS powering off also refuses a mounted disk on a different interface of the same USB device");
+
     struct drive *lun = drive_at("LUN1");
     snprintf(path, sizeof path, "%s/LUN1", top);
     assert(lun && fixture_umount(path, 0) == 0);

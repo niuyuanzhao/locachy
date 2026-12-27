@@ -4,7 +4,8 @@
  * apps.c never thaws a container's cgroup itself, on a real cgroup2 or not.
  * The cgroup is a fixture under FX (a compile-time path), the tool a double
  * that records its arguments and leaves the cgroup as it is, so a write by
- * apps.c itself would show.
+ * apps.c itself would show. Then a session with a compositor of its own as one
+ * window of the shared display (BASE_NATIVE_SEAT).
  *   cc ... -I init -DFX='"/new/dir"' test-init-apps.c && ./a.out */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -23,10 +24,21 @@
 #define APP_NATIVE_DIR FX "/bin"
 #define APP_WAYLAND_RUNTIME FX
 #define APP_WINDOW_CONTROL FX "/no-window-control.sock"
+#define base_native_find test_base_native_find
 #include "../init/apps.c"
+#undef base_native_find
 
 #include <stdarg.h>
 #include <time.h>
+
+const struct base_native_program *test_base_native_find(const char *program)
+{
+    static const struct base_native_program session = {
+        .program = "session", .title = "Session", .binary = FX "/bin/session", .argument = "--window", .single = 1,
+        .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT, .window_id = "fixture.app",
+    };
+    return program && !strcmp(program, session.program) ? &session : NULL;
+}
 
 static int failed;
 
@@ -131,7 +143,7 @@ int main(void)
     put(APP_CGROUP_ROOT "/app_c1/cgroup.events", "populated 1\n");
     char list[2048];
     apps_list(list, sizeof list);
-    check(apps_display_state() == APPS_DISPLAY_ACTIVE && apps_seat_suspend(1) == 1 &&
+    check(apps_display_state() == APPS_DISPLAY_ACTIVE && apps_seat_suspend(APPS_SEAT_SUSPEND) == 1 &&
           strstr(list, "c1\tfailed\t") && strstr(list, "cgroup state is unknown"),
           "unknown freezer state does not look closed, frozen, or safe for exclusive seat handoff");
 
@@ -160,32 +172,69 @@ int main(void)
     chmod(APP_TOOL, 0755);
     unlink(FX "/tool.argv");
     conf_dirty = 1;
-    r = apps_seat_suspend(2);
+    r = apps_seat_suspend(APPS_SEAT_PRESTOP);
     reap_jobs();
     check(r == 1 && strcmp(text_of(FX "/tool.argv"), "stop\ncstop\n") == 0,
           "seat_stop pre-seat pass stops running seat_stop app without touching normal apps");
-    check(apps_seat_suspend(2) == 0, "seat_stop pre-seat pass completes once cgroup empties");
+    check(apps_seat_suspend(APPS_SEAT_PRESTOP) == 0, "seat_stop pre-seat pass completes once cgroup empties");
 
     unlink(FX "/tool.argv");
-    r = apps_seat_suspend(1);
+    r = apps_seat_suspend(APPS_SEAT_SUSPEND);
     reap_jobs();
     check(r == 1 && strcmp(text_of(FX "/tool.argv"), "freeze\nc1\n") == 0,
           "exclusive seat freezes normal running apps without touching stopped seat_stop app");
-    check(apps_seat_suspend(1) == 0, "exclusive seat suspend settles once normal app freezes");
+    check(apps_seat_suspend(APPS_SEAT_SUSPEND) == 0, "exclusive seat suspend settles once normal app freezes");
 
     unlink(FX "/tool.argv");
-    r = apps_seat_suspend(0);
+    r = apps_seat_suspend(APPS_SEAT_RESUME);
     reap_jobs();
     check(r == 1 && strcmp(text_of(FX "/tool.argv"), "resume\nc1\n") == 0,
           "returning to shared display resumes normal app and does not restart seat_stop app");
 
     /* Manually frozen seat_stop="1" app is still stopped (never left holding locks). */
     frozen_again("cstop");
-    r = apps_seat_suspend(2);
+    r = apps_seat_suspend(APPS_SEAT_PRESTOP);
     reap_jobs();
     check(r == 1 && strcmp(text_of(FX "/tool.argv"), "stop\ncstop\n") == 0,
           "manually frozen seat_stop app is stopped before an exclusive seat");
-    check(apps_seat_suspend(2) == 0, "manually frozen seat_stop app settles once stopped");
+    check(apps_seat_suspend(APPS_SEAT_PRESTOP) == 0, "manually frozen seat_stop app settles once stopped");
+
+    /* A session's window: it runs from its start, as its program knows nothing
+     * of a window's readiness (it even closes that descriptor). */
+    mkdir(FX "/bin", 0755);
+    put(FX "/bin/session", "#!/bin/sh\necho \"$@\" >" FX "/session.argv\nexec sleep 60 3>&- 4<&-\n");
+    chmod(FX "/bin/session", 0755);
+    mkdir(APP_CGROUP_ROOT "/app_window-session-1", 0755);
+    put(APP_CGROUP_ROOT "/app_window-session-1/cgroup.procs", "");
+    put(APP_CGROUP_ROOT "/app_window-session-1/cgroup.events", "populated 0\nfrozen 0\n");
+    r = apps_window_open("session", "", why, sizeof why);
+    struct app *w = app_slot("window-session-1", NULL, 0);
+    check(r == 0 && w && w->launcher.pid > 0 && apps_window_runs(BASE_NATIVE_SEAT), "a session's window is started in a cgroup of its own");
+    if (!w || w->launcher.pid <= 0) return 1;
+    put(APP_CGROUP_ROOT "/app_window-session-1/cgroup.events", "populated 1\nfrozen 0\n");
+    struct pollfd closed = { .fd = w->ready_fd, .events = POLLIN };
+    poll(&closed, 1, 10000);
+    apps_tick();
+    check(w->phase == APP_IDLE && !w->error[0] && w->ready_fd < 0 && !apps_busy() && !strcmp(text_of(FX "/session.argv"), "--window\n"),
+          "it is not ended for want of a first window's report");
+    r = apps_request("open", "cstop", NULL, why, sizeof why);
+    check(r < 0 && strstr(why, "cannot run beside") != NULL, "a seat_stop app does not start beside it, and says why");
+    if (sizeof APP_WINDOW_CONTROL <= 108) {
+        int control = base_unix_listen(APP_WINDOW_CONTROL, SOCK_SEQPACKET, 0600);
+        r = apps_window_open("session", "", why, sizeof why);
+        int asked = control >= 0 ? accept(control, NULL, NULL) : -1;
+        char request[64] = "";
+        check(r == 0 && asked >= 0 && recv(asked, request, sizeof request - 1, 0) > 0 && !strcmp(request, "raise fixture.app"),
+              "opened again it is raised by its window's own app id");
+        base_close(asked);
+        base_close(control);
+        apps_tick();
+    }
+    pid_t session = w->launcher.pid;
+    int status = 0;
+    kill(session, SIGTERM);
+    check(waitpid(session, &status, 0) == session && apps_reap(session, status) == 1 && !apps_window_runs(BASE_NATIVE_SEAT),
+          "it has ended with its program");
 
     printf("%s\n", failed ? "FAILED" : "ALL PASSED");
     return failed;

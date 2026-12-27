@@ -5,6 +5,7 @@
 #ifndef LOCACHY_SANDBOX_H
 #define LOCACHY_SANDBOX_H
 
+#include <stddef.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <linux/filter.h>
@@ -36,11 +37,9 @@ int base_sandbox_no_caps(void);
  * credential change clears the parent-death signal: with parent > 0 it is set
  * again (SIGKILL) and parent must still be the parent. 0, or -1. */
 int base_sandbox_drop(uid_t uid, gid_t gid, pid_t parent);
-/* Install a seccomp filter: the architecture check (any other architecture,
- * and on x86-64 the x32 ABI, kill the process) with the syscall number loaded,
- * then body (n instructions, jumps relative within it). 0, or -1 (ENOSYS on an
- * architecture without a check). */
-int base_seccomp_install(const struct sock_filter *body, unsigned short n);
+/* Deny the listed native syscalls with err_no; allow the rest. Requires NNP
+ * (or CAP_SYS_ADMIN), and may be stacked with argument-specific filters. */
+int base_seccomp_deny_syscalls(const int *syscalls, size_t count, int err_no);
 
 /* Equal soft/hard ceilings; RLIM_INFINITY leaves that limit unchanged. */
 struct base_sandbox_limits { rlim_t as, nofile, core, nproc, fsize, memlock; };

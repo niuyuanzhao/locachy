@@ -11,6 +11,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -164,7 +165,7 @@ class SecurityTest(unittest.TestCase):
         self.assertIsNone(self.tpm.pending)
         self.assertEqual(self.rc(), {"unlock_fingerprint": "1", "lock_mode": "high"})
         self.assertNotIn("pam_locachy_any", security.SUDO_PAM.read_text())
-        self.assertEqual(self.ran(), ["boot"])
+        self.assertEqual(self.ran(), ["boot --no-prev"])
         self.assertFalse(security.MARKER.exists())
 
     def test_high_is_not_written_while_a_tpm_slot_remains(self):
@@ -196,7 +197,7 @@ class SecurityTest(unittest.TestCase):
         security.RC_CONF.write_text('lock_mode="high"\n')
         self.apply("lock-mode", "low")
         self.assertEqual(self.rc(), {"lock_mode": "low"})
-        self.assertEqual(self.ran(), ["boot"])
+        self.assertEqual(self.ran(), ["boot --no-prev"])
 
     def test_tpm_enrollment_checks_the_policy_when_it_runs(self):
         security.ensure_tpm_allowed()
@@ -214,7 +215,7 @@ class SecurityTest(unittest.TestCase):
         self.assertEqual(lines[1], "auth\t\tsufficient\tpam_locachy_any.so locachy-lock-fingerprint")
         self.assertEqual(lines[2], "auth\t\toptional\tpam_locachy_duress.so")
         self.assertEqual(lines[3], "auth\t\tinclude\t\tsystem-auth")
-        self.assertEqual(self.ran(), ["duress status", "boot"])
+        self.assertEqual(self.ran(), ["duress status", "boot --no-prev"])
         security.RC_CONF.write_text(security.RC_CONF.read_text() + 'lock_mode="high"\n')
         with self.assertRaisesRegex(RuntimeError, "password authentication only"):
             self.apply("face", "on")
@@ -232,12 +233,29 @@ class SecurityTest(unittest.TestCase):
         self.apply("remove-duress")
         self.assertNotIn("duress_enabled", self.rc())
         self.assertNotIn("pam_locachy_duress", security.SUDO_PAM.read_text())
-        self.assertEqual(self.ran(), ["duress clear", "boot"])
+        self.assertEqual(self.ran(), ["duress clear", "boot --no-prev"])
+
+    def test_refresh_never_keeps_an_old_verifier_and_a_failed_boot_is_not_applied(self):
+        self.script(security.BOOT, "boot", "exit 1")
+        with mock.patch.object(security.os, "kill") as signal_init, \
+                self.assertRaises(subprocess.CalledProcessError):
+            self.mode.return_value = "job"
+            self.apply("refresh")
+        signal_init.assert_not_called()
+        self.mode.return_value = "offline"
+        self.assertEqual(self.ran(), ["boot --no-prev"])
+        self.assertTrue(security.MARKER.is_file())
+        self.script(security.BOOT, "boot")
+        self.apply("refresh")
+        self.assertEqual(self.ran(), ["boot --no-prev"] * 2)
+        self.assertFalse(security.MARKER.exists())
 
     def test_invalid_assignment_is_never_guessed(self):
-        security.RC_CONF.write_text('lock_mode=high extra\n')
-        with self.assertRaisesRegex(RuntimeError, "invalid security policy assignment"):
-            self.apply("login-skip", "off")
+        for assignment in ('lock_mode=high extra', 'lock_mode ="high"', 'auto_lock=0\v', 'login_skip=1"'):
+            with self.subTest(assignment=assignment):
+                security.RC_CONF.write_text(assignment + "\n")
+                with self.assertRaisesRegex(RuntimeError, "invalid security policy assignment"):
+                    self.apply("login-skip", "off")
 
     def test_queue_mode_submits_the_fixed_job_only(self):
         submitted = []
@@ -246,10 +264,83 @@ class SecurityTest(unittest.TestCase):
              mock.patch.object(security.locachy_jobs, "submit", lambda kind, args, **_: submitted.append((kind, args)) or 0):
             self.assertEqual(security.main(["set", "lock-mode", "high"]), 0)
             self.assertEqual(security.main(["remove-duress"]), 0)
+            self.assertEqual(security.main(["refresh"]), 0)
         self.assertEqual(submitted, [("security-policy", ["set", "lock-mode", "high"]),
-                                     ("security-policy", ["remove-duress"])])
+                                     ("security-policy", ["remove-duress"]),
+                                     ("security-policy", ["refresh"])])
         self.assertNotIn("lock_mode", self.rc())
         self.assertEqual(self.ran(), [])
+
+
+class LuksPolicyTest(unittest.TestCase):
+    ROOT_UUID = "8129ca5c-784a-47e7-921a-d7a952726599"
+    SWAP_UUID = "a1b2c3d4-e5f6-4708-9a0b-c1d2e3f45678"
+
+    def policy(self, root, tree, *, labels="", swaps="", forced=False):
+        # Run the same probe locachy-boot embeds, against the actual shared
+        # mount/device interfaces and fixture kernel- and tool-output data.
+        boot = (LINK / "locachy-boot").read_text()
+        code = boot.split('>"$work/luks-policy" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+        sys_helper = security.lsys.__file__
+        argv = ["-", sys_helper, str(int(forced)), str(int(bool(swaps)))]
+        lookup = subprocess.CompletedProcess(["blkid"], 0 if labels else 2, labels, "")
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "path", sys.path[:]), \
+                mock.patch.object(security.lsys, "mountinfo_for", return_value=root), \
+                mock.patch.object(security.lsys.os.path, "exists", side_effect=tree.__contains__), \
+                mock.patch.object(security.lsys, "lsblk_devices", side_effect=lambda _cols, dev, **_: tree[dev]) as lsblk, \
+                mock.patch.object(security.lsys, "capture_tool", return_value=lookup) as blkid, \
+                mock.patch.object(Path, "read_text", return_value=swaps), contextlib.redirect_stdout(io.StringIO()) as out:
+            exec(compile(code, str(LINK / "locachy-boot"), "exec"), {})
+        return out.getvalue(), lsblk, blkid
+
+    def test_live_root_through_lvm_and_active_swap_win_over_duplicate_labels(self):
+        root = {"source": "/dev/mapper/root-lv", "majmin": "253:1"}
+        tree = {"/dev/block/253:1": [{"path": "/dev/mapper/root-lv", "type": "lvm", "children": [
+            {"path": "/dev/dm-0", "type": "crypt", "children": [
+                {"path": "/dev/sda2", "fstype": "crypto_LUKS", "uuid": self.ROOT_UUID}]}]}],
+            "/dev/dm-2": [{"path": "/dev/dm-2", "type": "crypt", "label": "locachy-swap", "children": [
+                {"path": "/dev/sda3", "fstype": "crypto_LUKS", "uuid": self.SWAP_UUID}]}],
+            "/dev/dm-4": [{"path": "/dev/dm-4", "type": "crypt", "label": "extra-swap", "children": [
+                {"path": "/dev/sdc4", "fstype": "crypto_LUKS", "uuid": "deadbeef-dead-4eef-bead-deadbeef0001"}]}]}
+        policy, lsblk, blkid = self.policy(root, tree, labels="/dev/sdb2\n/dev/sda2\n",
+                                          swaps="Filename Type Size Used Priority\n/dev/dm-2 partition 1 0 -2\n"
+                                                "/dev/dm-4 partition 1 0 -3\n")
+        self.assertEqual(policy, f"require_luks=1\nroot_luks_uuid={self.ROOT_UUID}\nswap_luks_uuid={self.SWAP_UUID}\n")
+        self.assertEqual({call.args[1] for call in lsblk.call_args_list}, set(tree))
+        self.assertTrue(all("--inverse" in call.kwargs["options"] for call in lsblk.call_args_list))
+        blkid.assert_not_called()
+
+    def test_known_plain_root_is_not_redirected_to_another_disks_label(self):
+        policy, _, blkid = self.policy({"source": "/dev/sda2", "majmin": "8:2"},
+                                       {"/dev/sda2": [{"path": "/dev/sda2", "fstype": "ext4"}]})
+        self.assertEqual(policy, "")
+        blkid.assert_called() # for a swap that is not in use, never for the root
+        self.assertTrue(all("LABEL=locachy-swap-crypt" in call.args[0] for call in blkid.call_args_list))
+
+    def test_encrypted_swap_alone_does_not_require_encrypted_root(self):
+        root = {"source": "/dev/sda2", "majmin": "8:2"}
+        tree = {"/dev/sda2": [{"path": "/dev/sda2", "fstype": "ext4"}],
+                "/dev/dm-2": [{"path": "/dev/dm-2", "type": "crypt", "label": "locachy-swap", "children": [
+                    {"path": "/dev/sda3", "fstype": "crypto_LUKS", "uuid": self.SWAP_UUID}]}]}
+        for forced in (False, True):
+            policy, _, blkid = self.policy(root, tree, forced=forced,
+                                           swaps="Filename Type Size Used Priority\n/dev/dm-2 partition 1 0 -2\n")
+            self.assertEqual(policy, f"swap_luks_uuid={self.SWAP_UUID}\n")
+            blkid.assert_not_called()
+
+    def test_forced_image_without_a_target_does_not_pin_a_host_disk(self):
+        policy, _, blkid = self.policy({"source": "overlay", "majmin": "0:1"}, {}, labels="/dev/sdb2\n", forced=True)
+        self.assertEqual(policy, "")
+        blkid.assert_not_called()
+
+    def test_forced_mounted_target_without_a_uuid_does_not_publish(self):
+        with self.assertRaisesRegex(SystemExit, r"mounted root /dev/mapper/target has no identifiable LUKS UUID"):
+            self.policy({"source": "/dev/mapper/target", "majmin": "253:1"}, {}, forced=True)
+
+    def test_ambiguous_fallback_names_every_matching_device_and_refuses_to_pin(self):
+        root = {"source": "/dev/mapper/target", "majmin": "253:1"}
+        with self.assertRaisesRegex(SystemExit, r"LABEL=locachy-crypt: /dev/sda2, /dev/sdb2"):
+            self.policy(root, {}, labels="/dev/sdb2\n/dev/sda2\n", forced=True)
 
 
 if __name__ == "__main__":

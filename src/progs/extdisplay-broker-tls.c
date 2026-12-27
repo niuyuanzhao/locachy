@@ -2,11 +2,9 @@
  * namespace (extdisplay-broker-protocol.h): the session code, TLS profile
  * and nonblocking handshake on OpenSSL.
  * Shared by the broker, sender and tests. */
-#include <poll.h>
 #include <string.h>
 
 #include <openssl/crypto.h>
-#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
@@ -106,11 +104,10 @@ int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, co
     if (!key || !identity) return EXTDISPLAY_BROKER_NO_MATCH;
     if (key->set && !strcmp(identity, EXTDISPLAY_BROKER_SESSION_IDENTITY)) return EXTDISPLAY_BROKER_SESSION;
     if ((*identity != EXTDISPLAY_BROKER_IDENTITY_DISPLAY && *identity != EXTDISPLAY_BROKER_IDENTITY_VIEW) ||
-        strlen(identity) != EXTDISPLAY_BROKER_IDENTITY_LEN ||
-        strspn(identity + 1, "0123456789abcdef") != EXTDISPLAY_BROKER_IDENTITY_LEN - 1 || key->peer_count < 0 ||
+        key->peer_count < 0 ||
         key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS) return EXTDISPLAY_BROKER_NO_MATCH;
     unsigned char decoded[2 * EXTDISPLAY_BROKER_NONCE_BYTES], mac[EXTDISPLAY_BROKER_NONCE_BYTES];
-    if (base_hex_decode(identity + 1, decoded, sizeof decoded) < 0) return EXTDISPLAY_BROKER_NO_MATCH;
+    if (base_hex_decode_lower(identity + 1, decoded, sizeof decoded) < 0) return EXTDISPLAY_BROKER_NO_MATCH;
     /* Visit every peer and select the first match without branching on it. */
     int peer = EXTDISPLAY_BROKER_NO_MATCH;
     for (int i = key->peer_count; i-- > 0;) {
@@ -147,17 +144,6 @@ static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *ps
     return EXTDISPLAY_BROKER_KEY_BYTES;
 }
 
-/* A ClientHello without ALPN never reaches the select callback below. */
-static int client_hello(SSL *ssl, int *alert, void *arg)
-{
-    (void)arg;
-    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, NULL, NULL)) {
-        *alert = SSL_AD_NO_APPLICATION_PROTOCOL;
-        return SSL_CLIENT_HELLO_ERROR;
-    }
-    return SSL_CLIENT_HELLO_SUCCESS;
-}
-
 static const struct { unsigned char len, name[sizeof EXTDISPLAY_BROKER_ALPN]; } alpn = {
     sizeof EXTDISPLAY_BROKER_ALPN - 1, EXTDISPLAY_BROKER_ALPN
 };
@@ -165,26 +151,21 @@ static const struct { unsigned char len, name[sizeof EXTDISPLAY_BROKER_ALPN]; } 
 SSL_CTX *extdisplay_broker_tls_context(struct extdisplay_broker_key *key, SSL_psk_client_cb_func callback)
 {
     if (!!key == !!callback) return NULL;
-    SSL_CTX *ctx = SSL_CTX_new(key ? TLS_server_method() : TLS_client_method());
+    SSL_CTX *ctx = base_tls_ctx_new(key != NULL, TLS1_2_VERSION, TLS1_2_VERSION,
+                                   (const unsigned char *)&alpn, 1u + alpn.len);
     if (!ctx) return NULL;
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_security_level(ctx, 2); /* 128-bit security with either group. */
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) || !SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) ||
-        !SSL_CTX_set_num_tickets(ctx, 0) || !SSL_CTX_set1_groups_list(ctx, EXTDISPLAY_BROKER_GROUPS) ||
+    if (!SSL_CTX_set1_groups_list(ctx, EXTDISPLAY_BROKER_GROUPS) ||
         !SSL_CTX_set_ciphersuites(ctx, "") || !SSL_CTX_set_cipher_list(ctx, EXTDISPLAY_BROKER_CIPHER)) goto fail;
     STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
     if (!ciphers || sk_SSL_CIPHER_num(ciphers) != 1 ||
         SSL_CIPHER_get_protocol_id(sk_SSL_CIPHER_value(ciphers, 0)) != EXTDISPLAY_BROKER_CIPHER_ID) goto fail;
     if (key) {
         if (!SSL_CTX_set_app_data(ctx, key)) goto fail;
-        SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
         SSL_CTX_set_psk_server_callback(ctx, psk_server);
-        SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
-        SSL_CTX_set_alpn_select_cb(ctx, base_tls_alpn_select, (void *)&alpn);
     } else {
-        if (SSL_CTX_set_alpn_protos(ctx, (const unsigned char *)&alpn, sizeof alpn - 1)) goto fail;
+        SSL_CTX_clear_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
         SSL_CTX_set_psk_client_callback(ctx, callback);
     }
     return ctx;
@@ -215,22 +196,14 @@ int extdisplay_broker_tls_begin(SSL *ssl, int fd, struct extdisplay_broker_hands
 
 int extdisplay_broker_tls_step(SSL *ssl, struct extdisplay_broker_handshake *match, const char **reason)
 {
-    ERR_clear_error();
-    int r = SSL_accept(ssl);
-    if (r != 1) {
-        int e = SSL_get_error(ssl, r);
-        if (e == SSL_ERROR_WANT_READ) return POLLIN;
-        if (e == SSL_ERROR_WANT_WRITE) return POLLOUT;
-        /* Error reason codes, not the queue's extra data (which could contain
-         * the peer's PSK identity). */
-        *reason = ERR_reason_error_string(ERR_peek_last_error());
-        if (!*reason) *reason = "transport error during TLS handshake";
-    } else if (match->peer == EXTDISPLAY_BROKER_NO_MATCH || extdisplay_broker_tls_check(ssl) < 0) {
+    short want;
+    int rc = base_tls_handshake_step(ssl, 1, &want, reason);
+    if (rc != BASE_IO_OK) return rc == BASE_IO_AGAIN ? want : -1;
+    if (match->peer == EXTDISPLAY_BROKER_NO_MATCH || extdisplay_broker_tls_check(ssl) < 0) {
         *reason = "TLS profile or authentication mismatch";
-    } else {
-        SSL_set_msg_callback(ssl, NULL);
-        (void)SSL_set_app_data(ssl, NULL);
-        return 0;
+        return -1;
     }
-    return -1;
+    SSL_set_msg_callback(ssl, NULL);
+    (void)SSL_set_app_data(ssl, NULL);
+    return 0;
 }

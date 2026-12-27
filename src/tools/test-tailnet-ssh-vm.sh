@@ -125,7 +125,7 @@ cp "$kernel" "$work/vmlinuz"
 chroot "$root" depmod "$kver"
 ir=$work/initramfs
 mkdir -p "$ir/bin" "$ir/modules"
-for name in virtio_pci virtio_blk ext4; do
+for name in virtio_pci virtio_blk virtio_net ext4; do
     chroot "$root" modprobe --show-depends --set-version "$kver" "$name" </dev/null
 done >"$work/modules.txt"
 : >"$ir/modules/order"
@@ -207,6 +207,7 @@ start=$SECONDS
 timeout --signal=TERM --kill-after=10 "$seconds" qemu-system-x86_64 \
     -accel kvm -machine q35 -cpu host -smp 2 -m 2048 \
     -nodefaults -display none -monitor none -serial stdio -no-reboot \
+    -netdev user,id=lan,restrict=on -device virtio-net-pci,netdev=lan \
     -kernel "$work/vmlinuz" -initrd "$work/initramfs.cpio" \
     -append "console=ttyS0 loglevel=4 panic=-1 root=/dev/vda init=/usr/local/src/locachy/tools/test-tailnet-ssh.py locachy.tailnet-ssh-test=1" \
     -drive "if=virtio,format=raw,file=$work/root.img" </dev/null >"$work/serial.log" 2>&1 &

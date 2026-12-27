@@ -5,6 +5,7 @@
 #endif
 #include "base.h"
 #include "exec.h"
+#include "file-io.h"
 #include "edit-filesearch.h"
 #include "edit-search.h"
 #include <glib.h>
@@ -14,6 +15,7 @@
 #include <fnmatch.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +60,7 @@ struct edit_filesearch_state {
     size_t used, bytes;
     struct search pattern;
     char *source_pattern;
-    int mode, match_case, capacity;
+    int mode, match_case, follow_links, capacity;
 };
 struct worker {
     int fd, stopped, warned;
@@ -67,6 +69,11 @@ struct worker {
     struct edit_filesearch_stats stats;
     size_t matches, bytes;
     GHashTable *directories, *overlays;
+};
+struct search_folder {
+    char *path;
+    dev_t dev;
+    ino_t ino;
 };
 
 /* Root initializes the user's supplementary groups via the sandbox. A caller
@@ -128,11 +135,7 @@ static int start_worker(struct base_child *child, int (*entry)(void *), const vo
 static void close_worker(struct base_child *child, int *fd)
 {
     if (*fd >= 0) { close(*fd); *fd = -1; }
-    if (child->pid <= 0) return;
-    base_child_close(child);
-    /* Remain responsible for reaping if the shared bounded close timed out. */
-    if (!child->reaped) (void)base_child_wait(child->pid, 0, 0, NULL);
-    child->pid = 0;
+    if (child->pid > 0) base_child_dispose(child);
 }
 
 static int frame(int fd, uint32_t type, const void *payload, size_t n)
@@ -157,11 +160,17 @@ static void warning(struct worker *w, const char *path, int err)
     }
 }
 
-/* The worker already dropped its IDs. Keep its exact fd: O_NONBLOCK lets
- * the loader reject a raced special file without blocking in open. */
-static int load_snapshot(const char *path, int follow, struct edit_file_image *image)
+/* The worker already dropped its IDs. Resolve every component without links
+ * when requested, then read the exact descriptor (O_NONBLOCK for special files).
+ * For a child of an enumerated directory, dir is its pinned descriptor. */
+static int search_open(int dir, const char *path, int follow, int extra)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow ? 0 : O_NOFOLLOW));
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | extra;
+    if (follow || dir != AT_FDCWD) return openat(dir, path, flags | (follow ? 0 : O_NOFOLLOW));
+    return base_openat2(dir, path, flags, RESOLVE_NO_SYMLINKS);
+}
+static int load_snapshot(int fd, struct edit_file_image *image)
+{
     if (fd < 0) return errno;
     int err = file_load_fd(fd, FILE_MAX, -1, 0, image);
     close(fd);
@@ -219,7 +228,7 @@ static int emit_file_match(struct search *search, size_t start, size_t end, void
     }
     m->cursor = (size_t)(cursor - bytes);
     size_t lno = buffer_line_of(m->buf, start);
-    size_t ls = buffer_line_start(m->buf, lno), le = ls + buffer_line_length(m->buf, lno);
+    size_t ls = buffer_line_start(m->buf, lno), le = buffer_line_end(m->buf, lno);
     size_t first = start - ls > 160 ? start - 160 : ls;
     while (first < start && ((unsigned char)text[first] & 0xC0) == 0x80) first++;
     size_t stop = le - first > PREVIEW_MAX ? first + PREVIEW_MAX : le;
@@ -250,7 +259,7 @@ static int emit_file_match(struct search *search, size_t start, size_t end, void
     return 0;
 }
 
-static void scan_file(struct worker *w, const char *path, const char *source, size_t source_len)
+static void scan_file(struct worker *w, const char *path, const char *source, size_t source_len, int dir, const char *entry)
 {
     struct edit_file_image image = {0};
     if (source) {
@@ -258,7 +267,7 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
         image.length = source_len;
         file_blob_digest(source, source_len, image.digest);
     } else {
-        int err = load_snapshot(path, w->o->follow_links, &image);
+        int err = load_snapshot(search_open(dir, entry, w->o->follow_links, 0), &image);
         if (err == EILSEQ) { w->stats.binary++; free(image.text); return; }
         if (err) { w->stats.skipped++; warning(w, path, err); free(image.text); return; }
     }
@@ -309,7 +318,8 @@ static int run_worker(void *arg)
             const char *rel = s->path, *slash = strrchr(s->path, '/');
             if (rn == 1 && o->root[0] == '/' && s->path[0] == '/') rel = s->path + 1;
             else if (rn && !strncmp(s->path, o->root, rn) && s->path[rn] == '/') rel = s->path + rn + 1;
-            if (selected(&w, rel, slash ? slash + 1 : s->path, 0)) scan_file(&w, s->path, s->text, s->length);
+            if (selected(&w, rel, slash ? slash + 1 : s->path, 0))
+                scan_file(&w, s->path, s->text, s->length, AT_FDCWD, s->path);
         }
         g_hash_table_unref(paths);
     } else {
@@ -317,27 +327,31 @@ static int run_worker(void *arg)
          * relative spelling can be read from the same allocation. */
         size_t root_len = strlen(o->root);
         size_t prefix = root_len + (o->root[root_len - 1] != '/');
-        GPtrArray *stack = g_ptr_array_new_with_free_func(free);
-        char *root = strdup(o->root);
-        if (!root) warning(&w, o->root, ENOMEM);
-        else g_ptr_array_add(stack, root);
+        GArray *stack = g_array_new(FALSE, FALSE, sizeof(struct search_folder));
+        struct search_folder first = { .path = strdup(o->root) };
+        if (!first.path) { text_frame(w.fd, MSG_ERROR, _("No memory")); w.stopped = 1; }
+        else g_array_append_val(stack, first);
         while (stack->len && !w.stopped) {
-            char *folder = g_ptr_array_steal_index(stack, stack->len - 1);
-            int dfd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK |
-                           (o->follow_links ? 0 : O_NOFOLLOW));
-            if (dfd < 0) { warning(&w, folder, errno); free(folder); continue; }
+            struct search_folder queued = g_array_index(stack, struct search_folder, stack->len - 1);
+            g_array_set_size(stack, stack->len - 1);
+            g_autofree char *folder = queued.path;
+            int dfd = search_open(AT_FDCWD, folder, o->follow_links, O_DIRECTORY);
+            if (dfd < 0) { warning(&w, folder, errno); continue; }
             struct stat self;
-            if (fstat(dfd, &self) < 0) { warning(&w, folder, errno); close(dfd); free(folder); continue; }
+            /* Reopen the recorded directory, not a newly substituted entry. */
+            int err = fstat(dfd, &self) < 0 ? errno :
+                queued.ino && (self.st_dev != queued.dev || self.st_ino != queued.ino) ? ESTALE : 0;
+            if (err) { warning(&w, folder, err); close(dfd); continue; }
             char key[100];
             snprintf(key, sizeof key, "%ju:%ju", (uintmax_t)self.st_dev, (uintmax_t)self.st_ino);
-            if (g_hash_table_contains(w.directories, key)) { close(dfd); free(folder); continue; }
+            if (g_hash_table_contains(w.directories, key)) { close(dfd); continue; }
             if (g_hash_table_size(w.directories) >= SOURCE_MAX) {
                 text_frame(w.fd, MSG_ERROR, _("Directory limit reached (100000)")); w.stopped = 1;
-                close(dfd); free(folder); break;
+                close(dfd); break;
             }
             g_hash_table_add(w.directories, g_strdup(key));
             DIR *dir = fdopendir(dfd);
-            if (!dir) { warning(&w, folder, errno); close(dfd); free(folder); continue; }
+            if (!dir) { warning(&w, folder, errno); close(dfd); continue; }
             size_t dp = strlen(folder);
             struct dirent *ent;
             while (!w.stopped) {
@@ -359,7 +373,10 @@ static int run_worker(void *arg)
                     else if (S_ISDIR(st.st_mode)) {
                         if (o->recursive && selected(&w, rel, ent->d_name, 1)) {
                             if (stack->len >= SOURCE_MAX) { text_frame(w.fd, MSG_ERROR, _("Directory queue limit reached")); w.stopped = 1; }
-                            else { g_ptr_array_add(stack, path); path = NULL; }
+                            else {
+                                struct search_folder next = {path, st.st_dev, st.st_ino};
+                                g_array_append_val(stack, next); path = NULL;
+                            }
                         }
                     } else if (S_ISREG(st.st_mode) && selected(&w, rel, ent->d_name, 0)) {
                         char *ckey = g_canonicalize_filename(path, NULL);
@@ -368,14 +385,15 @@ static int run_worker(void *arg)
                         /* Keep the buffer's canonical UI path so replacement finds
                          * the open document rather than a different path spelling. */
                         scan_file(&w, overlay ? overlay->path : path, overlay ? overlay->text : NULL,
-                                  overlay ? overlay->length : 0);
+                                  overlay ? overlay->length : 0, dfd, ent->d_name);
                     }
                 }
                 free(path);
             }
-            closedir(dir); free(folder);
+            closedir(dir);
         }
-        g_ptr_array_unref(stack);
+        for (guint i = 0; i < stack->len; i++) g_free(g_array_index(stack, struct search_folder, i).path);
+        g_array_unref(stack);
     }
     if (!w.stopped) (void)frame(w.fd, MSG_DONE, &w.stats, sizeof w.stats);
     g_hash_table_unref(w.overlays); g_hash_table_unref(w.directories); search_free(&pattern);
@@ -417,6 +435,7 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
     struct edit_filesearch_state *state = calloc(1, sizeof *state);
     if (!state) { base_copy_z(error, size, _("No memory")); return NULL; }
     state->source_pattern = strdup(o->pattern); state->mode = o->mode; state->match_case = o->match_case;
+    state->follow_links = o->follow_links;
     if (!state->source_pattern) { free(state); base_copy_z(error, size, _("No memory")); return NULL; }
     struct edit_filesearch *s = &state->search;
     s->fd = start_worker(&state->child, run_worker, o, error, size);
@@ -525,10 +544,12 @@ static int recv_exact(int fd, void *data, size_t n)
     }
     return 0;
 }
-static int snapshot_worker(void *path)
+struct snapshot_request { const char *path; int follow_links; };
+static int snapshot_worker(void *arg)
 {
     struct edit_file_image image = {0};
-    int err = load_snapshot(path, 1, &image);
+    const struct snapshot_request *request = arg;
+    int err = load_snapshot(search_open(AT_FDCWD, request->path, request->follow_links, 0), &image);
     struct snapshot_record header = { .length = image.length, .error = (uint32_t)err,
         .encoding = image.format.encoding, .bom = image.format.bom, .eol = image.format.eol };
     memcpy(header.digest, image.digest, DIGEST_SIZE);
@@ -537,10 +558,11 @@ static int snapshot_worker(void *path)
     free(image.text);
     return 0;
 }
-static int user_snapshot(const char *path, char **text, size_t *len, struct file_format *format, uint8_t digest[DIGEST_SIZE])
+static int user_snapshot(const char *path, int follow_links, char **text, size_t *len, struct file_format *format, uint8_t digest[DIGEST_SIZE])
 {
     struct base_child child;
-    int fd = start_worker(&child, snapshot_worker, path, NULL, 0);
+    const struct snapshot_request request = {path, follow_links};
+    int fd = start_worker(&child, snapshot_worker, &request, NULL, 0);
     if (fd < 0) return errno;
     struct snapshot_record header;
     int err = recv_exact(fd, &header, sizeof header);
@@ -567,14 +589,14 @@ static int user_snapshot(const char *path, char **text, size_t *len, struct file
 /* The text a replacement is checked against: *CURRENT (an open buffer) or
  * PATH's disk snapshot (user_snapshot, then owned by *OWNED). Its disk and
  * normalized digests must still be WANT and WANT_TEXT: 0, ESTALE or an errno. */
-static int recheck(const char *path, const char **current, size_t *len, char **owned, struct file_format *format,
+static int recheck(const char *path, int follow_links, const char **current, size_t *len, char **owned, struct file_format *format,
                    const uint8_t want[DIGEST_SIZE], const uint8_t want_text[DIGEST_SIZE], uint8_t digest[DIGEST_SIZE], uint8_t td[DIGEST_SIZE])
 {
     if (*current) {
         if (*len > FILE_MAX) return EFBIG;
         file_blob_digest(*current, *len, digest);
     } else {
-        int err = user_snapshot(path, owned, len, format, digest);
+        int err = user_snapshot(path, follow_links, owned, len, format, digest);
         *current = *owned;
         if (err) return err;
     }
@@ -603,7 +625,7 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
     char *owned = NULL;
     struct file_format format = {ENC_UTF8, 0, EOL_LF};
     uint8_t digest[DIGEST_SIZE], td[DIGEST_SIZE];
-    int err = recheck(path, &current, &len, &owned, &format, first->digest, first->text_digest, digest, td);
+    int err = recheck(path, state->follow_links, &current, &len, &owned, &format, first->digest, first->text_digest, digest, td);
     struct buffer b = {0};
     struct replacement *r = NULL;
     if (!err && (buffer_init(&b) < 0 || buffer_set(&b, current, len, 0) < 0)) err = ENOMEM;
@@ -632,6 +654,7 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         if (!plan->text || !plan->path) err = ENOMEM;
         else {
             plan->replacements = used; plan->format = format; plan->from_buffer = first->from_buffer;
+            plan->follow_links = state->follow_links;
             memcpy(plan->digest, digest, DIGEST_SIZE); memcpy(plan->text_digest, td, DIGEST_SIZE);
         }
     }
@@ -648,7 +671,7 @@ int edit_filesearch_plan_validate(const struct edit_filesearch_plan *p, const ch
     if (!p || !p->path || !p->text || !!current != p->from_buffer) return EINVAL;
     uint8_t digest[DIGEST_SIZE], td[DIGEST_SIZE];
     char *owned = NULL; struct file_format f;
-    int err = recheck(p->path, &current, &len, &owned, &f, p->digest, p->text_digest, digest, td);
+    int err = recheck(p->path, p->follow_links, &current, &len, &owned, &f, p->digest, p->text_digest, digest, td);
     free(owned); return err;
 }
 void edit_filesearch_plan_free(struct edit_filesearch_plan *p)

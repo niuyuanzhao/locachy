@@ -288,7 +288,10 @@ hold up the others.
   error. It is kept until a start of the env succeeds, `env stop NAME` or
   `env remove NAME`. It lives in the run directory, so a reboot clears it.
 - Nothing restarts an instance that exits later. Restarting the service starts
-  the autostart envs again (one that runs is left as it is).
+  the autostart envs again (one that runs is left as it is). An update therefore
+  does not restart the service by itself: packages lists `compute` among the
+  programs still on the old version until the service or the computer is
+  restarted. Running instances are not affected.
 - Where the service cannot write the compute cgroup root (no control socket,
   see [Unprivileged containers](#unprivileged-containers)), no env starts at
   boot. When the env list cannot be read (for example while `compute_storage`
@@ -319,6 +322,7 @@ Base images can be pulled from a Simplestreams v1 catalog, fetched from a custom
 
 - `locachy-compute image fetch --url https://... --name NAME --sha256 HEX`: use the expected SHA-256 from a trusted source; a mismatch fails after downloading and leaves no imported image.
 - `locachy-compute image import NAME ARCHIVE --sha256 HEX`: supply a regular archive file and its expected SHA-256 from a trusted source. Directories and symlinks are refused. Podman receives the same archive bytes that passed the checksum: `image import` for a complete rootfs rooted at `/`, `image load` for an OCI or Docker image archive. LOCachy does not extract guest files or rewrite their ownership, links, whiteouts or startup metadata.
+- `locachy-compute image remove NAME`: removes the image's record and Podman's copy of it. An image that an environment uses is refused; a copy that another image record names is kept.
 
 ### Verification metadata
 
@@ -350,6 +354,9 @@ as the compute operator. Both start a stopped instance if needed and attach
 directly via `podman exec` (non-TTY for `run`), returning the guest command's
 real exit code. Use direct guest SSH for ordinary sessions and background work;
 LOCachy does not maintain a host job queue or per-command supervisor.
+A networked container is started and entered from a session on `locachy-net`. In
+LOCachy's terminal with **Settings → Networking → Terminal → Network in the
+terminal** off (`term_network="0"`), use `sudo`.
 
 - For a running micro-VM, `locachy-compute shell --kind vm NAME` connects over its loopback SSH port; `--console` attaches to the QEMU serial socket, with `Ctrl+]` to detach.
 - Under `--net user`, `vm create` automatically assigns a loopback-only SSH forward (`hostfwd=tcp:127.0.0.1:<port>-:22`, auto-allocated in `2222..2999`, or explicit `--ssh-port`, or `--ssh-port 0` to disable; optional `--ssh-user`). It never binds `0.0.0.0`.
@@ -421,7 +428,7 @@ host permissions and the configured bindings.
 
 Each environment (`envs/NAME/env.lock`) and each micro-VM (`vms/NAME/vm.lock`) has one exclusive `flock(2)` lock. The lock file is a regular file mode `0600`, opened with `O_NOFOLLOW` and `O_CLOEXEC`; a symlink is refused. The lock covers only a change to the environment or VM itself, and is held for that change alone; it is never held by a session or a running command. A started VM's QEMU holds its VM's lock while it runs.
 
-- **Changes take the lock.** `env start`, `env stop`, `env reset`, `env remove`, `env set`, the start of an instance by a local command, and a start at boot take the environment's lock. `vm start`, `vm run`, `vm reset`, `vm remove` take the VM's lock. An environment change waits up to 30 seconds for a concurrent change of the same environment, then fails with `env busy: NAME (held by pid N)`. A VM lock does not wait: a VM change fails at once with `vm busy: NAME (held by pid N)` when the lock is held.
+- **Changes take the lock.** `env start`, `env stop`, `env reset`, `env remove`, `env set`, the start of an instance by a local command, and a start at boot take the environment's lock. `vm start`, `vm run`, `vm reset`, `vm remove` take the VM's lock. An environment change waits up to 30 seconds for a concurrent change of the same environment, then fails with `env busy: NAME (held by pid N)`. A VM lifecycle lock does not wait: a concurrent change fails with `vm busy: NAME (held by pid N)`. A stop can cancel a detached VM still waiting for its helpers or QMP, then waits for launch cleanup before proceeding.
 - **Guest sessions take no lifecycle lock.** Direct SSH and guest processes do not hold the host environment lock.
 - **Released by the kernel.** A lock is released when its holder exits, including when it is killed, so there is no stale lock to clean up.
 - **Refused while running.** `env reset`, `env remove` and changes to an instance setting (`env set --gpu`, `--net`, `--memory`, `--cpu`, `--init`, `--mount`, `--volume`, `--device`, and applicable `--clear-` options; the same list in another order is no change) are refused while the instance runs, and say so: `env NAME is running ... stop it first: locachy-compute env stop NAME`. A running VM's `vm reset` and `vm remove` stop it first, as before.
@@ -457,7 +464,9 @@ location before populating the store. `none` selects the root disk. A named
 volume must be mounted, have the `compute` or `shared` role, and use a POSIX
 Linux filesystem without superblock-level `nosuid` (see [Mount Options](STORAGE.md#mount-options)).
 The command does not move data and refuses to change the location if the live
-store is populated or any compute workloads are active.
+store is populated or any compute workloads are active. A store whose
+environments, images and VMs have all been removed counts as empty; the files
+Podman keeps for itself stay where they are.
 
 When `locachy-storage umount` is used interactively on a volume that hosts the
 compute store, it takes the maintenance lock exclusively and refuses if any
@@ -554,7 +563,7 @@ Ownership for a VM run as uid 1000 (no root on the `vm run` path):
 | This architecture's QEMU, `virtiofsd` | Executable by uid 1000 |
 | `/etc/locachy/containers/APP.conf` | Written by root (`export-app`), readable by `locachy-app` |
 
-Root is still needed for `vm start` and `vm stop` (the VM's cgroup `vm-NAME` and its run directory are root's), `export-app` (it writes `/etc/locachy/containers`), and, in `locachy-app`, the app's cgroup and the VM's run directory. `vm create` and `vm reset` need root only to make the VM's directory, overlay and `vm.json` uid 1000's on a real host. Root runs no VM process: QEMU, virtiofsd and `qemu-img` run as uid 1000 in every case.
+Root is still needed for `vm start` and `vm stop` (the VM's cgroup `vm-NAME` and its run directory are root's), `export-app` (it writes `/etc/locachy/containers`), and, in `locachy-app`, the app's cgroup and the VM's run directory. When Home starts a stopped compute VM, it hands the run directory back to the foreground operator under the VM lifecycle lock. `vm create` and `vm reset` need root only to make the VM's directory, overlay and `vm.json` uid 1000's on a real host. Root runs no VM process: QEMU, virtiofsd and `qemu-img` run as uid 1000 in every case.
 
 ## Cgroups
 

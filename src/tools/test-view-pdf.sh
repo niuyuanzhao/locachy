@@ -1,9 +1,10 @@
 #!/bin/sh
-# Run only in the approved disposable Linux root, source mounted at /work.
+# test-view-pdf.sh: the viewer's PDF editing (forms, annotations, signatures, encryption, saving) over its own
+# fixtures, plain and with ASan/UBSan; as root with a user of uid 1000, whom the saving parts run as.
 set -eu
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-dir=/tmp/view-pdf-test
-mkdir -p "$dir"
+dir=$(mktemp -d "${TMPDIR:-/tmp}/view-pdf.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
 chmod 755 "$dir"
 # The base library (tools/base-library.sh), as every program links it.
 . "$src/tools/base-library.sh"
@@ -25,7 +26,7 @@ for build in normal sanitize; do
     timeout 120 setpriv --reuid=1000 --regid=1000 --clear-groups "$dir/test-$build" user "$data"
     python3 "$src/tools/test-view-pdf-sign.py" "$data" check
     [ "$(cat "$data/root-only/original.pdf")" = 'ROOT ORIGINAL' ]
-    if find "$data" -name '.locachy-pdf-*' | grep -q .; then
+    if find "$data" -name '.save-*' | grep -q .; then
         printf '%s\n' 'FAIL leaked PDF save temporary'
         exit 1
     fi

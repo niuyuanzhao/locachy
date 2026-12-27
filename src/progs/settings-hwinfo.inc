@@ -84,8 +84,7 @@ static void hw_read_link_basename(const char *path, char *out, size_t size)
     ssize_t n = readlink(path, buf, sizeof buf - 1);
     if (n <= 0) return;
     buf[n] = '\0';
-    const char *base = strrchr(buf, '/');
-    base_copy_z(out, size, base ? base + 1 : buf);
+    base_copy_z(out, size, base_path_name(buf));
 }
 
 /* The caller owns the captured output. SMART also uses nonzero exit bits;
@@ -259,7 +258,7 @@ static void hw_collect_cpu(void)
         static char isa[32]; static int isa_asked;
         if (!isa_asked && (isa_asked = 1) && access(HW_LD_SO, X_OK) == 0) {
             char buf[8192];
-            (void)settings_run((char *const[]){ HW_LD_SO, "--help", NULL }, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_STDOUT);
+            settings_capture(buf, sizeof buf, (char *const[]){ HW_LD_SO, "--help", NULL });
             const char *s = strstr(buf, "glibc-hwcaps directories");
             if (s) {
                 base_copy_z(isa, sizeof isa, "x86-64 (baseline)");
@@ -471,7 +470,8 @@ static void hw_collect_storage(void)
         int64_t v = jobj_int64(jobj_obj(root, "temperature"), "current", -1);
         if (v >= 0 && v < 150) temp_c = (int)v;
         struct json_object *nv = jobj_obj(root, "nvme_smart_health_information_log");
-        if (nv) {
+        int has_nvme = nv != NULL;
+        if (has_nvme) {
             int64_t warning = 0, temperature = -1, spare = -1, used = -1, rd = -1, wr = -1;
             int64_t cycles = -1, hours = -1, shutdowns = -1, errors = -1;
             const struct json_field fields[] = {
@@ -492,10 +492,10 @@ static void hw_collect_storage(void)
         } else {
             pct_used = (int)jobj_int64(jobj_obj(root, "endurance_used"), "current_percent", -1);
             struct json_object *pages = pct_used < 0 ? jobj_arr(jobj_obj(root, "ata_device_statistics"), "pages") : NULL;
-            for (size_t p = 0; pages && p < json_object_array_length(pages) && pct_used < 0; p++) {
+            for (int p = 0, n = jobj_arr_len(pages); p < n && pct_used < 0; p++) {
                 struct json_object *pg = json_object_array_get_idx(pages, p), *tbl = jobj_arr(pg, "table");
                 if (!tbl || jobj_int64(pg, "number", -1) != 7) continue;
-                for (size_t j = 0; j < json_object_array_length(tbl); j++) {
+                for (int j = 0, count = jobj_arr_len(tbl); j < count; j++) {
                     struct json_object *e = json_object_array_get_idx(tbl, j);
                     if (jobj_int64(e, "offset", -1) == 8 && (v = jobj_int64(e, "value", -1)) >= 0) { pct_used = (int)v; break; }
                 }
@@ -503,7 +503,7 @@ static void hw_collect_storage(void)
             int64_t lbs = jobj_int64(root, "logical_block_size", 512);
             unsigned long long lba = (lbs >= 512 && lbs <= 65536) ? (unsigned long long)lbs : 512ULL;
             struct json_object *tbl = jobj_arr(jobj_obj(root, "ata_smart_attributes"), "table");
-            for (size_t j = 0; tbl && j < json_object_array_length(tbl); j++) {
+            for (int j = 0, n = jobj_arr_len(tbl); j < n; j++) {
                 struct json_object *row = json_object_array_get_idx(tbl, j);
                 const char *an = jobj_str(row, "name", NULL);
                 int64_t raw = jobj_int64(jobj_obj(row, "raw"), "value", -1);
@@ -524,7 +524,7 @@ static void hw_collect_storage(void)
             int left = pct_used >= 100 ? 0 : 100 - pct_used;
             enum theme_role rl = (crit || left < 20) ? THEME_ERROR : left < 60 ? THEME_WARNING : THEME_SUCCESS;
             if (avail_spare >= 0) hw_push(HWROW_KV, _("SMART health"), rl, _("%d%% remaining (%d%% endurance used, spare %d%%)"), left, pct_used, avail_spare);
-            else hw_push(HWROW_KV, nv ? _("SMART health") : _("SMART SSD life"), rl, _("%d%% remaining (%d%% endurance used)"), left, pct_used);
+            else hw_push(HWROW_KV, has_nvme ? _("SMART health") : _("SMART SSD life"), rl, _("%d%% remaining (%d%% endurance used)"), left, pct_used);
         } else if (rot_ok && rot == 0) hw_push(HWROW_KV, _("SMART SSD life"), THEME_DIM, "%s", _("not reported by the drive"));
         if (temp_c > -100) hw_push(HWROW_KV, _("Temperature"), THEME_FG, "%d °C", temp_c);
         if (b_wr > 0) { text_human_size((long long)b_wr, hv, sizeof hv); hw_push(HWROW_KV, _("Total data written"), THEME_FG, "%s", hv); }
@@ -541,25 +541,6 @@ static void hw_collect_storage(void)
 }
 
 /* --- 4. PCI, Graphics & USB via lspci / lsusb --- */
-
-/* The display controllers outside PCI (a SoC's own): each DRM card's driver and device tree type; how many. */
-static int hw_scan_drm_cards(void)
-{
-    char dir[128]; snprintf(dir, sizeof dir, "%s/class/drm", HW_SYS_ROOT);
-    DIR *d = opendir(dir);
-    int count = 0;
-    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
-        if (strncmp(e->d_name, "card", 4) != 0 || !isdigit((unsigned char)e->d_name[4]) || strchr(e->d_name, '-')) continue;
-        char path[512], drv[48], type[80];
-        snprintf(path, sizeof path, "%s/%.255s/device/driver", dir, e->d_name);
-        hw_read_link_basename(path, drv, sizeof drv);
-        base_read_attr(dir, e->d_name, "device/of_node/compatible", type, sizeof type); /* its first string */
-        count += (drv[0] && type[0] ? hw_push(HWROW_KV, e->d_name, THEME_FG, "%s (%s)", drv, type) :
-                                      hw_push(HWROW_KV, e->d_name, THEME_FG, "%s", drv[0] ? drv : type)) != NULL;
-    }
-    if (d) closedir(d);
-    return count;
-}
 
 static void hw_scan_lspci(int gpus_only)
 {
@@ -613,7 +594,22 @@ static void hw_scan_lspci(int gpus_only)
         }
     }
     free(buf);
-    if (!count && !(gpus_only && hw_scan_drm_cards())) {
+    if (!count && gpus_only) {
+        /* Display controllers outside PCI, such as a SoC's own. */
+        char dir[128]; snprintf(dir, sizeof dir, "%s/class/drm", HW_SYS_ROOT);
+        DIR *d = opendir(dir);
+        for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+            if (strncmp(e->d_name, "card", 4) != 0 || !isdigit((unsigned char)e->d_name[4]) || strchr(e->d_name, '-')) continue;
+            char path[512], drv[48], type[80];
+            snprintf(path, sizeof path, "%s/%.255s/device/driver", dir, e->d_name);
+            hw_read_link_basename(path, drv, sizeof drv);
+            base_read_attr(dir, e->d_name, "device/of_node/compatible", type, sizeof type); /* its first string */
+            count += (drv[0] && type[0] ? hw_push(HWROW_KV, e->d_name, THEME_FG, "%s (%s)", drv, type) :
+                                          hw_push(HWROW_KV, e->d_name, THEME_FG, "%s", drv[0] ? drv : type)) != NULL;
+        }
+        if (d) closedir(d);
+    }
+    if (!count) {
         if (!gpus_only) hw_push(HWROW_SECTION, _("PCI Devices"), 0, NULL);
         hw_push(HWROW_NOTE, "", 0, "%s", missing ? missing : gpus_only ?
                 _("No display controller reported.") : _("No PCI devices reported by lspci."));
@@ -876,9 +872,18 @@ static size_t hw_summary_batteries(char *report, size_t size, size_t pos)
     return pos;
 }
 
-static void hw_collect_summary(void)
+static void hw_collect_summary(int copy)
 {
     load_about_summary(); power_refresh_devices();
+    if (copy) {
+        char rep[2048];
+        size_t p = (size_t)snprintf(rep, sizeof rep, "System:    %.96s\nKernel:    %.96s\nModel:     %.120s\nProcessor: %.120s\nMemory:    %.64s\n",
+            about_os_ver[0] ? about_os_ver : "LOCachy", about_kernel_ver[0] ? about_kernel_ver : "-",
+            about_hw_model[0] ? about_hw_model : "-", about_cpu_brand[0] ? about_cpu_brand : "-", about_mem_total[0] ? about_mem_total : "-");
+        p = hw_summary_batteries(rep, sizeof rep, p);
+        settings_copy_clipboard(rep, p, _("Copied system summary to clipboard."));
+        return;
+    }
     hw_push(HWROW_SECTION, _("System Overview"), 0, NULL);
     hw_push(HWROW_KV, _("Operating system"), THEME_FG, "%s", about_os_ver[0] ? about_os_ver : "LOCachy");
     char hn[64] = "", kver[128], upbuf[64];
@@ -924,7 +929,7 @@ static const struct {
     void (*collect)(void);
     enum { HW_ON_OPEN, HW_LIVE, HW_CACHED } refresh;
 } hw_categories[NHWCATS] = {
-    [HWCAT_SUMMARY] = { N_("Summary"), hw_collect_summary, HW_ON_OPEN },
+    [HWCAT_SUMMARY] = { N_("Summary"), NULL, HW_ON_OPEN },
     [HWCAT_CPU] = { N_("Processor"), hw_collect_cpu, HW_LIVE },
     [HWCAT_MEMORY] = { N_("Memory & Slots"), hw_collect_memory, HW_LIVE },
     [HWCAT_STORAGE] = { N_("Storage & SMART"), hw_collect_storage, HW_CACHED },
@@ -943,26 +948,23 @@ static void hw_populate_category(int cat)
     struct hw_cat_cache *c = &hw_cache[cat]; hw_rows = c->rows;
     nhw_rows = c->valid ? c->nrows : 0;
     if (c->valid) return;
-    if (hw_categories[cat].collect) hw_categories[cat].collect(); else hw_scan_lspci(0);
+    if (hw_categories[cat].collect) hw_categories[cat].collect();
+    else if (cat == HWCAT_SUMMARY) hw_collect_summary(0);
+    else hw_scan_lspci(0);
     if ((c->valid = hw_categories[cat].refresh == HW_CACHED)) c->nrows = nhw_rows;
 }
 
-static void copy_system_summary_action(void)
+static const struct hw_sensor *hw_selected_sensor(void)
 {
-    load_about_summary(); power_refresh_devices();
-    char rep[2048];
-    size_t p = (size_t)snprintf(rep, sizeof rep, "System:    %.96s\nKernel:    %.96s\nModel:     %.120s\nProcessor: %.120s\nMemory:    %.64s\n",
-        about_os_ver[0] ? about_os_ver : "LOCachy", about_kernel_ver[0] ? about_kernel_ver : "-",
-        about_hw_model[0] ? about_hw_model : "-", about_cpu_brand[0] ? about_cpu_brand : "-", about_mem_total[0] ? about_mem_total : "-");
-    p = hw_summary_batteries(rep, sizeof rep, p);
-    settings_copy_clipboard(rep, p, _("Copied system summary to clipboard."));
+    if (hw_ui.sidebar_sel != HWCAT_SENSORS || nhw_sensors <= 0) return NULL;
+    int sel = hw_ui.list_sel;
+    return &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
 }
 
 static void hw_update_sensor_spark(void)
 {
-    if (hw_ui.sidebar_sel != HWCAT_SENSORS || nhw_sensors <= 0) return;
-    int sel = hw_ui.list_sel;
-    const struct hw_sensor *s = &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
+    const struct hw_sensor *s = hw_selected_sensor();
+    if (!s) return;
     char id[120]; snprintf(id, sizeof id, "%.47s:%.63s", s->chip, s->label);
     if (strcmp(id, hw_spark_key) != 0) { base_copy_z(hw_spark_key, sizeof hw_spark_key, id); hw_spark_n = 0; }
     if (hw_spark_n == HW_SPARK_LEN) { memmove(hw_spark, hw_spark + 1, (HW_SPARK_LEN - 1) * sizeof hw_spark[0]); hw_spark_n--; }
@@ -984,9 +986,8 @@ static int hw_plot_sample(int x, int width, int pixel, struct settings_plot_poin
 static void hw_ui_draw_spark(struct ui_rect area, void *arg)
 {
     (void)arg;
-    if (hw_ui.sidebar_sel != HWCAT_SENSORS || nhw_sensors <= 0 || area.rows < 2 || area.cols < 30) return;
-    int sel = hw_ui.list_sel;
-    const struct hw_sensor *s = &hw_sensors[(sel >= 0 && sel < nhw_rows && hw_rows[sel].sensor_idx >= 0) ? hw_rows[sel].sensor_idx : 0];
+    const struct hw_sensor *s = hw_selected_sensor();
+    if (!s || area.rows < 2 || area.cols < 30) return;
     uint32_t curve = theme_rgb(THEME_SUCCESS, SETTINGS_CHART_CHARGE_RGB);
     screen_fill(area.col, area.row, area.cols, area.rows, SURFACE);
     double mn = hw_spark_n ? hw_spark[0] : s->val, mx = mn;
@@ -1059,7 +1060,6 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_SELECT) { hw_update_sensor_spark(); return UI_APP_REDRAW; }
-    if (ev == UI_APP_EV_BUTTON && index == HW_BTN_BACK) return UI_APP_EXIT;
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_REFRESH) { key = 'r'; ev = UI_APP_EV_KEY; }
     if ((ev == UI_APP_EV_BUTTON && index == HW_BTN_COPY) || (ev == UI_APP_EV_KEY && key_list_action(key, mods) == ACT_COPY)) {
         if (hw_pending) hw_ui_on_tick(app, arg);
@@ -1089,7 +1089,7 @@ static const struct ui_app hw_template = {
     .sidebar_count = NHWCATS, .sidebar_label = hw_ui_sidebar_label, .draw_header = hw_ui_draw_spark,
     .wheel_moves_sel = 1, .draw_row = hw_ui_draw_row, .notice = notice, .esc_exits = 1,
     .focus = UI_FOCUS_SIDEBAR, .on_sync = hw_ui_sync_app, .on_tick = hw_ui_on_tick,
-    .on_event = hw_ui_on_event,
+    .on_event = hw_ui_on_event, .button_back = HW_BTN_BACK,
 };
 
 static void hwinfo_page(void)

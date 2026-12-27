@@ -15,6 +15,8 @@
 #include <grp.h>
 #include <MagickWand/MagickWand.h>
 #include <math.h>
+#include <poll.h>
+#include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -32,14 +34,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "file-io.h"
 #include "session.h"
+#include "save.h"
 #include "../progs/view-image.h"
 #include "test-view-client.h"
 
-#define USER_CSS "/home/tester/.config/locachy/view.css"
-
 static const char *samples, *renderer;
+static struct base_user desktop;
 static int sock = -1, failures;
 static pid_t pid;
 
@@ -94,12 +97,12 @@ static void start(void)
 }
 
 /* One request: its reply, the memfd's bytes in *data (free them). */
-static struct view_reply call(struct view_request *q, void **data)
+static struct view_reply call_fd(struct view_request *q, void **data, int send_fd)
 {
     struct view_reply r;
     int fd;
     if (data) *data = NULL;
-    if (view_call(sock, q, &r, &fd) < 0) {
+    if (view_call_fd(sock, q, &r, &fd, send_fd) < 0) {
         check(0, "view_call of op %u: view-render has gone", q->op);
         start();
         memset(&r, 0, sizeof r);
@@ -117,6 +120,25 @@ static struct view_reply call(struct view_request *q, void **data)
         else check(0, "cannot map a sealed reply of %llu bytes", (unsigned long long)r.size);
         close(fd);
     }
+    return r;
+}
+
+static struct view_reply call(struct view_request *q, void **data)
+{
+    return call_fd(q, data, -1);
+}
+
+static struct view_reply save_request(struct view_request *q, const char *path, mode_t mode)
+{
+    struct view_reply r = { .status = EINVAL };
+    struct base_save s;
+    if (base_save_pin(&s, path) < 0) { r.status = errno; return r; }
+    if (base_save_open(&s, mode) < 0) r.status = errno;
+    else {
+        r = call_fd(q, NULL, s.fd);
+        if (!r.status && base_save_commit(&s) < 0) r.status = errno;
+    }
+    base_save_close(&s);
     return r;
 }
 
@@ -296,8 +318,9 @@ static void test_format(const struct expect *e)
 {
     const char *f = e->file;
     struct view_reply r = open_doc(sample(f), 400, 600, 12);
-    size_t fl = strlen(e->format);
-    if (!check(r.status == 0 && !strncmp(r.text, e->format, fl) && r.text[fl] == '\t', "%s: OPEN is %s (\"%s\", status %d)", f, e->format, r.text, r.status)) return;
+    const char *format = !strcmp(e->format, "Markdown") && (r.flags & VIEW_MARKDOWN_FALLBACK) ? "Plain text" : e->format;
+    size_t fl = strlen(format);
+    if (!check(r.status == 0 && !strncmp(r.text, format, fl) && r.text[fl] == '\t', "%s: OPEN is %s (\"%s\", status %d)", f, format, r.text, r.status)) return;
     check(e->pages ? r.pages == e->pages : r.pages >= 1, "%s: OPEN pages %d", f, r.pages);
     check((r.flags & e->flags) == e->flags && ((r.flags & VIEW_HAS_TEXT) != 0) == ((e->flags & VIEW_HAS_TEXT) != 0),
           "%s: OPEN flags %#x include %#x", f, r.flags, e->flags);
@@ -370,10 +393,19 @@ static void test_cjk(const char *f)
  * cmark-gfm libmupdf bundles) go to them. */
 static void test_markdown(void)
 {
-    open_doc(sample("sample.md"), 400, 600, 12);
+    struct view_reply r = open_doc(sample("sample.md"), 400, 600, 12);
+    if (!check(r.status == 0, "Markdown: opens (%s)", r.text)) return;
+    if (r.flags & VIEW_MARKDOWN_FALLBACK) {
+        char *text = bulk(VIEW_EXPORT);
+        check(!strncmp(r.text, "Plain text\t", sizeof "Plain text\t" - 1) && text && strstr(text, "walrus"),
+              "Markdown: fallback preserves searchable text and identifies itself");
+        free(text);
+        puts("SKIP Markdown: native heading links need the unavailable formatting extension");
+        return;
+    }
     struct view_request q = req(VIEW_LINKS, 0);
     struct view_link *links;
-    struct view_reply r = call(&q, (void **)&links);
+    r = call(&q, (void **)&links);
     int internal = 0, external = 0;
     for (int i = 0; links && i < r.count; i++) {
         internal += links[i].page == 0 && !strcmp(links[i].uri, "#section-two") && links[i].y > 50;
@@ -464,8 +496,7 @@ static void test_pdf(void)
     if (chown("/tmp/view-test-out", 1000, 1000) < 0) perror("chown");
     unlink("/tmp/view-test-out/notes.txt");
     q = req(VIEW_SAVE, 0);
-    snprintf(q.text, sizeof q.text, "/tmp/view-test-out/notes.txt");
-    r = call(&q, NULL);
+    r = save_request(&q, "/tmp/view-test-out/notes.txt", 0666);
     struct stat st = { 0 };
     int saved = stat("/tmp/view-test-out/notes.txt", &st) == 0;
     char buf[64] = "";
@@ -477,9 +508,21 @@ static void test_pdf(void)
     }
     check(r.status == 0 && saved && st.st_uid == 1000 && !strcmp(buf, "attached notes\n"),
           "PDF: SAVE writes notes.txt as the user (uid %d)", saved ? (int)st.st_uid : -1);
-    snprintf(q.text, sizeof q.text, "/root/notes.txt");
-    r = call(&q, NULL);
-    check(r.status == EACCES, "PDF: SAVE into /root is EACCES (%d: %s)", r.status, r.text);
+    r = save_request(&q, "/root/notes.txt", 0666);
+    check(r.status == EACCES, "PDF: SAVE into /root is EACCES (%d)", r.status);
+    check(call(&q, NULL).status == EINVAL, "PDF: SAVE requires a staged descriptor");
+    const char *fifo = "/tmp/view-test-out/attachment-fifo";
+    unlink(fifo);
+    check(mkfifo(fifo, 0666) == 0, "make attachment FIFO fixture");
+    int staged = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (check(staged >= 0, "open FIFO fixture without waiting")) {
+        check(call_fd(&q, NULL, staged).status == EINVAL && lstat(fifo, &st) == 0 && S_ISFIFO(st.st_mode),
+              "PDF: SAVE rejects a FIFO descriptor without writing");
+        q = req(VIEW_PAGE, 0);
+        check(call_fd(&q, NULL, staged).status == EINVAL && page_info(0).status == 0, "PAGE rejects an unexpected descriptor and renderer stays usable");
+        close(staged);
+    }
+    unlink(fifo);
 }
 
 static void test_locked(void)
@@ -542,23 +585,28 @@ static void test_epub(void)
     check(r.status == 0 && r.pages == pages && r.page == k, "EPUB: LAYOUT back at em 12: %d pages, page %d", r.pages, r.page + 1);
 
     /* The user's CSS restyles it: larger text, more pages. */
-    mkdir("/home/tester/.config", 0755);
-    mkdir("/home/tester/.config/locachy", 0755);
-    if (chown("/home/tester/.config", 1000, 1000) < 0 || chown("/home/tester/.config/locachy", 1000, 1000) < 0) perror("chown");
-    FILE *f = fopen(USER_CSS, "w");
-    if (f) {
-        fputs("p { font-size: 300% }\n", f);
-        fclose(f);
+    char css[PATH_MAX], folder[PATH_MAX];
+    if (check(base_path_join(css, sizeof css, desktop.home, VIEW_USER_CSS) == 0 &&
+              base_path_parent(css, folder, sizeof folder) == 0 && base_mkdir_p(folder, 0755) == 0,
+              "EPUB: CSS directory in uid %u's home", (unsigned)desktop.uid)) {
+        int fd = open(css, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0644);
+        if (check(fd >= 0, "EPUB: create CSS fixture at %s without overwriting", css)) {
+            const char style[] = "p { font-size: 300% }\n";
+            int ok = fchown(fd, desktop.uid, desktop.gid) == 0 && base_write_all(fd, style, sizeof style - 1, 0) == 0;
+            ok = close(fd) == 0 && ok;
+            if (check(ok, "EPUB: write CSS fixture")) {
+                r = open_doc(sample("sample.epub"), 400, 600, 12);
+                check(r.status == 0 && r.pages > pages, "EPUB: %s makes it %d pages (> %d)", css, r.pages, pages);
+            }
+            unlink(css);
+        }
     }
-    if (chown(USER_CSS, 1000, 1000) < 0) perror("chown");
-    r = open_doc(sample("sample.epub"), 400, 600, 12);
-    check(r.status == 0 && r.pages > pages, "EPUB: %s makes it %d pages (> %d)", USER_CSS, r.pages, pages);
-    unlink(USER_CSS);
     r = open_doc(sample("sample.epub"), 400, 600, 12);
     check(r.pages == pages, "EPUB: without it %d pages again", r.pages);
     q = req(VIEW_LAYOUT, 0);
     r = call(&q, NULL);
-    check(r.status == EINVAL, "EPUB: LAYOUT without a size is EINVAL");
+    check(r.status == VIEW_LAYOUT_RESTORED && page_info(0).status == 0,
+          "EPUB: invalid LAYOUT preserves the old layout");
     open_doc(sample("sample.pdf"), 0, 0, 0);
     q = req(VIEW_LAYOUT, 0);
     q.ax = 400, q.ay = 600, q.bx = 12;
@@ -737,21 +785,26 @@ static void write_bytes(const char *name, const void *data, size_t n)
     if (!f || fwrite(data, 1, n, f) != n || fclose(f) != 0 || chmod(sample(name), 0644) < 0) check(0, "%s: written", name);
 }
 
-static void test_utf16_replacement(void)
+static void test_invalid_text(void)
 {
-    /* A high surrogate followed by 'B', an isolated low surrogate, then an odd byte. */
     static const unsigned char le[] = { 0xFF, 0xFE, 'A', 0, 0, 0xD8, 'B', 0, 0, 0xDC, 'C', 0, 'D' };
     static const unsigned char be[] = { 0xFE, 0xFF, 0, 'A', 0xD8, 0, 0, 'B', 0xDC, 0, 0, 'C', 'D' };
-    static const char expected[] = "A\xEF\xBF\xBD" "B\xEF\xBF\xBD" "C\xEF\xBF\xBD";
-    for (int big = 0; big < 2; big++) {
-        const char *name = big ? "malformed-utf16be.txt" : "malformed-utf16le.txt";
-        write_bytes(name, big ? be : le, sizeof le);
+    static const unsigned char truncated_le[] = { 0xFF, 0xFE, 'A', 0, 'B' };
+    static const unsigned char truncated_gb[] = { 'A', 0xC4 };
+    static const char replacement[] = "A\xEF\xBF\xBD" "B\xEF\xBF\xBD" "C\xEF\xBF\xBD";
+    static const struct { const char *name; const unsigned char *data; size_t size; const char *expected; } cases[] = {
+        { "malformed-utf16le.txt", le, sizeof le, replacement },
+        { "malformed-utf16be.txt", be, sizeof be, replacement },
+        { "truncated-utf16le.txt", truncated_le, sizeof truncated_le, "A\xEF\xBF\xBD" },
+        { "truncated-gb18030.txt", truncated_gb, sizeof truncated_gb, "A\xC3\x84" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const char *name = cases[i].name;
+        write_bytes(name, cases[i].data, cases[i].size);
         struct view_reply r = open_doc(sample(name), 400, 600, 12);
         if (check(r.status == 0, "%s: malformed code units do not prevent opening", name)) {
-            struct view_request q = req(VIEW_EXPORT, 0);
-            void *text;
-            r = call(&q, &text);
-            check(r.status == 0 && text && strstr(text, expected), "%s: malformed units export as U+FFFD", name);
+            char *text = bulk(VIEW_EXPORT);
+            check(text && strstr(text, cases[i].expected), "%s: text exports with the expected replacement or Latin-1 fallback", name);
             free(text);
         }
         unlink(sample(name));
@@ -1289,7 +1342,10 @@ static void test_sandbox(void)
     start();
     open_doc(sample("sample.pdf"), 0, 0, 0);
     check(status_field(pid, "Uid", v, sizeof v) == 0 && !strcmp(v, "1000\t1000\t1000\t1000"), "sandbox: uids are 1000 (%s)", v);
-    check(status_field(pid, "Gid", v, sizeof v) == 0 && !strcmp(v, "1000\t1000\t1000\t1000"), "sandbox: gids are 1000 (%s)", v);
+    char gids[64];
+    unsigned gid = (unsigned)desktop.gid;
+    snprintf(gids, sizeof gids, "%u\t%u\t%u\t%u", gid, gid, gid, gid);
+    check(status_field(pid, "Gid", v, sizeof v) == 0 && !strcmp(v, gids), "sandbox: gids are %u (%s)", gid, v);
     status_field(pid, "Groups", v, sizeof v);
     check(!strstr(v, " 0 ") && strncmp(v, "0 ", 2) != 0, "sandbox: groups are the user's (%s)", v);
     check(status_field(pid, "NoNewPrivs", v, sizeof v) == 0 && !strcmp(v, "1"), "sandbox: NoNewPrivs is %s", v);
@@ -1297,14 +1353,15 @@ static void test_sandbox(void)
     check(!strcmp(v, "0000000000000000"), "sandbox: no capabilities (%s)", v);
     interfaces(pid, v, sizeof v);
     check(!strcmp(v, "lo"), "sandbox: network interfaces: %s", v);
-    char path[64], env[1024] = "";
+    char path[64], env[sizeof desktop.home + sizeof desktop.name + 64] = "", expected[sizeof env];
     snprintf(path, sizeof path, "/proc/%d/environ", (int)pid);
     int fd = open(path, O_RDONLY);
     ssize_t n = fd >= 0 ? read(fd, env, sizeof env - 1) : 0;
     if (fd >= 0) close(fd);
     for (ssize_t i = 0; i < n; i++) if (!env[i]) env[i] = ' ';
     env[n > 0 ? n : 0] = '\0';
-    check(!strcmp(env, "HOME=/home/tester USER=tester LANG=C.UTF-8 PATH=/usr/bin "), "sandbox: environment is \"%s\"", env);
+    snprintf(expected, sizeof expected, "HOME=%s USER=%s LANG=C.UTF-8 PATH=/usr/bin ", desktop.home, desktop.name);
+    check(!strcmp(env, expected), "sandbox: environment is \"%s\"", env);
     snprintf(path, sizeof path, "/proc/%d/fd", (int)pid);
     int fds = 0;
     for (int i = 0; i < 64; i++) {
@@ -1374,38 +1431,33 @@ static void test_refusals(void)
 
 static void test_cancel(void)
 {
-    open_doc(sample("heavy.pdf"), 0, 0, 0);
-    struct view_request q = req(VIEW_RENDER, 0);
-    q.zoom = 3;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    struct view_reply r = call(&q, NULL);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double full = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    check(r.status == 0, "cancel: heavy.pdf draws in %.2f s uncancelled", full);
-    view_send(sock, &q);
-    struct timespec pause = { 0, (long)(full * 0.3 * 1e9) };
-    nanosleep(&pause, NULL);
-    kill(pid, SIGUSR1);
-    int fd;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (view_recv(sock, &r, &fd) == 0 && fd >= 0) close(fd);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double rest = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    check(r.status == ECANCELED && r.size == 0, "cancel: SIGUSR1 after %.2f s: RENDER is ECANCELED %.2f s later (%d)", full * 0.3, rest, r.status);
-    q.zoom = 0.5;
-    r = call(&q, NULL);
-    check(r.status == 0, "cancel: the next RENDER is not cancelled");
-    /* SEARCH runs the page into text the same way, cancelled alike. */
-    q = req(VIEW_SEARCH, 0);
-    snprintf(q.text, sizeof q.text, "nothing");
-    view_send(sock, &q);
-    nanosleep(&pause, NULL);
-    kill(pid, SIGUSR1);
-    if (view_recv(sock, &r, &fd) == 0 && fd >= 0) close(fd);
-    check(r.status == ECANCELED, "cancel: SIGUSR1 during SEARCH: ECANCELED (%d)", r.status);
-    r = call(&q, NULL);
-    check(r.status == 0 && r.count == 0, "cancel: the next SEARCH runs (%d hits)", r.count);
+    if (!check(open_doc(sample("heavy.pdf"), 0, 0, 0).status == 0, "cancel: open heavy.pdf")) return;
+    const int ops[] = { VIEW_RENDER, VIEW_SEARCH };
+    for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) {
+        struct view_request q = req(ops[i], 0);
+        q.zoom = 0.5f;
+        snprintf(q.text, sizeof q.text, "nothing");
+        q.mode = INT_MAX; /* wait at the test renderer's operation rendezvous */
+        char ready;
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+        int found = -1;
+        if (view_send(sock, &q, -1) == 0)
+            do found = poll(&pfd, 1, 10000); while (found < 0 && errno == EINTR);
+        if (!check(found == 1 && recv(sock, &ready, 1, MSG_DONTWAIT) == 1 && ready == 'R',
+                   "cancel: %s is running", i ? "SEARCH" : "RENDER")) {
+            kill(pid, SIGUSR1); /* release a rendezvous even if the harness failed */
+            start();
+            return;
+        }
+        struct view_reply r = {0};
+        int fd = -1, cancelled = kill(pid, SIGUSR1) == 0 && view_recv(sock, &r, &fd) == 0;
+        base_close(fd);
+        check(cancelled && r.serial == q.serial && r.status == ECANCELED && !r.size,
+              "cancel: SIGUSR1 during %s returns ECANCELED (%d)", i ? "SEARCH" : "RENDER", r.status);
+        q.mode = 0;
+        r = call(&q, NULL);
+        check(r.status == 0 && (!i || r.count == 0), "cancel: the next %s runs", i ? "SEARCH" : "RENDER");
+    }
 }
 
 static void test_garbled(void)
@@ -1580,8 +1632,7 @@ static void test_pdf_edit(void)
     b = BAD("DELETE on page 7 of 2", VIEW_PDF_DELETE); b->page = 7; b->object = object;
     b = BAD("SET of 65 values", VIEW_PDF_SET); b->object = object; b->count = 65;
     b = BAD("SET of no such field", VIEW_PDF_SET); b->object = object; b->count = 1;
-    b = BAD("WRITE to a relative path", VIEW_PDF_WRITE); snprintf(b->text, sizeof b->text, "relative.pdf");
-    b = BAD("WRITE with an unknown mode", VIEW_PDF_WRITE); snprintf(b->text, sizeof b->text, "%s", saved); b->mode = 2;
+    (void)BAD("WRITE without a staging descriptor", VIEW_PDF_WRITE);
 #undef BAD
     for (int k = 0; k < nbad; k++) check(pdf_refused(&bad[k].q, revision), "PDF edit: refused (EINVAL), nothing changed: %s", bad[k].what);
     check(access(saved, F_OK) < 0, "PDF edit: no file written by a refused WRITE");
@@ -1594,14 +1645,16 @@ static void test_pdf_edit(void)
     check(r.status == 0 && r.count == 0, "PDF edit: SIGNATURES of an unsigned PDF: none");
 
     q = pdf_req(VIEW_PDF_WRITE, 0);
-    snprintf(q.text, sizeof q.text, "%s", saved);
-    r = call(&q, NULL);
+    q.mode = 4;
+    check(save_request(&q, saved, 0600).status == EINVAL && access(saved, F_OK) < 0 && pdf_revision() == revision,
+          "PDF edit: WRITE refuses an unknown mode without publishing");
+    q.mode = 0;
+    r = save_request(&q, saved, 0600);
     struct stat st;
     check(r.status == 0 && !(r.flags & VIEW_PDF_DIRTY) && stat(saved, &st) == 0 && st.st_uid == 1000 && (st.st_mode & 0777) == 0600,
           "PDF edit: WRITE as uid 1000 (a new file, mode 600), then clean");
     q = pdf_req(VIEW_PDF_WRITE, 0);
-    snprintf(q.text, sizeof q.text, "/root/view-test-not-allowed.pdf");
-    r = call(&q, NULL);
+    r = save_request(&q, "/root/view-test-not-allowed.pdf", 0600);
     check(r.status != 0 && pdf_revision() == revision, "PDF edit: WRITE where uid 1000 may not: refused (%s)", r.text);
     open_doc(saved, 0, 0, 0);
     n = pdf_annots_of(0, &a);
@@ -1758,10 +1811,17 @@ int main(int argc, char **argv)
     }
     samples = argv[1];
     renderer = argv[2];
+    struct passwd *user = getpwuid(VIEW_USER);
+    if (!check(user && user->pw_dir && *user->pw_dir && user->pw_name && *user->pw_name &&
+               strlen(user->pw_dir) < sizeof desktop.home && strlen(user->pw_name) < sizeof desktop.name,
+               "find uid %u's home and login name", (unsigned)VIEW_USER)) return 1;
+    desktop.uid = user->pw_uid; desktop.gid = user->pw_gid;
+    base_copy_z(desktop.home, sizeof desktop.home, user->pw_dir);
+    base_copy_z(desktop.name, sizeof desktop.name, user->pw_name);
     signal(SIGPIPE, SIG_IGN);
     make_images();
     start();
-    test_utf16_replacement();
+    test_invalid_text();
     for (size_t i = 0; i < sizeof formats / sizeof *formats; i++) test_format(&formats[i]);
     static const char *const cjk[] = { "sample.epub", "sample.md", "sample-utf8.txt", "sample-gb18030.txt", "sample.html" };
     for (size_t i = 0; i < sizeof cjk / sizeof *cjk; i++) test_cjk(cjk[i]);

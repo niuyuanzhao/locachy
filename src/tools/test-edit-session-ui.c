@@ -38,8 +38,8 @@ static void fresh_session_ui(void)
 }
 static void check_doc_bytes(struct doc *d, const char *bytes, size_t length)
 {
-    CHECK(doc_len(d) == length);
-    char *actual = buffer_dup(&d->buf, 0, doc_len(d));
+    CHECK(buffer_length(&d->buf) == length);
+    char *actual = buffer_dup(&d->buf, 0, buffer_length(&d->buf));
     CHECK(actual && !memcmp(actual, bytes, length));
     free(actual);
 }
@@ -78,7 +78,7 @@ static void test_live_restore(void)
     t->cursor = 6;
     t->anchor = 0;
     t->font_px = 36;
-    new_document();
+    editor_dispatch(EA_NEW, active, EDITOR_KEY);
     struct doc *untitled = cur_tab()->doc;
     static const char untitled_data[] = "unsaved\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n";
     CHECK(doc_set_text(untitled, untitled_data, sizeof(untitled_data) - 1, DOC_TEXT_COPY) == 0);
@@ -117,7 +117,7 @@ static void test_live_restore(void)
 
 static int has_note(struct doc *d, const char *text)
 {
-    struct docui *u = ui_of(d);
+    struct docui *u = d->ui;
     for (int i = 0; i < u->nnotes; i++) if (strstr(u->notes[i].text, text)) return 1;
     return 0;
 }
@@ -152,10 +152,10 @@ static void test_external_change(void)
     CHECK(d->disk == DISK_MODIFIED && doc_modified(d) && text_is(d, "mine base\n"));
     CHECK(has_note(d, "changed on disk after these unsaved changes were recorded"));
     push(27, 0, NULL); /* Cancel at Possible Data Loss */
-    CHECK(save(d) == -1);
+    CHECK(save(d, 0) == -1);
     CHECK(!strcmp(file_bytes(at_dir("conflict.txt")), "theirs\n"));
     push('\n', 0, NULL); /* Save Nevertheless: an explicit choice */
-    CHECK(save(d) == 0);
+    CHECK(save(d, 0) == 0);
     CHECK(!strcmp(file_bytes(at_dir("conflict.txt")), "mine base\n"));
     /* Deleted disk file: flagged deleted, still modified, nothing written. */
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "x", .len = 1 });
@@ -183,7 +183,7 @@ static void test_live_actions(void)
     answer("beta\n");
     session_menu();
     CHECK(!strcmp(session_name, "beta") && ndocs == 0 && nspaces == 1 && spaces[0].cur == -1);
-    new_document();
+    editor_dispatch(EA_NEW, active, EDITOR_KEY);
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "beta work", .len = 9 });
     choose(1);
     choose(1); /* title, alpha, beta, default */
@@ -254,7 +254,7 @@ static void test_recovery_protection(void)
     push(27, 0, NULL);
     session_startup();
     CHECK(session_blocked && ndocs == 0);
-    new_document();
+    editor_dispatch(EA_NEW, active, EDITOR_KEY);
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "new work", .len = 8 });
     clock_now += 3;
     session_tick();
@@ -321,14 +321,14 @@ static void test_owned_elsewhere(void)
     CHECK(edit_session_own("elsewhere", &other) == 0 && edit_session_own("pending", &pending) == 0);
     struct edit_session_space welcome = { .current = -1 };
     struct edit_session_state theirs = { .spaces = &welcome, .nspaces = 1, .layout = "0" };
-    CHECK(edit_session_save("elsewhere", &theirs, 0) == 0 && edit_session_select("elsewhere") == 0);
+    CHECK(edit_session_save("elsewhere", &theirs, 0, 0) == 0 && edit_session_select("elsewhere") == 0);
     fresh_session_ui();
     answer("o");
     session_startup();
     CHECK(!session_enabled && !session_blocked && qhead == qtail && ndocs == 0);
     CHECK(on_screen("Session 'elsewhere' is open in another edit window.") >= 0);
     CHECK(on_screen("This window does not record a session") >= 0);
-    new_document();
+    editor_dispatch(EA_NEW, active, EDITOR_KEY);
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "second window", .len = 13 });
     clock_now += 3;
     session_tick();

@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "fontmatch.h"
 #include "psf.h"
 
 static const int terminus_px[] = { 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56, 64 };
@@ -126,14 +127,49 @@ static inline void psf_expand(uint32_t *dst, uint32_t stride, const uint8_t *bit
     }
 }
 
+/* Clip a scaled glyph to a left-aligned span, skipping top scaled rows. */
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
 #endif
-void psf_blit(uint32_t *dst, uint32_t stride, const uint8_t *bits, uint32_t row_bytes,
+static void psf_blit(uint32_t *dst, uint32_t stride, const uint8_t *bits, uint32_t row_bytes,
               uint32_t mag, uint32_t top, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg)
 {
     /* Constants specialize the common loop for the two usual magnifications. */
     if (mag == 1) psf_expand(dst, stride, bits, row_bytes, 1, top, w, h, fg, bg);
     else if (mag == 2) psf_expand(dst, stride, bits, row_bytes, 2, top, w, h, fg, bg);
     else if (mag) psf_expand(dst, stride, bits, row_bytes, mag, top, w, h, fg, bg);
+}
+
+struct psf_rect psf_draw_cell(uint32_t *dst, int stride, struct psf_rect clip,
+                              const struct psf_font *font, const struct psf_cell *c)
+{
+    int x = c->x, y = c->y, w = c->w, h = c->h, wide = c->cells > 1;
+    int y0 = y > clip.y0 ? y : clip.y0, y1 = y + h < clip.y1 ? y + h : clip.y1;
+    int x1 = x + w * c->cells < clip.x1 ? x + w * c->cells : clip.x1;
+    uint32_t cp = wide ? '?' : c->plain, g = psf_glyph(&font->uni, font->count, cp, 0);
+#ifdef CONFIG_FREETYPE
+    int x0 = x > clip.x0 ? x : clip.x0;
+    int fallback = wide || (c->narrow_fallback && (c->cp >= 0x2500 || g == PSF_NO_GLYPH));
+    if (fallback && c->ft_px > 0) {
+        const struct font_glyph *fg = font_set_glyph(font_mono_set(), c->cp, c->ft_px);
+        if (fg || c->narrow_fallback) {
+            for (int j = y0; j < y1; j++)
+                for (int i = x0; i < x1; i++) dst[(size_t)j * stride + i] = c->bg;
+            if (!fg || !fg->alpha || !fg->width || !fg->rows) return (struct psf_rect){0};
+            int left = wide ? (w * c->cells - (int)fg->width) / 2 : (int)fg->left;
+            if (c->trim_left && left < 0) left = 0;
+            struct glyph_clip r = glyph_mask_blit(dst, stride, (struct glyph_clip){ clip.x0, clip.y0, clip.x1, clip.y1 },
+                fg, x + left, y + h - (c->descender_divisor > 0 ? h / c->descender_divisor : 0) - fg->top, c->fg, &c->bg, c->alpha);
+            return (struct psf_rect){ r.x0, r.y0, r.x1, r.y1 };
+        }
+    }
+#endif
+    if (x < clip.x0 || x >= x1 || y0 >= y1) return (struct psf_rect){0};
+    int right = x + w < x1 ? x + w : x1;
+    if (g == PSF_NO_GLYPH) g = psf_glyph(&font->uni, font->count, cp, 1);
+    psf_blit(dst + (size_t)y0 * stride + x, stride, font->glyphs + (size_t)g * font->bytes, font->row_bytes,
+             c->mag, y0 - y, right - x, y1 - y0, c->fg, c->bg);
+    for (int j = y0; j < y1; j++)
+        for (int i = right; i < x1; i++) dst[(size_t)j * stride + i] = c->bg;
+    return (struct psf_rect){0};
 }

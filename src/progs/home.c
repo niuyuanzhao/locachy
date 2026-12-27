@@ -182,8 +182,8 @@ static void load(void)
     for (enum section s = SECTION_PROGRAMS; s < SECTIONS; s++) base_programs_each(program, &s);
     if (host < 0) return;
     selected = napps + (tail >= 0 ? nentries + tail : 0);
-    for (int i = 0; name[0] && i < nentries; i++)
-        if (strcmp(entries[i].name, name) == 0) { selected = napps + i; break; }
+    int keep = name[0] ? base_text_index(entries, sizeof *entries, nentries, name) : -1;
+    if (keep >= 0) selected = napps + keep;
 }
 
 static void refresh_log(void)
@@ -768,14 +768,13 @@ static int act(enum app_operation op, int confirmed)
             } else if (op != APP_OPEN) base_copy_z(last, sizeof last, _("Select a container or mark containers first."));
             return 0;
         }
-        int tor_count = 0, stopping = op == APP_STOP, ask = stopping;
+        int tor_count = 0, stopping = op == APP_STOP;
         if (!stopping && op != APP_FREEZE && !own_tor_service_on()) {
             for (int i = 0; i < napps; i++)
                 if ((marked ? apps[i].marked : i == selected) && apps[i].may_need_own_tor &&
                     own_tor_needed(HOME_CONT_CONF, NULL, apps[i].name)) tor_count++;
-            ask = tor_count > 0;
         }
-        if (ask) {
+        if (stopping || tor_count) {
             confirm_key(RESET_CONFIRMATION);
             stop_names = calloc((size_t)(marked ? marked : 1), sizeof *stop_names);
             if (!stop_names) {
@@ -1066,8 +1065,8 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     else if (key == ' ' && selected < napps) {
         apps[selected].marked = !apps[selected].marked;
         nmarked += apps[selected].marked ? 1 : -1;
-    } else if (key == 'r' || key == 'R') act(APP_START, 0);
-    else if (key == 'f' || key == 'F') act(APP_FREEZE, 0);
+    } else if (key == 'r' || key == 'R' || key == 'f' || key == 'F')
+        act(key == 'r' || key == 'R' ? APP_START : APP_FREEZE, 0);
     else if (cancel_job || (key == 'x' && !nmarked && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
     else if (key == '\n') {
         if (selected < napps) { if (act(APP_OPEN, 0)) return UI_APP_CONT; }

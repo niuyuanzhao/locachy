@@ -242,6 +242,7 @@ void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; if (size) why[0] = '\0'; return -1; }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; if (size) why[0] = '\0'; return -1; }
 

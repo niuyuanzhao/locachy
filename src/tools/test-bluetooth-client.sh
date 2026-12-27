@@ -4,6 +4,8 @@
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 export src
+[ -x /usr/lib/bluetooth/bluetoothd ] && python3 -c 'import dbus' 2>/dev/null ||
+    { echo 'SKIP bluetooth-client: bluez and python-dbus are not both installed'; exit 77; }
 exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc --net bash -euc '
     mount -t tmpfs -o mode=0755 tmpfs /run
     mkdir -p /run/dbus /run/bluetooth-test

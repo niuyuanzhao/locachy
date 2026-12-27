@@ -1,19 +1,30 @@
 #!/bin/bash
-# test-isolation.sh: what a program in a container sees, as root on a built
-# system with the user (uid 1000) made. A throwaway container (in $out, not
-# among the real ones) runs a check script on a headless labwc, in private
-# mount and PID namespaces; the screen, /run/user/0 and the real containers
-# are not touched. It writes one file in the shared Downloads and removes it,
-# and is given a directory of the home of its own (directories=), made and
-# removed here; two it is refused.
+# test-isolation.sh [CANDIDATES]: a container started from nothing, and what a
+# program in it sees; as root with the user (uid 1000) made, on a built system
+# or, with CANDIDATES (an output directory of tools/build-check.sh), on one
+# without LOCachy. A throwaway container (in $out, not among the real ones)
+# runs a check script on a headless labwc, in private mount and PID
+# namespaces; the screen, /run/user/0, the user's home (an empty one here) and
+# the real containers are not touched. It writes a file in the shared
+# Downloads, and is given a directory of the home of its own (directories=);
+# two it is refused.
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
-out=/var/tmp/locachy-isolation-test # not /tmp: a container has a /tmp of its own
+out=/var/cache/locachy-isolation-test # not /tmp or /var/tmp: a container has its own
 rm -rf "$out"
-mkdir -p "$out/containers/isotest"
+mkdir -p "$out/containers/isotest/upper" # built, with nothing of its own
 IFS=: read -r user _ uid gid _ uhome _ <<<"$(getent passwd 1000)"
 [ -n "${uid:-}" ] || { echo "no user with uid 1000"; exit 1; }
 sha256sum /etc/passwd /etc/group >"$out/host-ids.before"
+cand=${1:-} labwc_control=/usr/local/lib/locachy/labwc-control labwc_conf=/etc/locachy/labwc
+if [ -n "$cand" ]; then
+    labwc_control=$cand/labwc-control labwc_conf=$out/labwc
+    install -D -m 0644 "$src/link/labwc-rc.xml" "$labwc_conf/rc.xml" || exit 1
+    install -d "$out/containers/isotest/upper/var/lib/locachy" || exit 1
+    install -D -m 0644 "$src/link/container-bus.conf" \
+        "$out/containers/isotest/upper/usr/local/share/locachy/container-bus.conf" || exit 1
+    export LOCACHY_APP_INIT="$cand/app-init" LOCACHY_RC_CONF="$src/rc.conf" LOCACHY_MACHINES_DIR="$src/machines"
+fi
 
 cat >"$out/check.sh" <<'EOF'
 #!/bin/sh
@@ -40,24 +51,32 @@ r wrote "$?"
 r dir_read "$(cat "$HOME/locachy-isolation-dir/from-host" 2>&1)"
 echo container >"$HOME/locachy-isolation-dir/from-container"
 r dir_wrote "$?"
+r var_tmp "$(ls -A /var/tmp 2>&1 | tr '\n' ' ')$(findmnt -no FSTYPE /var/tmp | sed 's/tmpfs/memory/')"
+echo kept >/var/tmp/kept
 r shadow "$(head -c1 /etc/shadow 2>&1 | head -1)"
 r root_home "$(ls /root 2>&1 | head -1)"
 EOF
 chmod 755 "$out/check.sh"
 
-export out src uid uhome
+export out src uid gid uhome cand labwc_control labwc_conf
 exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
 set -u
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+mount -t tmpfs -o mode=0700,uid=$uid,gid=$gid tmpfs "$uhome"
+if [ -n "$cand" ]; then
+    mount -t tmpfs -o mode=0755 tmpfs /run
+    mkdir -p /run/user /run/locachy /run/pipewire/restricted /run/pulse/restricted
+    touch /run/pipewire/restricted/pipewire-0 /run/pipewire/restricted/pipewire-0.lock /run/pulse/restricted/native
+fi
 mount -t tmpfs -o mode=0755 tmpfs /run/user
 mkdir -m 0700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0
 mount -t tmpfs -o mode=0755 tmpfs /run/locachy
 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
-    labwc -C /etc/locachy/labwc -c /etc/locachy/labwc/rc.xml >$out/labwc.log 2>&1 &
+    labwc -C $labwc_conf -c $labwc_conf/rc.xml >$out/labwc.log 2>&1 &
 for i in $(seq 50); do [ -S /run/user/0/wayland-0 ] && break; sleep 0.1; done
-WAYLAND_DISPLAY=wayland-0 /usr/local/lib/locachy/labwc-control >$out/control.log 2>&1 &
+WAYLAND_DISPLAY=wayland-0 $labwc_control >$out/control.log 2>&1 &
 for i in $(seq 50); do [ -S /run/user/0/locachy-0 ] && break; sleep 0.1; done
 # The check script, on the root the container sees (a host path through the overlay).
 app() { LOCACHY_CONT_BASE=$out/containers LOCACHY_CONT_CONF=$out/conf LOCACHY_APP_RUNTIME=/run/locachy/apps \
@@ -67,8 +86,10 @@ mkdir -p $out/conf $dir
 echo host >$dir/from-host
 chown -R $uid $dir
 printf "directories=\"%s\"\n" "$dir" >$out/conf/isotest.conf
+touch /var/tmp/.locachy-isolation-host
 app start isotest $out/check.sh >$out/result 2>$out/app.log
 echo "launcher exit $?"
+rm -f /var/tmp/.locachy-isolation-host
 v() { sed -n "s/^$1=//p" $out/result; }
 check "runs as the user, uid 1000 ($(v user))" "[ \"$(v uid)\" = $uid ]"
 check "no supplementary groups" "[ \"$(v groups)\" = \"$(id -g $uid)\" ]"
@@ -89,15 +110,13 @@ check "sound: the socket directories are read-only in it" "[ \"$(v sound_write)\
 check "its own session bus ($(v bus))" "[ \"$(v bus)\" = unix:path=/run/locachy-bus/bus ] && [ \"$(v bus_socket)\" = yes ]"
 check "no bus of the host" "v host_buses | grep -q \"No such file\" && ! v host_buses | grep -q system_bus_socket"
 check "no sound devices" "v snd | grep -q \"No such file\""
-check "GPU render node only ($(v dri))" "v dri | grep -q renderD && ! v dri | grep -q card"
+check "GPU render nodes only ($(v dri))" "! v dri | grep -q card && { v dri | grep -q renderD || ! ls /dev/dri/renderD* >/dev/null 2>&1; }"
 check "user-dirs.dirs names the 5 shared directories" "[ \"$(v user_dirs)\" = 5 ]"
 check "the 5 shared directories are writable" "[ \"$(v shared)\" = \"Documents Downloads Music Pictures Videos \" ]"
 check "a file written in Downloads is on the host, owned by the user" \
     "[ -f $uhome/Downloads/.locachy-isolation-test ] && [ \"$(stat -c %u $uhome/Downloads/.locachy-isolation-test 2>/dev/null)\" = $uid ]"
-rm -f $uhome/Downloads/.locachy-isolation-test
 check "its own directory is there ($(v dir_read)), and what it writes in it is on the host, owned by the user" \
     "[ \"$(v dir_read)\" = host ] && [ \"$(stat -c %u $dir/from-container 2>/dev/null)\" = $uid ]"
-rm -rf $dir
 for refused in /etc $uhome/Downloads; do
     printf "directories=\"%s\"\n" "$refused" >$out/conf/isotest.conf
     app start isotest /bin/true >/dev/null 2>$out/refused.log
@@ -110,6 +129,8 @@ rm -f $out/containers/isotest/data/.config/user-dirs.dirs
 ln -s /run/locachy/pwn-link $out/containers/isotest/data/.config/user-dirs.dirs
 app start isotest /bin/true >/dev/null 2>>$out/app.log
 check "a link in the container home is not followed by host root" "[ ! -e /run/locachy/pwn-link ]"
+check "/var/tmp is its own, on the disk ($(v var_tmp)); what it writes there is kept, owned by the user" \
+    "! v var_tmp | grep -q \"locachy-isolation-host\\|memory\" && [ \"$(stat -c %u:%a:%s $out/containers/isotest/var-tmp/kept)\" = $uid:644:5 ]"
 check "/etc/shadow and /root stay closed" "v shadow | grep -q denied && v root_home | grep -q denied"
 check "the host passwd and group are unchanged" "sha256sum -c --quiet $out/host-ids.before"
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; cat $out/result $out/app.log | head -40; }

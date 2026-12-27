@@ -10,7 +10,10 @@
 #include "base.h"
 #include "clipboard.h"
 #include "textsel.h"
+#include "ui-app.h"
 #include "ui-form.h"
+
+static __typeof__(base_tr) textsel_translate __attribute__((weakref("base_tr")));
 
 #define SHOWN_ROWS 160
 #define SHOWN_COLS 512
@@ -283,4 +286,62 @@ int textsel_pointer_copy(const struct pointer_event *e, int may_start,
         free(text);
     }
     return result;
+}
+
+int ui_app_clear_pane_selection(struct ui_app *app)
+{
+    int had = textsel_active() || (app->pane_select_all && *app->pane_select_all);
+    textsel_clear();
+    if (app->pane_select_all) *app->pane_select_all = 0;
+    return had;
+}
+
+int ui_app_copy_pane(struct ui_app *app)
+{
+    int all = app->pane_select_all && *app->pane_select_all;
+    char *text = all ? NULL : textsel_get();
+    struct ui_notice before = app->notice_buf ? *app->notice_buf : (struct ui_notice){0};
+    if ((!text || !text[0]) && app->pane_copy_source) {
+        free(text);
+        text = app->pane_copy_source(all, app->arg);
+    }
+    const char *copy = text && (text[0] || all) ? text : app->pane_copy_fallback;
+    if (copy) textsel_copy_to_notice(0, copy, app->notice_buf);
+    else if (!all && app->pane_no_selection && app->notice_buf && before.role == app->notice_buf->role &&
+             strcmp(before.text, app->notice_buf->text) == 0)
+        ui_notice_set(app->notice_buf, THEME_ACCENT_TEXT, "%s", textsel_translate ?
+                      textsel_translate(app->pane_no_selection) : app->pane_no_selection);
+    free(text);
+    if (app->pane_select_all) *app->pane_select_all = 0;
+    app->dirty = 1;
+    return UI_APP_REDRAW;
+}
+
+int ui_app_pane_input(struct ui_app *app, const struct ui_input *in)
+{
+    if (!app->pane_textsel) return UI_APP_PASS;
+    const struct pointer_event *e = in->pointer.event;
+    if (e && (!e->wheel || e->cancelled)) {
+        int id = in->pointer.hit, hit = (app->pane_select_hit && id == app->pane_select_hit) ||
+            (app->pane_select_footer && e->row == app->layout.footer.row) ||
+            (id == UI_APP_HIT_PANE && (app->pane_select_footer || e->row >= app->layout.pane.row)) ||
+            (app->pane_select_body && e->row >= app->layout.body.row && e->row < app->layout.body.row + app->layout.body.rows);
+        struct ui_notice feedback = {0};
+        int acted = textsel_pointer_copy(e, hit, app->pane_quiet_pointer_copy ? NULL : textsel_copy_notice, &feedback);
+        if (feedback.text[0] && app->notice_buf) *app->notice_buf = feedback;
+        if (acted == TEXTSEL_NONE) return UI_APP_PASS;
+        if (app->pane_select_all) *app->pane_select_all = 0;
+        return UI_APP_REDRAW;
+    }
+    if (in->action == ACT_COPY && (textsel_active() || app->pane_copy_source || app->pane_copy_fallback || app->pane_no_selection))
+        return ui_app_copy_pane(app);
+    if (in->action == ACT_SELECT_ALL && app->pane_select_all) {
+        textsel_clear();
+        *app->pane_select_all = 1;
+        if (app->pane_all_selected && app->notice_buf)
+            ui_notice_set(app->notice_buf, THEME_ACCENT_TEXT, "%s", textsel_translate ?
+                          textsel_translate(app->pane_all_selected) : app->pane_all_selected);
+        return UI_APP_REDRAW;
+    }
+    return UI_APP_PASS;
 }

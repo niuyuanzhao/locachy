@@ -91,7 +91,7 @@ static void test_shm_pool(void)
     frame.px[0] = 0;
     wl_shm_frame_end(&frame, NULL);
     assert(!pending && !frame.buffer);
-    buffer_destroy_on_release(NULL, one_shot);
+    shm_buf_release(NULL, one_shot);
     spec.logical_w = 0;
     assert(wl_shm_frame_begin(&frame, &spec, NULL) == -1 && !frame.buffer);
     puts("PASS SHM frames: reservation, pacing, release, abort, one-shot and invalid logical size");

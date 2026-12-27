@@ -342,36 +342,49 @@ class SshdConfigTests(unittest.TestCase):
              "addr_info": [{"local": "192.168.3.1", "scope": "global"}]},
             {"ifname": "veth0", "link_type": "ether", "flags": ["UP", "LOWER_UP", "MULTICAST"],
              "addr_info": [{"local": "192.168.4.1", "scope": "global"}]},
+            {"ifname": "reused0", "link_type": "ether", "flags": ["UP", "LOWER_UP", "MULTICAST"],
+             "addr_info": [{"local": "192.168.6.1", "scope": "global"}]},
             {"ifname": "noarp0", "link_type": "ether", "flags": ["UP", "LOWER_UP", "MULTICAST", "NOARP"],
              "addr_info": [{"local": "192.168.5.1", "scope": "global"}]},
         ]
         drivers = {"tb0": "thunderbolt-net", "eth0": "e1000e", "wlan0": "iwlwifi", "eth1": "e1000e",
-                   "enslaved0": "e1000e", "noarp0": "e1000e"}
+                   "enslaved0": "e1000e", "noarp0": "e1000e", "reused0": "e1000e"}
+        for index, link in enumerate(links, 1):
+            link["ifindex"] = index
         # Put rejected interfaces first so a consumer that selects just one
         # address cannot accidentally hide a classification failure.
-        invalid = {"enslaved0", "veth0", "noarp0", "tb0", "mihomo"}
+        invalid = {"enslaved0", "veth0", "noarp0", "tb0", "mihomo", "reused0"}
         links.sort(key=lambda link: link["ifname"] not in invalid)
         fake_ip = types.SimpleNamespace(stdout=json.dumps(links).encode())
         sys_net = self.root / "net"
-        for ifname, driver in drivers.items():
-            device = sys_net / ifname / "device"
+        for link in links:
+            name = link["ifname"]
+            device = sys_net / name / "device"
             device.mkdir(parents=True)
-            (device / "driver").symlink_to(f"../../../drivers/{driver}")
+            (device.parent / "ifindex").write_text(str(99 if name == "reused0" else link["ifindex"]))
+            if name in drivers:
+                (device / "driver").symlink_to(f"../../../drivers/{drivers[name]}")
         discover = network.interface_addresses
         backend = SOURCE.with_name("locachy-compute")
         loader = importlib.machinery.SourceFileLoader("compute_lan_fixture", str(backend))
         compute = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(compute)
         with patch.object(network.locachy_sys, "capture_command", return_value=fake_ip) as ip, \
-                patch.object(network, "interface_addresses", side_effect=lambda **kw: discover(sys_net=sys_net, **kw)):
-            ts_only = mod.addresses("tailscale")
-            lan_and_ts = mod.addresses("lan")
+                patch.object(network, "interface_addresses", side_effect=lambda sys_net=None, **kw:
+                             discover(sys_net=sys_net or self.root / "net", **kw)):
+            ts_only = mod.addresses("tailscale", sys_net=sys_net)
+            lan_and_ts = mod.addresses("lan", sys_net=sys_net)
             self.assertEqual(compute._ssh_host_addresses(), ("100.64.17.1", "192.168.1.20"))
             ipv6 = discover(prefix=("eth0",), family=socket.AF_INET6, sys_net=sys_net)
         self.assertEqual(ip.call_count, 4)
         self.assertTrue(all(entry.ifname == "eth0" and entry.driver == "e1000e"
                             and entry.family == socket.AF_INET6 for entry in ipv6))
         self.assertEqual(len(ipv6), 4)
+
+        # Simulate a network-namespace link absent from the inherited host sysfs.
+        with patch.object(network.locachy_sys, "capture_command", return_value=fake_ip):
+            host_view = mod.addresses("lan", sys_net=self.root / "host-net")
+        self.assertEqual(host_view, ts_only)
 
         failed = subprocess.CalledProcessError(1, "ip")
         with patch.object(network.locachy_sys, "capture_command", side_effect=failed), \

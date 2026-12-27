@@ -2,6 +2,7 @@
 """UEFI registration safety without firmware writes; real OVMF is separate.
 That the installer registers last, after the images: test-install.py."""
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -192,6 +193,100 @@ class Registration(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "linked boot image"):
             self.register()
 
+    def seed_previous(self):
+        prev = self.esp / efi.PREV_IMAGE
+        prev.write_bytes(b"MZ-prev")
+        self.records = [row("0003"), row("0004", label=efi.PREV_LABEL, loader=efi.PREV_LOADER)]
+        self.order = ["0003", "0004"]
+        self.bootnext = "0004"
+        return prev
+
+    def test_drop_previous_is_exact_locked_and_verified(self):
+        prev = self.seed_previous()
+        others = [row("0005", label=efi.PREV_LABEL, loader=efi.PREV_LOADER, guid=OTHER),
+                  row("0006", label=efi.PREV_LABEL, loader=efi.PREV_LOADER, part=2),
+                  row("0007", label=efi.PREV_LABEL, loader=efi.LOADER),
+                  row("0008", label=efi.LABEL, loader=efi.PREV_LOADER),
+                  row("0009", label=efi.PREV_LABEL, loader=efi.PREV_LOADER).replace(
+                      f"/File({efi.PREV_LOADER})", f"\tFile({efi.PREV_LOADER})")]
+        self.records += others
+        self.order += ["0005", "0006", "0007", "0008", "0009"]
+        def check_order(args):
+            if args[0] == "efibootmgr":
+                self.assertFalse(prev.exists())
+                with open(efi.EFI_LOCK_PATH, "rb") as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.command(args)
+        argv = ["locachy-efi", "--esp", str(self.esp), "--drop-prev"]
+        with mock.patch.object(efi, "command", check_order), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(efi.os, "geteuid", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(efi.main(), 0)
+        self.assertEqual(self.records, [row("0003"), *others])
+        self.assertEqual(self.order, ["0003", "0005", "0006", "0007", "0008", "0009"])
+        self.assertIsNone(self.bootnext)
+        self.assertEqual(self.calls[-1], ["efibootmgr", "--verbose"])
+        self.assertTrue(self.image.is_file())
+
+    def test_drop_previous_refuses_file_removal_error_before_touching_firmware(self):
+        prev = self.seed_previous()
+        prev.unlink()
+        prev.mkdir()  # the exact path exists but cannot be unlinked
+        with self.assertRaises(IsADirectoryError):
+            efi.drop_previous(self.esp)
+        self.assertFalse(any(c[0] == "efibootmgr" for c in self.calls))
+        self.assertEqual(self.image.read_bytes(), b"MZ\x00test")
+
+    def test_drop_previous_warns_on_delete_failure_or_ignored_write(self):
+        for ignored in (False, True):
+            with self.subTest(ignored=ignored):
+                prev = self.seed_previous()
+                def refused(args):
+                    if "--delete-bootnum" in args:
+                        if ignored:
+                            return ""
+                        raise RuntimeError("firmware refused deletion")
+                    return self.command(args)
+                with mock.patch.object(efi, "command", refused), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(efi.drop_previous(self.esp), 0)
+                self.assertFalse(prev.exists())
+                self.assertIn("Boot0004", "".join(self.records))
+                self.assertIn("sudo efibootmgr --bootnum 0004 --delete-bootnum", err.getvalue())
+                self.assertIn("could not be confirmed absent" if ignored else "firmware refused deletion", err.getvalue())
+
+    def test_drop_previous_reports_dangling_boot_references_not_a_deleted_entry(self):
+        self.seed_previous()
+        def ignored(args):
+            if "--delete-bootnext" in args or "--bootorder" in args:
+                return ""
+            return self.command(args)
+        with mock.patch.object(efi, "command", ignored), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(efi.drop_previous(self.esp), 0)
+        self.assertNotIn("Boot0004", "".join(self.records))
+        self.assertIn("sudo efibootmgr --delete-bootnext: BootNext still references Boot0004", err.getvalue())
+        self.assertIn("sudo efibootmgr --bootorder 0003: BootOrder still references Boot0004", err.getvalue())
+        self.assertNotIn("--delete-bootnum", err.getvalue())
+
+    def test_drop_previous_on_verified_mbr_esp_leaves_firmware_untouched(self):
+        prev = self.seed_previous()
+        self.part.update(pttype="dos", parttype="0xef", partuuid="abcde123-01")
+        self.records[1] = self.records[1].replace(f"GPT,{GUID}", "MBR,0xabcde123")
+        original = self.text()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(efi.drop_previous(self.esp), 0)
+        self.assertFalse(prev.exists())
+        self.assertEqual(self.text(), original)
+        self.assertEqual(self.mutations(), [])
+        self.assertIn("EFI entries cannot be identified", err.getvalue())
+        self.assertIn("left untouched", err.getvalue())
+        with self.assertRaisesRegex(RuntimeError, "a GPT EFI System Partition is required"):
+            self.register()
+
+    def test_drop_previous_can_prepare_recovery_without_current_image(self):
+        prev = self.seed_previous()
+        self.image.unlink()
+        self.assertEqual(efi.drop_previous(self.esp), 0)
+        self.assertFalse(prev.exists())
+
     def test_wrong_loader_or_partition_is_not_reused(self):
         self.records = [row("0008", loader=r"\EFI\other.efi"), row("0009", part=2)]
         self.register()
@@ -340,14 +435,89 @@ class Registration(unittest.TestCase):
         findmnt.write_text('#!/bin/sh\nexit 1\n')
         findmnt.chmod(0o755)
         env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
-        command = 'esp="$1/EFI"; boot="$1/image"\n' + block + '\nprintf "UNSAFE-WRITE\\n"\n'
-        result = subprocess.run(["sh", "-eu", "-c", command, "sh", str(self.esp)], env=env,
-                                text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("no FAT ESP mounted", result.stdout)
-        self.assertNotIn("UNSAFE-WRITE", result.stdout)
+        command = 'esp="$1/EFI"; boot="$1/image"; no_prev=$2\nrunning_system() { return 1; }\n' + block + \
+                  '\nprintf "UNSAFE-WRITE\\n"\n'
+        for no_prev in (0, 1):
+            result = subprocess.run(["sh", "-eu", "-c", command, "sh", str(self.esp), str(no_prev)], env=env,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, no_prev, result.stderr)
+            self.assertIn("no FAT ESP mounted", result.stderr if no_prev else result.stdout)
+            self.assertNotIn("UNSAFE-WRITE", result.stdout)
         self.assertEqual(self.image.read_bytes(), b"MZ\x00test")
-        self.assertLess(boot.index('# An old directory under /efi'), boot.index('set -- -p "$esp/locachy/locachy.efi"'))
+        self.assertLess(boot.index('# An old directory under /efi'), boot.index('primary=$esp/locachy/locachy.efi'))
+
+    def test_no_prev_stages_both_images_before_replacing_either_and_removes_previous_last(self):
+        boot = (SOURCE / "link/locachy-boot").read_text()
+        start = boot.index('primary=$esp/locachy/locachy.efi')
+        end = boot.index('\necho "locachy-boot: $esp:', start)
+        cache_start = boot.index('publish_cache() {')
+        cache_end = boot.index('\necho "locachy-boot: kernel', cache_start)
+        block = boot[cache_start:cache_end] + '\n' + boot[start:end].replace("/usr/local/bin/locachy-efi", "efi_fixture")
+        self.assertLess(boot.index('flock -x 9'), start)
+        self.assertLess(boot.index('ukify build'), start)
+        prev = self.esp / efi.PREV_IMAGE
+        fallback = self.esp / "EFI/BOOT/BOOT.EFI"
+        fallback.parent.mkdir()
+        cache = self.root / "cache"
+        cache.mkdir()
+        command = '''
+no_prev=1; esp="$1/EFI"; boot="$2/cache"; work="$2/work"; efi_fallback=BOOT.EFI; mode=$3
+esp_image_started() { return 0; }
+efi_fixture() {
+    [ "$3" = --drop-prev ] && [ "$dirs_synced" = yes ] || return 2
+    [ "$mode" != refuse ] || return 7
+    rm -- "$esp/locachy/locachy-prev.efi"
+}
+cp() {
+    case "$mode:$3" in
+        full-main:*/locachy.efi.new|full-fallback:*/BOOT.EFI.new)
+            printf partial >"$3"
+            printf 'No space left on device\\n' >&2
+            return 8 ;;
+    esac
+    command cp "$@"
+}
+sync() {
+    if [ "$2" = "$primary.new" ]; then
+        cmp "$work/locachy.efi" "$2" && cmp "$work/locachy.efi" "$3" || return 2
+        files_synced=yes
+    else
+        [ "$2" = "${primary%/*}" ] && [ "$3" = "${fallback%/*}" ] || return 2
+        cmp "$work/locachy.efi" "$primary" && cmp "$work/locachy.efi" "$fallback" || return 2
+        dirs_synced=yes
+    fi
+}
+mv() {
+    [ "$files_synced" = yes ] || return 2
+    command mv "$@" || return
+    if [ "$mode" = cut ] && [ "$4" = "$primary" ]; then
+        exit 9
+    fi
+}
+files_synced=no; dirs_synced=no
+''' + block
+        for mode, rc in (("full-main", 8), ("full-fallback", 8), ("cut", 9), ("refuse", 7), ("success", 0)):
+            with self.subTest(mode=mode):
+                work = self.root / "work"
+                work.mkdir()
+                (work / "locachy.efi").write_bytes(b"MZ-new")
+                (work / "initramfs.img").write_bytes(b"new ramdisk")
+                (cache / "locachy.efi").write_bytes(b"old cache")
+                self.image.write_bytes(b"old primary")
+                fallback.write_bytes(b"old fallback")
+                prev.write_bytes(b"old previous")
+                result = subprocess.run(["sh", "-eu", "-c", command, "sh", str(self.esp), str(self.root), mode],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, rc, result.stderr)
+                if rc == 8:
+                    self.assertIn("No space left on device", result.stderr)
+                self.assertEqual(prev.exists(), bool(rc))
+                if rc:
+                    self.assertEqual(prev.read_bytes(), b"old previous")
+                self.assertEqual(self.image.read_bytes(), b"old primary" if rc == 8 else b"MZ-new")
+                self.assertEqual(fallback.read_bytes(), b"old fallback" if rc in (8, 9) else b"MZ-new")
+                self.assertEqual((cache / "locachy.efi").read_bytes(), b"old cache" if rc else b"MZ-new")
+                self.assertEqual(list(self.esp.rglob("*.new")), [])
 
     def windows_first(self):
         with contextlib.redirect_stdout(io.StringIO()):

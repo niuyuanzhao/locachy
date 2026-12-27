@@ -31,7 +31,7 @@ struct extdisplay_decoder {
     AVFrame *frame, *ready, *sw_frame;
     struct SwsContext *scale;
     uint32_t width, height;
-    int has_ready, dmabuf_off;
+    int dmabuf_off;
 #ifdef CONFIG_EXTDISPLAY_VAAPI
     VASurfaceID vpp_surf[EXTDISPLAY_DMABUF_SLOTS];
     /* Non-negative when VPP destination slots are backed by driver-agnostic
@@ -58,17 +58,19 @@ int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps)
     int maj = 0, min = 0;
     if (!vd || vaInitialize(vd, &maj, &min) != VA_STATUS_SUCCESS) return -1;
     int maxp = vaMaxNumProfiles(vd);
-    if (maxp <= 0 || maxp > 256) maxp = 256;
+    int maxep = vaMaxNumEntrypoints(vd);
+    if (maxp <= 0 || maxp > 4096 || maxep <= 0 || maxep > 256) {
+        vaTerminate(vd);
+        return -1;
+    }
     VAProfile *profs = calloc((size_t)maxp, sizeof *profs);
-    VAEntrypoint *eps = calloc(32, sizeof *eps);
+    VAEntrypoint *eps = calloc((size_t)maxep, sizeof *eps);
     int np = 0, has_vpp = 0;
     unsigned caps = 0;
-    if (profs && eps && vaQueryConfigProfiles(vd, profs, &np) == VA_STATUS_SUCCESS) {
-        int maxep = vaMaxNumEntrypoints(vd);
-        if (maxep > 32) maxep = 32;
+    if (profs && eps && vaQueryConfigProfiles(vd, profs, &np) == VA_STATUS_SUCCESS && np > 0 && np <= maxp) {
         for (int i = 0; i < np; i++) {
             int nep = 0;
-            if (vaQueryConfigEntrypoints(vd, profs[i], eps, &nep) != VA_STATUS_SUCCESS) continue;
+            if (vaQueryConfigEntrypoints(vd, profs[i], eps, &nep) != VA_STATUS_SUCCESS || nep <= 0 || nep > maxep) continue;
             for (int k = 0; k < nep; k++) {
                 if (profs[i] == VAProfileNone && eps[k] == VAEntrypointVideoProc) has_vpp = 1;
                 if (eps[k] != VAEntrypointVLD) continue;
@@ -230,19 +232,17 @@ int extdisplay_decoder_step(struct extdisplay_decoder *d, const void *data, size
     int got = 0;
     while ((r = avcodec_receive_frame(d->context, d->frame)) >= 0) {
         if (d->frame->width != (int)d->width || d->frame->height != (int)d->height ||
-            extdisplay_dimensions((uint32_t)d->frame->width, (uint32_t)d->frame->height, NULL) < 0 ||
             d->frame->crop_top || d->frame->crop_bottom || d->frame->crop_left || d->frame->crop_right)
             return -1;
         av_frame_unref(d->ready);
         av_frame_move_ref(d->ready, d->frame);
-        d->has_ready = 1;
         got = 1;
     }
     return r == AVERROR(EAGAIN) || r == AVERROR(EOF) ? got : -1;
 }
 int extdisplay_decoder_size(const struct extdisplay_decoder *d, uint32_t *w, uint32_t *h)
 {
-    if (!d || !d->has_ready) return 0;
+    if (!d || !d->ready->buf[0]) return 0;
     if (w) *w = d->width;
     if (h) *h = d->height;
     return 1;
@@ -251,15 +251,11 @@ int extdisplay_decoder_size(const struct extdisplay_decoder *d, uint32_t *w, uin
 /* The slots and their context; the VPP config stays until extdisplay_decoder_close. */
 static void destroy_vpp_resources(struct extdisplay_decoder *d)
 {
-    if (va_disp) {
-        if (d->vpp_ctx != VA_INVALID_ID) vaDestroyContext(va_disp, d->vpp_ctx);
-        d->vpp_ctx = VA_INVALID_ID;
-        for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-            if (d->vpp_surf[i] != VA_INVALID_ID) vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
-            d->vpp_surf[i] = VA_INVALID_ID;
-        }
-    }
+    if (va_disp && d->vpp_ctx != VA_INVALID_ID) vaDestroyContext(va_disp, d->vpp_ctx);
+    d->vpp_ctx = VA_INVALID_ID;
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
+        if (va_disp && d->vpp_surf[i] != VA_INVALID_ID) vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
+        d->vpp_surf[i] = VA_INVALID_ID;
         if (d->vpp_prime_fd[i] >= 0) close(d->vpp_prime_fd[i]);
         d->vpp_prime_fd[i] = -1;
         d->vpp_pitch[i] = d->vpp_offset[i] = 0;
@@ -289,7 +285,7 @@ uint32_t extdisplay_vpp_import_type(uint32_t memory_types)
 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
 {
-    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || !d->has_ready || d->dmabuf_off || !va_disp ||
+    if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || !d->ready->buf[0] || d->dmabuf_off || !va_disp ||
         d->ready->format != AV_PIX_FMT_VAAPI) return 0;
     if (!d->vpp_gen) {
         /* The VPP config first: the memory types its targets can be imported as are its own. */
@@ -452,7 +448,6 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
     if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(va_disp, dst);
     if (st != VA_STATUS_SUCCESS) goto disable_dmabuf;
     av_frame_unref(d->ready);
-    d->has_ready = 0;
     return 1;
 disable_dmabuf:
     /* A submitted or exported slot may still be in use; destroy at close. */
@@ -520,7 +515,7 @@ uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { (vo
 #endif
 int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
 {
-    if (!d || !d->has_ready || !dst) return -1;
+    if (!d || !d->ready->buf[0] || !dst) return -1;
     const AVFrame *src = d->ready;
 #ifdef CONFIG_EXTDISPLAY_VAAPI
     if (d->ready->format == AV_PIX_FMT_VAAPI) {
@@ -535,6 +530,5 @@ int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
     int r = render_frame(d, src, dst);
     av_frame_unref(d->ready);
     if (d->sw_frame) av_frame_unref(d->sw_frame);
-    d->has_ready = 0;
     return r;
 }

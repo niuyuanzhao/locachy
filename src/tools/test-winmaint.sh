@@ -201,7 +201,7 @@ class WinmaintTests(unittest.TestCase):
     def test_02_sanitize_esp_strips_bootx64_and_keeps_bootmgfw(self):
         phys = self.make_phys_disk("phys-esp.img", size_gib=64, root_gib=8)
         gpt, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
-        wm.format_winmaint_esp_and_msr(phys, triplet, is_image=True)
+        wm.format_winmaint_esp_and_msr(phys, triplet)
         offset = triplet["esp"]["start_lba"]
         spec = f"{phys}@@{offset * 512}"
         self.assertIs(wm.esp_boot_files(phys, offset_bytes=offset * 512)["bootmgfw_present"], False)
@@ -255,9 +255,22 @@ class WinmaintTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "GUID mismatch"):
             wm.reclaim_tail_triplet(phys, bad_state, is_image=True, grow_root=True)
 
+        command = wm.run_cmd
+
+        def interrupted(cmd, **kwargs):
+            if "-N" in cmd:
+                raise wm.WinMaintError("interrupted before root GPT grow")
+            return command(cmd, **kwargs)
+
+        with mock.patch.object(wm, "run_cmd", side_effect=interrupted), self.assertRaisesRegex(wm.WinMaintError, "interrupted"):
+            wm.reclaim_tail_triplet(phys, state, is_image=True, grow_root=True)
+        self.assertIsNone(wm.find_winmaint_triplet(wm.parse_gpt_disk(phys)))
         res = wm.reclaim_tail_triplet(phys, state, is_image=True, grow_root=True)
         self.assertEqual(res["deleted"], [4, 5, 6])
         self.assertTrue(res["grew_root"])
+        with mock.patch.object(wm, "run_cmd") as no_write:
+            self.assertEqual(wm.reclaim_tail_triplet(phys, state, is_image=True, grow_root=True), res)
+            no_write.assert_not_called()
 
         v = subprocess.run(["sfdisk", "-V", str(phys)], capture_output=True, text=True)
         self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
@@ -637,11 +650,6 @@ class WinmaintTests(unittest.TestCase):
         root_disk = self.make_phys_disk("r12-root.img", size_gib=64, root_gib=8)
         sec = self.make_phys_disk("r12-sec.img", size_gib=64, root_gib=8)
         small = self.make_phys_disk("r12-small.img", size_gib=20, root_gib=8)
-        real_format = wm.format_winmaint_esp_and_msr
-
-        def format_as_image(disk_path, triplet, is_image=False):
-            return real_format(disk_path, triplet, is_image=True)
-
         root_before = wm.parse_gpt_disk(root_disk)["partitions"]
         small_before = wm.parse_gpt_disk(small)["partitions"]
         target = TMP / "r12-installed"
@@ -651,7 +659,6 @@ class WinmaintTests(unittest.TestCase):
              mock.patch.object(wm, "LOCK_PATH", TMP / "r12.lock"), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", shrink_plan), \
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
-             mock.patch.object(wm, "format_winmaint_esp_and_msr", side_effect=format_as_image), \
              contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             self.assertEqual(wm.main(["create", "--root", str(target), "--size-gib", "48"]), 1)
             self.assertEqual(wm.main(["create", "--root", str(target), "--disk", str(small), "--size-gib", "48"]), 1)
@@ -829,9 +836,9 @@ class WinmaintTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-netdev") + 1],
                          "stream,id=net0,server=off,addr.type=unix,addr.path=/run/x/passt.sock")
         self.assertIn("spawn=deny", argv[argv.index("-sandbox") + 1])
-        self.assertIn("file=/iso/win11.iso,media=cdrom,readonly=on,if=none,id=cd0", s)
+        self.assertIn("file=/iso/win11.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd0", s)
         self.assertIn("ide-cd,drive=cd0,bus=ide.0,bootindex=1", s)
-        self.assertIn("file=/iso/virtio-win.iso,media=cdrom,readonly=on,if=none,id=cd1", s)
+        self.assertIn("file=/iso/virtio-win.iso,format=raw,media=cdrom,readonly=on,if=none,id=cd1", s)
         self.assertIn("ide-cd,drive=cd1,bus=ide.1", s)
         self.assertNotIn("virtio-vga", s)
         self.assertNotIn("-vga", argv)
@@ -923,7 +930,7 @@ class WinmaintTests(unittest.TestCase):
         self.assertEqual(info["passt"], ["passt", "-q", "-f", "--socket", str(passt_sock)])
         self.assertIsNone(no_net_info["passt"])
         self.assertEqual(no_net_info["qemu_argv"][no_net_info["qemu_argv"].index("-nic") + 1], "none")
-        self.assertIn(f"file={iso},media=cdrom,readonly=on,if=none,id=cd1", s)
+        self.assertIn(f"file={iso},format=raw,media=cdrom,readonly=on,if=none,id=cd1", s)
         self.assertIn("-vga none", s)
         self.assertIn("-device virtio-vga", s)
         self.assertIn("memory-backend-memfd,id=mem,size=4096M,share=on", s)
@@ -1281,8 +1288,9 @@ class WinmaintTests(unittest.TestCase):
                         stdout=json.dumps({"filesystems": [{"source": "/dev/mapper/locachy-crypt", "fstype": "ext4"}]}),
                         stderr="",
                     )
-                if "--mountpoint" in cmd and cmd[cmd.index("--mountpoint") + 1] == "/run/archiso/bootmnt":
-                    return types.SimpleNamespace(returncode=0, stdout="/dev/sda1\n", stderr="")
+                if cmd == ["findmnt", "--json", "--list", "--output", "TARGET,SOURCE"]:
+                    mounts = {"filesystems": [{"target": "/run/archiso/bootmnt", "source": "/dev/sda1"}]}
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(mounts), stderr="")
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="")
             if cmd[0] == "cryptsetup":
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
@@ -1359,8 +1367,10 @@ class WinmaintTests(unittest.TestCase):
         state_file = TMP / "r23-nonroot-state.json"
         wm.save_state(state, state_file)
 
-        # The shared live-medium probe and Winmaint's own probes both run subprocesses.
+        # Storage's default tool wrapper returns bytes; use its explicit output callback for this fixture.
+        probe_live = wm.live_medium_disks
         with mock.patch.object(wm, "parse_gpt_disk", side_effect=PermissionError(13, "Permission denied")), \
+             mock.patch.object(wm, "live_medium_disks", side_effect=lambda: probe_live(output=lambda a: fake_run_cmd(a).stdout)), \
              mock.patch.object(wm.locachy_sys, "capture_command", side_effect=fake_run_cmd), \
              mock.patch.object(subprocess, "run", side_effect=fake_run_cmd), \
              mock.patch.object(wm, "is_root", return_value=False), \
@@ -1483,7 +1493,10 @@ class WinmaintTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(wm, "candidate_disks", return_value=[]))
             stack.enter_context(mock.patch.object(wm, "esp_boot_files",
                                                   return_value={"removed": [], "bootmgfw_present": True}))
-            stack.enter_context(mock.patch.object(wm, "request_reboot", side_effect=lambda: reboots.append(1)))
+            stack.enter_context(mock.patch.object(wm.os, "kill", side_effect=lambda *_: reboots.append(1)))
+            real_is_file = Path.is_file
+            stack.enter_context(mock.patch.object(Path, "is_file", lambda path:
+                False if path == Path("/usr/local/bin/reboot") else real_is_file(path)))
             stack.enter_context(mock.patch.object(wm, "is_root", return_value=True))
 
             info = status()
@@ -1952,12 +1965,12 @@ Bezeichner {wf_id}
         self.assertNotIn("id=seed0", argv)
         argv, asked = dry([], helper)
         self.assertEqual(asked, ["path windows", "path virtio-win"])
-        self.assertIn(f"file={win_iso},media=cdrom,readonly=on,if=none,id=cd0", argv)
+        self.assertIn(f"file={win_iso},format=raw,media=cdrom,readonly=on,if=none,id=cd0", argv)
         self.assertIn("id=seed0", argv)
         self.assertNotIn("id=cd1", argv)  # exit 3: no virtio-win ISO
         argv, asked = dry(["--iso", str(own_iso)], helper)  # an explicit option wins
         self.assertEqual(asked, ["path virtio-win"])
-        self.assertIn(f"file={own_iso},media=cdrom", argv)
+        self.assertIn(f"file={own_iso},format=raw,media=cdrom", argv)
         argv, asked = dry([], helper, installed=True)  # Windows installed: nothing attached unasked
         self.assertEqual(asked, [])
         self.assertNotIn("id=cd0", argv)
@@ -1994,13 +2007,9 @@ Bezeichner {wf_id}
                     "luks_payload_offset_sectors": 32768}
 
         real_append = wm.append_tail_triplet_sfdisk
-        real_format = wm.format_winmaint_esp_and_msr
 
         def append_image(disk_path, win_c_gib, **kw):
             return real_append(disk_path, win_c_gib, is_image=True)
-
-        def format_as_image(disk_path, triplet, is_image=False):
-            return real_format(disk_path, triplet, is_image=True)
 
         quiet = io.StringIO()
         with mock.patch.object(wm, "is_root", return_value=True), \
@@ -2009,7 +2018,6 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
              mock.patch.object(wm, "detect_root_layout", side_effect=fake_detect), \
              mock.patch.object(wm, "append_tail_triplet_sfdisk", side_effect=append_image), \
-             mock.patch.object(wm, "format_winmaint_esp_and_msr", side_effect=format_as_image), \
              contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             self.assertEqual(wm.main(["create", "--root", str(target), "--disk", str(root_disk), "--size-gib", "48"]), 0)
         self.assertEqual(seen, [str(target)])
@@ -2028,7 +2036,6 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
              mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("not this root")), \
              mock.patch.object(wm, "append_tail_triplet_sfdisk", side_effect=append_image), \
-             mock.patch.object(wm, "format_winmaint_esp_and_msr", side_effect=format_as_image), \
              contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             self.assertEqual(wm.main(["create", "--root", str(target2), "--disk", str(other), "--size-gib", "48"]), 0)
         state2 = wm.load_state(wm.state_path_for_root(target2))
@@ -2283,9 +2290,9 @@ Bezeichner {wf_id}
         uid, gid = self.vm_ids()  # as root: the directories really change owner
         calls, opened, owned, sanitized = [], {"n": 0}, [], []
 
-        def fake_run(args, input_text=None, check=True, timeout=120):
+        def fake_run(args, input_data=None, check=True, timeout=120):
             args = [str(a) for a in args]
-            calls.append((args, input_text))
+            calls.append((args, input_data))
             out, rc = "", 0
             if args[:2] == ["losetup", "--find"]:
                 out = "/dev/loop%d\n" % (70 + sum(1 for c, _ in calls if c[:2] == ["losetup", "--find"]))
@@ -2323,6 +2330,13 @@ Bezeichner {wf_id}
             is_root.return_value = True
             rc, err = run(["vm-attach", "--owner", "0:0"])
             self.assertEqual((rc, "never runs as root" in err), (1, True), err)
+
+            with mock.patch.object(wm, "_require_idle_partitions", side_effect=wm.WinMaintError("MSR is in use")):
+                rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
+            self.assertEqual((rc, "MSR is in use" in err), (1, True), err)
+            self.assertFalse(any(c[:2] == ["dmsetup", "create"] for c, _ in calls))
+            self.assertFalse(paths["ATTACH_RECORD"].exists())
+            calls.clear()
 
             rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
             self.assertEqual(rc, 0, err)
@@ -2418,7 +2432,9 @@ Bezeichner {wf_id}
             f"open({str(log)!r}, 'a').write(json.dumps(['passt', os.getuid(), sys.argv[1:]]) + '\\n')\n"
             "path = sys.argv[sys.argv.index('--socket') + 1]\n"
             "s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(1)\n"
-            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True: time.sleep(1)\n")
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+            "with open(sys.argv[sys.argv.index('--pid') + 1], 'w') as marker: marker.write(f'{os.getpid()}\\n')\n"
+            "while True: time.sleep(1)\n")
         for f in bindir.iterdir():
             f.chmod(0o755)
 
@@ -2500,7 +2516,8 @@ Bezeichner {wf_id}
         self.assertEqual([r[0] for r in runs], ["swtpm", "passt", "qemu"])
         self.assertTrue(all(r[1] == uid != 0 for r in runs), runs)
         self.assertIn(f"dir={paths['SWTPM_STATE_DIR']}", runs[0][2])
-        self.assertEqual(runs[1][2], ["-q", "-f", "--socket", f"{paths['RUN_DIR']}/passt.sock"])
+        self.assertEqual(runs[1][2], ["-q", "-f", "--socket", f"{paths['RUN_DIR']}/passt.sock",
+                                     "--pid", f"{paths['RUN_DIR']}/passt.pid"])
         argv = runs[2][2]
         s = " ".join(argv)
         self.assertEqual(argv[argv.index("-sandbox") + 1],
@@ -2515,6 +2532,7 @@ Bezeichner {wf_id}
         self.assertEqual(os.lstat(paths["OVMF_VARS_STATE"]).st_uid, uid)
         self.assertFalse((paths["RUN_DIR"] / "swtpm.sock").exists())
         self.assertFalse((paths["RUN_DIR"] / "passt.sock").exists())
+        self.assertFalse((paths["RUN_DIR"] / "passt.pid").exists())
         passt_sibling = wm.build_qemu_argv("/dev/x", "/c", "/v", net="passt",
                                            passt_sock="/run/x/passt.sock", display="none")
         self.assertIn("spawn=deny", passt_sibling[passt_sibling.index("-sandbox") + 1])
@@ -2638,7 +2656,7 @@ Bezeichner {wf_id}
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
             if cmd[:2] == ["sfdisk", "--no-reread"]:
-                return subprocess.run(cmd, input=kw.get("input_text"), capture_output=True, text=True, check=True)
+                return subprocess.run(cmd, input=kw.get("input_data"), capture_output=True, text=True, check=True)
             if cmd[:2] == ["cryptsetup", "resize"]:
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="Nothing to read on input.\n")
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -2653,7 +2671,6 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "SYSTEM_ROOT", TMP / "r36-sysroot"), \
              mock.patch.object(wm, "EFI_DIR", TMP / "r36-no-efi"), \
              mock.patch.object(wm, "vm_attached", return_value=False), \
-             mock.patch.object(wm, "refuse_mounted"), \
              mock.patch.object(wm, "_settle_partitions"), \
              mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
              mock.patch.object(wm, "run_cmd", side_effect=fake_run):
@@ -2674,6 +2691,100 @@ Bezeichner {wf_id}
             self.assertFalse(grow_pending.exists())
             self.assertIn("expanded root filesystem", out2.getvalue())
         print("PASS LUKS2 reclaim defers root expansion cleanly and finalize-create expands online on next boot")
+
+    def test_36b_reclaim_resumes_after_gpt_write_and_defers_firmware_until_safe(self):
+        phys = self.make_phys_disk("r36b.img", size_gib=64, root_gib=8)
+        gpt, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
+        state = wm.state_from_gpt(gpt, phys)
+        base = TMP / "r36b"
+        base.mkdir()
+        state_file = base / "state.json"
+        wm.save_state(state, state_file)
+        calls = []
+        busy = True
+        interrupted = True
+        efi_fail = True
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[0] == "sfdisk":
+                self.assertIn("--no-tell-kernel", cmd)
+                self.assertEqual(held, {"7:4", "7:5", "7:6"})
+                return subprocess.run([str(a) for a in cmd], input=kw.get("input_data"), capture_output=True, text=True, check=True)
+            if "--remove-entry" in cmd and efi_fail:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="firmware unavailable")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def check_busy(nodes):
+            if busy:
+                raise wm.WinMaintError("MSR is in use")
+
+        def sync(disk, removed, root):
+            self.assertEqual(disk, str(phys))
+            self.assertEqual(list(removed), list(triplet))
+            self.assertFalse(held)
+            if interrupted:
+                raise wm.WinMaintError("kernel still has the old partition table")
+
+        held = set()
+
+        @contextlib.contextmanager
+        def claim(dev, number):
+            held.add(number)
+            try:
+                yield
+            finally:
+                held.remove(number)
+
+        def block_path(path):
+            return str(path) == str(phys)
+
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base / "lock"), \
+             mock.patch.object(wm, "STATE_FILE", state_file), \
+             mock.patch.object(wm, "VM_DIR", base / "vm"), \
+             mock.patch.object(wm, "LEGACY_VM_STATE", ()), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", base / "grow.pending"), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base / "shrink.plan"), \
+             mock.patch.object(wm, "FINALIZE_PENDING_FILE", base / "finalize.pending"), \
+             mock.patch.object(wm, "SYSTEM_ROOT", base), \
+             mock.patch.object(wm, "EFI_DIR", base), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", return_value={"disk": "/dev/other"}), \
+             mock.patch.object(wm, "_is_block_device_path", side_effect=block_path), \
+             mock.patch.object(wm, "_whole_disks", return_value=[]), \
+             mock.patch.object(wm, "_verify_kernel_partitions_for_attach",
+                               return_value={f"7:{n}": f"/dev/fixture{n}" for n in (4, 5, 6)}), \
+             mock.patch.object(wm, "_exclusive_partition", side_effect=claim), \
+             mock.patch.object(wm, "_reclaim_kernel_nodes", return_value={}), \
+             mock.patch.object(wm, "_require_idle_partitions", side_effect=check_busy), \
+             mock.patch.object(wm, "_sync_reclaimed_partitions", side_effect=sync), \
+             mock.patch.object(wm, "run_cmd", side_effect=fake_run):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(wm.main(["reclaim"]), 1)
+            self.assertIn("MSR is in use", err.getvalue())
+            self.assertEqual(calls, [], "neither GPT nor firmware may change on a busy refusal")
+            self.assertTrue(state_file.exists())
+            self.assertIsNotNone(wm.find_winmaint_triplet(wm.parse_gpt_disk(phys)))
+            busy = False
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(wm.main(["reclaim"]), 1)
+            self.assertIn("old partition table", err.getvalue())
+            self.assertTrue(state_file.exists())
+            self.assertIsNone(wm.find_winmaint_triplet(wm.parse_gpt_disk(phys)))
+            self.assertEqual(len(calls), 1)
+            interrupted = False
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(wm.main(["reclaim"]), 1)
+            self.assertIn("firmware unavailable", err.getvalue())
+            self.assertTrue(state_file.exists())
+            efi_fail = False
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(wm.main(["reclaim"]), 0)
+            self.assertIn("reclaimed partitions", out.getvalue())
+            self.assertFalse(state_file.exists())
+            self.assertEqual(sum(c[0] == "sfdisk" for c in calls), 1)
+        print("PASS reclaim preserves firmware on refusal and retries kernel and EFI cleanup without deleting twice")
 
     def test_37_finalize_create_ok_and_partx_pending_recovery(self):
         # 1) status=ok: settles partitions, formats ESP/MSR, writes state.json & winmaint.conf,
@@ -2700,8 +2811,7 @@ Bezeichner {wf_id}
                      "part_uuid": p3["part_guid"], "is_luks": True, "gpt": gpt1,
                      "part_sectors": p3["sectors"], "part_end_lba": p3["end_lba"],
                      "luks_payload_offset_sectors": 32768}
-        settled, boot_calls = [], []
-        real_format = wm.format_winmaint_esp_and_msr
+        boot_calls = []
         real_run_cmd = wm.run_cmd
 
         def fake_run(cmd, **kw):
@@ -2721,15 +2831,11 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "GROW_PENDING_FILE", base / "no-grow.pending"), \
              mock.patch.object(wm, "vm_attached", return_value=False), \
              mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
-             mock.patch.object(wm, "_settle_partitions", side_effect=lambda d=None: settled.append(str(d))), \
-             mock.patch.object(wm, "format_winmaint_esp_and_msr",
-                               side_effect=lambda d, t, is_image=False: real_format(d, t, is_image=True)), \
              mock.patch.object(wm, "_helper_path", return_value=boot_stub), \
              mock.patch.object(wm, "run_cmd", side_effect=fake_run):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(wm.main(["finalize-create"]), 0)
-        self.assertEqual(settled, [str(phys)])
         self.assertEqual(boot_calls, [[str(boot_stub)]])
         self.assertTrue(state_file.is_file())
         self.assertTrue((sys_root / wm.CONTAINER_CONF_REL).is_file())
@@ -2764,6 +2870,7 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "vm_attached", return_value=False), \
              mock.patch.object(wm, "detect_root_layout", return_value=root_info2), \
              mock.patch.object(wm, "parse_gpt_disk", return_value=gpt1), \
+             mock.patch.object(wm, "run_cmd", return_value=types.SimpleNamespace(returncode=1, stdout="", stderr="no device")), \
              mock.patch.object(wm, "_settle_partitions"), \
              mock.patch.object(wm, "_helper_path", return_value=base2 / "no-boot"), \
              contextlib.redirect_stderr(err):
@@ -2789,8 +2896,6 @@ Bezeichner {wf_id}
              mock.patch.object(wm, "vm_attached", return_value=False), \
              mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
              mock.patch.object(wm, "_settle_partitions"), \
-             mock.patch.object(wm, "format_winmaint_esp_and_msr",
-                               side_effect=lambda d, t, is_image=False: real_format(d, t, is_image=True)), \
              mock.patch.object(wm, "_helper_path", return_value=base2 / "no-boot"), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(wm.main(["finalize-create"]), 0)
@@ -2803,7 +2908,7 @@ Bezeichner {wf_id}
         gpt0 = wm.parse_gpt_disk(phys)
         p3 = gpt0["partitions"][2]
         gpt1, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
-        wm.format_winmaint_esp_and_msr(phys, triplet, is_image=True)
+        wm.format_winmaint_esp_and_msr(phys, triplet)
         offset = triplet["esp"]["start_lba"] * 512
         spec = f"{phys}@@{offset}"
         subprocess.run(["mmd", "-i", spec, "::/EFI", "::/EFI/BOOT", "::/EFI/Microsoft", "::/EFI/Microsoft/Boot"], check=True)
@@ -2943,7 +3048,7 @@ Bezeichner {wf_id}
         base.mkdir()
         disk = self.make_phys_disk("r42-disk.img", size_gib=64, root_gib=8)
         gpt, triplet = wm.append_tail_triplet_sfdisk(disk, 48, is_image=True)
-        wm.format_winmaint_esp_and_msr(disk, triplet, is_image=True)
+        wm.format_winmaint_esp_and_msr(disk, triplet)
         state_file = base / "state.json"
         wm.save_state(wm.state_from_gpt(gpt, disk, on_root_disk=False), state_file)
         esp_img = base / "esp.fat"
@@ -3031,11 +3136,11 @@ esp_disk_code = extract("static char root_data_dev[64];", "static int switch_roo
 esp_mount_code = extract("/* The ESP at /efi", "/* Keep the kernel's log")
 
 gib = 1024 ** 3
-plan_luks = wm.format_shrink_plan(wm.compute_shrink_plan(
+plan_luks = wm.locachy_sys.format_kv(wm.compute_shrink_plan(
     "11223344-5566-7788-99aa-bbccddeeff00", True,
     200 * 1024 * 2048, 199 * gib, 40 * gib, 42 * gib, 48,
 ))
-plan_plain = wm.format_shrink_plan(wm.compute_shrink_plan(
+plan_plain = wm.locachy_sys.format_kv(wm.compute_shrink_plan(
     "aabbccdd-1122-3344-5566-778899001122", False,
     200 * 1024 * 2048, 199 * gib, 40 * gib, 42 * gib, 64,
 ))
@@ -3257,9 +3362,10 @@ python3 -B "$SRC/tools/test-efi.py" "$TMP"
 python3 -B "$SRC/tools/test-boot-kernel.py" "$TMP"
 echo "PASS existing test-efi.py and test-boot-kernel.py suites"
 
-echo "=== [7/7] Existing init unlock & storage unit suites ==="
+echo "=== [7/7] Existing init unlock, storage & hardening unit suites ==="
 python3 -B "$SRC/tools/test-init-unlock.py" "$TMP"
 python3 -B "$SRC/tools/test-init-storage.py" "$TMP"
-echo "PASS existing test-init-unlock.py and test-init-storage.py suites"
+python3 -B "$SRC/tools/test-winmaint-hardening.py"
+echo "PASS existing test-init-unlock.py, test-init-storage.py, and test-winmaint-hardening.py suites"
 
 echo "ALL WINMAINT TESTS PASSED"

@@ -57,12 +57,12 @@ pid_t view_spawn(int *sock)
     return pid;
 }
 
-int view_send(int sock, struct view_request *r)
+int view_send(int sock, struct view_request *r, int fd)
 {
     static uint32_t serial;
     r->serial = ++serial;
     r->text[VIEW_TEXT - 1] = '\0';
-    return base_packet_send(sock, r, sizeof *r, NULL, 0, 0);
+    return base_packet_send(sock, r, sizeof *r, &fd, fd >= 0, 0);
 }
 
 int view_recv(int sock, struct view_reply *r, int *fd)

@@ -39,7 +39,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 
-static int cursor_x, cursor_y;
+static int cursor_x, cursor_y, cursor_shown;
 static const char *clicks_value;        /* rc.conf's touchpad_clicks; NULL: unset */
 static const char *scroll_value;        /* rc.conf's touchpad_scroll; NULL: unset */
 static const char *circular_value;      /* legacy rc.conf touchpad_circular; NULL: unset */
@@ -51,7 +51,7 @@ int control_send_fields(int sock, const char *const *fields) { (void)sock; (void
 void screen_pixels(int *w, int *h) { *w = 1000; *h = 800; }
 void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y / 20; }
 void screen_cursor_move(int x, int y) { cursor_x = x; cursor_y = y; }
-void screen_cursor_visible(int on) { (void)on; }
+void screen_cursor_visible(int on) { cursor_shown = on; }
 double screen_scale(void) { return 1.0; }
 int screen_is_extended(void) { return 0; }
 int screen_output_get(int index, struct screen_output *out)
@@ -354,6 +354,8 @@ static struct libinput_device *take_all(void)
     for (size_t i = 0; i < ndevices; i++) assert(devices[i].input);
     collect(100);
     ngot = 0;
+    /* Every one is counted and the cursor is there, whatever the settings (or their defaults) say. */
+    assert(nmice == NFAKES && cursor_shown == 1);
     return devices[0].input; /* the clickpad */
 }
 

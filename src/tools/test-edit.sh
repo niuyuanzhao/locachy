@@ -91,7 +91,8 @@ for kind in plain asan; do
         -I"$src/progs" -I"$out/lsp-ui" -DEDIT_TEST_SOURCE=\"$src/progs/edit.c\" $queries $syntax_flags \
         $(pkg-config --cflags freetype2 json-glib-1.0) -o "$out/test-edit-lsp-ui-$kind" "$src/tools/test-edit-lsp-ui.c" $modules \
         "$src/progs/edit-lsp.c" "$src/progs/edit-session.c" "$src/progs/edit-filesearch.c" \
-        -Wl,--wrap=getpwuid $BASE_TEST_LINK -ltree-sitter -lpcre2-8 $(pkg-config --libs freetype2 json-glib-1.0)
+        -Wl,--wrap=getpwuid -Wl,--wrap=renameat2 -Wl,--wrap=rename -Wl,--wrap=rmdir \
+        $BASE_TEST_LINK -ltree-sitter -lpcre2-8 $(pkg-config --libs freetype2 json-glib-1.0)
     for t in core syntax ui layout; do
         dir="$out/run-$t-$kind"
         echo "== test-edit-$t ($kind)"
@@ -100,8 +101,9 @@ for kind in plain asan; do
             status=1
         fi
     done
-    for case in horizontal tree-wheel tree-refresh tree-git-refresh tree-empty selection-scope encoding-controls \
-        reload-safety readonly-save-as save-as-open-modified selection-no-scope close-in-question; do
+    for case in horizontal tree-wheel tree-refresh tree-git-refresh tree-read-failure tree-skip-entry tree-git-submodule tree-empty \
+        selection-scope encoding-controls reload-safety readonly-save-as save-as-open-modified save-all-shift \
+        many-tabs selection-no-scope close-in-question; do
         dir="$out/run-audit-$case-$kind"
         echo "== test-edit-ui audit: $case ($kind)"
         if ! ASAN_OPTIONS=detect_leaks=0 "$out/test-edit-ui-$kind" "$dir" "$case"; then

@@ -19,6 +19,7 @@
  * operations as the user), undoing what it did if one fails ("undo" failure handling).
  */
 typedef struct EdLsp EdLsp;
+typedef struct _JsonNode JsonNode;
 typedef struct { uint32_t line, character; } EdLspPosition;
 typedef struct { EdLspPosition start, end; } EdLspRange;
 typedef enum { ED_LSP_STARTING, ED_LSP_READY, ED_LSP_STOPPING,
@@ -99,6 +100,7 @@ typedef struct {
     EdLspRange edit_range;
     GPtrArray *additional_edits; /* EdLspTextEdit*. */
     char *command, *command_arguments_json, *payload_json;
+    JsonNode *resolve_default_data; /* Shared immutable value, owned by the item. */
 } EdLspCompletion;
 typedef struct {
     char *label, *documentation;
@@ -154,6 +156,7 @@ typedef struct {
     gboolean insert_spaces;
     GPtrArray *diagnostics;     /* Optional EdLspDiagnostic* for codeAction context. */
     const char *payload_json;   /* Resolve: completion/action's opaque payload_json. */
+    const EdLspCompletion *completion; /* Completion resolve: payload including shared default data. */
     const char *command, *arguments_json; /* workspace/executeCommand. */
 } EdLspRequest;
 
@@ -161,10 +164,13 @@ typedef struct {
  * through ED_LSP_FAILED when stepped; parent setup errors are returned here. */
 EdLsp *ed_lsp_start(const EdLspConfig *config, GError **error);
 void ed_lsp_free(EdLsp *client); /* Immediate bounded cleanup; use shutdown first. */
-EdLspState ed_lsp_state(const EdLsp *client);
-const EdLspCapabilities *ed_lsp_capabilities(const EdLsp *client);
-const char *ed_lsp_stderr(const EdLsp *client); /* Last <= 16 KiB, drained continuously. */
-uint64_t ed_lsp_revision(const EdLsp *client);
+typedef struct {
+    EdLspState state;
+    const EdLspCapabilities *capabilities;
+    const char *stderr_text; /* Last <= 16 KiB, drained continuously. */
+    uint64_t revision;
+} EdLspStatusView;
+EdLspStatusView ed_lsp_status(const EdLsp *client);
 void ed_lsp_step(EdLsp *client, unsigned wait_ms); /* Clamp to 1000ms and deadlines. */
 EdLspEvent *ed_lsp_next_event(EdLsp *client);
 void ed_lsp_event_free(EdLspEvent *event);
@@ -179,7 +185,6 @@ gboolean ed_lsp_document_notify(EdLsp *, const char *uri, EdLspDocumentEvent eve
 const char *ed_lsp_document(EdLsp *, const char *uri, int64_t *version);
 
 /* JSON-GLib accessors shared by the protocol and editor adapter. */
-typedef struct _JsonNode JsonNode;
 JsonNode *ed_lsp_json_member(JsonNode *, const char *key);
 const char *ed_lsp_json_string(JsonNode *);
 JsonNode *ed_lsp_json_parse(const char *text, gssize length, GError **error);
@@ -192,8 +197,7 @@ gboolean ed_lsp_reply_apply_edit(EdLsp *, uint64_t token, gboolean applied,
 char *ed_lsp_uri_path(const char *uri);
 /* Convert an ordered, possibly empty range without modifying outputs on failure.
  * Reject invalid UTF-8, split codepoints/surrogates/CRLF, and invalid endpoints. */
-gboolean ed_lsp_offsets_to_range(const char *utf8, size_t start, size_t end, EdLspRange *out);
-gboolean ed_lsp_range_to_offsets(const char *utf8, EdLspRange range, size_t *start, size_t *end);
+gboolean ed_lsp_convert_range(const char *utf8, EdLspRange *range, size_t *start, size_t *end, gboolean from_byte);
 /* Pure validation/application for a single document. Reject overlaps, invalid
  * ranges/UTF-8 and stale version. Caller owns returned text; no disk writes.
  * Equal-position insertions retain server order, per the LSP specification. */

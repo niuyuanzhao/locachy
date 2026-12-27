@@ -469,8 +469,12 @@ class InstallerProfile(unittest.TestCase):
         self.assertEqual(os.readlink(system / "multi-user.target.wants/NetworkManager.service"),
                          "/usr/lib/systemd/system/NetworkManager.service")
         self.assertEqual(os.readlink(root / "etc/resolv.conf"), "/run/systemd/resolve/stub-resolv.conf")
-        self.assertEqual((root / "etc/NetworkManager/conf.d/20-locachy-installer.conf").read_text(),
-                         "[main]\ndns=systemd-resolved\n")
+        nm_conf = (root / "etc/NetworkManager/conf.d/20-locachy-installer.conf").read_text()
+        self.assertEqual(nm_conf, (self.src / "installer/NetworkManager.conf").read_text())
+        for expected in ("dns=systemd-resolved", "wifi.scan-rand-mac-address=yes",
+                         "ipv4.dhcp-send-hostname=false", "ipv6.ip6-privacy=2",
+                         "connection.llmnr=0", "connection.mdns=0"):
+            self.assertIn(expected, nm_conf)
 
     def test_success_requires_one_image_and_writes_cpu_source_record(self):
         tool = self.bin / "mkarchiso"
@@ -1125,6 +1129,40 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
         out, _ = self.entry("--yes")
         self.assertTrue(out.startswith(f"bundled bundled: could not fetch {self.URL} (main): "), out)
         self.assertIn("transport 'file' not allowed", out)
+
+    def test_source_signature_verification_enforced_when_signers_present(self):
+        trusted_key = self.root / "trusted_ed25519"
+        other_key = self.root / "other_ed25519"
+        for key in (trusted_key, other_key):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        signers = self.root / "trusted-signers"
+        signers.write_text(f"test@example.invalid {trusted_key.with_suffix('.pub').read_text().strip()}\n")
+        self.env["LOCACHY_TRUSTED_SIGNERS"] = str(signers)
+
+        # Unsigned commit is refused when trusted signers are configured.
+        out, _ = self.entry("--yes")
+        self.assertIn("failed signature verification against", out)
+        self.assertTrue(out.startswith("bundled bundled: "), out)
+        self.assertFalse(self.fetched.exists())
+
+        # Commit signed by an untrusted key is also refused.
+        self.fake(self.repo / "src/link/locachy-install", "v-untrusted")
+        self.git("-C", str(self.repo), "add", "-A")
+        self.git("-C", str(self.repo), "-c", "gpg.format=ssh", "-c", f"user.signingkey={other_key}",
+                 "commit", "-q", "-S", "-m", "v-untrusted")
+        out, _ = self.entry("--yes")
+        self.assertIn("failed signature verification against", out)
+        self.assertTrue(out.startswith("bundled bundled: "), out)
+        self.assertFalse(self.fetched.exists())
+
+        # Commit signed by a trusted key succeeds with no skipping-verification warning.
+        self.fake(self.repo / "src/link/locachy-install", "v-signed")
+        self.git("-C", str(self.repo), "add", "-A")
+        self.git("-C", str(self.repo), "-c", "gpg.format=ssh", "-c", f"user.signingkey={trusted_key}",
+                 "commit", "-q", "-S", "-m", "v-signed")
+        out, err = self.entry("--yes")
+        self.assertEqual(out, "v-signed fetched --yes")
+        self.assertNotIn("skipping source signature verification", err)
 
 
 if __name__ == "__main__":

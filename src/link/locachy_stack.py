@@ -8,10 +8,12 @@ from collections.abc import Mapping
 import contextlib
 import ctypes
 import ctypes.util
+import errno
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ RECORD = "/var/lib/locachy/sync-published.json"
 _BAD_DB_SIG_RE = re.compile(r"^error:\s+([A-Za-z0-9._+-]+):\s+signature from .* is invalid$", re.M)
 _MAX_SIG_FALLBACKS = 3
 _FPR40_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+_DB_ENTRY_RE = re.compile(r"^[A-Za-z0-9@._+:-]+$")
 _vercmp = None
 
 
@@ -69,12 +72,16 @@ def repositories(config):
     return pacman_conf_values(config, "--repo-list")
 
 
-def sync_versions(config, dbpath, *, filter_names=None, compare=None):
+def sync_versions(config=None, dbpath=None, *, filter_names=None, compare=None, timeout=None):
     """Read name → version from a merged sync view. First entry wins by the
     view's order. With filter_names, find the latest occurrences of those names
     even in a partial view containing multiple entries.
     """
-    result = lsys.run_english(["pacman", "-Sl", "--dbpath", os.fspath(dbpath), "--config", os.fspath(config)])
+    argv = ["pacman", "-Sl"]
+    for flag, value in (("--dbpath", dbpath), ("--config", config)):
+        if value is not None:
+            argv.extend((flag, os.fspath(value)))
+    result = lsys.run_english(argv, **({"timeout": timeout} if timeout is not None else {}))
     if result.returncode:
         detail = "\n".join(x for x in (result.stdout, result.stderr) if x).strip()
         raise RuntimeError("repository listing failed" + (":\n" + detail if detail else f" (pacman exit {result.returncode})"))
@@ -89,6 +96,32 @@ def sync_versions(config, dbpath, *, filter_names=None, compare=None):
                     pkg not in versions or (names is not None and compare(version, versions[pkg]) > 0)):
                 versions[pkg] = version
     return versions
+
+
+def parse_repo_info(output):
+    """Yield the English field map of each pacman -Si record in order."""
+    for record in re.split(r"\n[^\S\n]*\n", (output or "").strip("\n")):
+        fields, key = {}, ""
+        for line in record.splitlines():
+            if line[:1].isspace():
+                if key in ("Depends On", "Provides", "Conflicts With"):
+                    fields[key] += " " + line.strip()
+            else:
+                field, separator, value = line.partition(":")
+                key = field.rstrip() if separator else ""
+                if key:
+                    fields.setdefault(key, value.strip())
+        if fields:
+            yield fields
+
+
+def repo_info(name, options=(), *, check=False, timeout=None):
+    """Read pacman's sync metadata of name: its first record's fields ({} when there is none), None on a failure."""
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    p = lsys.run_english(["pacman", "-Si", *options, "--", name], **kwargs)
+    if check:
+        p.check_returncode()
+    return None if p.returncode else next(iter(parse_repo_info(p.stdout)), {})
 
 
 def parse_desc_file(path):
@@ -207,17 +240,20 @@ def package_files(name, roots):
     return []
 
 
-def place_file(source, target):
+def place_file(source, target, *, mode=0o644, preserve_times=True):
     """Copy source over target by rename, so a reader never sees half a file.
-    The copy is 0644 and keeps source's time: pacman's next refresh compares it
-    with the mirror's (merge)."""
-    source_s, target_s = os.fspath(source), os.fspath(target)
-    temporary = target_s + ".locachy-new"
-    shutil.copyfile(source_s, temporary)
-    os.chmod(temporary, 0o644)
-    st = os.stat(source_s)
-    os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
-    os.replace(temporary, target_s)
+    Sync databases keep the source's time so pacman's next refresh can compare
+    it with the mirror's. Other files can use the ordinary atomic writer."""
+    with lsys.owned_fd(os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)) as fd:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "source is not a regular file", os.fspath(source))
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read()
+    # A full sync fsyncs its publication as a set; preserve this path's sync contract.
+    stamp = (st.st_atime_ns, st.st_mtime_ns) if preserve_times else None
+    locachy_config.atomic_write_bytes(target, data, mode, times_ns=stamp,
+                                      dir_fsync=not preserve_times, file_fsync=not preserve_times)
 
 
 def place_db_with_sig(source_db, target_db):
@@ -260,8 +296,10 @@ def entries(db, tree):
     subprocess.run(["bsdtar", "--no-same-owner", "-xf", db, "-C", tree], check=True)
     found = {}
     for entry in sorted(os.listdir(tree)):
+        if entry.startswith("-") or not _DB_ENTRY_RE.fullmatch(entry):
+            raise RuntimeError(f"invalid repository database entry: {entry!r}")
         desc = os.path.join(tree, entry, "desc")
-        if os.path.isfile(desc):
+        if os.path.isfile(desc) and not os.path.islink(desc):
             sec = parse_desc_file(desc)
             if sec.get("NAME") and sec.get("VERSION"):
                 found[entry] = (sec["NAME"][0], sec["VERSION"][0])
@@ -302,9 +340,10 @@ def merge(source, target, repos):
                 for entry in losing:
                     shutil.rmtree(os.path.join(tree, entry))
                 db = os.path.join(work, repo + ".db")  # rewritten, with no signature beside it
-                subprocess.run(["bsdtar", "-czf", db, "-C", tree, "-T", "-"],
-                               input="".join(e + "\n" for e in sorted(os.listdir(tree))),
-                               text=True, check=True)
+                kept_entries = sorted(os.listdir(tree))
+                subprocess.run(["bsdtar", "-czf", db, "-C", tree, "--null", "-T", "-"],
+                               input=("\0".join(kept_entries) + "\0").encode("utf-8") if kept_entries else b"",
+                               check=True)
                 # Time 0. pacman's refresh downloads a database only when the
                 # mirror's is newer than the file, and for one that is not newer
                 # still fetches a signature the file lacks: the original's, which

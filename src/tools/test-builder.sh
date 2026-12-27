@@ -89,6 +89,8 @@ check "the build user cannot write in it" \
     "! setpriv --reuid=$user --regid=$user --init-groups touch $cache/x 2>/dev/null && [ ! -e $cache/x ]"
 check "no root of a run left; the builder has its home and its lock only ($(ls /var/lib/locachy/builder | tr '\n' ' '))" \
     "[ \"$(ls /var/lib/locachy/builder | tr '\n' ' ')\" = 'home lock ' ]"
+check "shell-metacharacter package name is rejected before entering build root" \
+    "! $b \"foo'\$(id)\" >/dev/null 2>&1"
 
 rm -f $marker
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; tail -n 5 $log.mihomo $log.pipes; }

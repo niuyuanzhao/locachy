@@ -1,5 +1,11 @@
 #!/bin/bash
-# The seat cgroup owns the session. Join locachy-net and a private mount
+# gaming-session [--window [WIDTH HEIGHT]]
+# With --window gamescope is a full-screen window of the shared display instead
+# of having the screens: no seat, and it follows the size and rate of the
+# output it is on. WIDTH HEIGHT, that output's pixels, only spare the games a
+# first size of 1280x720.
+#
+# The session's cgroup owns it. Join locachy-net and a private mount
 # namespace before dropping to the operator and starting gamescope and Steam,
 # so SteamRT3 reaches gamescope's secondary Xwayland abstract sockets (:1+)
 # while host udev hotplug events arrive via locachy-net-udev.
@@ -24,13 +30,14 @@ load_gamescope_env() {
         [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
         case "$key" in
             UID|EUID|PPID|SHELLOPTS|BASHOPTS|BASH_*|SHLVL|PWD|OLDPWD|_) continue ;;
+            WAYLAND_DISPLAY) continue ;; # the display gamescope is a window of: not Steam's
         esac
         export "$key=$val"
     done <"$file"
 }
 
 run_as_user() {
-    local uid=$1
+    local uid=$1 window=$2
     local bus_sock="$XDG_RUNTIME_DIR/bus"
     local env_file="$XDG_RUNTIME_DIR/gamescope-environment"
     local pid_file="$XDG_RUNTIME_DIR/gaming-session.pid"
@@ -38,7 +45,7 @@ run_as_user() {
     local reboot_sentinel="$XDG_RUNTIME_DIR/steam-reboot-sentinel"
     local gaming_dbus=/usr/local/lib/locachy/gaming-dbus
     local log_file="/run/locachy/gaming.log"
-    local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
+    local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --) gs_env=() scripts
     local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid=
     local exit_requested=0
     local i rc steam_status exited_who= power_action= power_error
@@ -111,7 +118,18 @@ run_as_user() {
         report 0 "$gaming_dbus is absent; Switch to Desktop D-Bus interface unavailable"
     fi
 
-    setsid /usr/lib/steamos/gamescope-session &
+    if [ -n "$window" ]; then
+        # gamescope takes the mouse over a window for a touch, and Steam has touches
+        # passed on once a controller was used: the mouse would stand still
+        # (ValveSoftware/gamescope#2582). Mode 1: a touch is a click.
+        scripts="$XDG_RUNTIME_DIR/gamescope-scripts"
+        install -d "$scripts"
+        printf '%s\n' 'gamescope.hook("OnPostPaint", function() gamescope.convars.touch_click_mode.value = 1 end)' \
+            >"$scripts/window-mouse.lua"
+        gs_env=(env WAYLAND_DISPLAY=wayland-0 "GAMESCOPE_ARGS=$window" TOUCH_MODE=1
+            "GAMESCOPE_SCRIPT_PATH=/usr/share/gamescope/scripts:/etc/gamescope/scripts:$scripts")
+    fi
+    "${gs_env[@]}" setsid /usr/lib/steamos/gamescope-session &
     gs_pid=$!
     for ((i = 0; i < 300; i++)); do
         if ! kill -0 "$gs_pid" 2>/dev/null; then
@@ -191,9 +209,9 @@ run_as_user() {
 
 run_in_ns() {
     local self=$1 uid=$2 gid=$3 home=$4 group_opt=$5 seat_sock=$6 seat_backend=$7
-    local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12} lang=${13}
-    local run="/run/user/$uid" pulse_server= base label source target
-    local env_args=() cap_args=()
+    local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12} lang=${13} window=${14}
+    local run="/run/user/$uid" pulse_server= base label source
+    local env_args=() cap_args=() sound=()
 
     [ "$(id -u)" = 0 ] || report 1 "--in-ns requires root"
     [ ! -L "$run" ] || report 1 "$run is a symbolic link"
@@ -210,32 +228,21 @@ run_in_ns() {
             report 0 "$source is absent; falling back to restricted $label socket (volume control unavailable until audio service restarts)"
             source="$base/restricted"
         fi
-        if [ ! -d "$source" ]; then
-            report 0 "$source is absent; continuing without $label audio"
-            continue
-        fi
-        [ -d "$run/locachy-sound" ] || install -d -o "$uid" -g "$gid" -m 0700 "$run/locachy-sound"
-        target="$run/locachy-sound/${base##*/}"
-        install -d -m 0755 "$target"
-        mount --bind -o ro "$source" "$target" || report 1 "cannot bind $source into $run"
-        if [ "$base" = /run/pipewire ]; then
-            ln -s locachy-sound/pipewire/pipewire-0 "$run/pipewire-0"
-            chown -h "$uid:$gid" "$run/pipewire-0"
-        else
-            install -d -o "$uid" -g "$gid" -m 0700 "$run/pulse"
-            ln -s ../locachy-sound/pulse/native "$run/pulse/native"
-            chown -h "$uid:$gid" "$run/pulse/native"
-            pulse_server="unix:$run/pulse/native"
-        fi
+        [ -d "$source" ] || report 0 "$source is absent; continuing without $label audio"
+        sound+=("$source")
     done
+    locachy_bind_sound "$run" "$uid" "$gid" "${sound[@]}" || report 1 "cannot bind ${sound[*]} into $run"
+    [ ! -d "${sound[1]}" ] || pulse_server="unix:$run/pulse/native"
+    [ -z "$window" ] || locachy_bind_file "$SHARED_DISPLAY" "$run/wayland-0" ||
+        report 1 "cannot bind $SHARED_DISPLAY into $run"
 
     env_args=(
         "LANG=${lang:-C.UTF-8}" "XDG_RUNTIME_DIR=$run" "XDG_CURRENT_DESKTOP=gamescope"
         "XDG_SESSION_DESKTOP=gamescope" "XDG_SESSION_TYPE=wayland" "XDG_SEAT=seat0"
-        "LIBSEAT_BACKEND=$seat_backend" "SEATD_SOCK=$seat_sock"
     )
     local entry
-    for entry in "PULSE_SERVER=$pulse_server" "WLR_DRM_DEVICES=$wlr_drm" "XKB_DEFAULT_LAYOUT=$xkb_layout" \
+    for entry in "LIBSEAT_BACKEND=$seat_backend" "SEATD_SOCK=$seat_sock" \
+                 "PULSE_SERVER=$pulse_server" "WLR_DRM_DEVICES=$wlr_drm" "XKB_DEFAULT_LAYOUT=$xkb_layout" \
                  "XKB_DEFAULT_MODEL=$xkb_model" "XKB_DEFAULT_VARIANT=$xkb_variant" "XKB_DEFAULT_OPTIONS=$xkb_options"; do
         [ -z "${entry#*=}" ] || env_args+=("$entry")
     done
@@ -256,12 +263,25 @@ run_in_ns() {
     else report 0 "cannot grant CAP_SYS_NICE to gamescope; continuing without elevated priority"; fi
 
     exec setpriv --reuid="$uid" --regid="$gid" "$group_opt" "${cap_args[@]}" --reset-env -- \
-        env "${env_args[@]}" "$self" --as-user "$uid"
+        env "${env_args[@]}" "$self" --as-user "$uid" "$window"
 }
 
+SHARED_DISPLAY=/run/user/0/locachy-0 # the compositor's socket for containers (labwc-control)
+window=  # gamescope's options for a window; empty: it has the screens
 case "${1:-}" in
---as-user) shift; [ $# -eq 1 ] || report 1 "internal usage: --as-user UID"; run_as_user "$1" ;;
---in-ns) shift; [ $# -eq 13 ] || report 1 "internal usage: --in-ns ARGS"; run_in_ns "$@" ;;
+--as-user) shift; [ $# -eq 2 ] || report 1 "internal usage: --as-user UID WINDOW"; run_as_user "$@" ;;
+--in-ns) shift; [ $# -eq 14 ] || report 1 "internal usage: --in-ns ARGS"; run_in_ns "$@" ;;
+--window)
+    # Composed: else a picture with bars is a surface over a black one, which
+    # wlroots does not draw, and gamescope, told so for each picture, learns
+    # neither the output's rate nor when a picture was shown.
+    window="--backend wayland -f --force-composition"
+    if [ $# -gt 1 ]; then
+        [[ $# -eq 3 && $2 =~ ^[1-9][0-9]{0,4}$ && $3 =~ ^[1-9][0-9]{0,4}$ ]] ||
+            report 1 "usage: gaming-session [--window [WIDTH HEIGHT]]"
+        window+=" -W $2 -H $3"
+    fi
+    ;;
 esac
 
 if { [ -d /run/locachy ] || mkdir -p /run/locachy 2>/dev/null; } && [ ! -L /run/locachy/gaming.log ] &&
@@ -279,9 +299,18 @@ IFS=: read -r _ _ _ gid _ home _ <<<"$entry"
 [ -n "$gid" ] && [ -n "$home" ] || report 1 "incomplete passwd entry for uid 1000"
 [ -d "$home" ] || report 1 "home directory $home does not exist"
 
-[ -n "${SEATD_SOCK:-}" ] || report 1 "SEATD_SOCK is not set"
-[[ "$SEATD_SOCK" == /run/locachy/seat-*.sock ]] || report 1 "SEATD_SOCK ($SEATD_SOCK) is outside /run/locachy/seat-*.sock"
-[ ! -L "$SEATD_SOCK" ] && [ -S "$SEATD_SOCK" ] || report 1 "SEATD_SOCK ($SEATD_SOCK) is not a socket"
+if [ -n "$window" ]; then
+    [ ! -L "$SHARED_DISPLAY" ] && [ -S "$SHARED_DISPLAY" ] ||
+        report 1 "the shared display does not run: $SHARED_DISPLAY is not a socket"
+    SEATD_SOCK= LIBSEAT_BACKEND= WLR_DRM_DEVICES=
+    # The seat starts a compositor with the keyboard's layout; here it is the shared display's.
+    [ ! -r /etc/locachy/labwc/environment ] ||
+        load_gamescope_env <(grep '^XKB_DEFAULT_' /etc/locachy/labwc/environment)
+else
+    [ -n "${SEATD_SOCK:-}" ] || report 1 "SEATD_SOCK is not set"
+    [[ "$SEATD_SOCK" == /run/locachy/seat-*.sock ]] || report 1 "SEATD_SOCK ($SEATD_SOCK) is outside /run/locachy/seat-*.sock"
+    [ ! -L "$SEATD_SOCK" ] && [ -S "$SEATD_SOCK" ] || report 1 "SEATD_SOCK ($SEATD_SOCK) is not a socket"
+fi
 
 locachy_net=/usr/local/bin/locachy-net
 [ -x "$locachy_net" ] || locachy_net="$(dirname "$self")/locachy-net"
@@ -293,8 +322,10 @@ done
 [ -x /usr/lib/steamos/gamescope-session ] || report 1 "/usr/lib/steamos/gamescope-session is not installed or not executable"
 [ -x /usr/lib/steamos/steam-launcher ] || report 1 "/usr/lib/steamos/steam-launcher is not installed or not executable"
 
-chown -h "$uid:$gid" "$SEATD_SOCK" || report 1 "cannot chown $SEATD_SOCK to $uid:$gid"
-chmod 0600 "$SEATD_SOCK" || report 1 "cannot chmod 0600 $SEATD_SOCK"
+if [ -z "$window" ]; then
+    chown -h "$uid:$gid" "$SEATD_SOCK" || report 1 "cannot chown $SEATD_SOCK to $uid:$gid"
+    chmod 0600 "$SEATD_SOCK" || report 1 "cannot chmod 0600 $SEATD_SOCK"
+fi
 
 group_list=
 for g in video render gamepad pipewire; do
@@ -321,6 +352,6 @@ fi
 
 exec "$locachy_net" --keep-sys unshare --mount --propagation slave \
     "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$SEATD_SOCK" \
-    "${LIBSEAT_BACKEND:-seatd}" "${WLR_DRM_DEVICES:-}" \
+    "${LIBSEAT_BACKEND-seatd}" "${WLR_DRM_DEVICES:-}" \
     "${XKB_DEFAULT_LAYOUT:-}" "${XKB_DEFAULT_MODEL:-}" \
-    "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}" "$lang"
+    "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}" "$lang" "$window"

@@ -15,8 +15,7 @@ import locachy_upstream  # noqa: E402
 RECIPE = "gpu-unlock"
 RECIPE_REL = "usr/local/src/locachy/pkgbuilds"
 RECORDS_REL = "var/lib/locachy/local-packages"
-MODLOAD_NAME = "50-locachy-gpu-unlock.conf"
-MODPROBE_NAME = "50-locachy-gpu-unlock.conf"
+DROPIN_NAME = "50-locachy-gpu-unlock.conf"
 MODLOAD_TEXT = (
     "# Managed by locachy-gpu-unlock: load gpu_unlock in modules_start()\n"
     "# ahead of PCI coldplug binding nvidia.\n"
@@ -80,8 +79,8 @@ def mutate(args):
         raise RuntimeError(f"{' '.join(missing)} not installed yet; run 'locachy-gpu-unlock install' first")
     if installing:
         lsys.update_manifest(add=packages, header=MANIFEST_HEADER, root=root)
-    locachy_config.write_dropin(root / "etc/modules-load.d" / MODLOAD_NAME, MODLOAD_TEXT if enabled else None)
-    locachy_config.write_dropin(root / "etc/modprobe.d" / MODPROBE_NAME, MODPROBE_TEXT if enabled else None)
+    for directory, text in (("modules-load.d", MODLOAD_TEXT), ("modprobe.d", MODPROBE_TEXT)):
+        locachy_config.write_dropin(root / "etc" / directory / DROPIN_NAME, text if enabled else None)
     lsys.write_rc_key("gpu_unlock_targets", target if enabled else None, root=root)
     if removing:
         lsys.update_manifest(remove=packages, header=MANIFEST_HEADER, root=root)
@@ -119,8 +118,8 @@ def status(args):
         "configured_targets": cfg_target,
         "runtime_loaded": rt_targets is not None,
         "runtime_targets": rt_targets or "",
-        "modload_configured": (root / "etc/modules-load.d" / MODLOAD_NAME).is_file(),
-        "modprobe_configured": (root / "etc/modprobe.d" / MODPROBE_NAME).is_file(),
+        "modload_configured": (root / "etc/modules-load.d" / DROPIN_NAME).is_file(),
+        "modprobe_configured": (root / "etc/modprobe.d" / DROPIN_NAME).is_file(),
         "nvidia_gpus": gpus,
         "upstream_commit": commit,
         "upstream_pinned": bool(pinned_ref),

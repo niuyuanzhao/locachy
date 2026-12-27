@@ -14,18 +14,15 @@ struct edit_layout { struct edit_split *root; };
 
 int edit_layout_init(struct edit_layout *layout);
 void edit_layout_free(struct edit_layout *layout);
-/* Insert a view beside the existing one. Existing indices >= inserted shift
- * up, matching the view-space array. 0, or -1 with the tree left unchanged. */
-int edit_layout_split(struct edit_layout *layout, int view, int inserted, int vertical);
-/* Drop a view; greater indices shift down. The last view cannot be removed. */
-int edit_layout_remove(struct edit_layout *layout, int view);
+enum edit_layout_op { EDIT_LAYOUT_HORIZONTAL, EDIT_LAYOUT_VERTICAL, EDIT_LAYOUT_REMOVE, EDIT_LAYOUT_TOGGLE };
+/* Toggle returns 1 if the parent changed, or 0. Split and remove return 0 or -1. */
+int edit_layout_change(struct edit_layout *, int view, enum edit_layout_op, int inserted);
 /* Find the leaf with this view index, or with view == -1 find the
  * separator at (x,y). Return the node and optionally its full area. */
 struct edit_split *edit_layout_locate(struct edit_split *root, struct edit_rect area, int view,
                                       int x, int y, struct edit_rect *out);
 /* Resize from a point in the full split area; keep both sides usable. */
 void edit_layout_resize(struct edit_split *split, struct edit_rect area, int x, int y, int minimum);
-int edit_layout_toggle(struct edit_layout *layout, int view);
 /* Strict session encoding: leaves are indices, splits V(ratio,a,b)/H(...).
  * Decoder validates exactly views distinct leaves and leaves old state intact
  * on malformed input. Caller owns the encoded string. */

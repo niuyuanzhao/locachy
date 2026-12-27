@@ -115,6 +115,24 @@ int main(int argc, char **argv)
     for (int i = 0; i < 500 && !gone(sleeper); i++) usleep(10000);
     assert(gone(shell) && gone(sleeper));
     puts("PASS term closed as a window: SIGHUP to its child's process group, term ends with status 0");
+
+    const char movement[] = "\033[9999999999C\033[9999999999B\033[9999999999X";
+    for (size_t i = 0; i < sizeof movement - 1; i++) feed((uint8_t)movement[i]);
+    assert(cx == cols - 1 && cy == rows - 1 && state == ST_NORM);
+    /* A string that never ends holds no memory, and the next escape ends it. */
+    feed(0x1B); feed(']');
+    for (int i = 0; i < 1 << 16; i++) feed('x');
+    assert(state == ST_OSC && osc_n == 1);
+    feed(0x1B); feed('['); feed('H');
+    assert(state == ST_NORM && !cx && !cy);
+    puts("PASS term saturates oversized CSI parameters, and an escape ends an unclosed OSC string");
+
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) _exit(23);
+    int exited;
+    assert(wait_child_grace(child, &exited) == child && WIFEXITED(exited) && WEXITSTATUS(exited) == 23);
+    puts("PASS term's bounded child wait preserves the real exit status");
     setenv("LOCACHY_KEYMAP_TABLE", "/bad-keymap", 1);
     assert(term_main(1, args) == 1);
     unsetenv("LOCACHY_KEYMAP_TABLE");

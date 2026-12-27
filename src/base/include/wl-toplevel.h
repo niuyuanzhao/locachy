@@ -42,8 +42,8 @@ struct wl_toplevel {
  * hooks it needs, each run after the shared handling (NULL: none). A closed
  * window is unlinked, its dialogs' parent cleared, on_closed run, and then
  * its handle destroyed and it freed; keep_closed: closed windows stay as
- * they are (a picture taken of them all once). on_finished replaces
- * destroying the manager (and clearing l->mgr) when it is finished. */
+ * they are (a picture taken of them all once). A finished manager is
+ * destroyed and l->mgr cleared. */
 struct wl_toplevel_ops {
     size_t elem_size;
     int prepend;     /* 1: new windows first; 0: in the order they came */
@@ -56,7 +56,6 @@ struct wl_toplevel_ops {
     void (*on_state)(struct wl_toplevel *t, int was_activated);
     void (*on_done)(struct wl_toplevel *t);
     void (*on_closed)(struct wl_toplevel *t);
-    void (*on_finished)(struct wl_toplevel_list *l);
 };
 
 /* A program's windows: its manager, the first window, and its ops (set

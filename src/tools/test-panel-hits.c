@@ -374,5 +374,35 @@ int main(void)
     assert(base_native_for_block(PANEL_BLOCK_UPDATE, &program, &page));
     assert(strcmp(program, "packages") == 0 && !page && base_native_find(program));
     puts("PASS the update block opens packages");
+
+    /* Locked mode redacts sensitive live status (network/IP, BT, periph, update,
+     * volume, monitor, container sub) while keeping time, battery, keyboard, and rotate. */
+    with_bluetooth = 1;
+    with_sharing = 1;
+    panel_set_locked(1);
+    struct panel_snapshot lock_snap;
+    struct panel_layout lock_lay;
+    panel_snapshot_take(&lock_snap, "locked", "2 frozen", "RAW", 0);
+    assert(lock_snap.locked && !lock_snap.sub[0] && !lock_snap.status_fields.network[0] &&
+           !lock_snap.status_fields.address[0] && !lock_snap.status_fields.bluetooth[0] &&
+           !lock_snap.status_fields.bt_device[0] && !lock_snap.status_fields.periph[0] &&
+           !lock_snap.status_fields.update[0] && lock_snap.status_fields.time[0] &&
+           lock_snap.status_fields.battery[0]);
+    lock_snap.rotate_capable = 1;
+    lock_snap.rotate_on = 1;
+    lock_snap.osk_capable = 1;
+    panel_snapshot_draw(&lock_snap, px, 1920, 36, 1920, 0, &lock_lay);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_TIME) >= 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_BATTERY) >= 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_OSK) >= 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_ROTATE) >= 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_NETWORK) < 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_BLUETOOTH) < 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_PERIPH) < 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_UPDATE) < 0);
+    assert(find(lock_lay.hits, lock_lay.nhits, PANEL_BLOCK_MONITOR) < 0);
+    panel_set_locked(0);
+    with_sharing = 0;
+    puts("PASS locked panel mode redacts sensitive status fields while retaining time, battery, keyboard, and rotate");
     return 0;
 }

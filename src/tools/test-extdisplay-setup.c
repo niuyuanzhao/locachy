@@ -1212,9 +1212,15 @@ static void guest_policy(void)
     CHOICE(-1, 20, NONE, -1); /* stopped by a key: it waits for the person */
     a.countdown_stopped = 0;
     c[1] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_LAN, .peer_id = HOST_A, .seen_at = 5 };
-    CHOICE(1, 11, NOW, 3); /* beside a network session the cable is shown at once */
+    CHOICE(1, 11, NONE, -1); /* an unpaired cable guest never silently hijacks an active session */
+    c[3].requested = 1;
+    CHOICE(1, 11, NONE, -1); /* nor via candidate-request */
+    c[3].requested = 0;
     c[1].link = EXTDISPLAY_LINK_CABLE;
-    CHOICE(1, 11, NONE, -1); /* beside a cable session only a request takes over */
+    CHOICE(1, 11, NONE, -1); /* beside a cable session an unpaired guest cannot hijack either */
+    c[3].requested = 1;
+    CHOICE(1, 11, NONE, -1);
+    c[3].requested = 0;
     c[1].link = EXTDISPLAY_LINK_NONE;
     c[6] = (struct extdisplay_candidate){ .link = EXTDISPLAY_LINK_CABLE, .peer_id = HOST_B, .seen_at = 12 };
     CHOICE(-1, 12, NOW, 6); /* a paired cable host is shown at once, before an earlier guest */

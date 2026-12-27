@@ -29,7 +29,9 @@
  * and the initial create password end with newline on stdin: one line per
  * local socket packet in the UI, or a stream when invoked standalone.
  * Its exit status: 0 done, 1 failed (X said why), 2 cancelled, 3 no or wrong
- * password.
+ * password, 4 partial extraction (D names the destination, W says why).
+ * The archive batch command returns 0 complete, 1 failed, 2 cancelled or
+ * ARCHIVE_BATCH_PARTIAL when some files came out but extraction is incomplete.
  */
 #ifndef LOCACHY_ARCHIVE_PROTO_H
 #define LOCACHY_ARCHIVE_PROTO_H
@@ -50,7 +52,8 @@
 #define ARCHIVE_PREVIEW_DIR ".cache/locachy/archive"
 #define ARCHIVE_LINE 16384         /* a message line at most */
 
-enum { WORKER_DONE, WORKER_FAILED, WORKER_CANCELLED, WORKER_NO_PASSWORD };
+enum { WORKER_DONE, WORKER_FAILED, WORKER_CANCELLED, WORKER_NO_PASSWORD, WORKER_PARTIAL };
+enum { ARCHIVE_BATCH_PARTIAL = 3 };
 
 #ifndef N_
 #define N_(s) (s)

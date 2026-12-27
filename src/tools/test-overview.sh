@@ -225,12 +225,15 @@ check "typing two: only First: two ($(blobs 1); second screen: $(blobs 2))" "[ \
 keys x
 shot 0.5
 check "twox: no window left ($(blobs 1))" "[ \"\$(count 1)\" = 0 ]"
-keys Escape
+keys Ctrl+bracketleft
 shot 0.5
-check "Esc clears the search: all three again, still up" "up && [ \"\$(count 1)\" = 3 ]"
-keys Escape
+check "Ctrl+[ leaves the search unchanged" "up && [ \"\$(count 1)\" = 0 ]"
+keys Alt+Escape
+shot 0.5
+check "Alt+Esc clears the search: all three again, still up" "up && [ \"\$(count 1)\" = 3 ]"
+keys Alt+Escape
 sleep 0.5
-check "Esc again: it ends" "! up"
+check "Alt+Esc again: it ends" "! up"
 
 echo "== 4. Super+W again"
 keys Super+w

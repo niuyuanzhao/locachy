@@ -26,6 +26,7 @@
 #endif
 
 #include "base.h"
+#include "net-util.h"
 #include "extdisplay-broker.h"
 #include "file-io.h"
 
@@ -50,20 +51,6 @@ static void add_attribute(struct request *r, unsigned short type, const void *da
     a->rta_len = (unsigned short)RTA_LENGTH(length);
     memcpy(RTA_DATA(a), data, length);
     r->header.nlmsg_len = NLMSG_ALIGN(r->header.nlmsg_len) + RTA_ALIGN(a->rta_len);
-}
-
-int nl_open(unsigned groups)
-{
-    struct sockaddr_nl local = { .nl_family = AF_NETLINK, .nl_groups = groups };
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    if (bind(fd, (struct sockaddr *)&local, sizeof local) < 0) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return -1;
-    }
-    return fd;
 }
 
 /* Walks the replies to request r. visit returns <0 to stop with an
@@ -324,18 +311,12 @@ int listener_open(int netns, int home_ns, const struct extdisplay_endpoint *link
     *stranded = 0;
     if (link->ifindex <= 0 || !IN6_IS_ADDR_LINKLOCAL(&link->address)) { errno = EINVAL; return -1; }
     if (netns >= 0 && setns(netns, CLONE_NEWNET) < 0) return -1;
-    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
     const struct sockaddr_in6 address = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
                                           .sin6_addr = link->address, .sin6_scope_id = (unsigned)link->ifindex };
+    int fd = base_net_listen((const struct sockaddr *)&address, sizeof address, link->ifindex, EXTDISPLAY_BROKER_SLOTS);
     *stranded = netns >= 0 && setns(home_ns, CLONE_NEWNET) < 0;
-    if (!*stranded && fd >= 0 &&
-        setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &link->ifindex, sizeof link->ifindex) == 0 &&
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) == 0 &&
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0 &&
-        bind(fd, (const struct sockaddr *)&address, sizeof address) == 0 && listen(fd, EXTDISPLAY_BROKER_SLOTS) == 0) return fd;
-    int error = errno;
-    if (fd >= 0) close(fd);
-    errno = error;
+    if (!*stranded) return fd;
+    base_close(fd);
     return -1;
 }
 
@@ -393,31 +374,14 @@ int nl_drain_events(int nl, int ifindex, unsigned mask)
     }
 }
 
-int valid_ifname(const char *name)
-{
-    size_t n = strlen(name);
-    return n > 0 && n < IFNAMSIZ && strcmp(name, ".") && strcmp(name, "..") &&
-           strspn(name, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-") == n;
-}
-
 /* The driver bound to the interface's parent device. Virtual devices have
  * none and are never candidates; a test build lets them stand in for
  * hardware through their ethtool driver name (the fixture veth). */
 int sysfs_driver(const char *name, char *driver, size_t size)
 {
-    char path[PATH_MAX], target[PATH_MAX];
-    ssize_t n;
-    if (!valid_ifname(name)) return -1;
-    snprintf(path, sizeof path, "/sys/class/net/%s/device/driver", name);
-    n = readlink(path, target, sizeof target - 1);
-    if (n > 0) {
-        target[n] = 0;
-        const char *base = base_path_name(target);
-        if (strlen(base) >= size) return -1;
-        strcpy(driver, base);
-        return 0;
-    }
+    if (base_net_sysfs_driver(name, driver, size) == 0) return 0;
 #ifdef EXTDISPLAY_BROKER_TEST_DRIVER
+    if (!base_net_ifname_valid(name)) return -1;
     struct ethtool_drvinfo info = { .cmd = ETHTOOL_GDRVINFO };
     struct ifreq request = { 0 };
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -437,7 +401,7 @@ int sysfs_driver(const char *name, char *driver, size_t size)
 int sysfs_ifindex(const char *name)
 {
     long long v;
-    return valid_ifname(name) && base_read_attr_ll("/sys/class/net", name, "ifindex", &v) == 0 &&
+    return base_net_ifname_valid(name) && base_read_attr_ll("/sys/class/net", name, "ifindex", &v) == 0 &&
            v > 0 && v <= INT_MAX ? (int)v : -1;
 }
 

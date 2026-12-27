@@ -99,7 +99,6 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define keys_set_locks test_keys_set_locks
 #define keys_caps_owner test_keys_caps_owner
 #define keys_set_caps test_keys_set_caps
-#define keys_sync test_keys_sync
 #define keys_lend test_keys_lend
 #define keys_take_back test_keys_take_back
 #define pointer_lend test_pointer_lend
@@ -168,7 +167,6 @@ int keys_locks(void) { return 0; }
 void keys_set_locks(int locks) { (void)locks; }
 void keys_caps_owner(int on) { (void)on; }
 void keys_set_caps(int on) { (void)on; }
-int keys_sync(int *fds, int *n, int max) { (void)fds; (void)max; *n = 0; return 0; }
 int keys_lend(int *fds, int max) { (void)fds; (void)max; return 0; }
 void keys_take_back(const int *fds, int n) { (void)fds; (void)n; }
 int *pointer_lend(size_t *n, char (*paths)[POINTER_PATH], size_t max) { (void)paths; (void)max; *n = 0; return NULL; }
@@ -185,6 +183,7 @@ void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; if (size) why[0] = 0; return -1; }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }

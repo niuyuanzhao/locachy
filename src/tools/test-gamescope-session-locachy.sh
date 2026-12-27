@@ -77,6 +77,7 @@ if grep -qE 'QT_QPA_PLATFORM_THEME=kde|kwriteconfig6|board_name|STEAM_ENABLE_FAN
 fi
 grep -qF 'read -r -t 30 response_x_display response_wl_display' "$gs"
 grep -qF -- '--force-composition-rotation' "$gs"
+grep -qF '${GAMESCOPE_ARGS:-}' "$gs"
 grep -qF 'exec gamescope "${gamescope_extra[@]}"' "$gs"
 grep -qF 'mktemp -p "$XDG_RUNTIME_DIR" .gamescope-environment.XXXXXX' "$gs"
 grep -qF 'mv -f -- "$env_tmp" "$XDG_RUNTIME_DIR/gamescope-environment"' "$gs"

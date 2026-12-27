@@ -229,7 +229,9 @@ int main(int argc, char **argv)
     assert(pipe(pipe_fds) == 0);
     char name[64];
 
-    /* US: what keys.c typed before there were tables, key for key. */
+    /* US, by evdev code from KEY_RESERVED to KEY_SPACE; no character where a NUL is. */
+    static const char normal[] = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+    static const char shifted[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
     assert(make("us") == 0);
     for (int code = 1; code < (int)sizeof normal - 1; code++) {
         assert(tap(code) == (unsigned char)normal[code]);

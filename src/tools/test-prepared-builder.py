@@ -598,11 +598,9 @@ class PreparedBuilder(m.LocalBuild):
                               capture_output=True, text=True, timeout=LIMIT)
 
     def test_build_root_never_runs_the_hosts_own_pacman_hooks(self):
-        """Every build root hides etc/pacman.d/hooks (the host's transaction
-        guard, boot image and rebuild hooks): a build's own pacman (pikaur
-        installing build dependencies) must not take the host's package
-        domain or rebuild the host. Only a prepared root also hides the
-        packages' hooks."""
+        """Every build root hides both etc/pacman.d/hooks and usr/share/libalpm/hooks:
+        a build's own pacman must not take the host's package domain, rebuild the
+        host, or execute package ALPM hooks as chroot root."""
         self.sealed_validation_fixture()
         self.command('chroot', 'printf "chroot %s\\n" "$*" >>"$TEST_LOG"')
         run = subprocess.run(['bash', str(self.script), '--run', 'true'], env=self.env,
@@ -611,9 +609,11 @@ class PreparedBuilder(m.LocalBuild):
         calls = self.log.read_text().splitlines()
         root = self.bdir / 'run/root'
         hidden = f'mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs {root}/etc/pacman.d/hooks'
+        alpm_hidden = f'mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs {root}/usr/share/libalpm/hooks'
         self.assertIn(hidden, calls)
+        self.assertIn(alpm_hidden, calls)
         self.assertLess(calls.index(hidden), next(i for i, c in enumerate(calls) if c.startswith('chroot ')))
-        self.assertFalse(any(c.endswith(f'{root}/usr/share/libalpm/hooks') for c in calls))
+        self.assertLess(calls.index(alpm_hidden), next(i for i, c in enumerate(calls) if c.startswith('chroot ')))
 
     def test_one_base_stage_then_every_stage_on_its_read_only_view(self):
         """The real wrapper as a batch's workers run it. --prepare-base: its root
@@ -1037,7 +1037,7 @@ class PreparedBuilder(m.LocalBuild):
                                 env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.log.read_text()
-        self.assertIn('git clone -q --depth=1 https://aur.archlinux.org/pikaur.git', calls)
+        self.assertIn('git clone -q --depth=1 -- https://aur.archlinux.org/pikaur.git', calls)
         self.assertIn('pacman -U --noscriptlet --noconfirm --asdeps', calls)
         self.assertIn('pikaur -P -w --noedit --noconfirm', calls)
         self.assertTrue((self.handover / 'patched-pkg-1-1-x86_64.pkg.tar.zst').is_file())

@@ -82,7 +82,6 @@
 #define ACCENT          theme_rgb(THEME_ACCENT, 0x80C0FF)
 #define ACCENT_TEXT     theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ON_ACCENT       theme_rgb(THEME_ON_ACCENT, 0x101820)
-#define DIM             theme_rgb(THEME_DIM, 0x808890)
 #define ERROR           theme_rgb(THEME_ERROR, 0xFF9090)
 #define PANE            theme_rgb(THEME_OUTPUT, 0x05080C)
 #define BAR             theme_rgb(THEME_PANEL, 0x304860)
@@ -153,14 +152,12 @@ static void tell(int error, const char *fmt, ...)
     notice_error = error;
 }
 static void wipe_secrets(void) { explicit_bzero(secret, sizeof secret); explicit_bzero(first_secret, sizeof first_secret); }
-static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
 static void on_signal(int sig) { interrupted = sig; }
 static void restore(void)
 {
-    wipe_secrets();
-    explicit_bzero(child.input, sizeof child.input);
+    wipe_secrets(); explicit_bzero(child.input, sizeof child.input);
     base_console_restore(console_fd, console_kb);
-    close_fd(&lock_fd);
+    base_close(lock_fd); lock_fd = -1;
 }
 /* Never unlink a held lock: another process could otherwise lock a new inode. */
 static int session_lock(void)
@@ -567,7 +564,6 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
 {
     (void)arg;
     if (handed_screen) return;
-    textsel_frame();
     if (area.rows < 4 || area.cols < 20) {
         screen_text(area.col + 1, area.row, _("Enlarge the Rescue window. Ctrl+Q exits with cleanup."), ERROR, BG);
         return;
@@ -638,12 +634,6 @@ static void closed_row(int i, struct ui_rect area, int selected, int focused, vo
     ui_put_fit(area.col + 2, area.row, _(items[i]), area.cols - 2, 1, selected ? ACCENT_TEXT : FG, selected ? BAR : BG);
 }
 
-static void rescue_post_paint(struct ui_app *app, void *arg)
-{
-    (void)app; (void)arg;
-    if (!session_closed && !handed_screen) textsel_draw(ON_ACCENT, ACCENT);
-}
-
 static void sync_app(struct ui_app *app, void *arg)
 {
     (void)arg;
@@ -652,6 +642,7 @@ static void sync_app(struct ui_app *app, void *arg)
     app->nextra_fds = child.pid ? base_child_pollfds(&helper, child_fds, &app->timeout_ms) : 0;
     if (child.pid && helper.phase == BC_DONE) app->timeout_ms = 20;
     app->pane_visible = !session_closed && !handed_screen;
+    app->pane_textsel = app->pane_visible && !exiting;
     app->draw_body = session_closed ? NULL : draw_body_cb;
     app->header_rows = session_closed ? 3 : 0;
     app->list_count = session_closed ? 3 : NACTIONS;
@@ -685,17 +676,11 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
     if (ev == UI_APP_EV_SHOWN) return UI_APP_REDRAW;
     if (ev == UI_APP_EV_CANCEL) { textsel_clear(); return UI_APP_REDRAW; }
     if (exiting) return UI_APP_CONT;
-    if (ev == UI_APP_EV_POINTER && ptr && ptr->event) {
-        const struct pointer_event *e = ptr->event;
-        if (session_closed) return UI_APP_CONT;
-        if (e->cancelled) { textsel_pointer(e, 0); return UI_APP_REDRAW; }
-        if (e->wheel) {
-            if (index == HIT_STATUS) status_scroll -= e->wheel * 3;
-            else app->list_sel = base_clamp(app->list_sel - e->wheel, 0, NACTIONS - 1);
-            return UI_APP_REDRAW;
-        }
-        return textsel_pointer_copy(e, index == HIT_STATUS, rescue_copy_notice, NULL) != TEXTSEL_NONE ?
-               UI_APP_REDRAW : UI_APP_CONT;
+    if (ev == UI_APP_EV_POINTER && ptr && ptr->event && !session_closed && ptr->event->wheel) {
+        int wheel = ptr->event->wheel;
+        if (index == HIT_STATUS) status_scroll -= wheel * 3;
+        else app->list_sel = base_clamp(app->list_sel - wheel, 0, NACTIONS - 1);
+        return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_BUTTON) { key = index; mods = 0; }
     else if (ev != UI_APP_EV_KEY && ev != UI_APP_EV_ACTIVATE) return UI_APP_CONT;
@@ -836,14 +821,11 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
     int act = key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META | KEYS_CTRL));
     if (ev == UI_APP_EV_BUTTON && key == RESCUE_BTN_HELP) { help_cb(NULL); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
     if (act == ACT_COPY || (plain && (key == 'a' || key == 'f'))) {
-        if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0]) textsel_copy_to_notice(0, ssh, &rescue_notice);
-        else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0]) textsel_copy_to_notice(0, state.fingerprint, &rescue_notice);
-        else {
-            char *t = textsel_get();
-            if (t && t[0]) textsel_copy_to_notice(0, t, &rescue_notice);
-            else tell(0, "%s", _("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."));
-            free(t);
-        }
+        if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0])
+            textsel_copy_to_notice(0, ssh, &rescue_notice);
+        else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0])
+            textsel_copy_to_notice(0, state.fingerprint, &rescue_notice);
+        else return ui_app_copy_pane(app);
         return UI_APP_REDRAW;
     }
     if (key == K_PGUP || key == K_PGDN) { ui_pane_key(&output_pane, key, mods); return UI_APP_REDRAW; }
@@ -881,12 +863,11 @@ int main(void)
         .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
         .focus = UI_FOCUS_LIST, .notice_buf = &rescue_notice, .help = { _("Rescue keys"), rescue_keys },
         .on_tick = rescue_on_tick, .on_event = rescue_on_event, .on_quit = rescue_on_quit,
-        .on_sync = sync_app, .post_paint = rescue_post_paint,
+        .on_sync = sync_app, .pane_select_hit = HIT_STATUS,
+        .pane_no_selection = N_("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."),
     };
     ui_app_run(&rescue_app);
     ui_log_dispose(&output_log);
-    wipe_secrets(); textsel_clear();
-    pointer_release(); keys_release(); screen_release();
-    keys_leds(0); restore();
+    textsel_clear(); pointer_release(); keys_release(); screen_release(); keys_leds(0); restore();
     return 0;
 }

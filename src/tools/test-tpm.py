@@ -45,6 +45,9 @@ class Tpm(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="tpm-test-")
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        target = mock.patch.object(tpm.lsys, "BOOT_TARGET", root / "boot-target")
+        target.start()
+        self.addCleanup(target.stop)
         self.vars = {"SetupMode": b"\x00", "SecureBoot": b"\x01", "db": signature_list([THEIRS, OURS])}
         cert = root / "db.pem"
         cert.write_text("-----BEGIN CERTIFICATE-----\n" + base64.b64encode(OURS).decode() +
@@ -110,8 +113,18 @@ class Tpm(unittest.TestCase):
         elif command[:2] == ["blkid", "-U"]:
             dev = {u: d for d, u in DISKS.items()}[command[2]]
             out = "" if dev in self.absent else dev + "\n"
+        elif command == [tpm.lsys.TPM_TOOL, "status", "--json"]:
+            out = json.dumps({"enrolled": {"/dev/root": [{"pcrs": [7], "signed_pcrs": [11]}]}})
         elif command[:2] == ["cryptsetup", "luksDump"]:
             out = json.dumps({"keyslots": {"0": {}}, "tokens": {}})
+        elif command[:2] == ["cryptsetup", "luksAddKey"] and not failed:
+            dev = command[-2]
+            uuid = DISKS[dev]
+            request = tpm.pending_request()
+            if request and uuid in request["devices"]:
+                key = tpm.PENDING / request["devices"][uuid]
+                self.assertEqual(ram[-1].decode("utf-8"), key.read_text())
+                self.pending_slots.add((dev, key.read_text()))
         elif command[0] == "systemd-cryptenroll" and "--password" in command and not failed:
             # The key and its association must already be durable when a
             # command can change the header (or die after doing so).
@@ -247,7 +260,8 @@ class Tpm(unittest.TestCase):
         boot.write_text("fixture")
         self.patch("LOCACHY_BOOT", boot)
         self.failing.add(str(boot))
-        writer = ["bash", "-c", '. "$1" && locachy_boot_target', "locachy-tpm", str(tpm.RC_LIBRARY)]
+        tpm.lsys.BOOT_TARGET.write_text("release=fixture\nuki=/efi/test.efi\nkexec=1\n")
+        writer = [tpm.lsys.TPM_TOOL, "status", "--json"]
         for command in (["enroll", "--passphrase-stdin", "/dev/root"], ["clear", "/dev/root"]):
             self.calls.clear()
             with self.subTest(command=command), \
@@ -266,7 +280,10 @@ class Tpm(unittest.TestCase):
         self.assertIn(writer, [c for c, _ in self.calls])
         # A failing writer fails the command too, with the image made.
         self.failing.discard(str(boot))
-        self.failing.add("bash")
+        self.addCleanup(setattr, tpm.lsys, "BOOT_TARGET", tpm.lsys.BOOT_TARGET)
+        tpm.lsys.BOOT_TARGET = Path(self.tmp.name) / "target-directory"
+        tpm.lsys.BOOT_TARGET.mkdir()
+        self.assertIn("kexec=0", (Path(self.tmp.name) / "boot-target").read_text())
         self.calls.clear()
         with mock.patch.object(sys, "argv", ["locachy-tpm", "clear", "/dev/root"]), \
                 mock.patch.object(tpm.os, "geteuid", lambda: 0), self.quiet():
@@ -320,13 +337,14 @@ class Tpm(unittest.TestCase):
         self.assertEqual(pending.stat().st_mode & 0o777, 0o700)
         request = json.loads((pending / "request.json").read_text())
         self.assertEqual(sorted(request["devices"]), sorted(DISKS.values()))
-        added = [(c, env) for c, env in self.commands("systemd-cryptenroll") if "--password" in c]
-        self.assertEqual([c[-1] for c, _ in added], ["/dev/root", "/dev/swap"])
+        added = [(c, env) for c, env in self.commands("cryptsetup") if c[1] == "luksAddKey"]
+        self.assertEqual([c[-2] for c, _ in added], ["/dev/root", "/dev/swap"])
         for c, env in added:
-            key = pending / request["devices"][DISKS[c[-1]]]
+            key = pending / request["devices"][DISKS[c[-2]]]
             self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(env, {"NEWPASSWORD": key.read_text()})
+            self.assertEqual(env, {})
             self.assertIn(b"pass phrase", self.passwords)
+            self.assertIn(key.read_bytes(), self.passwords)
             self.assertEqual(len(key.read_text()), 64)
         self.calls.clear()
 
@@ -389,8 +407,8 @@ class Tpm(unittest.TestCase):
         self.failing = {"--unlock-tpm2-device=auto", "enroll-keys"}
         with self.quiet(), mock.patch.object(tpm.getpass, "getpass", lambda prompt: "typed"):
             self.assertEqual(tpm.cmd_secure_boot(args), 1)
-        added = [env for c, env in self.commands("systemd-cryptenroll") if "--password" in c]
-        self.assertTrue(all("PASSWORD" not in env for env in added))
+        added = [env for c, env in self.commands("cryptsetup") if c[1] == "luksAddKey"]
+        self.assertTrue(added and all("PASSWORD" not in env and "NEWPASSWORD" not in env for env in added))
         self.assertIn(b"typed", self.passwords)
         self.assertFalse(tpm.PENDING.exists())
 
@@ -519,11 +537,11 @@ class Tpm(unittest.TestCase):
         self.assertEqual(self.pending_slots, set())
 
     def test_interrupted_prepare_reuses_the_key_and_does_not_add_a_second_slot(self):
-        # Stop after the header changed, before systemd-cryptenroll returned.
+        # Stop after the header changed, before cryptsetup luksAddKey returned.
         real_run = self.run_command
         def interrupted(command, **kwargs):
             result = real_run(command, **kwargs)
-            if "--password" in command:
+            if command[:2] == ["cryptsetup", "luksAddKey"]:
                 raise OSError("interrupted after adding the key")
             return result
         with mock.patch.object(tpm.subprocess, "run", interrupted), \
@@ -535,7 +553,7 @@ class Tpm(unittest.TestCase):
         self.calls.clear()
         tpm.prepare_pending(["/dev/root"], {"/dev/root": ("passphrase", "pw")})
         self.assertEqual(key.read_text(), text)
-        self.assertFalse(any("--password" in c for c, _ in self.commands("systemd-cryptenroll")))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "luksAddKey"] for c, _ in self.commands("cryptsetup")))
         self.assertEqual(self.pending_slots, {("/dev/root", text)})
 
     def test_failed_atomic_request_save_preserves_the_old_request_and_no_header_changes(self):
@@ -552,7 +570,7 @@ class Tpm(unittest.TestCase):
         with mock.patch.object(tpm.os, "replace", fail_request), self.assertRaisesRegex(OSError, "cannot replace"):
             tpm.prepare_pending(["/dev/swap"], {"/dev/swap": ("passphrase", "pw")})
         self.assertEqual((tpm.PENDING / "request.json").read_text(), before)
-        self.assertFalse(any("--password" in c for c, _ in self.commands("systemd-cryptenroll")))
+        self.assertFalse(any(c[:2] == ["cryptsetup", "luksAddKey"] for c, _ in self.commands("cryptsetup")))
         # The unassociated key was never used; reuse it after the retry.
         key = tpm.PENDING / (DISKS["/dev/swap"] + ".key")
         text = key.read_text()
@@ -654,6 +672,57 @@ class Tpm(unittest.TestCase):
         self.assertTrue(st["bound_own_keys"] and st["secure_boot_own"])
         self.assertFalse(st["pending"] or st["refused"])
         self.assertNotIn("pin", out.getvalue())
+
+    def test_tpm12_rolls_back_only_one_unambiguous_new_slot(self):
+        dev = "/dev/root"
+        old_slots = {"0", "4"}
+        real_run = self.run_command
+        self.patch("clear_device_tpm", lambda dev: None)
+        self.patch("tpm12_seal_secret", lambda dev, key, pcrs: b"sealed")
+        for added, remove_fails, message in (
+            ({"3"}, False, "cryptsetup token import failed"),
+            ({"3"}, True, "cryptsetup token import failed.*could not remove new LUKS2 keyslot 3.*exit status 1"),
+            ({"3", "7"}, False, r"before: \['0', '4'\], after: \['0', '3', '4', '7'\]"),
+            (set(), False, r"before: \['0', '4'\], after: \['0', '4'\]"),
+        ):
+            slots = old_slots.copy()
+            removed, imported = [], []
+
+            def run(command, **kwargs):
+                action = command[1]
+                if action == "luksDump":
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps({"keyslots": dict.fromkeys(slots),
+                                                                                  "tokens": {}}))
+                if action == "luksAddKey":
+                    self.assertIn("--disable-external-tokens", command)
+                    slots.update(added)
+                    return real_run(command, **kwargs)
+                if action == "token":
+                    imported.append(json.loads(kwargs["input"])["keyslots"])
+                    return types.SimpleNamespace(returncode=1)
+                if action == "luksKillSlot":
+                    [fd] = kwargs["pass_fds"]
+                    self.assertEqual(command[command.index("--key-file") + 1], f"/proc/self/fd/{fd}")
+                    self.assertEqual(os.read(fd, 4096), b"pw")  # fresh pipe, not the pipe consumed by luksAddKey
+                    self.assertTrue(kwargs["check"])
+                    self.assertEqual(command[-2:], [dev, "3"])
+                    removed.append(command[-1])
+                    if remove_fails:
+                        raise tpm.subprocess.CalledProcessError(1, command)
+                    slots.remove(command[-1])
+                    return types.SimpleNamespace(returncode=0)
+                self.fail(f"unexpected command: {command}")
+
+            with self.subTest(added=added, remove_fails=remove_fails), \
+                    mock.patch.object(tpm.subprocess, "run", run), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    tpm.enroll_tpm12(dev, "/dev/tpm1", "pw", [0])
+                self.assertIn(f"TPM unlocking is now off for {dev}; the recovery passphrase still works",
+                              err.getvalue())
+                self.assertEqual(imported, [["3"]] if len(added) == 1 else [])
+                self.assertEqual(removed, ["3"] if len(added) == 1 else [])
+                self.assertEqual(slots, old_slots | (set() if removed and not remove_fails else added))
 
     def test_tpm12_token_records_the_tpm_that_sealed_and_no_env_picks_it(self):
         """The unseal plugin must open the TPM enrollment sealed with: the

@@ -59,7 +59,6 @@ enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
  * are looked up. */
 #define BROKER_WIRELESS_DIR "/sys/class/net"
 #endif
-#define BROKER_RECORDS_DIR BROKER_PEERS_DIR "/peers"
 #define HWADDR_MAX 32
 
 /* extdisplay-broker-net.c */
@@ -74,7 +73,6 @@ struct link_info {
     int perm_len;
 };
 
-int nl_open(unsigned groups);
 /* Qualifying link-local LAN endpoints in ascending ifindex, each marked
  * wired or wireless from sysfs; the wireless ones only with wireless set.
  * Returns count or -1. */
@@ -101,16 +99,10 @@ int nl_default_route(int nl);
 enum { NL_EV_LINK = 1, NL_EV_ADDRESS = 2, NL_EV_CARRIER_LOST = 4 };
 int nl_drain_events(int nl, int ifindex, unsigned mask);
 
-/* The identity that names a device whatever its name or namespace: its
- * permanent hardware address (or the current one when it has none) and the
- * sysfs path of its parent device ("-" for a virtual device). */
-struct identity {
-    char address[3 * HWADDR_MAX];
-    char device[512];
-};
 int sysfs_driver(const char *name, char *driver, size_t size);
 int sysfs_ifindex(const char *name);
-int valid_ifname(const char *name);
+/* What names a device whatever its name or namespace: its permanent hardware
+ * address, or the current one when it has none. */
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
 
 /* extdisplay-broker-pump.c

@@ -30,14 +30,12 @@ defs=(-DJOBS_DIR="\"$t/jobs\"" -DJOBS_CGROUP="\"$t/cgroup\"" -DJOBS_PROC="\"$t/p
 . "$src/tools/base-library.sh"
 base_for_tests "$out/base-lib" || exit 1
 read -r -a base_link <<<"$BASE_TEST_LINK"
-read -r -a crypto_cflags <<<"$(pkg-config --cflags libcrypto)"
-read -r -a crypto_libs <<<"$(pkg-config --libs libcrypto)"
 cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" -I"$src/tools"
     "${defs[@]}")
-"${cc[@]}" "${crypto_cflags[@]}" "$src/progs/locachy-jobs.c" \
-    "${base_link[@]}" "${crypto_libs[@]}" -o "$out/locachy-jobs" || exit 1
-"${cc[@]}" "${crypto_cflags[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
-    "$src/progs/locachy-jobs.c" "${base_link[@]}" "${crypto_libs[@]}" -o "$out/locachy-jobs-san" || exit 1
+"${cc[@]}" "$src/progs/locachy-jobs.c" \
+    "${base_link[@]}" -o "$out/locachy-jobs" || exit 1
+"${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "$src/progs/locachy-jobs.c" "${base_link[@]}" -o "$out/locachy-jobs-san" || exit 1
 "${cc[@]}" "$src/tools/test-jobs.c" "${base_link[@]}" -o "$out/test-jobs" || exit 1
 
 inner='
@@ -186,6 +184,7 @@ check "fw-device-import is taken" accept fw-device-import sample-pkg.1 "$rom"
 check "fw-device-check is taken" accept fw-device-check sample-pkg.1
 check "fw-device-flash is taken" accept fw-device-flash sample-pkg.1 variant_2-a
 check "the boot image is taken" accept boot
+check "the first batch of jobs ran" idle
 check "a BIOS setting is taken, its value may start with -" accept bios-set Boot.Order -1
 check "direct NVIDIA MUX is taken" accept gpu-graphics-mux discrete
 check "discrete GPU disable is taken" accept gpu-graphics-dgpu off

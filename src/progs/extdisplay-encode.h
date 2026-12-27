@@ -1,9 +1,11 @@
 /*
- * Low-latency H.264 / HEVC Annex-B video encoder for the Linux extended
- * display sender (progs/extdisplay-sender.c). Prefers GPU hardware encoding
- * (VA-API / NVENC) when usable and falls back to software (libx264 / libx265)
- * with zero B-frames, inline parameter sets on every IDR, and guaranteed
- * 4-byte (00 00 00 01) Annex-B NAL start codes for extdisplay-decode.c.
+ * Low-latency H.264 / HEVC Annex-B video encoder of the extended display's
+ * sender (progs/extdisplay-sender.c), with a thread of its own: a picture is
+ * given, and its packet taken when the descriptor says so. It encodes on the
+ * GPU the pictures are on (VA-API, NVENC), without the CPU touching a pixel,
+ * else on another one or in software (libx264, libx265). No B-frames, no queue,
+ * parameter sets inline on every IDR, and 4-byte (00 00 00 01) start codes for
+ * extdisplay-decode.c.
  */
 #ifndef LOCACHY_EXTDISPLAY_ENCODE_H
 #define LOCACHY_EXTDISPLAY_ENCODE_H
@@ -12,8 +14,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 struct extdisplay_encoder;
+struct wl_dmabuf; /* wl-capture.h */
 
 enum extdisplay_enc_backend {
     EXTDISPLAY_ENC_VAAPI,
@@ -28,9 +32,8 @@ struct extdisplay_encode_cfg {
     uint32_t width;
     uint32_t height;
     uint32_t fps;
-    uint32_t bitrate_kbps;       /* 0 -> extdisplay_encode_kbps */
     int software_only;           /* 1 -> skip hardware probes (deterministic tests / fallback) */
-    const char *device;          /* the render node to encode on (VA-API); NULL -> the first that works */
+    dev_t device;                /* the GPU the pictures are on (wl_capture.device); 0: in memory */
 };
 
 /* Reduce cfg's size (even, its proportions kept; only a side below
@@ -41,22 +44,48 @@ void extdisplay_encode_fit(struct extdisplay_encode_cfg *cfg);
 /* The bit rate for cfg's size, rate and codec: 4 to 200 Mb/s. */
 uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg);
 
+/* A picture, upright: XRGB8888 at px (stride_px pixels a row, and 16 bytes past
+ * the last readable, as swscale wants), or one of a capture's buffers, whichever
+ * kind that is (dma). Of another size than the stream's it is scaled to it. */
+struct extdisplay_picture {
+    int w, h;
+    const uint32_t *px;
+    int stride_px;
+    const struct wl_dmabuf *dma;
+};
+
+/* One access unit of picture tag. encode_us: from the picture's turn to its packet. */
+struct extdisplay_packet {
+    const uint8_t *data;
+    size_t len;
+    uint64_t tag;
+    int key;
+    int64_t encode_us;
+};
+
 /* Create an encoder matching cfg, which must already fit (extdisplay_encode_fit).
  * Returns the chosen backend, or -1 with reason in err. */
 int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg,
                            struct extdisplay_encoder **out,
                            char *err, size_t err_size);
 
-/* Encode one upright XRGB8888 (stride_px in 32-bit pixels) frame into a single
- * 4-byte Annex-B access unit owned by enc (valid until the next encode/close).
- * force_idr=1 requests an immediate IDR frame carrying parameter sets.
- * Returns 1 if an access unit is produced (*out_data / *out_len set),
- * 0 if buffered without output, or -1 on fatal encode error. */
-int extdisplay_encode_frame(struct extdisplay_encoder *enc,
-                            const uint32_t *xrgb_px, int stride_px,
-                            int force_idr,
-                            const uint8_t **out_data, size_t *out_len);
+/* Give a picture; the first, and one with force_idr, becomes an IDR. Returns at
+ * once: 1 taken, 0 busy (one is being encoded, or its packet waits: try after
+ * it), -1 failed. The picture stays the encoder's until the packet with its tag
+ * was taken, or the encoder closed. */
+int extdisplay_encode_submit(struct extdisplay_encoder *enc, const struct extdisplay_picture *picture,
+                             int force_idr, uint64_t tag);
+/* Readable while a packet, or a failure, waits. */
+int extdisplay_encode_fd(const struct extdisplay_encoder *enc);
+/* 1 and the packet, valid until the next one is taken; 0 none yet; -1 failed: the
+ * log says why, and only closing is left. A dma-buf that this GPU cannot even be
+ * read from ends so too: capture into memory then (no wl_capture_dmabuf). */
+int extdisplay_encode_take(struct extdisplay_encoder *enc, struct extdisplay_packet *packet);
+/* Whether the last packet's picture never passed through the CPU; before the first
+ * packet, whether a dma-buf of cfg->device will not. */
+int extdisplay_encode_zero_copy(const struct extdisplay_encoder *enc);
 
+/* With a picture under way, waits for it. NULL is fine. */
 void extdisplay_encode_close(struct extdisplay_encoder *enc);
 
 #endif /* LOCACHY_EXTDISPLAY_ENCODE_H */

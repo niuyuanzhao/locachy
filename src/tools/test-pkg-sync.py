@@ -443,8 +443,8 @@ class Sync(unittest.TestCase):
             is_git_tracked=lambda path: path == str(git_dir),
             effective_recipe=lambda name, baseline, records: baseline,
             prepare_git_candidate=prepare,
-            activate_git_candidate=lambda lock, name, baseline, records: events.append(("activate", lock, name, baseline, records)),
-            validate_git_candidate=lambda lock, name, baseline, records: events.append(("validate", lock, name, baseline, records)),
+            _activate_git_lock=lambda name, records, info: events.append(("activate", info, name, records)),
+            validate_git_candidate=lambda lock, name, baseline, records: events.append(("validate", lock, name, baseline, records)) or lock,
         )
         self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
 
@@ -458,8 +458,8 @@ class Sync(unittest.TestCase):
         lock = Path(self.root / "lock.json")
         self.assertEqual(events, [
             ("prepare", "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
-            ("activate", lock, "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
             ("validate", lock, "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
+            ("activate", lock, "git-pkg", pkg.LOCAL_RECORDS),
             ("build", [pkg.BUILD_TOOL, "-i", "--local", "git-pkg"], False),
         ])
         events.clear()
@@ -582,7 +582,7 @@ class Sync(unittest.TestCase):
             is_git_tracked=lambda path: path == str(git_dir),
             effective_recipe=lambda name, baseline, rec: (_ for _ in ()).throw(FakeUpstreamError("no active recipe")),
             prepare_git_candidate=lambda name, baseline, rec, *, net=None: events.append(("prepare", name)) or Path(self.root / "lock.json"),
-            activate_git_candidate=lambda lock, name, baseline, rec: events.append(("activate", name)),
+            _activate_git_lock=lambda name, rec, info: events.append(("activate", name)),
             validate_git_candidate=lambda lock, name, baseline, rec: events.append(("validate", name)),
         )
         self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
@@ -592,8 +592,8 @@ class Sync(unittest.TestCase):
         self.assertEqual(pkg.install_missing(["gamescope-session-locachy"], {}, {"base"}), 0)
         self.assertEqual(events, [
             ("prepare", "gamescope-session-locachy"),
-            ("activate", "gamescope-session-locachy"),
             ("validate", "gamescope-session-locachy"),
+            ("activate", "gamescope-session-locachy"),
             ("build", [pkg.BUILD_TOOL, "-i", "--local", "gamescope-session-locachy"], False),
         ])
 
@@ -834,7 +834,7 @@ class VulkanDriver(unittest.TestCase):
             self.assertEqual(dep, {"libva", "intel-media-driver", "mesa"})
         with mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: ["intel-media-driver"]):
             with mock.patch.object(pkg, "local_packages", lambda db: {"ffmpeg": "1"}):
-                with mock.patch.object(pkg, "declared_missing", lambda h: []):
+                with mock.patch.object(pkg, "_missing_targets", lambda h: ([], [])):
                     calls = []
                     with mock.patch.object(pkg, "run_pacman", lambda cmd: calls.append(cmd) or True):
                         self.assertEqual(pkg.install_planned_missing([("host", "missing", "intel-media-driver", "", "GPU package for this machine (gpu-drivers.json)")], {}), 0)
@@ -1197,7 +1197,7 @@ class CdiRefresh(unittest.TestCase):
 
     def test_the_installed_tool_reads_the_copy_make_installs(self):
         make = (SOURCE / "make.sh").read_text()
-        self.assertIn(f'"$src/link/gpu-drivers.json" {pkg.GPU_DRIVERS_INSTALLED}', make)
+        self.assertIn(f'gpu-drivers.json:{pkg.GPU_DRIVERS_INSTALLED}', make)
         installed = self.root / "share/gpu-drivers.json"
         installed.parent.mkdir()
         installed.write_text('{"vaapi": {}}', encoding="utf-8")
@@ -1270,7 +1270,8 @@ class Manifest(unittest.TestCase):
     def test_a_line_with_several_names_reads_as_each_and_loses_only_the_removed(self):
         self.manifest.write_text("# leaves\nbase\nlibraw chmlib  # typed together\n")
         self.assertEqual(self.load(str(self.manifest)), ["base", "chmlib", "libraw"])
-        self.assertEqual(pkg.declared_missing({"base": "1", "libraw": "1"}), ["chmlib"])
+        with mock.patch.object(pkg, "machine_module_packages", return_value=["base", "fixture-driver"]):
+            self.assertEqual(pkg._missing_targets({"base": "1", "libraw": "1"}), (["chmlib"], ["fixture-driver"]))
         self.assertEqual(self.call(pkg.cmd_remove, ["libraw"])[0], 0)
         self.assertEqual(self.load(str(self.manifest)), ["base", "chmlib"])
         self.assertIn("# typed together\nchmlib\n", self.manifest.read_text())
@@ -1465,6 +1466,27 @@ class BoardKernel(unittest.TestCase):
         self.calls.clear()
         with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(pkg, "source_state", lambda: "ready"):
             return pkg.plan(check_source=False)
+
+    def test_kernel_conflicts_use_wrapped_sync_metadata(self):
+        names = ("linux-current", "linux-conflicts", "linux-provides", "linux-free")
+        listing = "".join(f"{repo} {name} 1-1\n{repo} {name}-headers 1-1\n"
+                          for repo in ("optimized", "core") for name in names)
+        info = "\n".join((
+            "Name : linux-current\nProvides : something\n           core-kernel=1\nConflicts With : reserved\n",
+            "Name : linux-conflicts\nConflicts With : something-else\n                 core-kernel\n",
+            "Name : linux-provides\nProvides : another\n           reserved=1\n",
+            "Name : linux-free\nProvides : None\nConflicts With : None\n",
+        ))
+        with mock.patch.object(pkg, "selected_kernel", return_value="linux-current"), \
+                mock.patch.object(pkg.lsys, "board_aliases", return_value=[]), \
+                mock.patch.object(pkg.lsys, "run_english", side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=listing), subprocess.CompletedProcess([], 0, stdout=info),
+                ]) as query:
+            self.assertEqual(pkg.kernel_packages(), {"linux-current": ("optimized", True), "linux-free": ("optimized", True)})
+        self.assertEqual(query.call_args_list, [
+            mock.call(["pacman", "-Sl"], timeout=20, check=True),
+            mock.call(["pacman", "-Si", "--", *sorted(names)], timeout=20, check=True),
+        ])
 
     def test_sync_installs_the_profiles_kernel_and_keeps_it(self):
         """The newest of the layer's files; its headers, which nothing has, are asked for nowhere."""
@@ -2279,7 +2301,7 @@ fi
                 mock.patch.object(pkg, "local_names", lambda r=None: {"gamescope-session-locachy"}), \
                 mock.patch.object(pkg, "recipe_outputs", lambda b=None: {}), \
                 mock.patch.object(pkg, "machine_module_packages", lambda leaves: []), \
-                mock.patch.object(pkg, "declared_missing", lambda h: []), \
+                mock.patch.object(pkg, "_missing_targets", lambda h: ([], [])), \
                 mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, h: []), \
                 mock.patch.object(pkg, "containers", lambda: []), \
                 mock.patch.object(pkg, "aur_versions", lambda n: {}), \
@@ -2309,6 +2331,13 @@ fi
                 mock.patch.object(pkg, "install_planned_missing", lambda mine, t: 0):
             self.assertEqual(pkg.apply_target("host", planned), 0)
         self.assertEqual(applied, [(planned.prepared, baselines)])
+
+    def test_cmd_commands_rejects_invalid_container_names(self):
+        for bad in ("../etc", "a/b", ".hidden", "-flag", "window-foo", ""):
+            err = io.StringIO()
+            with self.subTest(bad=bad), contextlib.redirect_stderr(err):
+                self.assertEqual(pkg.cmd_commands(bad), 1)
+            self.assertIn("invalid container name", err.getvalue())
 
 
 if __name__ == "__main__":

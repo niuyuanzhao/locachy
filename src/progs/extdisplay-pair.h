@@ -40,8 +40,7 @@
 #define EXTDISPLAY_PAIR_BOX_MAX 384         /* box plaintext */
 #define EXTDISPLAY_PAIR_FRAME_MAX 1024      /* JSON bytes after the length */
 #define EXTDISPLAY_PAIR_FRAME_BYTE 0x00     /* a pairing connection's first byte; TLS's is 0x16 */
-#define EXTDISPLAY_PAIR_ID_MIN 16           /* host and peer IDs: 16..32 lowercase hex */
-#define EXTDISPLAY_PAIR_ID_MAX 32
+#define EXTDISPLAY_PAIR_ID_MAX 32           /* host and peer IDs: 16..32 lowercase hex (base_peer_id_valid) */
 #define EXTDISPLAY_PAIR_TXT "pair=1"        /* the LAN TXT item while a window is open */
 
 /* NULL when Botan's SPAKE2+ is usable (checked once, before any sandbox),

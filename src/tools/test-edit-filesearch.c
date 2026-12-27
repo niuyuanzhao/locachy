@@ -12,6 +12,19 @@
 
 static char root[256];
 static int failures;
+static _Thread_local pid_t worker_with_slow_exit;
+pid_t __real_waitpid(pid_t pid, int *status, int options);
+pid_t __wrap_waitpid(pid_t pid, int *status, int options)
+{
+    if (pid > 0 && pid == worker_with_slow_exit) {
+        /* Model a killed worker still in kernel I/O. Its exit becomes
+         * visible only to the background waiter, not on the UI thread. */
+        if (options & WNOHANG) return 0;
+        struct timespec delay = {0, 300000000};
+        nanosleep(&delay, NULL);
+    }
+    return __real_waitpid(pid, status, options);
+}
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 static double now(void)
 {
@@ -42,6 +55,18 @@ static struct edit_filesearch *start(struct edit_filesearch_options o)
     if (!s) { fprintf(stderr, "start failed: %s\n", error); failures++; }
     return s;
 }
+/* WNOWAIT observes exit without taking the reaper's wait status. */
+static int eventually_reaped(pid_t pid)
+{
+    struct timespec delay = {0, 1000000};
+    double end = now() + 2;
+    do {
+        siginfo_t info = {0};
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) < 0 && errno == ECHILD) return 1;
+        nanosleep(&delay, NULL);
+    } while (now() < end);
+    return 0;
+}
 static void finish(struct edit_filesearch *s)
 {
     assert(s); double deadline = now() + 15;
@@ -53,7 +78,7 @@ static void finish(struct edit_filesearch *s)
     }
     CHECK(s->done && s->fd == -1);
     /* Retaining results does not retain an owned child. */
-    if (pid > 0) CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+    if (pid > 0) CHECK(eventually_reaped(pid));
 }
 static size_t hits(struct edit_filesearch *s, const char *rel)
 {
@@ -127,13 +152,13 @@ static void test_replacement(void)
     CHECK(p.format.eol == EOL_CRLF); CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == 0);
     /* Preparing has not saved anything. Explicit file_save preserves CRLF. */
     char *text = NULL; size_t len; struct file_format f; uint8_t d[20];
-    CHECK(user_snapshot(path, &text, &len, &f, d) == 0); CHECK(!strcmp(text, "foo12 foo34\nfoo56\n")); free(text);
+    CHECK(user_snapshot(path, 0, &text, &len, &f, d) == 0); CHECK(!strcmp(text, "foo12 foo34\nfoo56\n")); free(text);
     char restricted[1024]; name(restricted, sizeof restricted, "root-only.txt");
     text = NULL;
-    CHECK(user_snapshot(restricted, &text, &len, &f, d) == EACCES && !text);
+    CHECK(user_snapshot(restricted, 0, &text, &len, &f, d) == EACCES && !text);
     free(text);
     struct stat st; char final[4096];
-    CHECK(file_save(path, p.text, p.length, &p.format, &st, final, sizeof final, d) == 0);
+    CHECK(file_save(path, p.text, p.length, &p.format, 0, &st, final, sizeof final, d) == 0);
     CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == ESTALE);
     edit_filesearch_plan_free(&p);
     CHECK(edit_filesearch_prepare(s, path, "x", NULL, 0, &p, error, sizeof error) == ESTALE);
@@ -195,6 +220,25 @@ static void test_folder_overlays(void)
     o.root = rootdot; o.include = "a.txt"; s = start(o); finish(s);
     CHECK(s->count == 1 && s->matches[0].from_buffer && !strcmp(s->matches[0].path, path)); edit_filesearch_free(s);
     puts("PASS folder/project buffer overlays: unsaved text replaces disk, respects scope/globs/hidden/recursion, checked plan");
+}
+static void test_nofollow_components(void)
+{
+    char alias[1024], sub[1024], file[1024];
+    name(alias, sizeof alias, "alias-dir"); CHECK(symlink("sub", alias) == 0);
+    CHECK(base_path_join(file, sizeof file, alias, "c.txt") == 0);
+    struct edit_search_source source = {file, NULL, 0};
+    struct edit_filesearch_options o = options("needle");
+    o.sources = &source; o.nsources = 1;
+    struct edit_filesearch *s = start(o); finish(s);
+    CHECK(!s->count && s->stats.errors == 1 && *s->warning); edit_filesearch_free(s);
+    o.follow_links = 1;
+    s = start(o); finish(s); CHECK(s->count == 1); edit_filesearch_free(s);
+    /* The configured root can itself have an intermediate link. */
+    CHECK(base_path_join(sub, sizeof sub, alias, ".") == 0);
+    o.root = sub; o.sources = NULL; o.nsources = 0; o.follow_links = 0;
+    s = start(o); finish(s); CHECK(!s->count && s->stats.errors == 1 && *s->warning); edit_filesearch_free(s);
+    CHECK(unlink(alias) == 0);
+    puts("PASS no-follow policy checks intermediate components in both disk source and folder scopes");
 }
 static void test_errors(void)
 {
@@ -333,8 +377,14 @@ static void test_cancellation(void)
         double before = now(); struct edit_filesearch *s = start(o);
         pid_t pid = ((struct edit_filesearch_state *)s)->child.pid;
         (void)edit_filesearch_read(s); edit_filesearch_free(s);
-        CHECK(now() - before < 0.5); CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+        CHECK(now() - before < 0.2); CHECK(eventually_reaped(pid));
     }
+    struct edit_filesearch *slow = start(o); assert(slow);
+    worker_with_slow_exit = ((struct edit_filesearch_state *)slow)->child.pid;
+    double before = now();
+    edit_filesearch_free(slow);
+    CHECK(now() - before < 0.2 && eventually_reaped(worker_with_slow_exit));
+    worker_with_slow_exit = 0;
     /* Old queued results must not appear in a newer search generation. */
     struct edit_filesearch *old = start(o);
     struct edit_filesearch_options newer = options("no-such-pattern"); newer.include = "a.txt";
@@ -351,7 +401,8 @@ static void test_cancellation(void)
 int main(void)
 {
     if (getuid() != 0) { fprintf(stderr, "Run in the disposable Linux root as root\n"); return 2; }
-    fixtures(); test_tree(); test_replacement(); test_sources(); test_folder_overlays(); test_errors(); test_fd_load();
+    fixtures(); test_tree(); test_replacement(); test_sources(); test_folder_overlays();
+    test_nofollow_components(); test_errors(); test_fd_load();
     test_limits_and_zero_width(); test_protocol(); test_cancellation();
     /* Cleanup only the exact mkdtemp fixture, using nftw would need extra test
      * scaffolding; the disposable root also removes /tmp when it exits. */

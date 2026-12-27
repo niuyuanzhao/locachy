@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include "base.h"
+#include "osk.h"
 
 /* The keysyms named as xkbcommon names them: its header where it is
  * installed, else (the static musl build) the same X11 protocol values. */
@@ -79,6 +80,12 @@
 /* evdev's digit row (linux/input-event-codes.h): KEY_1 2 .. KEY_9 10, KEY_0 11. */
 #define EVDEV_KEY_1 2
 #define EVDEV_KEY_0 11
+
+/* The layout osk.c and a keyboard without a key table (keys.c) type. */
+const char keys_us_chars[2][KEYS_US_CHARS + 1] = {
+    "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ",
+    "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ",
+};
 
 int key_action_is_system(int key)
 {

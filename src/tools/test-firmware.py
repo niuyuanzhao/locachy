@@ -3,6 +3,7 @@
   python3 -B tools/test-firmware.py [SCRATCH_PARENT]
 """
 import contextlib
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -455,7 +456,7 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
                 raise chown_error
 
         def fchown(fd, uid, gid):
-            calls.append(("file", os.readlink(f"/proc/self/fd/{fd}"), uid, gid))
+            calls.append(("file", os.fstat(fd).st_ino, uid, gid))
             if fchown_error:
                 raise fchown_error
 
@@ -475,9 +476,8 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
         rc, calls, _ = self.backup_with_owner(home)
         self.assertEqual(rc, 0)
         [image] = home.glob("spi-*.bin")
-        files = sorted((os.path.realpath(c[1]), c[2], c[3]) for c in calls if c[0] == "file")
-        real = os.path.realpath(image)
-        self.assertEqual(files, [(real, 4321, 4321), (real + ".sha256", 4321, 4321)])
+        files = [(c[1], c[2], c[3]) for c in calls if c[0] == "file"]
+        self.assertEqual(files, [(p.stat().st_ino, 4321, 4321) for p in (image, Path(str(image) + ".sha256"))])
         self.assertFalse([c for c in calls if c[0] == "dir"])  # the folder was there: left as it was
         self.assertEqual(stat.S_IMODE(image.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(Path(str(image) + ".sha256").stat().st_mode), 0o644)
@@ -509,12 +509,26 @@ Path(args[args.index("-r") + 1]).write_bytes(b"ROM" * 1024)
         home.mkdir()
         rc, _, err = self.backup_with_owner(home, fchown_error=PermissionError(1, "Operation not permitted"))
         self.assertEqual(rc, 1)
-        self.assertIn("could not give", err)
-        self.assertEqual(list(home.glob("spi-*")), [])  # nothing left behind as root's
+        self.assertIn("Operation not permitted", err)
+        self.assertEqual(list(home.iterdir()), [])  # No partially published image or staging file.
         rc, _, err = self.backup_with_owner(home / "Firmware", chown_error=PermissionError(1, "Operation not permitted"))
         self.assertEqual(rc, 1)
         self.assertIn("could not give it to 4321:4321", err)
         self.assertIn("nothing read", err)
+
+    def test_spi_backup_on_filesystem_without_links_or_noreplace(self):
+        home = self.root / "fat-backup"
+        home.mkdir()
+        unsupported = OSError(errno.EOPNOTSUPP, "filesystem has no exclusive rename or links")
+        with mock.patch.object(fw.locachy_config, "_renameat2", create=True, side_effect=unsupported), \
+                mock.patch.object(fw.os, "link", side_effect=unsupported):
+            rc, _, err = self.backup_with_owner(home, owner=(os.getuid(), os.getgid()))
+        self.assertEqual(rc, 0, err)
+        [image] = home.glob("spi-*.bin")
+        self.assertEqual(image.read_bytes(), b"ROM" * 1024)
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        self.assertEqual(image.with_suffix(".bin.sha256").read_text(), f"{digest}  {image.name}\n")
+        self.assertEqual(len(list(home.iterdir())), 2)
 
     def test_spi_backup_never_follows_a_link_at_the_backup_name(self):
         home = self.root / "home"
@@ -947,7 +961,7 @@ print(json.dumps({"Error": {"Domain": "FwupdError", "Code": 9, "Message": "No re
             cols = buf.getvalue().rstrip("\n").split("\t")
             self.assertEqual(cols[0], "demo-touchpad")
             self.assertEqual(cols[4], "invalid")
-            self.assertIn("writable", cols[5])
+            self.assertIn("forbidden permission bits", cols[5])
 
     def test_device_info_fields_and_rejections(self):
         fx = self._setup_device_fw_fixture(ac_required="1")
@@ -1015,7 +1029,7 @@ print(json.dumps({"Error": {"Domain": "FwupdError", "Code": 9, "Message": "No re
             fx["flasher"].chmod(0o777)
             with mock.patch("sys.stderr", io.StringIO()) as err:
                 self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(src_img)})()), 1)
-            self.assertIn("writable", err.getvalue())
+            self.assertIn("forbidden permission bits", err.getvalue())
             fx["flasher"].chmod(0o755)
 
             # Job-mode private_snapshot verification

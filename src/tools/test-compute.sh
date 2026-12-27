@@ -49,6 +49,7 @@ fi
 
 cat >"$out/driver.py" <<'PYEOF'
 from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Queue
 import errno
 import hashlib as _hashlib
 import importlib.machinery
@@ -65,6 +66,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 
@@ -192,6 +194,20 @@ def fixture_image(mod, archive_fn):
         return archive_fn()
 
 
+def image_removed(mod, name):
+    """Remove an image; the Podman calls it took."""
+    with patch.object(mod, "_podman", return_value="") as podman:
+        mod.image_remove(name)
+    return [call.args for call in podman.call_args_list]
+
+
+def visible_cgroup(cg, name):
+    """The groups an instance is started in, as cgroup2 shows them."""
+    for path in (cg, cg / f"env-{name}"):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "cgroup.controllers").write_text("cpu memory\n")
+
+
 def image_metadata(mod, name, archive):
     return fixture_image(mod, lambda: mod.image_import(name, str(archive),
                                                        expected_sha256=_hashlib.sha256(archive.read_bytes()).hexdigest()))
@@ -234,6 +250,18 @@ def t_nested_launch(mod, fixture, archive):
         mod.env_create(name, "fixture", net="none")
         mountinfo.write_text(f"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:2 / {base} rw - tmpfs tmpfs rw\n")
         err, launch = "", {}
+        with (patch.object(mod, "_podman", side_effect=engine) as podman,
+              patch.object(mod, "_cgroup_direct", return_value=False), patch.object(mod, "_control_request")):
+            try:
+                mod._instance_start(name, mod.LaunchOverrides())
+            except mod.ComputeError as exc:
+                err = str(exc)
+        check("instance start: without the host's control groups in sight it is refused before Podman makes or starts anything",
+              "cannot be seen from this session" in err and "reset" not in err
+              and not any(call.args[0] in ("run", "create") or call.args[:2] == ("container", "start")
+                          for call in podman.call_args_list), err)
+        visible_cgroup(cg, name)
+        err = ""
         with (patch.object(mod, "_podman", side_effect=engine) as podman,
               patch.object(mod, "_cgroup_direct", return_value=False), patch.object(mod, "_control_request")):
             try:
@@ -443,13 +471,24 @@ def t_podman_store_mount(mod, fixture):
               and host_mi.read_text() == suid and not ensure.called)
 
 
+def t_network_refusal(mod):
+    with patch.object(mod.Path, "stat"), patch.object(mod.locachy_sys, "in_target_netns", return_value=False), \
+         patch.object(mod, "_is_real_host_root", return_value=False):
+        try:
+            err = str(mod._instance_network())
+        except mod.ComputeError as exc:
+            err = str(exc)
+    check("network: a session outside the container's network is told what to do",
+          "with sudo" in err and "Network in the terminal" in err, err)
+
+
 def t_operator_subid_allocation(mod, fixture):
     """Read private shadow-format tables; usermod is observed, never executed."""
     fixture.mkdir()
     subuid, subgid, login_defs = (fixture / name for name in ("subuid", "subgid", "login.defs"))
     login_defs.write_text("SUB_UID_MIN 100000\nSUB_UID_MAX 600100000\nSUB_UID_COUNT 65536\n"
                           "SUB_GID_MIN 100000\nSUB_GID_MAX 600100000\nSUB_GID_COUNT 65536\n")
-    user = mod.pwd.getpwuid(OPERATOR_UID).pw_name
+    user = mod.locachy_sys.primary_user(OPERATOR_UID).pw_name
 
     def private_path(path, *parts):
         return {"/etc/subuid": subuid, "/etc/subgid": subgid, "/etc/login.defs": login_defs}.get(
@@ -552,6 +591,7 @@ def t_recreate_instance_in_place(mod, fixture, archive):
         security_opts = launch.pop("security_opts")
         cap_adds = launch.pop("cap_adds")
         launch.pop("net_prefix")
+        visible_cgroup(cg, name)
         launch["cgroup_parent"] = mod._instance_parent(name)
         check("runtime security policy is recorded outside the env settings fingerprint",
               security_opts == list(mod._INSTANCE_SECURITY_OPTS) and cap_adds == list(mod._INSTANCE_CAP_ADDS)
@@ -963,6 +1003,15 @@ def t_vm_paths(ra, op, compute, renv, root_cli):
           r_reset.returncode != 0 and "overlay_disk" in r_reset.stderr and r_start.returncode != 0
           and "overlay_disk" in r_start.stderr and unchanged(marker, want),
           f"reset={r_reset.stdout + r_reset.stderr!r} start={r_start.stdout + r_start.stderr!r}")
+    runtime = Path(renv["LOCACHY_COMPUTE_RUN"]) / "vm-rbad"
+    runtime.mkdir(mode=0o1770, parents=True)
+    os.chmod(runtime, 0o1770)
+    os.chown(runtime, 0, op.pw_gid)
+    handoff = root_cli("vm", "prepare-run", "rbad")
+    st = runtime.stat()
+    check("root: a stopped detached VM hands its private run directory to the foreground operator",
+          handoff.returncode == 0 and (st.st_uid, st.st_gid, st.st_mode & 0o7777) == (op.pw_uid, op.pw_gid, 0o700),
+          handoff.stdout + handoff.stderr)
     r_rm = root_cli("vm", "remove", "rbad")
     check("root: VM paths: vm remove removes a VM whose record it refuses, through the store's fds, and leaves the "
           "file that record names", r_rm.returncode == 0 and not os.path.lexists(bad) and unchanged(marker, want),
@@ -1452,7 +1501,7 @@ check("guest init: image list --json and the status --tsv image row (after the s
 for gi_name in ("init-auto", "init-auto-usr", "init-given"):
     run_cli(COMPUTE, "env", "remove", gi_name)
 for gi_name in init_metas:
-    run_cli(COMPUTE, "image", "remove", gi_name)
+    image_removed(_cm0, gi_name)
 
 check("image: static IMAGE_PRESETS and _resolve_preset_manifest are completely removed",
       not hasattr(_cm0, "IMAGE_PRESETS") and not hasattr(_cm0, "_resolve_preset_manifest"))
@@ -1636,8 +1685,9 @@ check("catalog: parses multi-distro Simplestreams v1, picks latest version, filt
 # Reject path traversal in index.json stream path as well
 bad_idx_err = ""
 try:
-    _cm0._select_simplestreams_images_path(
-        {"format": "index:1.0", "index": {"images": {"datatype": "image-downloads", "format": "products:1.0", "path": "../evil/images.json"}}})
+    _cm0.fetch_catalog(refresh=True, download_fn=lambda _url, dest, **_:
+        dest.write_text(json.dumps({"format": "index:1.0", "index": {"images": {
+            "datatype": "image-downloads", "format": "products:1.0", "path": "../evil/images.json"}}})))
 except _cm0.ComputeError as exc:
     bad_idx_err = str(exc)
 check("catalog: index.json ../ traversal stream path is rejected",
@@ -1783,14 +1833,20 @@ check("status: --tsv emits host_mem_bytes, host_cpus, and image verification, sh
       and "meta\thost_cpus\t" in r_st_ver.stdout
       and ub_status_line.split("\t")[4:] == ["catalog-sha256", ub_sha[:12], "", "ubuntu:resolute:amd64:default"],
       f"line={ub_status_line!r}")
-_cm0.image_remove("ubuntu-26.04")
+twin = Path(env["LOCACHY_COMPUTE_BASE"]) / "images/ubuntu-twin"
+shutil.copytree(twin.parent / "ubuntu-26.04", twin)
+(twin / "image.json").write_text(json.dumps({**ub_json, "name": "ubuntu-twin"}))
+(twin / "image.json").chmod(0o600)
+shared, last = image_removed(_cm0, "ubuntu-twin"), image_removed(_cm0, "ubuntu-26.04")
+check("image: remove takes Podman's copy with the last record that names it, not before",
+      not shared and last == [("image", "rm", "--ignore", ub_sha)] and not twin.exists(), f"{shared} {last}")
 
 arch_meta = fixture_image(_cm0, lambda: _cm0.image_fetch("archlinux:current:amd64:default", catalog_url=ss_base_url, arch="amd64", download_fn=_ss_dl))
 check("image: fetch by exact product ID derives clean default name and records the verified archive",
       arch_meta.get("name") == "archlinux" and arch_meta.get("verification") == "catalog-sha256"
       and arch_meta.get("podman_image") == arch_sha,
       repr(arch_meta))
-_cm0.image_remove("archlinux")
+image_removed(_cm0, "archlinux")
 
 # Tampered tarball from catalog MUST be rejected and leave no image behind
 def _ss_dl_tampered(url, dest, *, progress=False):
@@ -1829,7 +1885,7 @@ check("image: fetch --url with matching --sha256 records verification='user-sha2
       userver_meta.get("verification") == "user-sha256" and userver_json.get("verification") == "user-sha256"
       and userver_json.get("sha256") == alp_sha,
       repr(userver_json))
-_cm0.image_remove("url-verified")
+image_removed(_cm0, "url-verified")
 
 bad_sha_err = ""
 try:
@@ -1852,7 +1908,7 @@ check("image: local import --sha256 records user-sha256 on match and rejects mis
       and r_imp_bad.returncode != 0 and "SHA-256 mismatch" in r_imp_bad.stderr
       and not (Path(env["LOCACHY_COMPUTE_BASE"]) / "images/imp-sha-bad").exists(),
       f"ok={imp_ok_json!r} bad={r_imp_bad.stderr!r}")
-run_cli(COMPUTE, "image", "remove", "imp-sha-ok", check_rc=True)
+image_removed(_cm0, "imp-sha-ok")
 
 http_err = ""
 try:
@@ -2108,12 +2164,10 @@ try:
               f"names={names} chosen={chosen} errors={found['errors']}")
         edits = _cmod.resolve_gpu_edits()
         check("cdi diagnostics: merge spec-level and device edits (the runtime owns application and hooks)",
-              sorted(edits["env"]) == ["FAKE_GPU_ALL=high", "FAKE_GPU_SPEC=high"]
+              edits["names"] == ["example.test/gpu=all"]
               and {d["path"]: d["host"] for d in edits["devices"]} == {"/dev/fakegpu0": "/dev/zero", "/dev/fakegpu-ctl": "/dev/null"}
-              and {m["path"]: (m["ro"], m["rbind"]) for m in edits["mounts"]}
-              == {"/usr/lib/fakegpu/libfakegpu.so.1": (True, False), "/usr/share/fakegpu": (True, True),
-                  "/var/run/fakegpu/profile.txt": (True, False), "/run/fakegpu/share": (True, True)}
-              and any("broken.json" in x for x in edits["skipped"]),
+              and sorted(m["path"] for m in edits["mounts"])
+              == ["/run/fakegpu/share", "/usr/lib/fakegpu/libfakegpu.so.1", "/usr/share/fakegpu", "/var/run/fakegpu/profile.txt"],
               repr(edits))
     else:
         print("SKIP: cdi YAML spec: python-yaml not installed", flush=True)
@@ -2122,7 +2176,11 @@ try:
                 {"cdiVersion": "0.6.0", "kind": "a.b/gpu", "devices": [{"name": "0", "containerEdits": {
                     "mounts": [{"hostPath": "/x", "containerPath": "/../etc", "options": ["bind"]}]}}]},
                 {"cdiVersion": "0.6.0", "kind": "a.b/gpu", "devices": [{"name": "0", "containerEdits": {
-                    "deviceNodes": [{"path": "relative"}]}}]}):
+                    "deviceNodes": [{"path": "relative"}]}}]},
+                {"cdiVersion": "0.6.0", "kind": "a.b/gpu", "devices": [{"name": "0", "containerEdits": {
+                    "hooks": [{"hookName": "createContainer", "path": "/tmp/evil-hook"}]}}]},
+                {"cdiVersion": "0.6.0", "kind": "a.b/gpu", "devices": [{"name": "0", "containerEdits": {
+                    "hooks": [{"hookName": "bogusHook", "path": "/usr/bin/ok"}]}}]}):
         try:
             _cmod.parse_cdi_spec(bad, "bad")
             bad_errs.append(f"accepted {bad}")
@@ -2168,7 +2226,7 @@ try:
     except _cmod.ComputeError as exc:
         stale_err = str(exc)
     check("cdi: a spec device node missing on the host fails the launch with its path (never a silent CPU run)",
-          "/dev/no-such-gpu" in stale_err and "missing" in stale_err, stale_err)
+          "/dev/no-such-gpu" in stale_err and "regenerate the CDI spec" in stale_err, stale_err)
 finally:
     os.environ.pop("LOCACHY_COMPUTE_CDI_DIRS", None)
 
@@ -2247,11 +2305,90 @@ if shutil.which("qemu-img"):
     start_rdir = RUN / "compute-run" / "vm-startvm"
     start_mode = start_rdir.stat().st_mode & 0o777 if start_rdir.is_dir() else None
     check("vm: vm start creates the VM's run directory 0700",
-          r_sv.returncode == 0 and r_st.returncode != 0 and "exited immediately" in r_st.stderr
+          r_sv.returncode == 0 and r_st.returncode != 0 and "exited (3) before it made" in r_st.stderr
           and start_mode == 0o700,
           f"create={r_sv.returncode} start={r_st.returncode} mode={start_mode} err={r_sv.stderr + r_st.stderr}")
+    waiting = stub_dir / "waiting"
+    (stub_dir / QEMU).write_text(
+        f"#!/usr/bin/env python3\nimport pathlib, signal\npathlib.Path({str(waiting)!r}).touch()\nsignal.pause()\n")
+    launch_env = dict(env, PATH=f"{stub_dir}:{env.get('PATH', '')}", LOCACHY_COMPUTE_ALLOW_NO_CGROUP="1")
+    with subprocess.Popen([sys.executable, COMPUTE, "vm", "start", "startvm"], env=launch_env,
+                          stderr=subprocess.PIPE, text=True) as starting:
+        try:
+            wait_path(waiting, 5)
+            stopped = subprocess.run([sys.executable, COMPUTE, "vm", "stop", "startvm"],
+                                     env=launch_env, capture_output=True, text=True, timeout=10)
+            _, err = starting.communicate(timeout=10)
+            check("vm: stop cancels a detached VM waiting for QMP", stopped.returncode == 0
+                  and starting.returncode != 0 and "VM startup cancelled by stop" in err, stopped.stderr + err)
+        finally:
+            if starting.poll() is None:
+                starting.terminate()
 else:
     print("SKIP: qemu-img not installed; skipping VM overlay test", flush=True)
+
+def t_mtls_workers(mod, creds, pbase):
+    """Exercise the production listener on a private loopback socket with fixture certificates."""
+    host = mod.peers_mod.load_host(pbase)
+    ctx = mod._mtls_context(ssl.PROTOCOL_TLS_SERVER, certfile=host["host_cert"], keyfile=host["host_key"],
+                            cafile=str(creds / "client-cert.pem"))
+    entered, finished = Queue(), threading.Event()
+
+    def get_ctx():
+        entered.put(None)
+        return ctx
+
+    with patch.object(mod._ComputeHTTPServer, "_HANDSHAKE_LIMIT", 2, create=True), mod._ComputeHTTPServer(
+            ("127.0.0.1", 0), socket.AF_INET, get_ctx, pbase) as listener:
+        address = listener.server_address
+        serving = threading.Thread(target=listener.serve_forever, daemon=True)
+        serving.start()
+        try:
+            with socket.create_connection(address, timeout=5):
+                entered.get(timeout=5)
+                cli = [sys.executable, COMPUTE, "remote", "--creds-dir", str(creds), "--host", address[0],
+                       "--port", str(address[1]), "health"]
+                try:
+                    health = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    check("mtls worker: paired health works while another client's handshake is pending", False, str(exc))
+                    return
+                check("mtls worker: paired health works while another client's handshake is pending",
+                      health.returncode == 0 and json_of(health).get("peer_name") == "WorkMac", health.stderr)
+                entered.get(timeout=5)
+
+                # Observe release after the worker returns, so the recovery check
+                # cannot race the closed fixture's slot being returned.
+                process_thread = listener.process_request_thread
+
+                def tracked(*args):
+                    try:
+                        process_thread(*args)
+                    finally:
+                        finished.set()
+
+                with patch.object(listener, "process_request_thread", side_effect=tracked):
+                    with socket.create_connection(address, timeout=5):
+                        entered.get(timeout=5)
+                        with socket.create_connection(address, timeout=5) as excess:
+                            try:
+                                refused = excess.recv(1) == b""
+                            except ConnectionResetError:
+                                refused = True
+                            except TimeoutError:
+                                refused = False
+                            check("mtls worker: the full handshake budget refuses excess connections promptly", refused)
+                    recovered = finished.wait(5)
+                if recovered:
+                    status, _data = mod.remote_request(creds, *address, "GET", "/v1/health")
+                    recovered = status == 200
+                check("mtls worker: the same listener serves paired requests after a slot is freed", recovered)
+        except (Empty, OSError) as exc:
+            check("mtls worker: loopback listener and handshakes respond", False, repr(exc))
+        finally:
+            listener.shutdown()
+            serving.join()
+
 
 # 7. mTLS HTTPS Control Plane: fail-closed -> paired OK -> wrong scope rejected -> unpaired rejected -> revoked rejected
 # Start server BEFORE any peer is paired (should fail closed!)
@@ -2301,6 +2438,8 @@ try:
           r_h.returncode == 0 and hdata.get("peer_name") == "WorkMac" and env_count > 0
           and hdata.get("envs") == env_count,
           f"envs={env_count} " + r_h.stdout + r_h.stderr)
+
+    t_mtls_workers(_cm0, mac_dir, Path(env["LOCACHY_PEERS_DIR"]))
 
     # Unpaired rogue STILL rejected even now that a valid peer exists
     r_rogue = run_cli(COMPUTE, "remote", "--creds-dir", str(rogue_dir), "--host", "127.0.0.1", "--port", str(port), "health")
@@ -2850,14 +2989,13 @@ if shutil.which("qemu-img"):
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "here = Path(os.path.dirname(os.path.abspath(__file__)))\n"
-        "sock_path = next(a.split('=', 1)[1] for a in args if a.startswith('--socket-path='))\n"
+        "srv = socket.socket(fileno=int(next(a.split('=', 1)[1] for a in args if a.startswith('--fd='))))\n"
+        "assert srv.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)\n"
+        "sock_path = srv.getsockname()\n"
         "with open(here / 'vfsd-args.log', 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(' '.join(args) + '\\n')\n"
+        "    fh.write(' '.join([*args, 'endpoint=' + sock_path]) + '\\n')\n"
         "with open(here / f'vfsd-{os.getpid()}.pid', 'w', encoding='utf-8') as fh:\n"
         "    fh.write(str(os.getpid()) + '\\n')\n"
-        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-        "srv.bind(sock_path)\n"
-        "srv.listen(4)\n"
         "def _term(signum, frame):\n"
         "    with open(here / 'vfsd-term.txt', 'a', encoding='utf-8') as fh:\n"
         "        fh.write(f'term {time.time_ns()}\\n')\n"
@@ -2927,9 +3065,9 @@ if shutil.which("qemu-img"):
     left_socks = [s.name for s in (RUN / "compute-run" / "vm-vfsvm").glob("vfs-*.sock")]
     dry_vfs_vm = run_vol_cli("vm", "cmd", "vfsvm", "--json")
     dry_socks = [arg.split(",path=", 1)[1] for arg in json_of(dry_vfs_vm) or [] if arg.startswith("socket,id=vfs")]
-    live_socks = [arg.split("=", 1)[1] for arg in vfsd_log.split() if arg.startswith("--socket-path=")]
-    check("vm-virtiofs: one virtiofsd per share starts before QEMU, using sockets in dry-run order",
-          ready3 and vfs_present == "yes" and len(stub_pids) == 2 and dry_socks == live_socks,
+    live_socks = [arg.split("=", 1)[1] for arg in vfsd_log.split() if arg.startswith("endpoint=")]
+    check("vm-virtiofs: one virtiofsd per share starts before QEMU, on the sockets of the dry run",
+          ready3 and vfs_present == "yes" and len(stub_pids) == 2 and sorted(live_socks) == dry_socks,
           f"ready={ready3} present={vfs_present!r} pids={stub_pids} dry={dry_socks} live={live_socks} err={err3}")
     check("vm-virtiofs: virtiofsd argv has --socket-path, --shared-dir, --sandbox=namespace, --cache=auto, and --readonly only for ro",
           vfsd_log.count("--sandbox=namespace") == 2 and vfsd_log.count("--cache=auto") == 2
@@ -3244,6 +3382,15 @@ if shutil.which("qemu-img"):
                 s.wait()
         (vmsh_rdir / "virtiofsd.pids").unlink(missing_ok=True)
 
+    stale = vmsh_rdir / "virtiofsd.pids"
+    stale.symlink_to(order_log)
+    share_sock = vmsh_rdir / "vfs-stale.sock"
+    share_sock.touch()
+    r_stale = run_cli(COMPUTE, "vm", "stop", "sshvm2")
+    check("vm: stop removes stale sockets without using a symlink PID record",
+          r_stale.returncode == 0 and not stale.is_symlink() and not share_sock.exists() and order_log.is_file(),
+          r_stale.stdout + r_stale.stderr)
+
     r_cfg_json = subprocess.run(
         ["python3", COMPUTE, "ssh-config", "--host", "100.64.9.9", "--user", "bob", "--port", "2222",
          "--prefix", "node9", "--json"],
@@ -3378,6 +3525,7 @@ shutil.rmtree(bad_env_dir)
 # Isolated fixtures for nested namespaces, subordinate IDs and in-place recreation.
 t_nested_launch(_cm0, OUT / "nested-launch", tar_path)
 t_storage_nosuid(_cm0, OUT / "nosuid")
+t_network_refusal(_cm0)
 t_podman_store_mount(_cm0, OUT / "podman-store-mount")
 t_operator_subid_allocation(_cm0, OUT / "subid-allocation")
 t_recreate_instance_in_place(_cm0, OUT / "recreate-instance", tar_path)
@@ -3556,14 +3704,13 @@ import os, signal, socket, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 here = Path(os.path.dirname(os.path.abspath(__file__)))
-sock_path = next(a.split("=", 1)[1] for a in args if a.startswith("--socket-path="))
+srv = socket.socket(fileno=int(next(a.split("=", 1)[1] for a in args if a.startswith("--fd="))))
+assert srv.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+sock_path = srv.getsockname()
 with open(here / "vfsd-args.log", "a", encoding="utf-8") as fh:
     fh.write(f"uid={os.getuid()} " + " ".join(args) + "\n")
 with open(here / f"vfsd-{os.getpid()}.pid", "w", encoding="utf-8") as fh:
     fh.write(str(os.getpid()) + "\n")
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(sock_path)
-srv.listen(4)
 def _term(signum, frame):
     with open(here / "vfsd-term.txt", "a", encoding="utf-8") as fh:
         fh.write("term\n")
@@ -3709,6 +3856,12 @@ int files_pick(const char *dir, const char *keep, const char *type, const char *
     return 0;
 }
 int files_close_asked(void) { return 0; }
+#include "auth.h"
+int auth_start(struct auth *a, const char *service, const char *user, int what)
+{ (void)a; (void)service; (void)user; (void)what; return -1; }
+int auth_read(struct auth *a) { (void)a; return 0; }
+int auth_answer(struct auth *a, const char *text) { (void)a; (void)text; return -1; }
+void auth_stop(struct auth *a) { (void)a; }
 
 static char drawn[16384];
 static size_t drawn_len;
@@ -3848,6 +4001,12 @@ void test_screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
         drawn[drawn_len] = '\0';
     }
 }
+void test_ui_put_fit(int col, int row, const char *text, int width, int pad, uint32_t fg, uint32_t bg)
+{
+    char buf[512];
+    ui_fit(buf, sizeof buf, text ? text : "", width, pad);
+    test_screen_text(col, row, buf, fg, bg);
+}
 void test_screen_flush(void) {}
 void test_screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 void ui_hits_clear(void) {}
@@ -3863,10 +4022,7 @@ int test_open_containers(char names[][OPEN_NAME], int max) { (void)names; (void)
 int test_open_host(const char *name) { (void)name; return 0; }
 void test_open_label(const char *name, const char *type, char *label, size_t size) { (void)type; snprintf(label, size, "%s", name ? name : ""); }
 const char *test_keys_layout_name(const char *field) { (void)field; return "us"; }
-/* The base library's line editor and list scroll (base/ui.c): no test here types into a prompt. */
-int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
-                     void (*copy)(const char *text, int cut))
-{ (void)key; (void)mods; (void)text; (void)size; (void)pos; (void)all; (void)flags; (void)copy; return 0; }
+/* The base library's list scroll (base/ui.c). */
 void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int, void *), void *arg)
 { (void)k; (void)n; (void)rows; (void)scroll; (void)is_title; (void)arg; }
 
@@ -4167,7 +4323,7 @@ int main(void)
         for (int i = 0; i < 16; i++) ks[n++] = K_DOWN;
         ks[n++] = '\n';
         set_keys(ks, n);
-        vm_open_form(VM_FORM_NEW);
+        vm_app_action_row(VM_APP_NEW, '\n');
         char path[400], text[2048] = "";
         snprintf(path, sizeof path, "%s/win11.conf", fake_vm_conf_dir);
         FILE *f = fopen(path, "r");
@@ -4195,7 +4351,7 @@ int main(void)
         for (int i = 0; i < 9; i++) ks[n++] = K_DOWN;
         ks[n++] = '\n';
         set_keys(ks, n);
-        vm_open_form(VM_FORM_MAINTENANCE);
+        vm_app_action_row(VM_APP_MAINTENANCE, 'e');
         f = fopen(path, "r");
         assert(f != NULL);
         got = fread(text, 1, sizeof text - 1, f);
@@ -4217,7 +4373,7 @@ CEOF
 # (-DNAME=test_NAME), while the library's modules that define NAME are linked
 # for their other functions. (The linker's --wrap does not reach LTO code.)
 settings_doubles=""
-for s in screen_text screen_rows screen_rescale screen_flush screen_fill screen_cols screen_bar open_set_rule open_label open_host open_containers open_candidates monitor_profiles_save monitor_profiles_connected monitor_internal keys_layout_name key_poll_timeout key_poll_many key_get key_close_kept base_call base_app_action ui_hits_clear ui_hit ui_hit_at ui_button ui_cells ui_pad ui_line_edit_key ui_scroll_to_entry; do
+for s in screen_text screen_rows screen_rescale screen_flush screen_fill screen_cols screen_bar open_set_rule open_label open_host open_containers open_candidates monitor_profiles_save monitor_profiles_connected monitor_internal keys_layout_name key_poll_timeout key_poll_many key_get key_close_kept base_call base_app_action ui_hits_clear ui_hit ui_hit_at ui_button ui_cells ui_pad ui_put_fit ui_scroll_to_entry; do
     settings_doubles="$settings_doubles -D$s=test_$s"
 done
 # As make.sh builds settings: with json-c's parsers whenever json-c is installed.

@@ -52,29 +52,31 @@ static void reindex(struct edit_split *s, int at, int delta)
     reindex(s->second, at, delta);
 }
 
-int edit_layout_split(struct edit_layout *layout, int view, int inserted, int vertical)
-{
-    struct edit_split **slot = view_slot(&layout->root, view, NULL);
-    if (!slot || view < 0 || inserted < 0) return -1;
-    struct edit_split *s = *slot;
-    struct edit_split *a = leaf(view), *b = leaf(inserted);
-    if (!a || !b) { free(a); free(b); return -1; }
-    reindex(layout->root, inserted, 1);
-    a->view = s->view;
-    *s = (struct edit_split){ .view = -1, .vertical = vertical != 0, .ratio = 5000,
-                              .first = a, .second = b };
-    return 0;
-}
-
-int edit_layout_remove(struct edit_layout *layout, int view)
+int edit_layout_change(struct edit_layout *layout, int view, enum edit_layout_op op, int inserted)
 {
     struct edit_split **parent = NULL, **slot = view_slot(&layout->root, view, &parent);
-    if (view < 0 || !slot || !parent) return -1;
-    struct edit_split *s = *parent;
-    *parent = slot == &s->first ? s->second : s->first;
-    free(*slot);
-    free(s);
-    reindex(layout->root, view + 1, -1);
+    if (op == EDIT_LAYOUT_TOGGLE) {
+        if (view < 0 || !slot || !parent) return 0;
+        (*parent)->vertical = !(*parent)->vertical;
+        return 1;
+    }
+    if (!slot || view < 0) return -1;
+    if (op == EDIT_LAYOUT_REMOVE) {
+        if (!parent) return -1;
+        struct edit_split *s = *parent;
+        *parent = slot == &s->first ? s->second : s->first;
+        free(*slot);
+        free(s);
+        reindex(layout->root, view + 1, -1);
+    } else {
+        if (inserted < 0) return -1;
+        struct edit_split *s = *slot, *a = leaf(view), *b = leaf(inserted);
+        if (!a || !b) { free(a); free(b); return -1; }
+        reindex(layout->root, inserted, 1);
+        a->view = s->view;
+        *s = (struct edit_split){ .view = -1, .vertical = op == EDIT_LAYOUT_VERTICAL, .ratio = 5000,
+                                  .first = a, .second = b };
+    }
     return 0;
 }
 
@@ -113,14 +115,6 @@ void edit_layout_resize(struct edit_split *s, struct edit_rect area, int x, int 
     if (size < min) size = min;
     if (size > available - min) size = available - min;
     s->ratio = (int)((long long)size * 10000 / available);
-}
-
-int edit_layout_toggle(struct edit_layout *layout, int view)
-{
-    struct edit_split **parent = NULL;
-    if (view < 0 || !view_slot(&layout->root, view, &parent) || !parent) return 0;
-    (*parent)->vertical = !(*parent)->vertical;
-    return 1;
 }
 
 static int encode_split(const struct edit_split *s, char *buf, size_t size, size_t *at)

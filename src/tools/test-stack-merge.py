@@ -617,6 +617,49 @@ class Merge(unittest.TestCase):
         self.assertEqual((gpgdir / "trustdb.gpg").read_bytes(), before_trust)
         self.assertFalse(list(self.base.glob(".gnupg.locachy-new-*")))
 
+    def test_merge_rejects_bsdtar_directive_injection_entries(self):
+        """A malicious sync DB with a top-level entry starting with '-' (e.g.
+        '-C' or '-T') must be rejected before bsdtar -T - repacking."""
+        bad_db = self.source / "evil.db"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for member_name, body in (("-C/desc", desc("-C", "1-1")),
+                                      ("good-1-1/desc", desc("good", "1-1"))):
+                info = tarfile.TarInfo(member_name)
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        bad_db.write_bytes(buf.getvalue())
+        self.layers(other=[("good", "2-1")])
+        with self.assertRaisesRegex(RuntimeError, "invalid repository database entry"):
+            stack.merge(str(self.source), str(self.target), ["evil", "other"])
+
+    def test_place_file_refuses_symlinks_and_preserves_mtime(self):
+        src = self.base / "src.bin"
+        src.write_bytes(b"payload")
+        os.utime(src, (1700000123, 1700000123))
+        dst = self.base / "dst.bin"
+        stack.place_file(src, dst)
+        self.assertEqual(dst.read_bytes(), b"payload")
+        self.assertEqual(dst.stat().st_mtime, 1700000123)
+        self.assertEqual(dst.stat().st_mode & 0o777, 0o644)
+        link_src = self.base / "link-src"
+        link_src.symlink_to(src)
+        with self.assertRaises(OSError):
+            stack.place_file(link_src, dst)
+        link_dst = self.base / "link-dst"
+        link_dst.symlink_to(self.base / "victim")
+        with self.assertRaises(OSError):
+            stack.place_file(src, link_dst)
+        self.assertFalse((self.base / "victim").exists())
+
+        private = self.base / "private.bin"
+        stack.place_file(src, private, mode=0o600, preserve_times=False)
+        self.assertEqual(private.read_bytes(), b"payload")
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(OSError):
+            stack.place_file(src, link_dst, mode=0o600, preserve_times=False)
+        self.assertFalse((self.base / "victim").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

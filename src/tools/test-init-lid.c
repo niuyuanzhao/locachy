@@ -68,6 +68,7 @@ static char root[1024], supply_root[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define open fixture_open
 #define base_write_file fixture_write_file
+#define cgroup_write fixture_write_file
 #define base_read_line fixture_read_line
 #define write fixture_write
 #define close fixture_close
@@ -99,7 +100,6 @@ static char root[1024], supply_root[1200];
 #define keys_set_locks test_keys_set_locks
 #define keys_caps_owner test_keys_caps_owner
 #define keys_set_caps test_keys_set_caps
-#define keys_sync test_keys_sync
 #define keys_lend test_keys_lend
 #define keys_take_back test_keys_take_back
 #define pointer_lend test_pointer_lend
@@ -129,6 +129,7 @@ static char root[1024], supply_root[1200];
 #undef write
 #undef base_read_line
 #undef base_write_file
+#undef cgroup_write
 #undef open
 
 #define STATE_FD 10001
@@ -166,7 +167,6 @@ int keys_locks(void) { return 0; }
 void keys_set_locks(int locks) { (void)locks; }
 void keys_caps_owner(int on) { caps_owner_state = !!on; }
 void keys_set_caps(int on) { caps_set_state = !!on; }
-int keys_sync(int *fds, int *n, int max) { (void)fds; (void)max; *n = 0; return 0; }
 int keys_lend(int *fds, int max) { (void)fds; (void)max; return 0; }
 void keys_take_back(const int *fds, int n) { (void)fds; (void)n; }
 int *pointer_lend(size_t *n, char (*paths)[POINTER_PATH], size_t max) { (void)paths; (void)max; *n = 0; return NULL; }
@@ -188,6 +188,7 @@ void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_request(const char *action, const char *name, const char *target, char *why, size_t size)
 { (void)action; (void)name; (void)target; if (size) why[0] = '\0'; return -1; }
+int apps_window_runs(unsigned flags) { (void)flags; return 0; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
 
@@ -403,8 +404,8 @@ int main(int argc, char **argv)
     file_text("power/BAT0/energy_full", "50000000\n");
     file_text("power/BAT0/power_now", "10000000\n");
     file_text("power/AC/type", "Mains\n");
-    nlid = 1;
-    lid_fds[0] = LID_FD;
+    npfd = 1;
+    pfd[0] = LID_FD;
 
     reset_case();
     lid_changed(1); /* the events were 1 then 0: the level is open */
@@ -599,6 +600,15 @@ int main(int argc, char **argv)
     assert(rc_idle_policy_read(&policy) == 0 && !policy.auto_lock);
     file_text("rc.conf", "auto_lock=\"0\"\nlock_mode=\"high\"\nlock_grace=\"10\"\n");
     assert(rc_idle_policy_read(&policy) == 0 && policy.lock_high && policy.auto_lock && !policy.grace_seconds);
+    file_text("rc.conf", "lock_grace=\"2\"\n");
+    lock_grace_until = mono_s * 1e3 + 10000;
+    read_settings();
+    double cap = lock_grace_until;
+    assert(lock_grace == 2 && cap == mono_s * 1e3 + 2000);
+    lock_grace_until -= 1000;
+    read_settings();
+    assert(lock_grace_until == cap - 1000); /* reloading cannot extend the deadline */
+    puts("PASS shorter grace settings cap an open password-free window without extending it");
     assert(unlink(RC_CONF) == 0);
     lock_grace_until = mono_s * 1e3 + 10000;
     read_settings();

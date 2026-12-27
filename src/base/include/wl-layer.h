@@ -59,9 +59,7 @@ struct wl_overlay_globals {
     struct wl_seat_devices *seat_devices;
     struct wl_toplevel_list *windows;
     int (*global)(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version);
-    void (*removed)(uint32_t name);
     void (*configured)(struct wl_layer_output *o, int resized);
-    void (*scaled)(struct wl_layer_output *o);
     int *finished; /* set if the compositor closes any overlay */
     const struct wl_overlay_spec *run_spec; /* private to wl_overlay_run */
     unsigned available;
@@ -85,8 +83,7 @@ struct wl_overlay_spec {
     unsigned capture_ms;
     const struct wl_capture_ops *capture;
     size_t output_size; /* calloc'd, with struct wl_layer_output first */
-    unsigned output_version; /* raw wl_output version cap (0: default) */
-    const struct wl_output_ops *output_ops; /* optional metadata, arg is each wl_layer_output */
+    unsigned output_version; /* raw wl_output version cap (0: 1) */
     struct wl_layer_output *(*focus)(struct wl_overlay_globals *g, void *arg); /* NULL callback: first output */
     struct wl_layer_pointer *pointer; /* optional cursor and shared pointer-focus state */
     /* After capture and before mapping: prepare app state. Nonzero ends the
@@ -172,9 +169,12 @@ struct wl_layer_output {
     unsigned flags;
     uint32_t requested_w, requested_h, fallback_width;
     int32_t requested_exclusive;
-    uint32_t global;
     struct wl_output_watch watch;
 };
+
+/* Acquire a draw buffer using the layer's logical size and frame pacing. */
+int wl_layer_frame_begin(struct wl_shm_frame *frame, struct wl_layer_output *o, struct wl_shm_buf *pool,
+                         size_t count, int w, int h, uint32_t format, unsigned flags, const char *label);
 
 /* Each screen from first on to be drawn again. */
 void wl_layer_dirty_all(struct wl_layer_output *first);

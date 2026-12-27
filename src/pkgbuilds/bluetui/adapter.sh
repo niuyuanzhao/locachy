@@ -19,5 +19,5 @@ _locachy_alias prepare && _locachy_append_sources || return
 epoch=$((_locachy_upstream_epoch + 1))
 prepare() {
     _locachy_upstream_prepare || return
-    patch --batch --forward --fuzz=0 -d "$srcdir/bluetui-$pkgver" -Np1 -i "$srcdir/rfkill-skip-unreadable.patch"
+    _locachy_apply_patches "$srcdir/bluetui-$pkgver" rfkill-skip-unreadable.patch
 }

@@ -8,6 +8,7 @@
  * base/text.c, base/cgroup.c, base/uevent.c, base/font.c (no FreeType),
  * base/rc.c, base/control.c, base/ui.c, base/key-action.c and --gc-sections.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -19,9 +20,12 @@
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "base.h"
+#include "clipboard.h"
 #include "config.h"
 #include "exec.h"
 #include "file-io.h"
@@ -31,6 +35,7 @@
 #endif
 #include "labwc-config.h"
 #include "png-write.h"
+#include "save.h"
 #include "session.h"
 #include "ui-app.h"
 #include "ui-form.h"
@@ -77,16 +82,22 @@ int clipboard_get(int primary, int *fd, size_t *size)
 int clipboard_set(int primary, const void *text, size_t size)
 {
     (void)primary;
+    copies++;
     snprintf(copied, sizeof copied, "%.*s", (int)size, (const char *)text);
     return 0;
 }
 const char *clipboard_error(int status) { (void)status; return ""; }
-static void copy_hook(const char *text, int cut)
+static void refusal_notice(int status, const char *msg, void *arg)
 {
-    (void)cut;
-    if (!text) { refused++; return; }
-    copies++;
-    snprintf(copied, sizeof copied, "%s", text);
+    (void)arg;
+    CHECK(status == CLIPBOARD_FAILED && !strcmp(msg, "Copy is disabled for this field."));
+    refused++;
+}
+
+static int edit_key(struct ui_edit *edit, int key, int mods)
+{
+    struct ui_input in = ui_input_decode(key, mods, 0);
+    return ui_edit_step(edit, &in);
 }
 
 static void test_text(void)
@@ -404,43 +415,49 @@ static void test_ui(void)
     puts("PASS ui_fit: cut with an ellipsis on a character, padded when asked");
 
     char t[16] = "ab";
-    size_t pos = 2;
-    int all = 0;
-    CHECK(ui_line_edit_key('c', 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "abc") && pos == 3);
-    CHECK(ui_line_edit_key(K_TEXT, 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "abc\xe4\xb8\xad") && pos == 6);
-    CHECK(ui_line_edit_key(K_LEFT, 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && pos == 3);
-    CHECK(ui_line_edit_key(K_DEL, 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "abc"));
-    CHECK(ui_line_edit_key('\b', 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "ab") && pos == 2);
-    CHECK(ui_line_edit_key(K_BOL, 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && pos == 0);
-    CHECK(ui_line_edit_key(11, KEYS_CTRL, t, sizeof t, &pos, &all, 0, NULL) == 1 && !t[0]); /* Ctrl+K */
-    snprintf(t, sizeof t, "/usr/lib x"); pos = 8;
-    CHECK(ui_line_edit_key(23, KEYS_CTRL, t, sizeof t, &pos, &all, UI_LINE_SLASH_WORD, NULL) == 1 && !strcmp(t, "/usr/ x"));
-    pos = 5;
-    CHECK(ui_line_edit_key(23, KEYS_CTRL, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, " x") && pos == 0);
-    snprintf(t, sizeof t, "secret");
-    pos = 6;
-    CHECK(ui_line_edit_key(1, KEYS_CTRL, t, sizeof t, &pos, &all, 0, NULL) == 1 && all == 1);
-    CHECK(ui_line_edit_key(3, KEYS_CTRL, t, sizeof t, &pos, &all, UI_LINE_HIDDEN, copy_hook) == 1 && refused == 1 && !copies);
-    CHECK(ui_line_edit_key(24, KEYS_CTRL, t, sizeof t, &pos, &all, 0, copy_hook) == 1 && copies == 1 &&
-          !strcmp(copied, "secret") && !t[0] && !all);
+    struct ui_edit_spec spec = { .flags = UI_EDIT_RANGE | UI_EDIT_READLINE | UI_EDIT_PASTE | UI_EDIT_PRIMARY_PASTE,
+                                 .notice = refusal_notice };
+    struct ui_edit e;
+    ui_edit_init(&e, &spec, t, sizeof t, NULL);
+    CHECK(edit_key(&e, 'c', 0) == 1 && !strcmp(t, "abc") && e.caret == 3);
+    CHECK(edit_key(&e, K_TEXT, 0) == 1 && !strcmp(t, "abc中") && e.caret == 6);
+    CHECK(edit_key(&e, K_LEFT, 0) == 1 && e.caret == 3);
+    CHECK(edit_key(&e, K_DEL, 0) == 1 && !strcmp(t, "abc"));
+    CHECK(edit_key(&e, '\b', 0) == 1 && !strcmp(t, "ab") && e.caret == 2);
+    CHECK(edit_key(&e, K_BOL, 0) == 1 && e.caret == 0);
+    CHECK(edit_key(&e, 11, KEYS_CTRL) == 1 && !t[0]); /* Ctrl+K */
+    ui_edit_reset(&e, "/usr/lib x");
+    e.anchor = e.caret = 8;
+    spec.flags |= UI_EDIT_PATH_WORD;
+    CHECK(edit_key(&e, 23, KEYS_CTRL) == 1 && !strcmp(t, "/usr/ x"));
+    spec.flags &= ~UI_EDIT_PATH_WORD;
+    CHECK(edit_key(&e, 23, KEYS_CTRL) == 1 && !strcmp(t, " x") && e.caret == 0);
+    ui_edit_reset(&e, "secret");
+    CHECK(edit_key(&e, K_ACT_SELECT_ALL, 0) == 1 && e.anchor == 0 && e.caret == 6);
+    spec.flags |= UI_EDIT_PASSWORD;
+    CHECK(edit_key(&e, 3, KEYS_CTRL) == 1 && refused == 1 && !copies);
+    spec.flags &= ~UI_EDIT_PASSWORD;
+    CHECK(edit_key(&e, 24, KEYS_CTRL) == 1 && copies == 1 && !strcmp(copied, "secret") && !t[0] && e.anchor == e.caret);
     snprintf(clip[0], sizeof clip[0], "a\"b\nc");
-    CHECK(ui_line_edit_key(22, KEYS_CTRL, t, sizeof t, &pos, &all, UI_LINE_NO_QUOTE, NULL) == 1 && !strcmp(t, "abc"));
-    CHECK(ui_line_edit_key('"', 0, t, sizeof t, &pos, &all, UI_LINE_NO_QUOTE, NULL) == 0 && !strcmp(t, "abc"));
+    spec.flags |= UI_EDIT_NO_QUOTE;
+    CHECK(edit_key(&e, 22, KEYS_CTRL) == 1 && !strcmp(t, "abc"));
+    CHECK(edit_key(&e, '"', 0) == 0 && !strcmp(t, "abc"));
     snprintf(clip[1], sizeof clip[1], "P");
-    mouse = (struct pointer_event){ .button = BTN_MIDDLE, .pressed = 1 };
-    CHECK(ui_line_edit_key(K_POINTER, 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "abcP"));
-    CHECK(ui_line_edit_key(1, KEYS_CTRL, t, sizeof t, &pos, &all, 0, NULL) == 1 && all);
-    CHECK(ui_line_edit_key('z', 0, t, sizeof t, &pos, &all, 0, NULL) == 1 && !strcmp(t, "z") && !all);
-    CHECK(ui_line_edit_key(K_F1, 0, t, sizeof t, &pos, &all, 0, NULL) == 0);
-    snprintf(t, sizeof t, "123456789012345"); pos = 15;
-    CHECK(ui_line_edit_key('x', 0, t, sizeof t, &pos, &all, 0, NULL) == 0 && strlen(t) == 15); /* full */
-    puts("PASS ui_line_edit_key: characters, words, selection, copy/cut hook and password refusal, pastes");
+    e.area = (struct ui_rect){ 0, 0, 8, 1 };
+    mouse = (struct pointer_event){ .button = BTN_MIDDLE, .pressed = 1, .col = 3 };
+    CHECK(edit_key(&e, K_POINTER, 0) == 1 && !strcmp(t, "abcP"));
+    CHECK(edit_key(&e, K_ACT_SELECT_ALL, 0) == 1 && e.anchor == 0 && e.caret == 4);
+    CHECK(edit_key(&e, 'z', 0) == 1 && !strcmp(t, "z") && e.anchor == e.caret);
+    CHECK(edit_key(&e, K_F1, 0) == 0);
+    ui_edit_reset(&e, "123456789012345");
+    CHECK(edit_key(&e, 'x', 0) == 0 && strlen(t) == 15); /* full */
+    puts("PASS ui_edit: characters, words, selection, cut, password refusal and pastes");
 
     snprintf(clip[0], sizeof clip[0], "xyz");
     char small[4] = "";
-    pos = 0;
-    CHECK(ui_line_edit_key(22, KEYS_CTRL, small, sizeof small, &pos, &all, 0, NULL) == 1);
-    CHECK(!strcmp(small, "xyz") && pos == 3);
+    ui_edit_init(&e, &spec, small, sizeof small, NULL);
+    CHECK(edit_key(&e, 22, KEYS_CTRL) == 1);
+    CHECK(!strcmp(small, "xyz") && e.caret == 3);
 
     int scroll = 0;
     ui_scroll_to_entry(6, 20, 5, &scroll, titles, NULL); CHECK(scroll == 2);
@@ -451,12 +468,6 @@ static void test_ui(void)
     scroll = 40;
     ui_scroll_to_entry(-1, 20, 5, &scroll, NULL, NULL); CHECK(scroll == 15);
     puts("PASS ui_scroll_to_entry: in view with its title, clamped");
-}
-
-static int edit_key(struct ui_edit *edit, int key, int mods)
-{
-    struct ui_input in = ui_input_decode(key, mods, 0);
-    return ui_edit_step(edit, &in);
 }
 
 static void test_ui_edit(void)
@@ -530,14 +541,14 @@ static void test_ui_list(void)
     CHECK(ui_list_step(&l, &in) && l.selected == 1);
     CHECK(ui_list_item_rect(&l, 0).rows == 1 && ui_list_item_rect(&l, 1).row == 1);
     struct ui_list grid = { .area = { 2, 3, 8, 2 }, .layout = UI_LIST_ROW_GRID, .columns = 2,
-                            .count = 3, .selected = 1, .flags = UI_LIST_KEEP_COLUMN };
-    in = (struct ui_input){ .key = K_DOWN };
-    CHECK(ui_list_step(&grid, &in) && grid.selected == 1);
-    grid.layout = UI_LIST_COLUMN_GRID;
-    grid.row_height = 4;
+                            .count = 3, .selected = 1 };
+    in = (struct ui_input){ .key = K_LEFT };
+    CHECK(ui_list_step(&grid, &in) && grid.selected == 0);
+    in.key = K_DOWN;
+    CHECK(ui_list_step(&grid, &in) && grid.selected == 2);
     struct ui_rect rect = ui_list_item_rect(&grid, 2);
-    CHECK(rect.col == 6 && rect.row == 3 && rect.cols == 4 && rect.rows == 1);
-    puts("PASS ui_list: stable ID, group heading, wheel/wrap and row/column grids");
+    CHECK(rect.col == 2 && rect.row == 4 && rect.cols == 4 && rect.rows == 1);
+    puts("PASS ui_list: stable ID, group heading, wheel/wrap and row grid");
 }
 
 static unsigned test_command_state(int id, void *arg)
@@ -878,11 +889,12 @@ static void test_sys_supersets(const char *root)
                      "3 1 0:42 / /mnt/ssh rw - fuse.sshfs remote:/ rw\n"
                      "4 1 0:43 /path\\040root /mnt/net\\040share rw shared:1 - nfs4 server:/ rw\n"
                      "5 1 0:44 / /mnt/pseudo rw - bpf bpf rw\n"
-                     "6 1 0:45 / /mnt/auto rw - autofs systemd-1 rw\n", f) >= 0 && fclose(f) == 0);
+                     "6 1 0:45 / /mnt/auto rw - autofs systemd-1 rw\n"
+                     "7 1 0:46 / /home/user/Documents\rx rw - fuse.any any rw\n", f) >= 0 && fclose(f) == 0);
     struct base_mounts *ms = base_mount_load(fpath);
     CHECK(ms != NULL);
     int mcount = 0;
-    CHECK(base_mount_each(ms, count_mount_visit, &mcount) == 0 && mcount == 6);
+    CHECK(base_mount_each(ms, count_mount_visit, &mcount) == 0 && mcount == 7);
     struct base_mount_entry me;
     CHECK(base_mount_query(ms, "/mnt/usb/doc.txt", &me) == 1 && !strcmp(me.mountpoint, "/mnt/usb") &&
           base_mount_kind(&me) == BASE_MOUNT_LOCAL);
@@ -892,6 +904,9 @@ static void test_sys_supersets(const char *root)
           base_mount_kind(&me) == BASE_MOUNT_NETWORK);
     CHECK(base_mount_query(ms, "/mnt/pseudo", &me) == 1 && base_mount_kind(&me) == BASE_MOUNT_PSEUDO);
     CHECK(base_mount_query(ms, "/mnt/auto", &me) == 1 && base_mount_kind(&me) == BASE_MOUNT_AUTOMOUNT);
+    /* The kernel leaves a carriage return in a name as it is: it is no end of the folder's name. */
+    CHECK(base_mount_query(ms, "/home/user/Documents/a", &me) == 1 && !strcmp(me.mountpoint, "/"));
+    CHECK(base_mount_query(ms, "/home/user/Documents\rx/a", &me) == 1 && !strcmp(me.fstype, "fuse.any"));
     base_mount_free(ms);
 
 #ifdef CONFIG_PNG
@@ -1012,6 +1027,179 @@ static void test_sticky_dir(const char *root)
     puts("PASS base_sticky_dir: creates 01777, repairs 0755, rejects symlinks and files");
 }
 
+static void put_file(const char *name, const char *text)
+{
+    int fd = open(name, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && base_write_all(fd, text, strlen(text), 0) == 0 && close(fd) == 0);
+}
+
+static int has_text(const char *name, const char *text)
+{
+    char buf[64];
+    return base_read_text(name, buf, sizeof buf) == (ssize_t)strlen(text) && !strcmp(buf, text);
+}
+
+static int save_text(struct base_save *s, const char *text)
+{
+    int fd = base_save_open(s, 0666);
+    return fd < 0 || base_write_all(fd, text, strlen(text), 0) < 0 ? -1 : base_save_commit(s);
+}
+
+/* A drive without exclusive renames, without links too, or one where another program takes the name first. */
+static int no_exclusive_rename, no_links;
+static const char *taken_first;
+int __real_renameat2(int, const char *, int, const char *, unsigned);
+int __wrap_renameat2(int fromdir, const char *from, int todir, const char *to, unsigned flags);
+int __wrap_renameat2(int fromdir, const char *from, int todir, const char *to, unsigned flags)
+{
+    if (taken_first) put_file(taken_first, "theirs");
+    if (no_exclusive_rename && flags) { errno = EINVAL; return -1; }
+    return __real_renameat2(fromdir, from, todir, to, flags);
+}
+int __real_linkat(int, const char *, int, const char *, int);
+int __wrap_linkat(int fromdir, const char *from, int todir, const char *to, int flags);
+int __wrap_linkat(int fromdir, const char *from, int todir, const char *to, int flags)
+{
+    if (no_links) { errno = EPERM; return -1; }
+    return __real_linkat(fromdir, from, todir, to, flags);
+}
+
+/* The present directory has only these names: nothing hidden is left behind. */
+static int entries(void)
+{
+    int n = 0;
+    DIR *d = opendir(".");
+    CHECK(d);
+    for (struct dirent *e; (e = readdir(d));) n += strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
+    closedir(d);
+    return n;
+}
+
+static void test_save(const char *root)
+{
+    char dir[512];
+    struct base_save s;
+    struct stat st;
+    int back = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC), as_root = geteuid() == 0;
+    snprintf(dir, sizeof dir, "%s/save", root);
+    /* As root the steps are the user's: relative names, for the fixture's parents are root's. */
+    CHECK(back >= 0 && mkdir(dir, 0755) == 0 && (!as_root || chown(dir, 1000, 1000) == 0) && chdir(dir) == 0);
+    mode_t mask = umask(027);
+
+    CHECK(base_save_pin(&s, "new") == 0 && !s.exists && save_text(&s, "one") == 0);
+    base_save_close(&s);
+    base_save_close(&s);
+    CHECK(has_text("new", "one") && stat("new", &st) == 0 && (st.st_mode & 07777) == 0640 && entries() == 1);
+    CHECK(!as_root || st.st_uid == 1000);
+
+    CHECK(chmod("new", 04604) == 0 && base_save_pin(&s, "new") == 0 && s.exists && save_text(&s, "two") == 0);
+    CHECK(stat("new", &st) == 0 && s.old.st_ino == st.st_ino && s.old.st_ctim.tv_nsec == st.st_ctim.tv_nsec);
+    base_save_close(&s);
+    CHECK(has_text("new", "two") && (st.st_mode & 07777) == 0604 && entries() == 1);
+
+    /* Given up, or the program of another person was quicker: what is there stays. */
+    CHECK(base_save_pin(&s, "new") == 0 && base_save_open(&s, 0666) >= 0 && entries() == 2);
+    base_save_close(&s);
+    CHECK(has_text("new", "two") && entries() == 1);
+    CHECK(base_save_pin(&s, "other") == 0 && !s.exists);
+    put_file("other", "theirs");
+    CHECK(save_text(&s, "ours") < 0 && errno == EEXIST);
+    base_save_close(&s);
+    CHECK(has_text("other", "theirs") && entries() == 2);
+    CHECK(!as_root || chown("other", 1000, 1000) == 0);
+    CHECK(base_save_pin(&s, "other") == 0 && s.exists);
+    put_file("other", "changed");
+    CHECK(save_text(&s, "ours") < 0 && errno == ESTALE);
+    base_save_close(&s);
+    CHECK(has_text("other", "changed") && entries() == 2);
+    /* One that has gone meanwhile is no obstacle. */
+    CHECK(base_save_pin(&s, "other") == 0 && s.exists && unlink("other") == 0 && save_text(&s, "again") == 0);
+    base_save_close(&s);
+    CHECK(has_text("other", "again") && entries() == 2);
+
+    /* A name that appears between the last look and the step that takes it is never replaced. */
+    for (int drive = 0; drive < 3; drive++) {
+        no_exclusive_rename = drive > 0;
+        no_links = drive > 1;
+        CHECK(base_save_pin(&s, "drive") == 0 && !s.exists && save_text(&s, "whole") == 0);
+        base_save_close(&s);
+        CHECK(has_text("drive", "whole") && stat("drive", &st) == 0 && st.st_nlink == 1 && (st.st_mode & 0777) == 0640);
+        CHECK(entries() == 3 && unlink("drive") == 0);
+        taken_first = "drive";
+        CHECK(base_save_pin(&s, "drive") == 0 && save_text(&s, "ours") < 0 && errno == EEXIST);
+        taken_first = NULL;
+        base_save_close(&s);
+        CHECK(has_text("drive", "theirs") && entries() == 3 && unlink("drive") == 0);
+    }
+    no_exclusive_rename = no_links = 0;
+    /* The access list goes with the file: the group bits of its mode are only the list's mask. */
+    const struct { uint32_t version; struct { uint16_t tag, perm; uint32_t id; } entry[5]; } acl =
+        { 2, { { 1, 6, ~0u }, { 2, 4, 12345 }, { 4, 0, ~0u }, { 16, 4, ~0u }, { 32, 0, ~0u } } };
+    char kept[sizeof acl + 8];
+    if (setxattr("other", "system.posix_acl_access", &acl, sizeof acl, 0) == 0) {
+        CHECK(base_save_pin(&s, "other") == 0 && save_text(&s, "listed") == 0);
+        base_save_close(&s);
+        CHECK(getxattr("other", "system.posix_acl_access", kept, sizeof kept) == (ssize_t)sizeof acl &&
+              !memcmp(kept, &acl, sizeof acl) && has_text("other", "listed"));
+        /* One that a file saved into this directory would have, but the file replaced has not. */
+        CHECK(removexattr("other", "system.posix_acl_access") == 0 && chmod("other", 0640) == 0 &&
+              setxattr(".", "system.posix_acl_default", &acl, sizeof acl, 0) == 0);
+        CHECK(base_save_pin(&s, "other") == 0 && save_text(&s, "plain") == 0);
+        base_save_close(&s);
+        CHECK(getxattr("other", "system.posix_acl_access", kept, sizeof kept) < 0 && errno == ENODATA &&
+              stat("other", &st) == 0 && (st.st_mode & 07777) == 0640 && removexattr(".", "system.posix_acl_default") == 0);
+    } else printf("SKIP base_save: the access list (this file system has none: %s)\n", strerror(errno));
+
+    /* In a directory that takes no new file, theirs is written in place, shorter or longer. */
+    CHECK(mkdir("shut", 0755) == 0);
+    put_file("shut/file", "the old text");
+    CHECK((!as_root || (chown("shut", 1000, 1000) == 0 && chown("shut/file", 1000, 1000) == 0)) && chmod("shut", 0555) == 0);
+    for (int i = 0; i < 2; i++) {
+        const char *text = i ? "a text longer than the old one" : "short";
+        struct stat old;
+        CHECK(stat("shut/file", &old) == 0 && base_save_pin(&s, "shut/file") == 0 && save_text(&s, text) == 0);
+        base_save_close(&s);
+        CHECK(has_text("shut/file", text) && stat("shut/file", &st) == 0 && st.st_ino == old.st_ino &&
+              st.st_mode == old.st_mode);
+    }
+    CHECK(base_save_pin(&s, "shut/file") == 0 && base_save_open(&s, 0666) >= 0);
+    put_file("shut/file", "theirs");
+    CHECK(base_save_commit(&s) < 0 && errno == ESTALE && has_text("shut/file", "theirs"));
+    base_save_close(&s);
+    CHECK(base_save_pin(&s, "shut/none") == 0 && base_save_open(&s, 0666) < 0 && errno == EACCES);
+    base_save_close(&s);
+    CHECK(chmod("shut", 0755) == 0);
+
+    CHECK(symlink("new", "link") == 0 && base_save_pin(&s, "link") < 0 && errno == ELOOP && s.dir < 0);
+    CHECK(mkfifo("fifo", 0666) == 0 && base_save_pin(&s, "fifo") < 0 && errno == EINVAL);
+    CHECK(mkdir("folder", 0755) == 0 && base_save_pin(&s, "folder") < 0 && errno == EISDIR);
+    CHECK(base_save_pin(&s, "none/file") < 0 && errno == ENOENT);
+    CHECK(base_save_pin(&s, "folder/") < 0 && errno == EINVAL && base_save_pin(&s, "..") < 0 && errno == EINVAL);
+    CHECK(chmod("new", 0444) == 0 && base_save_pin(&s, "new") < 0 && errno == EACCES && has_text("new", "two"));
+
+    umask(mask);
+    CHECK(fchdir(back) == 0 && close(back) == 0);
+    puts("PASS base_save: whole or not at all, the pinned file only, no name taken meanwhile replaced on any drive, links, FIFOs and read-only files refused, nothing left behind");
+}
+
+static void test_child_dispose(void)
+{
+    char *const argv[] = { "sleep", "1000", NULL };
+    const struct base_child_spec spec = { .path = "/usr/bin/sleep", .argv = argv,
+                                          .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL };
+    struct base_child c;
+    CHECK(base_child_start(&c, &spec) == 0 && c.pid > 0);
+    pid_t pid = c.pid;
+    base_child_dispose(&c);
+    CHECK(c.pid == 0 && c.phase == BC_DONE);
+    base_child_dispose(&c);
+    /* Reaped by its thread or, when this is quicker, here: ended either way. */
+    int status = 0;
+    pid_t done = waitpid(pid, &status, 0);
+    CHECK((done == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) || (done < 0 && errno == ECHILD));
+    puts("PASS base_child_dispose: the child is killed and reaped, the program does not wait");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || mkdir(argv[1], 0700) != 0) {
@@ -1025,6 +1213,8 @@ int main(int argc, char **argv)
     test_conf_buf();
     test_write_atomic(argv[1]);
     test_sticky_dir(argv[1]);
+    test_save(argv[1]);
+    test_child_dispose();
     test_events(argv[1]);
     test_inotify_budget(argv[1]);
     test_presets(argv[1]);

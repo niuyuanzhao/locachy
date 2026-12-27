@@ -89,12 +89,43 @@ class PinnedFiles(unittest.TestCase):
             lsys.flock_at(self.dirfd, "lock", lsys.LockSpec())
         self.assertEqual(err.exception.errno, errno.ESTALE)
 
+    def test_exclusive_publish_never_replaces_or_leaves_a_partial_copy(self):
+        path = self.root / "target"
+        unsupported = OSError(errno.EOPNOTSUPP, "not supported by filesystem")
+        with mock.patch.object(config, "_renameat2", create=True, side_effect=unsupported):
+            config.atomic_write_bytes_at(self.dirfd, path.name, b"linked", exclusive=True)
+            self.assertEqual(path.read_bytes(), b"linked")
+            path.unlink()
+            with mock.patch.object(config.os, "link", side_effect=unsupported):
+                write = lsys.write_all
+
+                def short_write(fd, data, **kwargs):
+                    if path.exists():
+                        os.write(fd, data[:1])
+                        raise OSError(errno.ENOSPC, "no space for fallback")
+                    return write(fd, data, **kwargs)
+
+                with mock.patch.object(lsys, "write_all", side_effect=short_write), self.assertRaises(OSError) as err:
+                    config.atomic_write_bytes_at(self.dirfd, path.name, b"new", exclusive=True)
+                self.assertEqual(err.exception.errno, errno.ENOSPC)
+                self.assertEqual(list(self.root.iterdir()), [])
+
+                def raced_link(*_args, **_kwargs):
+                    path.write_bytes(b"another writer")
+                    raise unsupported
+
+                with mock.patch.object(config.os, "link", side_effect=raced_link), self.assertRaises(FileExistsError):
+                    config.atomic_write_bytes_at(self.dirfd, path.name, b"new", exclusive=True)
+                self.assertEqual(path.read_bytes(), b"another writer")
+                self.assertEqual(list(self.root.iterdir()), [path])
+
     def test_private_directory_made_by_two_callers_at_once(self):
         path, make = self.root / "state", os.mkdir
 
-        def other_first(p, mode):  # the other caller's directory appears between the look and the mkdir
-            make(p, mode)
-            make(p, mode)
+        def other_first(p, mode=0o777, *, dir_fd=None):
+            if p == path.name:  # another caller creates the leaf before we do
+                make(p, mode, dir_fd=dir_fd)
+            make(p, mode, dir_fd=dir_fd)
 
         with mock.patch.object(config.os, "mkdir", side_effect=other_first):
             self.assertEqual(config.ensure_private_dir(path, forbidden_mode=0o022), path)
@@ -103,6 +134,35 @@ class PinnedFiles(unittest.TestCase):
         path.write_text("in the way")
         with self.assertRaises(NotADirectoryError):
             config.ensure_private_dir(path)
+
+    def test_checked_dir_does_not_repair_or_follow_its_leaf(self):
+        path = self.root / "state"
+        opts = dict(dir_fd=self.dirfd, owner=os.geteuid(), forbidden_mode=0o077)
+        with lsys.owned_fd(lsys.open_checked_dir(path.name, create_mode=0o700, new=True, **opts)) as fd:
+            self.assertTrue(os.path.samestat(path.stat(), os.fstat(fd)))
+        with self.assertRaises(FileExistsError):
+            lsys.open_checked_dir(path.name, create_mode=0o700, new=True, **opts)
+        path.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            lsys.open_checked_dir(path.name, **opts)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
+        (self.root / "symlink").symlink_to(path)
+        with self.assertRaises(OSError):
+            lsys.open_checked_dir("symlink", **opts)
+
+    def test_only_the_lock_holder_normalizes_and_writes_pid(self):
+        path = self.root / "lock"
+        path.write_bytes(b"a much longer previous holder record\n")
+        path.chmod(0o640)
+        spec = lsys.LockSpec(owners=frozenset({os.geteuid()}))
+        with lsys.flock_at(self.dirfd, path.name, spec):
+            with self.assertRaises(BlockingIOError):
+                lsys.flock_at(self.dirfd, path.name, spec, deadline=time.monotonic(), mode=0o600, write_pid=True)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+            self.assertTrue(path.read_bytes().startswith(b"a much longer"))
+        with lsys.flock_at(self.dirfd, path.name, spec, mode=0o600, write_pid=True) as lock:
+            self.assertEqual(stat.S_IMODE(lock.stat.st_mode), 0o600)
+            self.assertEqual(path.read_bytes(), f"{os.getpid()}\n".encode("ascii"))
 
     def test_bounded_record_does_not_hide_missing_or_malformed(self):
         policy = config.RecordPolicy(16, frozenset({os.geteuid()}), forbidden_mode=0o077)
@@ -133,6 +193,36 @@ class PinnedFiles(unittest.TestCase):
         os.mkfifo(path)
         with self.assertRaises(OSError):
             read(default="missing")
+
+    def test_raw_record_uses_same_bounds_and_leaf_policy(self):
+        path = self.root / "raw"
+        opts = dict(dir_fd=self.dirfd, policy=config.RecordPolicy(2))
+        self.assertIsNone(config.read_record_bytes(path.name, default=None, **opts))
+        path.write_bytes(b"\xff\0")
+        self.assertEqual(config.read_record_bytes(path.name, **opts), b"\xff\0")
+        path.write_bytes(b"123")
+        with self.assertRaises(ValueError):
+            config.read_record_bytes(path.name, **opts)
+        alias = self.root / "alias"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            config.read_record_bytes(alias.name, default=None, **opts)
+
+    def test_strict_mirrorlist_accepts_only_safe_server_urls(self):
+        allowed = "https://example.org/$repo/os/$arch"
+        rejected = ("https:///path", "https://:443/", "https://exämple.org/", "https://example.org/\vfoo",
+                    "https://example.org/\x00", "https://example.org/\x7f", "https://example.org/\u2028foo",
+                    *[allowed + delimiter for delimiter in "#?\"'\\=\t \n"])
+        self.assertEqual(lsys.valid_mirror_url(allowed), allowed)
+        for url in rejected:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                lsys.valid_mirror_url(url)
+        text = "\n".join(["Include = /untrusted", "[options]", "SigLevel = Never", "# Server = " + allowed,
+                          "Server = http://example.org/", *["Server = " + url for url in rejected[:-3]],
+                          "  Server =  " + allowed + " \r", "Server=" + allowed, "Server = https://[::1]/"])
+        self.assertEqual(lsys.filter_pacman_mirrorlist(text), [allowed, "https://[::1]/"])
+        self.assertEqual(lsys.filter_pacman_mirrorlist(text, schemes=("https", "http")),
+                         ["http://example.org/", allowed, "https://[::1]/"])
 
     def test_private_parent_creation(self):
         record = self.root / "private" / "record.json"

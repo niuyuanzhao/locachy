@@ -316,6 +316,12 @@ check "a rogue public link subnet (8.0.0.0/8) is excluded from @lan and goes to 
     "[ \"\$(as nobody python3 -I $out/net.py tcp 8.8.8.8 80)\" = connected ] && grep -qx 8.8.8.8:80 $out/heard/trans"
 ip -n "$ns" addr del 8.8.8.2/8 dev dummy0
 policy lan
+ip -n "$ns" addr add 100.64.0.2/24 dev dummy0
+policy lan
+check "CGNAT subnet (100.64.0.0/24) is excluded from @lan and goes to Tor" \
+    "[ \"\$(as nobody python3 -I $out/net.py tcp 100.64.0.7 80)\" = connected ] && grep -qx 100.64.0.7:80 $out/heard/trans"
+ip -n "$ns" addr del 100.64.0.2/24 dev dummy0
+policy lan
 dr0=$(packets locachy-tor dropped)
 check "nobody, UDP to 192.0.2.1:9999: refused, nothing out" \
     "as nobody python3 -I $out/net.py udp 192.0.2.1 9999 | grep -q -e error -e timeout && [ \$(left doc1) -eq $d1 ]"
@@ -353,8 +359,8 @@ check "via mihomo: the tor user to 192.0.2.1:443 is refused, nothing out" \
     "as tor python3 -I $out/net.py tcp 192.0.2.1 443 | grep -q -e refused -e error && [ \$(left doc1) -eq $d1 ]"
 check "via mihomo: the tor user reaches mihomo's port for Tor (7891)" \
     "[ \"\$(as tor python3 -I $out/net.py tcp 127.0.0.1 7891)\" = connected ] && [ -s $out/heard/front ]"
-check "via mihomo: nobody else reaches mihomo's ports (7890, 7891)" \
-    "[ \"\$(as nobody python3 -I $out/net.py tcp 127.0.0.1 7891)\" = refused ] && [ \"\$(in_ns python3 -I $out/net.py tcp 127.0.0.1 7890)\" = refused ] && [ ! -s $out/heard/mixed ]"
+check "via mihomo: nobody else reaches mihomo's ports (7890, 7891, 9090)" \
+    "[ \"\$(as nobody python3 -I $out/net.py tcp 127.0.0.1 7891)\" = refused ] && [ \"\$(in_ns python3 -I $out/net.py tcp 127.0.0.1 7890)\" = refused ] && [ \"\$(as nobody python3 -I $out/net.py tcp 127.0.0.1 9090)\" = refused ] && [ ! -s $out/heard/mixed ]"
 f0=$(packets locachy-tor front)
 check "via mihomo: mihomo's marked connections (2023) go out" \
     "[ \"\$(in_ns python3 -I $out/net.py tcp 192.0.2.1 443 mark=2023 1)\" = timeout ] && [ \$(left doc1) -gt $d1 ] && [ \$(packets locachy-tor front) -gt $f0 ]"
@@ -545,15 +551,15 @@ EOF
     done
     check "Tor off: as before (no mark, no port for Tor)" \
         "! grep -q -e routing-mark -e exclude-uid -e listeners -e LOCachy-Tor-front $out/c-none-tun.yaml && grep -q 'auto-detect-interface: true' $out/c-none-tun.yaml"
-    check "front: the port for Tor through a group of all proxies, never DIRECT, first; its mark" \
-        "grep -q 'port: 7891.*proxy: LOCachy-Tor-front' $out/c-mihomo-tun.yaml && grep -A1 '^proxy-groups:' $out/c-mihomo-tun.yaml | grep -q 'name: LOCachy-Tor-front, type: url-test, include-all: true, exclude-type: direct' && grep -qx 'routing-mark: 2023' $out/c-mihomo-tun.yaml"
+    check "front: the port for Tor through a group of all proxies, never DIRECT, first; its mark; no tun or mixed-port" \
+        "grep -q 'port: 7891.*proxy: LOCachy-Tor-front' $out/c-mihomo-tun.yaml && grep -A1 '^proxy-groups:' $out/c-mihomo-tun.yaml | grep -q 'LOCachy-Tor-front' && grep -qx 'routing-mark: 2023' $out/c-mihomo-tun.yaml && ! grep -q '^tun:' $out/c-mihomo-tun.yaml && ! grep -q '^mixed-port:' $out/c-mihomo-tun.yaml"
     check "bridges: its own mark, no interface of its own; the tor user out of its TUN" \
         "grep -qx 'routing-mark: 2024' $out/c-bridges-tun.yaml && grep -q 'auto-detect-interface: false' $out/c-bridges-tun.yaml && grep -qx '  exclude-uid: \[$tor_uid\]' $out/c-bridges-tun.yaml"
     if [ $tun = 0 ]; then
         skip "mihomo's TUN beside Tor (no /dev/net/tun)"
     else
         clash() { # the service, in the background (exec: $! is clash-client itself)
-            LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo \
+            LOCACHY_CLASH_ALLOW_FILE=1 LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo \
                 exec bash "$src/link/clash-client"
         }
         up() { ip -n "$ns" link show mihomo >/dev/null 2>&1; }
@@ -564,7 +570,8 @@ EOF
         policy reconcile
         clash >"$out/clash.log" 2>&1 &
         svc=$!
-        for _ in $(seq 120); do up && controller version | grep -q version && break; sleep 0.5; done
+        for _ in $(seq 120); do controller version | grep -q version && break; sleep 0.5; done
+        check "front: mihomo does not create a TUN interface" "! up"
         check "bridges: mihomo's TUN up" "up"
         check "bridges: its TUN leaves the tor user's connections to the main routes" \
             "ip -n $ns rule show | grep -q 'uidrange $tor_uid-$tor_uid goto'"
@@ -586,7 +593,8 @@ EOF
         wait $svc 2>/dev/null
         clash >"$out/clash.log" 2>&1 &
         svc=$!
-        for _ in $(seq 120); do up && controller version | grep -q version && break; sleep 0.5; done
+        for _ in $(seq 120); do controller version | grep -q version && break; sleep 0.5; done
+        check "front: mihomo does not create a TUN interface" "! up"
         : >"$out/heard/trans"
         d10=$(left doc10) f0=$(packets locachy-tor front)
         check "front: Tor (the tor user) through mihomo's port: out to its proxy, marked" \

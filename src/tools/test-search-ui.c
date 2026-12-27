@@ -298,53 +298,53 @@ static void test_utf8_editing(void)
     ui_edit_init(&q, &query_spec, text, sizeof text, NULL);
 
     /* Type ASCII + CJK ("hi中文!"). */
-    CHECK(query_edit_key(&q, 'h', 0, ACT_NONE) == 2);
-    CHECK(query_edit_key(&q, 'i', 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'h', .mods = 0 }) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'i', .mods = 0 }) == 2);
     snprintf(g_keys_text, sizeof g_keys_text, "\xe4\xb8\xad\xe6\x96\x87"); /* 中文 */
-    CHECK(query_edit_key(&q, K_TEXT, 0, ACT_NONE) == 2);
-    CHECK(query_edit_key(&q, '!', 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = K_TEXT, .mods = 0 }) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = '!', .mods = 0 }) == 2);
     CHECK(strcmp(q.text, "hi\xe4\xb8\xad\xe6\x96\x87!") == 0);
     CHECK(q.caret == strlen(q.text));
 
     /* Move left over '!' and '文' (3 bytes), insert 'A'. */
-    CHECK(query_edit_key(&q, K_LEFT, 0, ACT_NONE) == 1);
-    CHECK(query_edit_key(&q, K_LEFT, 0, ACT_NONE) == 1);
-    CHECK(query_edit_key(&q, 'A', 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = K_LEFT, .mods = 0 }) == 1);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = K_LEFT, .mods = 0 }) == 1);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'A', .mods = 0 }) == 2);
     CHECK(strcmp(q.text, "hi\xe4\xb8\xad" "A\xe6\x96\x87!") == 0);
 
     /* Backspace deletes 'A', then Backspace deletes whole CJK char '中' (3 bytes). */
-    CHECK(query_edit_key(&q, '\b', 0, ACT_NONE) == 2);
-    CHECK(query_edit_key(&q, '\b', 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = '\b', .mods = 0 }) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = '\b', .mods = 0 }) == 2);
     CHECK(strcmp(q.text, "hi\xe6\x96\x87!") == 0);
 
     /* Delete key deletes '文' forward cleanly on UTF-8 boundary. */
-    CHECK(query_edit_key(&q, K_DEL, 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = K_DEL, .mods = 0 }) == 2);
     CHECK(strcmp(q.text, "hi!") == 0);
 
     /* Home / End / Ctrl+U / Ctrl+K / Ctrl+W. */
     CHECK(ui_edit_replace(&q, " foo/bar"));
     CHECK(strcmp(q.text, "hi foo/bar!") == 0);
-    CHECK(query_edit_key(&q, K_EOL, 0, ACT_NONE) == 1);
-    CHECK(query_edit_key(&q, 'w' & 0x1F, KEYS_CTRL, key_action('w' & 0x1F, KEYS_CTRL)) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = K_EOL, .mods = 0 }) == 1);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'w' & 0x1F, .mods = KEYS_CTRL }) == 2);
     CHECK(strcmp(q.text, "hi foo/") == 0);
 
     /* Ctrl+U clears to start of line. */
-    CHECK(query_edit_key(&q, 'u' & 0x1F, KEYS_CTRL, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'u' & 0x1F, .mods = KEYS_CTRL }) == 2);
     CHECK(strcmp(q.text, "") == 0);
 
     /* Paste from clipboard, Ctrl+A select all, Ctrl+C copy, type replaces all. */
     snprintf(g_clip, sizeof g_clip, "pasted \xe6\x96\x87\xe6\xa1\xa3\nline2"); /* pasted 文档\nline2 */
-    CHECK(query_edit_key(&q, 'v' & 0x1F, KEYS_CTRL, key_action('v' & 0x1F, KEYS_CTRL)) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'v' & 0x1F, .mods = KEYS_CTRL }) == 2);
     /* Control char '\n' stripped from single-line query. */
     CHECK(strcmp(q.text, "pasted \xe6\x96\x87\xe6\xa1\xa3line2") == 0);
 
-    CHECK(query_edit_key(&q, 'a' & 0x1F, KEYS_CTRL, key_action('a' & 0x1F, KEYS_CTRL)) == 1);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'a' & 0x1F, .mods = KEYS_CTRL }) == 1);
     CHECK(q.anchor == 0 && q.caret == strlen(q.text));
     g_clip[0] = '\0';
-    CHECK(query_edit_key(&q, 'c' & 0x1F, KEYS_CTRL, key_action('c' & 0x1F, KEYS_CTRL)) == 1);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'c' & 0x1F, .mods = KEYS_CTRL }) == 1);
     CHECK(strcmp(g_clip, "pasted \xe6\x96\x87\xe6\xa1\xa3line2") == 0);
 
-    CHECK(query_edit_key(&q, 'z', 0, ACT_NONE) == 2);
+    CHECK(query_edit_key(&q, (struct ui_input){ .key = 'z', .mods = 0 }) == 2);
     CHECK(strcmp(q.text, "z") == 0 && q.anchor == q.caret);
 
     printf("PASS UTF-8/CJK editing and clipboard actions\n");

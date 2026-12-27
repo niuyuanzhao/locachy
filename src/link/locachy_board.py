@@ -186,11 +186,27 @@ class _Index:
         # fetch has checked them. A status of 1 is usual: most have a link of the same name, and the first stays.
         _nobody("apk", "--allow-untrusted", "extract", "--no-chown", "--destination", self.net,
                 *(self.net / f"{name}-{self.packages[name]['version']}.apk" for name in names), check=False)
-        lines = _nobody("grep", "-rs", "^deviceinfo_dtb=", self.net / "usr/share/deviceinfo", check=False).splitlines()
-        if not lines:
+        info_dir = self.net / "usr/share/deviceinfo"
+        name_set, found = set(names), {}
+        if info_dir.is_dir() and not info_dir.is_symlink():
+            for dirpath, dirnames, filenames in os.walk(info_dir, followlinks=False):
+                dirnames[:] = [d for d in sorted(dirnames) if not os.path.islink(os.path.join(dirpath, d))]
+                for fname in sorted(filenames):
+                    if fname not in name_set:
+                        continue
+                    fpath = os.path.join(dirpath, fname)
+                    if os.path.islink(fpath) or not os.path.isfile(fpath):
+                        continue
+                    try:
+                        with open(fpath, encoding="utf-8", errors="replace") as fh:
+                            for line in fh:
+                                if line.startswith("deviceinfo_dtb="):
+                                    found[fname] = line.rstrip("\r\n").partition("=")[2].strip('"').split()
+                    except OSError:
+                        continue
+        if not found:
             raise BoardError(f"{self.url}: no device package could be read that names a DeviceTree file")
-        return {Path(path).name: value.partition("=")[2].strip('"').split()
-                for path, _, value in (line.partition(":") for line in lines) if Path(path).name in names}
+        return found
 
     def ways(self, board, known):
         """The device packages for the board, surest first: the last answer while it is unchanged; the name, or
@@ -258,8 +274,12 @@ def convert(apk, outdir, board, version=""):
         info = collections.defaultdict(str, (
             line.split(" = ", 1) for line in _run("bsdtar", "-xOqf", apk, ".PKGINFO").splitlines() if " = " in line))
         _run("apk", "--allow-untrusted", "extract", "--no-chown", "--destination", tree, apk)
-        images = next(filter(None, ([p for p in tree.glob("boot/" + pattern) if p.is_file()] for pattern in IMAGES)), [])
-        releases = [p for pattern in ("usr/lib/modules/*", "lib/modules/*") for p in tree.glob(pattern) if p.is_dir()]
+        for root_dir, dirnames, filenames in os.walk(tree, followlinks=False):
+            for entry in (*dirnames, *filenames):
+                if os.path.islink(os.path.join(root_dir, entry)):
+                    raise BoardError(f"{info['pkgname']} contains a symlink ({entry})")
+        images = next(filter(None, ([p for p in tree.glob("boot/" + pattern) if p.is_file() and not p.is_symlink()] for pattern in IMAGES)), [])
+        releases = [p for pattern in ("usr/lib/modules/*", "lib/modules/*") for p in tree.glob(pattern) if p.is_dir() and not p.is_symlink()]
         if len(images) != 1 or len(releases) != 1:
             raise BoardError(f"{info['pkgname']} has {len(images)} kernel images and {len(releases)} module directories; one of each is needed")
         image = images[0].read_bytes()
@@ -267,7 +287,7 @@ def convert(apk, outdir, board, version=""):
         header = int.from_bytes(image[60:64], "little")
         if image[:2] != b"MZ" or image[header:header + 4] != b"PE\0\0":
             raise BoardError(f"{info['pkgname']} is not an EFI program, so this system cannot start it")
-        trees = {dtb: compatible(dtb.read_bytes()) for dtb in tree.glob("boot/**/*.dtb")}
+        trees = {dtb: compatible(dtb.read_bytes()) for dtb in tree.glob("boot/**/*.dtb") if dtb.is_file() and not dtb.is_symlink()}
         if not any(names[:1] == [name] for names in trees.values() for name in _exact(board)):
             raise BoardError(f"{info['pkgname']} {info['pkgver']} has no DeviceTree for this board ({', '.join(board)})")
         modules = root / "usr/lib/modules" / releases[0].name
@@ -310,7 +330,7 @@ def _publish(work, made, previous):
     target.chmod(0o644)
     _run("repo-add", "--quiet", work / "board.db.tar.gz", target)
     for name in ("board.files", "board.db"):
-        locachy_stack.place_file(work / name, LAYER_DIR / name)
+        locachy_stack.place_file(work / f"{name}.tar.gz", LAYER_DIR / name)
     for path in LAYER_DIR.glob("*.pkg.tar.zst"):
         if path.name not in (made.name, previous) and made.name != previous:
             path.unlink()

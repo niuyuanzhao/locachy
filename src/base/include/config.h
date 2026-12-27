@@ -16,6 +16,8 @@ void base_hex_encode(const uint8_t *data, size_t len, char *hex);
 /* Decode exactly 2 * len ASCII hex digits. 0 on success, -1 on malformed
  * input (which may leave a partial result). */
 int base_hex_decode(const char *hex, uint8_t *out, size_t len);
+/* Decode exactly 2 * len lowercase ASCII hex digits. */
+int base_hex_decode_lower(const char *hex, uint8_t *out, size_t len);
 
 /* Visit selectable program IDs and commands in layered rc order. */
 int base_programs_each(void (*visit)(const char *name, const char *value, void *arg), void *arg);
@@ -54,6 +56,8 @@ struct conf_field {
  * buffers untouched for missing keys, and NUL-terminate any value copied. */
 int rc_read_fields(struct conf_field *fields, size_t count);
 int conf_read_fields(const char *path, struct conf_field *fields, size_t count);
+/* As above for unquoted KEY=VALUE, with trailing spaces and tabs removed. */
+int conf_kv_read_fields(const char *path, struct conf_field *fields, size_t count);
 /* Apply the same grammar to a caller-verified snapshot, without reopening
  * it. Reject embedded NUL, invalid UTF-8 and lines over the stream limit. */
 int conf_read_fields_text(const char *text, size_t length, struct conf_field *fields, size_t count);
@@ -91,7 +95,8 @@ int conf_buf_add(struct conf_buf *b, const char *s, size_t n);
  * already be published: retry/re-read, never assume a rollback.
  *
  * These are cooperating-writer locks, not protection against arbitrary writes.
- * Changed file identity/metadata at commit is refused with ESTALE. */
+ * Changed file identity/metadata at commit is refused with ESTALE.
+ * An oversized input snapshot or replacement fails with EFBIG. */
 
 /* A callback sees all original bytes (NUL-terminated for convenience; length
  * excludes the terminator), and whether the file existed. Return 0 with a
@@ -100,6 +105,8 @@ int conf_buf_add(struct conf_buf *b, const char *s, size_t n);
  * original. conf_transaction returns 0 on commit/unchanged, -1 on failure. */
 typedef int (*conf_transform)(const char *original, size_t length, int exists,
                               char **replacement, size_t *replacement_length, void *arg);
+/* Maximum bytes in the file read and replacement written by a transaction. */
+enum { CONF_TRANSACTION_LIMIT = 16 * 1024 * 1024 };
 int conf_transaction(const char *path, conf_transform transform, void *arg);
 /* conf_transform for replacing the whole file with the NUL-terminated string
  * passed as arg. Identical bytes leave the existing file untouched. */

@@ -18,7 +18,7 @@ if _HERE not in sys.path:
 import locachy_config  # noqa: E402
 import locachy_upstream as upstream  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
-from locachy_stack import dep_name as dependency_name, vercmp  # noqa: E402
+from locachy_stack import dep_name as dependency_name, repo_info, vercmp  # noqa: E402
 
 AUR = "https://aur.archlinux.org"
 DEP_FIELDS = ("depends", "makedepends", "checkdepends")
@@ -366,13 +366,11 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
                     continue
                 package = json.loads((path / "upstream.json").read_text())["package"]
                 # Raw extra preserves the stable authority even if optimized wins.
-                details = lsys.run_english(["pacman", "--config", config, "--dbpath", str(Path(db).parent / "raw"),
-                                            "-Si", "extra/" + package], check=True).stdout
-                version = re.search(r"^Version\s*:\s*(\S+)", details, re.M)
-                if not version:
+                details = repo_info("extra/" + package, ["--config", config, "--dbpath", str(Path(db).parent / "raw")], check=True)
+                if not (version := details.get("Version")):
                     raise RuntimeError("no stable metadata for tracked package: " + recipe_name)
                 with TemporaryDirectory(prefix="locachy-key-recipe-") as state:
-                    lock = upstream.prepare_candidate(recipe_name, path, "extra", version[1], state, stable_version=version[1])
+                    lock = upstream.prepare_candidate(recipe_name, path, "extra", version, state, stable_version=version)
                     local[recipe_name] = upstream.read_srcinfo((lock.parent / "upstream/.SRCINFO").read_bytes())
             elif path:
                 # Local recipe tracked from git (provider "git") or plain PKGBUILD:

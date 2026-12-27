@@ -15,9 +15,15 @@
  * receives its return status. Super+Esc goes home without ending the task,
  * and a switch request cycles tasks on that screen. A retained desktop can
  * close itself only when it is the current seat and its apps are stopped.
- * While a program holds it (display-hold on power.sock: this desktop shown on
- * another computer), the shared compositor runs behind whatever has the
- * screens, the lock included, and neither freezes nor stops.
+ * While a program holds it (display-hold on power.sock: this computer shown on
+ * another one), the shared compositor runs behind whatever has the screens,
+ * the lock included, and neither freezes nor stops.
+ *
+ * That program can give one more screen, a view's: memory whose picture it
+ * sends to the other computer (struct view_screen). The session is there then,
+ * home, a direct program or the shared display, and on this computer's own
+ * screens the program that links the two, or an exclusive session. Nothing is
+ * on it while locked.
  *
  * The lock owns the displays until its program exits successfully after PAM
  * authentication. Services run independently of screen focus, each in a
@@ -41,11 +47,14 @@
 #include <limits.h>
 #include <linux/input.h>
 #include <linux/kd.h>
+#include <linux/vt.h>
+#include <linux/magic.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/vfs.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +79,7 @@
 #include <unistd.h>
 
 #include "internal.h"
+#include "daemon-helpers.h"
 #include "duress.h"
 #include "apps.h"
 #include "exec.h"
@@ -85,6 +95,7 @@
 #include "control-center.h" /* KEEP_AWAKE_STATE */
 #include "stale.h"        /* LOCACHY_BOOT_TARGET */
 #include "update-state.h" /* UPDATE_STATE_FILE, enum update_step */
+#include "view-screen.h"
 
 #define FG    0xD0D0D0
 #define BG    0x000000
@@ -149,8 +160,8 @@ struct frame {
     uint64_t apps_hash;     /* the container states last pushed to its bar (apps_publish) */
     int apps_sent;          /* apps_hash holds what was sent */
     uint32_t lessee;        /* its DRM lease while it has the screen */
-    uint32_t screens;       /* the screens it has (bits of places), while it has them; or PLACE_INPUT */
-    int pointer_kinds;      /* the pointer devices it has: POINTER_MOVING, POINTER_DIRECT */
+    uint32_t screens;       /* the screens it has (bits of places), while it has them */
+    int pointer_kinds;      /* the pointer devices it has: POINTER_* */
     int kbd[MAX_KBD], nkbd; /* the keyboard fds lent to it */
     int *pointer;
     size_t npointer;        /* input devices for its libinput (pointer?) */
@@ -228,20 +239,35 @@ static int afd_state = AFD_ARMED;  /* AFD_OFF, AFD_COOLDOWN, AFD_ARMED */
 static struct task tasks[MAX_TASKS];
 /* The screens (outputs, by connector name; one without a name, all of them,
  * while process 1 cannot tell them apart) and the task each shows, or home
- * (NULL). The keyboard is on focus_place's, the pointer on hover_place's.
- * The lock, and the shared display while it is in front (display_front),
- * have them all. */
+ * (NULL). The keyboard is on focus_place's, the pointer on hover_place's, or
+ * on the view's with the keyboard. The lock has them all but the view's; so
+ * has the seat's session in front (display_front), but for the shared display
+ * while there is a view: it is on the view's alone (front_on). */
 #define MAX_SCREENS 8
+#define VIEW_PLACE MAX_SCREENS /* the view's slot: a hotplug moves only the others */
+#define VIEW_BIT (1u << VIEW_PLACE)
+#define VIEW_NAME "VIEW"
 struct place {
     char name[32];
-    int x, y, w, h;         /* on the desktop, logical pixels */
+    int x, y, w, h;         /* on the desktop, logical pixels; the view's is not on it: no edge leads there */
     int internal;           /* the built-in panel: touch screens and pens are its */
     struct task *task;
 };
-static struct place places[MAX_SCREENS];
-#define PLACE_INPUT (1u << 31) /* in frame.screens, alone: the input devices without the screens (desk) */
-static int nplaces, focus_place, hover_place;
+static struct place places[MAX_SCREENS + 1];
+static int nplaces, focus_place, hover_place; /* this computer's own: the first nplaces */
 static struct task *display_front;
+/* The view's screen, while there is one ("view-screen", power_command). A
+ * direct program gets its memory (take-view), never with a lease; the shared
+ * display, whose picture there is an output of its own, gets the input devices
+ * alone, and only while the keyboard is there. */
+static struct view_screen {
+    int client;             /* the display hold it came by, a slot of power_fds; -1: there is none */
+    int memfd, event;
+    uint32_t w, h, scale;   /* pixels, and thousandths */
+    int extend;             /* it is one more screen of the shared display, not the only one */
+    int renewed;            /* other memory than the program there has */
+    int front;              /* enum view_front: what the client was told last */
+} view = { .client = -1, .memfd = -1, .event = -1 };
 static struct task *search_prev; /* task replaced by global search on focus_place */
 static int desktop_watch = -1; /* app cgroup changes, only while explicitly retained */
 static int display_sync_due;    /* reap or lost retention can require a display handoff */
@@ -249,6 +275,7 @@ static int apps_publish_due;    /* the shared display was thawed: push what chan
 static uint64_t desktop_generation;
 #define POINTER_MOVING 1    /* mice, touchpads, TrackPoints (and keyboards, for typing detection) */
 #define POINTER_DIRECT 2    /* touch screens and pens on a screen (INPUT_PROP_DIRECT) */
+#define POINTER_VIEWER 4    /* those of the person at the other computer (viewer_device) */
 static int next_cgroup;
 static char *desktop_argv[] = {
     "/usr/local/bin/locachy-seat", "/usr/bin/labwc", NULL
@@ -261,7 +288,9 @@ static char winmaint_shrink_status[256];
 static char resume_dev[16];       /* the swap as MAJOR:MINOR, where hibernation goes */
 static int luks_passphrase_entered; /* 1 when passphrase was entered at boot (0 if TPM auto-unlocked) */
 static int boot_duress_enabled;     /* the duress verifier is in the initramfs (duress.h) */
-static int lid_fds[4], nlid;     /* the system inputs with a lid switch (SW_LID) */
+/* Process 1's own: power buttons, home keys, lid and tablet switches; how many there were at the start, and
+ * whether one has gone since. */
+static int pfd[8], npfd, npfd_boot, system_lost;
 static int tablet_sw_fds[4], ntablet_sw; /* system inputs with SW_TABLET_MODE */
 static int lid_wakes_from_disk = 1; /* until the closed lid wakes it from hibernation */
 static int hibernate_after = 30; /* seconds asleep with the lid closed (config) */
@@ -340,7 +369,7 @@ static int power_listen_fd = -1, power_fds[POWER_CLIENTS] = { -1, -1, -1, -1, -1
  * controller while a person's input comes from another computer. */
 static unsigned power_subscribed, display_holds, holds_ready, view_active;
 static void power_send(int i, const char *text);
-static void holds_say(const char *line, int end);
+static void power_broadcast(unsigned clients, const char *line, int end);
 enum handoff_pending { HANDOFF_NONE, HANDOFF_ARRANGE, HANDOFF_REFRESH };
 static unsigned arrange_pending; /* queued continuations, refresh first */
 static double handoff_deadline = -1;
@@ -378,10 +407,9 @@ static char update_apply[16] = "all", kernel_swap[8] = "kexec"; /* rc.conf */
 /* cgroup.kill of f's cgroup: everything in it ends, frozen or not. */
 static void frame_kill(const struct frame *f)
 {
-    char path[96];
-
+    char path[sizeof f->cgroup + sizeof "/cgroup.kill"];
     snprintf(path, sizeof path, "%s/cgroup.kill", f->cgroup);
-    if (base_write_file(AT_FDCWD, path, "1") < 0 && errno != ENOENT)
+    if (cgroup_write(AT_FDCWD, path, "1") < 0 && errno != ENOENT)
         say("init: cannot kill %s cgroup: %s", f->name, strerror(errno));
 }
 
@@ -497,17 +525,12 @@ static int block_matches(const char *dev, off_t offset, const char *sig, int lab
     return n == (ssize_t)len && (label ? strcmp(buf, sig) == 0 : memcmp(buf, sig, len) == 0);
 }
 
-static long page_bytes(void)
-{
-    long n = sysconf(_SC_PAGESIZE);
-    return n > 0 ? n : 4096;
-}
-
 /* A swap's signature ends its first page, whose size is the kernel's (4, 16
  * or 64 KiB on arm64), not always 4 KiB. */
 static int swap_matches(const char *dev, const char *sig)
 {
-    return block_matches(dev, (off_t)page_bytes() - 10, sig, 0);
+    long page = sysconf(_SC_PAGESIZE);
+    return block_matches(dev, (off_t)(page > 0 ? page : 4096) - 10, sig, 0);
 }
 
 /* Call fn("/dev/NAME") for every block device in /sys/class/block (SATA,
@@ -539,6 +562,8 @@ static void each_block_dev(int (*fn)(const char *dev))
 }
 
 static char luks_root_dev[64], luks_swap_dev[64];
+static char policy_root_luks_uuid[48], policy_swap_luks_uuid[48];
+static int policy_require_luks;
 static int luks_only;
 
 /* Whether dev (/dev/NAME) is the device-mapper device named name. */
@@ -661,12 +686,56 @@ static void prepare_boot_storage(void)
     if (fd >= 0) close(fd);
 }
 
+/* Read a single KEY=VALUE entry from /etc/locachy/boot-policy, line-anchored.
+ * Returns 1 if found and copied into out, 0 otherwise. */
+static int boot_policy_get(const char *key, char *out, size_t size)
+{
+    char text[512];
+    ssize_t n = base_read_text("/etc/locachy/boot-policy", text, sizeof text);
+    if (n <= 0) return 0;
+    size_t klen = strlen(key);
+    int found = 0;
+    for (char *p = text, *eol; *p; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len <= klen || strncmp(p, key, klen) != 0 || p[klen] != '=') continue;
+        size_t vlen = len - klen - 1;
+        if (out && size > 0) {
+            if (vlen >= size) vlen = size - 1;
+            memcpy(out, p + klen + 1, vlen);
+            out[vlen] = '\0';
+        }
+        found = 1;
+    }
+    return found;
+}
+
+static int luks2_uuid_matches(const char *dev, const char *want)
+{
+    if (!want[0]) return 1;
+    uint8_t hdr[208];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, hdr, sizeof hdr, 0);
+    close(fd);
+    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) != 0 || hdr[6] != 0 || hdr[7] != 2) return 0;
+    char uuid[41];
+    memcpy(uuid, hdr + 168, 40); /* LUKS2 binary header UUID at offset 168 (40 bytes, NUL-padded) */
+    uuid[40] = '\0';
+    return strcasecmp(uuid, want) == 0;
+}
+
 static int check_luks_dev(const char *dev)
 {
     char label[49];
     if (luks2_label(dev, label, sizeof label) != 0) return 0;
-    char *path = !strcmp(label, "locachy-crypt") ? luks_root_dev : !strcmp(label, "locachy-swap-crypt") ? luks_swap_dev : NULL;
-    if (path && !path[0]) snprintf(path, sizeof luks_root_dev, "%s", dev);
+    int root = !strcmp(label, "locachy-crypt");
+    char *path = root ? luks_root_dev : luks_swap_dev;
+    if ((!root && strcmp(label, "locachy-swap-crypt")) || path[0]) return 0;
+    if (luks2_uuid_matches(dev, root ? policy_root_luks_uuid : policy_swap_luks_uuid))
+        snprintf(path, sizeof luks_root_dev, "%s", dev);
+    else say("init: ignoring %s (%s): LUKS2 UUID does not match boot-policy", dev, label);
     return 0;
 }
 
@@ -685,11 +754,6 @@ static void node_from_sysfs(const char *path, const char *sys_dev, mode_t type)
         sscanf(devno, "%u:%u", &maj, &min) == 2 && mknod(path, type | 0600, makedev(maj, min)) < 0) {
         say("init: mknod %s: %s", path, strerror(errno));
     }
-}
-/* The extracted unlock test supplies this adapter to avoid making TPM nodes. */
-static void ensure_char_node_from_sysfs(const char *path, const char *sys_dev)
-{
-    node_from_sysfs(path, sys_dev, S_IFCHR);
 }
 
 static void ensure_mapper_nodes(const char *mapper)
@@ -1068,11 +1132,11 @@ static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image;
 static char winmaint_luks_pass[256];
 
-/* The passphrase prompt, until both partitions are open. A duress password
- * (duress.h) is checked only after the passphrase opened neither partition:
- * the real one always wins. Its verifier is in the initramfs only when
- * rc.conf has duress_enabled="1" (locachy-boot), so its presence here is the
- * switch: the root's rc.conf is not readable before the root is open. */
+/* The passphrase prompt, until both partitions are open. Text that opens any
+ * partition is never a duress password, even if typed again. A partition
+ * opened by a TPM token does not establish that the text is a passphrase.
+ * The verifier is in the initramfs only when rc.conf has duress_enabled="1"
+ * (locachy-boot); rc.conf is not readable before the root is open. */
 static void unlock_with_passphrase(const char *why)
 {
     char pass[256];
@@ -1090,20 +1154,23 @@ static void unlock_with_passphrase(const char *why)
         say("init: waiting for LUKS2 passphrase on %s (attempt %d)",
             luks_root_dev[0] ? luks_root_dev : luks_swap_dev, attempt + 1);
         ask_secret("LOCachy — Full Disk Encryption (LUKS2)", "Passphrase", wrong, pass, sizeof pass);
-        if (!swap_open && run_cryptsetup(cryptsetup_path, luks_swap_dev, "locachy-swap-crypt", pass) == 0) {
-            swap_open = 1;
-        }
+        int unlocked_now = 0;
+        if (!swap_open && run_cryptsetup(cryptsetup_path, luks_swap_dev, "locachy-swap-crypt", pass) == 0)
+            swap_open = unlocked_now = 1;
         if (!root_open && run_cryptsetup(cryptsetup_path, luks_root_dev, "locachy-crypt", pass) == 0) {
-            root_open = 1;
+            root_open = unlocked_now = 1;
             if (access("/sbin/e2fsck", X_OK) == 0 && access("/sbin/resize2fs", X_OK) == 0 &&
                 access("/sbin/sfdisk", X_OK) == 0) {
                 snprintf(winmaint_luks_pass, sizeof winmaint_luks_pass, "%s", pass);
             }
         }
-        if (!(root_open && swap_open) && boot_duress_enabled && duress_matches(pass)) {
-            explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
-            explicit_bzero(pass, sizeof pass);
-            duress_wipe();
+        if (boot_duress_enabled && !(root_open && swap_open) && duress_matches(pass)) {
+            if (unlocked_now) boot_duress_enabled = 0; /* Repeating this real passphrase must not wipe either. */
+            else {
+                explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
+                explicit_bzero(pass, sizeof pass);
+                duress_wipe();
+            }
         }
         explicit_bzero(pass, sizeof pass);
         wrong = "Wrong passphrase; try again.";
@@ -1143,12 +1210,18 @@ static const char *unlock_with_tpm(void)
 /* With high lock policy only a passphrase unlocks at power-on. */
 static int boot_policy_high(void)
 {
-    char policy[96];
-    return base_read_text("/etc/locachy/boot-policy", policy, sizeof policy) > 0 && strstr(policy, "lock_mode=high");
+    char mode[32] = "";
+    return boot_policy_get("lock_mode", mode, sizeof mode) && strcmp(mode, "high") == 0;
 }
 
 static void unlock_luks(void)
 {
+    char req[16] = "";
+    policy_root_luks_uuid[0] = policy_swap_luks_uuid[0] = '\0';
+    policy_require_luks = 0;
+    (void)boot_policy_get("root_luks_uuid", policy_root_luks_uuid, sizeof policy_root_luks_uuid);
+    (void)boot_policy_get("swap_luks_uuid", policy_swap_luks_uuid, sizeof policy_swap_luks_uuid);
+    if (boot_policy_get("require_luks", req, sizeof req) && strcmp(req, "1") == 0) policy_require_luks = 1;
     luks_root_dev[0] = luks_swap_dev[0] = '\0';
     each_block_dev(check_luks_dev);
     if (!luks_root_dev[0] && !luks_swap_dev[0]) return;
@@ -1168,8 +1241,8 @@ static void unlock_luks(void)
         const char *tpm = tpm_token_device(cryptsetup_path, luks_root_dev);
         if (tpm || (tpm = tpm_token_device(cryptsetup_path, luks_swap_dev))) boot_drivers_wait(tpm);
     }
-    ensure_char_node_from_sysfs("/dev/tpm0", "/sys/class/tpm/tpm0/dev");
-    ensure_char_node_from_sysfs("/dev/tpmrm0", "/sys/class/tpmrm/tpmrm0/dev");
+    node_from_sysfs("/dev/tpm0", "/sys/class/tpm/tpm0/dev", S_IFCHR);
+    node_from_sysfs("/dev/tpmrm0", "/sys/class/tpmrm/tpmrm0/dev", S_IFCHR);
     measure_phase("enter-initrd");
 
     root_open = !luks_root_dev[0];
@@ -1420,8 +1493,9 @@ static void winmaint_try_shrink(void)
 
     struct winmaint_shrink_plan plan;
     const char *phys_part = luks_only ? luks_root_dev : root;
-    char parent_disk[64] = "", actual_uuid[48] = "";
+    char parent_disk[64] = "", parent_name[64] = "", actual_uuid[48] = "";
     int part_num = 0, part_ok = 0;
+    long long logical_block_size = 0;
     unsigned long long cur_part_sectors = 0;
     if (strncmp(phys_part, "/dev/", 5) == 0) {
         const char *name = phys_part + 5;
@@ -1443,7 +1517,10 @@ static void winmaint_try_shrink(void)
             linkbuf[ln] = '\0';
             char *slash = strrchr(linkbuf, '/'), *parent = slash ? (*slash = '\0', strrchr(linkbuf, '/')) : NULL;
             if (parent && parent[1]) {
-                snprintf(parent_disk, sizeof parent_disk, "/dev/%s", parent + 1);
+                snprintf(parent_name, sizeof parent_name, "%s", parent + 1);
+                snprintf(parent_disk, sizeof parent_disk, "/dev/%s", parent_name);
+                snprintf(sys, sizeof sys, "/sys/block/%s/queue/logical_block_size", parent_name);
+                if (base_read_ll(sys, &logical_block_size) < 0) logical_block_size = 0;
                 cur_part_sectors = (unsigned long long)sz;
                 part_ok = access(parent_disk, F_OK) == 0;
             }
@@ -1451,6 +1528,7 @@ static void winmaint_try_shrink(void)
     }
     const char *err_reason = !winmaint_parse_shrink_plan(raw, &plan) ? "invalid_shrink_plan" :
         plan.root_luks != luks_only ? "luks_mode_mismatch" : !part_ok ? "root_partition_lookup_failed" :
+        logical_block_size != 512 ? "unsupported_logical_block_size" :
         strcasecmp(actual_uuid, plan.root_part_uuid) != 0 ? "root_partuuid_mismatch" :
         plan.part_target_sectors >= cur_part_sectors ? "target_not_smaller_than_current" :
         cur_part_sectors - plan.part_target_sectors < (plan.win_esp_mib + plan.win_msr_mib + plan.win_c_mib) * 2048ULL ?
@@ -1631,7 +1709,8 @@ static void zram_swap_set(int on, const char *reason)
         if (modprobe) run(modprobe, (char *const[]){ "modprobe", "-q", "zram", NULL }, SPAWN_QUIET, NULL, 5000);
     }
     if (access("/sys/block/zram0/disksize", W_OK) != 0) { say("init: zram0 unavailable; skipping compressed swap"); return; }
-    long long current_size = 0, mem_kib = -1, page_size = page_bytes();
+    long page = sysconf(_SC_PAGESIZE);
+    long long current_size = 0, mem_kib = -1, page_size = page > 0 ? page : 4096;
     char meminfo[512], size_str[32];
     if (base_read_ll("/sys/block/zram0/disksize", &current_size) == 0 && current_size > 0) {
         say("init: zram0 already sized (%lld bytes); leaving existing setup unchanged", current_size);
@@ -1682,12 +1761,20 @@ reset:
 static pid_t run_in_cgroup(const char *cgroup, const char *path, char *const argv[],
                            const struct base_fd_map *map, size_t nmap, const char *env_name, const char *env_value)
 {
-    mkdir(cgroup, 0755);
+    if (mkdir(cgroup, 0755) < 0 && errno != EEXIST) {
+        say("init: cannot create cgroup %s for %s: %s", cgroup, path, strerror(errno));
+        return -1;
+    }
     pid_t pid = fork();
     if (pid != 0) return pid;
     char procs[160];
     snprintf(procs, sizeof procs, "%s/cgroup.procs", cgroup);
-    base_write_file(AT_FDCWD, procs, "0");
+    struct statfs cgfs;
+    if (base_write_file(AT_FDCWD, procs, "0") < 0 &&
+        (statfs(cgroup, &cgfs) < 0 || (unsigned long)cgfs.f_type == CGROUP2_SUPER_MAGIC)) {
+        say("init: cannot join cgroup %s for %s: %s", cgroup, path, strerror(errno));
+        _exit(125);
+    }
     setsid();
     sigprocmask(SIG_UNBLOCK, &handled, NULL);
     if (base_child_prepare_fds(map, nmap, -1) < 0) {
@@ -1748,14 +1835,22 @@ static int display_dirty = 1; /* 1: outputs need screen_refresh() once no lease 
 static double display_refresh_at = -1;
 static double display_retry_until = -1;
 
+static struct frame *frame_next(int *at)
+{
+    if (*at == 0) { ++*at; return &home; }
+    if (*at == 1) { ++*at; return &locker; }
+    while (*at < 2 + MAX_TASKS * MAX_DEPTH) {
+        int i = (*at - 2) / MAX_DEPTH, d = (*at - 2) % MAX_DEPTH;
+        if (d < tasks[i].depth) { ++*at; return &tasks[i].f[d]; }
+        *at += MAX_DEPTH - d;
+    }
+    return NULL;
+}
+
 static int frames(struct frame **all)
 {
-    int n = 0;
-    all[n++] = &home;
-    all[n++] = &locker;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        for (int d = 0; d < tasks[i].depth; d++) all[n++] = &tasks[i].f[d];
-    }
+    int at = 0, n = 0;
+    for (struct frame *f; (f = frame_next(&at));) all[n++] = f;
     return n;
 }
 
@@ -1764,32 +1859,53 @@ static struct frame *top(struct task *t)
     return t != NULL && t->depth > 0 ? &t->f[t->depth - 1] : NULL;
 }
 
-/* The program screen i should show: the lock's, the shared display's while
- * in front, its task's, or home's; NULL for none (it is starting again, the
+static int place_on(int i)
+{
+    return i == VIEW_PLACE ? view.client >= 0 : i >= 0 && i < nplaces;
+}
+
+static struct task *link_task(void);
+static int frame_holding(const struct frame *f);
+
+/* The seat's session that is in front on screen i. With a view the shared
+ * display is there, and also on this computer's own screens when the view is
+ * one more (extend), unless they show another computer's picture; an exclusive
+ * session is on these alone. */
+static struct task *front_on(int i)
+{
+    if (!display_front || (i == VIEW_PLACE && view.client < 0)) return NULL;
+    if (view.client < 0) return display_front;
+    const int shared = display_front->f[0].shared_display;
+    const int there = shared && (i == VIEW_PLACE || (view.extend && !frame_holding(top(link_task()))));
+    return there || (!shared && i != VIEW_PLACE) ? display_front : NULL;
+}
+
+/* The program screen i should show: the lock's, the seat's session's while in
+ * front, its task's, or home's; NULL for none (it is starting again, the
  * machine goes down once a system job ends, or a restart is asked: process 1
- * says so there). */
+ * says so there). With a view home is there alone, and the link program on the
+ * first of the others without a task, if it has none of them. */
 static struct frame *showing(int i)
 {
-    struct frame *f;
-    if (shutdown_how >= 0 || restart_asked) {
-        return NULL;
-    }
-    if (locked) {
-        f = &locker;
-    } else if (display_front != NULL) {
-        f = top(display_front);
-    } else if (i >= 0 && i < nplaces && places[i].task != NULL) {
-        f = top(places[i].task);
-    } else {
-        f = &home;
+    if (shutdown_how >= 0 || restart_asked || (i == VIEW_PLACE && (locked || view.client < 0))) return NULL;
+    struct frame *f = &home;
+    struct task *t = front_on(i);
+    if (!t && place_on(i)) t = places[i].task;
+    if (locked) f = &locker;
+    else if (t) f = top(t);
+    else if (view.client >= 0 && i != VIEW_PLACE) {
+        t = link_task();
+        for (int k = 0; t && k < nplaces; k++) if (places[k].task == t || (k < i && !places[k].task)) t = NULL;
+        f = top(t);
     }
     return f != NULL && f->pid > 0 ? f : NULL;
 }
 
-/* The program the keyboard is for: the focused screen's. */
+/* The program the keyboard is for: the focused screen's. The lock is on this
+ * computer's own only. */
 static struct frame *focused(void)
 {
-    return showing(focus_place);
+    return showing(locked && focus_place == VIEW_PLACE ? hover_place : focus_place);
 }
 
 /* A screen shows a program holding a live link (extdisplay,
@@ -1812,51 +1928,30 @@ static int link_program(const struct frame *f)
     return p && (p->flags & BASE_NATIVE_HOLD_LINK);
 }
 
-static struct task *shared_display_task(void);
-
-/* This computer's keyboard and mouse can work in a desktop that is shown on
- * another computer only (BASE_HOLD_DESKTOP): the shared display then has the
- * input devices and no screen, and the program that asked keeps its screens,
- * touch screens included. desk is that display while it is to be so: a view
- * holds it and it runs, and the program is on the focused screen, not the lock
- * and no page of process 1. desk_lent is who has the input that way now. */
-static struct frame *desk(void)
+/* Its task: one at most, as opening it ends the other (links_stop). */
+static struct task *link_task(void)
 {
-    struct frame *asked = focused();
-    struct task *t = shared_display_task();
-    return asked && asked->holding == BASE_HOLD_DESKTOP && holds_ready && t && t->f[0].pid > 0 &&
-           t->f[0].display_ready && !t->f[0].reaped ? &t->f[0] : NULL;
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].depth > 0 && tasks[i].f[0].stop_deadline <= 0 && link_program(&tasks[i].f[0])) return &tasks[i];
+    return NULL;
 }
 
-static struct frame *desk_lent(void)
+enum shared_display_phase { DISPLAY_LIVE, DISPLAY_STOPPING };
+static struct task *shared_display_task(enum shared_display_phase phase);
+
+static int exclusive_seat_front(void)
 {
-    struct task *t = shared_display_task();
-    return t && t->f[0].screens == PLACE_INPUT ? &t->f[0] : NULL;
+    return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
 }
 
-/* f's hold is this one now, and f hears it (base_session_held). */
-static void hold_say(struct frame *f, enum base_hold hold)
+/* A keyboard or pointer that the view's program made for the person at the
+ * other computer (base.h, BASE_VIEW_INPUT_ID): the view's, wherever this
+ * computer's own are, which an exclusive session keeps. */
+static int viewer_device(int fd)
 {
-    char number[4];
-    f->holding = hold;
-    snprintf(number, sizeof number, "%d", (int)hold);
-    control_send_fields(f->ctl, (const char *const[]){ "hold", number, NULL });
-}
-
-/* The last view the display ran for is over: whoever asked has the input again. */
-static void desk_end(void)
-{
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    for (int k = 0, n = frames(all); k < n; k++)
-        if (all[k]->pid > 0 && all[k]->holding == BASE_HOLD_DESKTOP) hold_say(all[k], BASE_HOLD_BACKGROUND);
-    if (desk_lent()) arrange_pending |= HANDOFF_ARRANGE;
-}
-
-/* The keyboard's program: the focused screen's, or the desktop behind it. */
-static struct frame *typed_to(void)
-{
-    struct frame *f = desk();
-    return f ? f : focused();
+    static const struct input_id id = BASE_VIEW_INPUT_ID;
+    const struct input_match_list viewer = { .rules = { { id.bustype, id.vendor, id.product } }, .count = 1 };
+    return view.client >= 0 && input_match_fd(&viewer, fd);
 }
 
 static int session_caps_owned;
@@ -1889,11 +1984,13 @@ static int held_in_front(int idle)
 
 enum place_query { PLACE_TASK, PLACE_FRAME, PLACE_INTERNAL, PLACE_NAME };
 
+/* The shared display is on the view's screen also while it has no input there. */
 static int place_find(enum place_query q, const void *arg)
 {
-    for (int i = 0; i < nplaces; i++) {
+    for (int i = 0; i <= VIEW_PLACE; i++) {
+        if (!place_on(i)) continue;
         if (q == PLACE_TASK ? places[i].task == arg :
-            q == PLACE_FRAME ? ((((const struct frame *)arg)->screens >> i) & 1) != 0 :
+            q == PLACE_FRAME ? (((const struct frame *)arg)->screens >> i & 1) || (i == VIEW_PLACE && showing(i) == arg) :
             q == PLACE_INTERNAL ? places[i].internal != 0 :
             places[i].name[0] && strcmp(places[i].name, (const char *)arg) == 0)
             return i;
@@ -1901,23 +1998,37 @@ static int place_find(enum place_query q, const void *arg)
     return q == PLACE_INTERNAL ? 0 : -1;
 }
 
-/* The screens there are now (screen_places), each keeping the task it
- * showed. A task whose screen has gone goes to one that shows home, else to
- * the focused one (whose task waits, frozen, until home opens it again). */
+/* t, whose screen has gone, goes to one that shows home, else to the focused
+ * one, whose task waits, frozen, until home opens it again. The link program
+ * keeps its screen: then t waits. The screen it is on now, or -1. */
+static int place_left(struct task *t, const char *gone)
+{
+    int to = -1, focus = focus_place == VIEW_PLACE ? hover_place : focus_place;
+    for (int i = 0; to < 0 && i < nplaces; i++) if (!places[i].task) to = i;
+    if (to < 0 && focus < nplaces && places[focus].task != link_task()) to = focus;
+    if (to >= 0) places[to].task = t;
+    say("init: screen %s went; its task %s %s%s", gone[0] ? gone : "?", t->key, to >= 0 ? "is on " : "waits",
+        to >= 0 ? places[to].name : "");
+    return to;
+}
+
+/* This computer's screens as they are now (screen_places), each keeping the
+ * task it showed. */
 static void sync_places(void)
 {
     struct screen_output out[MAX_SCREENS];
     struct place old[MAX_SCREENS];
-    int n = screen_places(out, MAX_SCREENS), nold = nplaces;
+    int n = screen_places(out, MAX_SCREENS), nold = nplaces, viewing = focus_place == VIEW_PLACE;
     char focus_name[32] = "", hover_name[32] = "";
     memcpy(old, places, sizeof old);
     if (focus_place < nold) snprintf(focus_name, sizeof focus_name, "%s", old[focus_place].name);
     if (hover_place < nold) snprintf(hover_name, sizeof hover_name, "%s", old[hover_place].name);
-    memset(places, 0, sizeof places);
+    memset(places, 0, sizeof old);
     if (n <= 0) {
         places[0].task = nold > 0 ? old[focus_place < nold ? focus_place : 0].task : NULL;
         nplaces = 1;
-        focus_place = hover_place = 0;
+        focus_place = viewing ? VIEW_PLACE : 0;
+        hover_place = 0;
         return;
     }
     for (int i = 0; i < n; i++) {
@@ -1937,49 +2048,83 @@ static void sync_places(void)
         if (strcmp(places[i].name, focus_name) == 0) focus_place = i;
         if (strcmp(places[i].name, hover_name) == 0) hover_place = i;
     }
-    for (int k = 0; k < nold; k++) {
-        struct task *t = old[k].task;
-        if (t == NULL || place_find(PLACE_TASK, t) >= 0) continue;
-        int to = -1;
-        for (int i = 0; to < 0 && i < n; i++) {
-            if (places[i].task == NULL) to = i;
-        }
-        places[to >= 0 ? to : focus_place].task = t;
-        say("init: screen %s went; its task %s is on %s now", old[k].name[0] ? old[k].name : "?", t->key,
-            places[to >= 0 ? to : focus_place].name);
-    }
+    if (viewing) focus_place = VIEW_PLACE;
+    for (int k = 0; k < nold; k++)
+        if (old[k].task && place_find(PLACE_TASK, old[k].task) < 0) (void)place_left(old[k].task, old[k].name);
 }
 
 /* Tell f where the screens are on the desktop, before its take: NAME X Y W H
- * for each; with several, the pointer goes from one program's to another's. */
-static int tell_screens(struct frame *f)
+ * for each; with several, the pointer goes from one program's to another's.
+ * For the view's (mask) it is the only one, as it is in no other's list. */
+static int tell_screens(struct frame *f, uint32_t mask)
 {
-    char text[MAX_SCREENS][5][32];
+    char text[MAX_SCREENS][4][32];
     const char *fields[2 + 5 * MAX_SCREENS] = { "screens" };
+    const int alone = mask == VIEW_BIT;
     int n = 1;
-    for (int i = 0; i < nplaces; i++) {
-        if (!places[i].name[0]) continue;
-        snprintf(text[i][0], sizeof text[i][0], "%.31s", places[i].name);
-        snprintf(text[i][1], sizeof text[i][1], "%d", places[i].x);
-        snprintf(text[i][2], sizeof text[i][2], "%d", places[i].y);
-        snprintf(text[i][3], sizeof text[i][3], "%d", places[i].w);
-        snprintf(text[i][4], sizeof text[i][4], "%d", places[i].h);
-        for (int k = 0; k < 5; k++) fields[n++] = text[i][k];
+    for (int i = 0; i < (alone ? 1 : nplaces); i++) {
+        const struct place *p = &places[alone ? VIEW_PLACE : i];
+        if (!p->name[0]) continue;
+        const int geometry[] = { p->x, p->y, p->w, p->h };
+        fields[n++] = p->name;
+        for (size_t k = 0; k < sizeof geometry / sizeof *geometry; k++) {
+            snprintf(text[i][k], sizeof text[i][k], "%d", geometry[k]);
+            fields[n++] = text[i][k];
+        }
     }
     fields[n] = NULL;
     return control_send_fields(f->ctl, fields);
 }
 
-/* "take" or "keys" with fds, and the locks (keys_locks) the keyboards come
- * with: the one state the program starts from. */
-static int send_with_locks(struct frame *f, const char *verb, const int *fds, int nfds)
+/* "take", "take-view" or "keys" (its fields, up to a NULL) with fds, and the
+ * locks (keys_locks) the keyboards come with: the one state the program starts
+ * from. */
+static int send_with_locks(struct frame *f, const char *const *verb, const int *fds, int nfds)
 {
-    char msg[16];
-    int len = snprintf(msg, sizeof msg, "%s%c%d", verb, 0, keys_locks());
-    if (control_send(f->ctl, msg, (size_t)len, fds, nfds) >= 0) return 0;
+    char msg[128], locks[12];
+    const char *fields[8];
+    int n = 0;
+    while (verb[n]) { fields[n] = verb[n]; n++; }
+    snprintf(locks, sizeof locks, "%d", keys_locks());
+    fields[n++] = locks;
+    fields[n] = NULL;
+    ssize_t len = base_packet_pack(msg, sizeof msg, fields);
+    if (len >= 0 && control_send(f->ctl, msg, (size_t)len, fds, nfds) >= 0) return 0;
     keys_take_back(f->kbd, f->nkbd);
     f->nkbd = 0;
     return -1;
+}
+
+/* f's keyboards become those it is to have: this computer's on the focused
+ * screen, the viewer's in the view. 1 when they changed. A compositor hears
+ * the viewer's keys by its own protocol; its bar reads this computer's. */
+static int keys_fit(struct frame *f)
+{
+    int fresh[MAX_KBD], n = 0, changed = 0;
+    int viewer = !f->seat && !f->shared_display && f == showing(VIEW_PLACE);
+    int own = f == focused() && (locked || focus_place != VIEW_PLACE || !exclusive_seat_front());
+    if (viewer || own) n = keys_lend(fresh, MAX_KBD);
+    for (int k = 0; k < n;) {
+        if (viewer_device(fresh[k]) ? viewer : own) { k++; continue; }
+        keys_take_back(fresh + k, 1);
+        fresh[k] = fresh[--n];
+    }
+    for (int i = 0; i < f->nkbd;) {
+        int found = 0;
+        for (int k = 0; k < n; k++) found |= input_same(f->kbd[i], fresh[k]);
+        if (found) { i++; continue; }
+        keys_take_back(f->kbd + i, 1);
+        f->nkbd--;
+        memmove(f->kbd + i, f->kbd + i + 1, (size_t)(f->nkbd - i) * sizeof *f->kbd);
+        changed = 1;
+    }
+    for (int k = 0; k < n; k++) {
+        int found = f->nkbd >= MAX_KBD;
+        for (int i = 0; i < f->nkbd; i++) found |= input_same(f->kbd[i], fresh[k]);
+        if (found) keys_take_back(fresh + k, 1);
+        else { f->kbd[f->nkbd++] = fresh[k]; changed = 1; }
+    }
+    return changed;
 }
 
 /* The outputs are looked at soon. For a display event (event) nobody loses
@@ -2027,22 +2172,38 @@ static void screen_failed(struct frame *f, const char *what)
     display_changed(why, 1);
 }
 
+_Static_assert(CONTROL_MAX_FDS >= 2 + MAX_KBD, "take-view carries the view's two descriptors and every keyboard");
+
+/* Give f the view's screen: a direct program its memory; the shared display,
+ * whose seat opens the devices, the input. The keyboards for its bar come with
+ * keys_place. */
+static int lend_view(struct frame *f)
+{
+    int rc;
+    if (f->shared_display) rc = control_send(f->ctl, "input", sizeof "input" - 1, NULL, 0);
+    else if ((rc = tell_screens(f, VIEW_BIT)) >= 0) {
+        const uint32_t numbers[] = { view.w, view.h, view.scale };
+        char text[3][12];
+        for (size_t i = 0; i < 3; i++) snprintf(text[i], sizeof text[i], "%" PRIu32, numbers[i]);
+        int fds[2 + MAX_KBD] = { view.memfd, view.event };
+        keys_fit(f);
+        memcpy(fds + 2, f->kbd, sizeof *fds * (size_t)f->nkbd);
+        rc = send_with_locks(f, (const char *const[]){ "take-view", text[0], text[1], text[2], VIEW_NAME, NULL },
+                             fds, 2 + f->nkbd);
+    }
+    if (rc < 0) {
+        say("init: cannot give %s the view's screen: %s", f->name, strerror(errno));
+        screen_failed(f, "get");
+        return -1;
+    }
+    f->screens = VIEW_BIT;
+    return 0;
+}
+
 /* Give f its screens (mask: bits of places), and the keyboard if it is the focused one. */
 static int lend(struct frame *f, uint32_t mask)
 {
-    if (mask & PLACE_INPUT) {
-        /* Its seat opens the devices; the keyboards for its bar come with keys_place. */
-        struct frame *asked = focused();
-        if (control_send(f->ctl, "input", sizeof "input" - 1, NULL, 0) < 0) {
-            say("init: cannot give %s the input: %s", f->name, strerror(errno));
-            hold_say(asked, BASE_HOLD_BACKGROUND);
-            return -1;
-        }
-        f->screens = PLACE_INPUT;
-        say("init: keyboard and mouse: the desktop");
-        hold_say(asked, BASE_HOLD_DESKTOP);
-        return 0;
-    }
+    if (mask == VIEW_BIT) return lend_view(f);
     /* A compositor run for one program is DRM master: it could read what the last program left there. */
     if (f->seat && !f->shared_display) own_page();
     int fds[1 + MAX_KBD], n = 0;
@@ -2051,11 +2212,11 @@ static int lend(struct frame *f, uint32_t mask)
     fds[0] = screen_lend_outputs(n ? names : NULL, n, &f->lessee);
     if (fds[0] < 0) goto retry;
     const char *err = NULL;
-    if (!(f->seat || f->shared_display) && tell_screens(f) < 0) err = "screen layout";
+    if (!(f->seat || f->shared_display) && tell_screens(f, mask) < 0) err = "screen layout";
     else {
-        f->nkbd = f == typed_to() ? keys_lend(f->kbd, MAX_KBD) : 0;
+        keys_fit(f);
         memcpy(fds + 1, f->kbd, sizeof(int) * (size_t)f->nkbd);
-        if (send_with_locks(f, "take", fds, 1 + f->nkbd) < 0) err = "the screen";
+        if (send_with_locks(f, (const char *const[]){ "take", NULL }, fds, 1 + f->nkbd) < 0) err = "the screen";
     }
     if (err) {
         say("init: cannot send %s to %s", err, f->name);
@@ -2094,7 +2255,7 @@ static void idle_wake(enum idle_wake_reason reason)
 
 static void reclaim(struct frame *f)
 {
-    const uint32_t screens = f->screens & ~PLACE_INPUT;
+    const uint32_t screens = f->screens & ~VIEW_BIT;
     keys_take_back(f->kbd, f->nkbd);
     f->nkbd = 0;
     pointer_take_back(f->pointer, f->npointer);
@@ -2184,18 +2345,20 @@ static int handoff_step(double now, unsigned request);
 static void release_complete(struct frame *f, int released)
 {
     int do_freeze = f->release_freeze && !f->shared_display && f->pid > 0 && !f->frozen;
+    int kept = !released && (f->screens & VIEW_BIT);
     if (!released) {
         say("init: %s did not release the screen in time; revoking", f->name);
         if (f->display_retained) desktop_forget(f, 1);
-        /* It opened the input devices itself: they are closed only with it, and
-         * what is typed next can be for the lock. */
-        if (f->screens & PLACE_INPUT) {
-            say("init: ending %s to take the input back", f->name);
-            frame_kill(f);
-        }
     }
     reclaim(f);
     if (do_freeze) (void)frame_set_frozen(f, 1);
+    /* The input devices the shared display opened are closed only with it, and
+     * what is typed next can be for the lock; the memory of the view's screen
+     * cannot be revoked, and another program draws there next. */
+    if (kept && (f->shared_display || (do_freeze && !f->frozen))) {
+        say("init: ending %s to take the view's screen back", f->name);
+        frame_kill(f);
+    }
 }
 
 /* During an inline release drain, leave disconnect cleanup to the main loop
@@ -2208,16 +2371,9 @@ static int message(struct frame *f)
     for (int i = 0; i < p.nfds; i++) close(fds[i]);
     if (p.len < 0 && (errno == EAGAIN || errno == EINTR)) return -1;
     int releasing = f->release_deadline > 0;
-    if (p.len <= 0) {
-        if (releasing) release_complete(f, 0);
-        if (!handoff_draining) gone(f);
-    } else if (releasing) {
-        if (!dispatch(f, &p, DISPATCH_RELEASE)) return 0;
-        release_complete(f, 1);
-    } else {
-        dispatch(f, &p, DISPATCH_NORMAL);
-        return 0;
-    }
+    if (p.len > 0 && !dispatch(f, &p, releasing ? DISPATCH_RELEASE : DISPATCH_NORMAL)) return 0;
+    if (releasing) release_complete(f, p.len > 0);
+    if (p.len <= 0 && !handoff_draining) gone(f);
     if (!handoff_draining) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     return 1;
 }
@@ -2311,9 +2467,8 @@ static void pointer_refresh(struct frame *f, int kinds)
     int *fds = pointer_lend(&n, paths, 64);
     for (size_t k = 0; k < n; k++) {
         unsigned long props[INPUT_PROP_CNT / (8 * sizeof(long)) + 1] = { 0 };
-        int kind = (ioctl(fds[k], EVIOCGPROP(sizeof props), props) >= 0 &&
-                    base_input_bit(props, INPUT_PROP_DIRECT))
-                   ? POINTER_DIRECT : POINTER_MOVING;
+        int direct = ioctl(fds[k], EVIOCGPROP(sizeof props), props) >= 0 && base_input_bit(props, INPUT_PROP_DIRECT);
+        int kind = viewer_device(fds[k]) ? POINTER_VIEWER : direct ? POINTER_DIRECT : POINTER_MOVING;
         if (!(kind & kinds)) { close(fds[k]); fds[k] = -1; }
     }
     for (size_t i = 0; i < f->npointer;) {
@@ -2350,37 +2505,37 @@ static void pointer_refresh(struct frame *f, int kinds)
 
 static void pointer_place(void)
 {
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    struct frame *desktop = desk(); /* its seat opens the moving ones itself */
-    struct frame *moving = desktop ? NULL : showing(hover_place), *direct = showing(place_find(PLACE_INTERNAL, NULL));
-    for (int k = 0, n = frames(all); k < n; k++) {
-        struct frame *f = all[k];
+    int in_view = focus_place == VIEW_PLACE && !locked;
+    struct frame *viewer = showing(VIEW_PLACE), *direct = showing(place_find(PLACE_INTERNAL, NULL));
+    struct frame *moving = !in_view ? showing(hover_place) : exclusive_seat_front() ? NULL : viewer;
+    int at = 0;
+    for (struct frame *f; (f = frame_next(&at));) {
         if (f->pid == 0) continue;
         int kinds = !f->pointer_wanted || !f->screens || f->seat || f->shared_display ? 0 :
-                    (f == moving ? POINTER_MOVING : 0) | (f == direct ? POINTER_DIRECT : 0);
+                    (f == moving ? POINTER_MOVING : 0) | (f == direct ? POINTER_DIRECT : 0) | (f == viewer ? POINTER_VIEWER : 0);
         if (kinds == f->pointer_kinds && (kinds == 0 || f->npointer > 0)) continue;
-        /* Behind the desktop the pointer has not left: it goes on from the same place. */
-        if ((f->pointer_kinds & POINTER_MOVING) && !(kinds & POINTER_MOVING) && !desktop)
+        /* To the view and back it goes with the keyboard, over no edge: on each side it goes on from the same place. */
+        if ((f->pointer_kinds & POINTER_MOVING) && !(kinds & POINTER_MOVING) && !in_view && !(f->screens & VIEW_BIT))
             control_send(f->ctl, "pointer-left", 12, NULL, 0);
         pointer_refresh(f, kinds);
     }
 }
 
+/* Each program on a screen has the keyboards it is to have (keys_fit), taken
+ * from the others first. Only with a view can one that has some want others. */
 static void keys_place(void)
 {
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH], *to = typed_to();
+    const struct frame *to = focused();
     keys_leds(1);
-    for (int k = 0, n = frames(all); k < n; k++) {
-        struct frame *f = all[k];
-        if (f == to || f->nkbd == 0) continue;
-        control_send(f->ctl, "keys", 4, NULL, 0);
-        keys_take_back(f->kbd, f->nkbd);
-        f->nkbd = 0;
-    }
-    if (to && to->screens && to->nkbd == 0) {
-        to->nkbd = keys_lend(to->kbd, MAX_KBD);
-        if (to->nkbd > 0 && to->ctl >= 0 && send_with_locks(to, "keys", to->kbd, to->nkbd) < 0)
-            say("init: cannot send keyboards to %s", to->name);
+    for (int giving = 0; giving < 2; giving++) {
+        int at = 0;
+        for (struct frame *f; (f = frame_next(&at));) {
+            if ((f == to) != giving || !(giving ? f->screens && (!f->nkbd || view.client >= 0) : f->nkbd || (f->screens & VIEW_BIT))) continue;
+            if (!keys_fit(f) || f->ctl < 0) continue;
+            if (!f->nkbd) control_send(f->ctl, "keys", 4, NULL, 0);
+            else if (send_with_locks(f, (const char *const[]){ "keys", NULL }, f->kbd, f->nkbd) < 0)
+                say("init: cannot send keyboards to %s", f->name);
+        }
     }
     update_caps_owner();
 }
@@ -2402,31 +2557,29 @@ static const char *task_key(const struct task *t)
     return t->open_key[0] ? t->open_key : t->key;
 }
 
-static struct task *task_find(const char *key, struct task **free_slot)
+static struct task *task_find(const char *key, const struct frame *frame, struct task **free_slot)
 {
     struct task *found = NULL;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        struct task *t = &tasks[i];
-        if (t->depth > 0 && !strcmp(task_key(t), key)) {
+    for (struct task *t = tasks; t < tasks + MAX_TASKS; t++) {
+        if (!t->depth) { if (free_slot && !*free_slot) *free_slot = t; continue; }
+        int matches = key && !strcmp(task_key(t), key);
+        for (int d = 0; frame && !matches && d < t->depth; d++) matches = frame == &t->f[d];
+        if (matches) {
             if (!free_slot) return t;
             found = t;
-        } else if (!t->depth && free_slot && !*free_slot) *free_slot = t;
+        }
     }
     return found;
 }
 
-static struct task *shared_display_task(void)
+static struct task *shared_display_task(enum shared_display_phase phase)
 {
-    for (int i = 0; i < MAX_TASKS; i++)
-        if (tasks[i].depth > 0 && tasks[i].f[0].shared_display && tasks[i].f[0].stop_deadline <= 0) return &tasks[i];
+    for (int i = 0; i < MAX_TASKS; i++) {
+        struct task *t = &tasks[i];
+        double stop = t->f[0].stop_deadline;
+        if (t->depth > 0 && t->f[0].shared_display && (phase == DISPLAY_STOPPING ? stop > 0 : stop <= 0)) return t;
+    }
     return NULL;
-}
-
-static int shared_display_stopping(void)
-{
-    for (int i = 0; i < MAX_TASKS; i++)
-        if (tasks[i].depth > 0 && tasks[i].f[0].shared_display && tasks[i].f[0].stop_deadline > 0) return 1;
-    return 0;
 }
 
 static void shutdown_draw(void);
@@ -2441,10 +2594,45 @@ static void own_page(void)
     }
     char text[96];
     struct frame *f = focused();
+    int elsewhere = 0;
+    for (int i = 0; view.client >= 0 && i < nplaces; i++) elsewhere |= !showing(i);
     if (locked) snprintf(text, sizeof text, locked == LOCK_CLOSED ? "LOCachy: locked. %s is missing: restart the computer." :
                          "LOCachy: locked", lock_argv[0]);
+    else if (elsewhere) snprintf(text, sizeof text, "LOCachy: shown on another computer");
     else snprintf(text, sizeof text, "LOCachy: starting%s%s", f && !f->seat ? " " : "", f && !f->seat ? f->name : "");
     draw_page(&(const struct page){ { text }, -1 }, 1);
+}
+
+/* The screens f is to have. The shared display has the view's by its input
+ * devices, which come with a screen here too, and otherwise are there only with
+ * the keyboard: else they stay whose they are. */
+static uint32_t screens_for(const struct frame *f)
+{
+    uint32_t want = 0;
+    for (int i = 0; i <= VIEW_PLACE; i++) if (place_on(i)) want |= (uint32_t)(showing(i) == f) << i;
+    return f->shared_display && (focus_place != VIEW_PLACE || want & ~VIEW_BIT) ? want & ~VIEW_BIT : want;
+}
+
+/* What is in front in the view, for the program that sends it: how it is to
+ * take the picture and give the input. */
+enum view_front { FRONT_UNSAID, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING };
+
+static enum view_front view_front_now(void)
+{
+    const struct task *t = front_on(VIEW_PLACE);
+    return !t ? FRONT_HOST : apps_window_runs(BASE_NATIVE_SEAT) ? FRONT_GAMING : FRONT_DESKTOP;
+}
+
+static void view_say_front(void)
+{
+    static const char *const lines[] = {
+        [FRONT_HOST] = "front host", [FRONT_DESKTOP] = "front desktop", [FRONT_GAMING] = "front gaming",
+    };
+    if (view.client < 0) return;
+    int front = view_front_now();
+    if (front == view.front) return;
+    view.front = front;
+    power_send(view.client, lines[front]);
 }
 
 static int handoff_step(double now, unsigned request)
@@ -2462,17 +2650,16 @@ static int handoff_step(double now, unsigned request)
                 display_pending = display_dirty = 0;
                 display_retry_until = -1;
                 display_say("the outputs are the same");
-                for (int i = 0; i < nplaces; i++) { /* screen_failed */
-                    struct frame *f = showing(i);
-                    if (f && !(f->screens >> i & 1)) request |= HANDOFF_ARRANGE;
-                }
+                int next = 0; /* screen_failed */
+                for (struct frame *f; (f = frame_next(&next));)
+                    if (f->pid > 0 && screens_for(f) & ~f->screens) request |= HANDOFF_ARRANGE;
             }
         }
     }
     if (!(request | arrange_pending) && (handoff_deadline < 0 || now < handoff_deadline)) return 0;
     arrange_pending |= request;
     int refresh = (arrange_pending & HANDOFF_REFRESH) != 0;
-    if (request && (blank_state & BLANK_DIRECT) && ((!locked && display_front) || shutdown_how >= 0 || restart_asked))
+    if (request && (blank_state & BLANK_DIRECT) && ((!locked && front_on(0)) || shutdown_how >= 0 || restart_asked))
         idle_wake(IDLE_HANDOFF);
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
     int n = frames(all), lent = 0, granted = 0, found = 1;
@@ -2481,49 +2668,39 @@ static int handoff_step(double now, unsigned request)
     for (int granting = 0;; granting = 1) {
         for (int k = 0; k < n; k++) {
             struct frame *f = all[k];
-            uint32_t want = 0;
-            for (int i = 0; i < nplaces; i++) want |= (uint32_t)(showing(i) == f) << i;
-            if (desk() == f) want = PLACE_INPUT;
+            const uint32_t want = screens_for(f);
             if (granting) {
                 if (want && !f->screens && f->pid > 0 && (!f->frozen || frame_set_frozen(f, 0) == 0))
                     granted |= lend(f, want) == 0;
                 continue;
             }
+            const int in_view = (f->screens & VIEW_BIT) != 0, freeze = !want && (!refresh || in_view);
+            const int renewed = in_view ? view.renewed && !f->shared_display : refresh;
             if (f->release_deadline > 0) {
-                f->release_freeze = !refresh && !want;
+                f->release_freeze = freeze;
                 if (now >= f->release_deadline) { release_complete(f, 0); changed = 1; }
             }
-            if (f->screens && (f->screens != want || (refresh && !(want & PLACE_INPUT))))
-                release_screen(f, !refresh && !want, now);
+            if (f->screens && (f->screens != want || renewed)) release_screen(f, freeze, now);
             double deadline = f->release_deadline;
             if (deadline > 0 && (handoff_deadline < 0 || deadline < handoff_deadline)) handoff_deadline = deadline;
-            lent |= (f->screens & ~PLACE_INPUT) != 0;
+            lent |= (f->screens & ~VIEW_BIT) != 0;
         }
         if (granting) break;
         if (handoff_deadline >= 0) return changed || request != HANDOFF_NONE;
         if (!arrange_pending) return changed;
         arrange_pending = HANDOFF_NONE;
+        view.renewed = 0;
         granted = lent;
         if (!lent && (refresh || display_dirty || display_pending || nplaces == 0)) {
             found = screen_refresh() > 0;
             sync_places();
             display_dirty = !found;
-            /* A moved focus can change the input owner, not the screen lease. */
-            struct frame *input = desk_lent();
-            if (input && input != desk()) {
-                release_screen(input, 0, now);
-                if (input->release_deadline > 0) {
-                    handoff_deadline = input->release_deadline;
-                    arrange_pending = HANDOFF_ARRANGE;
-                    return 1;
-                }
-            }
         }
     }
     keys_place();
     pointer_place();
     for (int k = 0; k < n; k++) had |= all[k]->screens;
-    if ((had & ~PLACE_INPUT) != (1u << nplaces) - 1) own_page();
+    if ((had & ~VIEW_BIT) != (1u << nplaces) - 1) own_page();
     if (home.screens) answer_home(home_waits, "shown", NULL, HOME_WAIT_ONLY);
     for (int k = 0; k < n; k++) {
         struct frame *f = all[k];
@@ -2531,7 +2708,8 @@ static int handoff_step(double now, unsigned request)
             (void)frame_set_frozen(f, 1);
         if (f->reclaim_bytes > 0) reclaim_worker(f, 1);
     }
-    if (desktop_watch >= 0 || shared_display_task()) display_sync_due = 1;
+    if (desktop_watch >= 0 || shared_display_task(DISPLAY_LIVE)) display_sync_due = 1;
+    view_say_front();
     if (refresh) {
         char count[40];
         snprintf(count, sizeof count, "refreshed, %d screen%s", nplaces, nplaces == 1 ? "" : "s");
@@ -2570,22 +2748,30 @@ static void pointer_crossed(struct frame *f, int x, int y)
     control_send_fields(g->ctl, enter);
 }
 
+/* The keyboard goes to screen at; to the view and back this computer's pointer
+ * goes with it, and the shared display there gets or gives back its input. */
+static void focus_on(int at)
+{
+    int view_too = (focus_place == VIEW_PLACE) != (at == VIEW_PLACE);
+    focus_place = at;
+    if (view_too) handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    else keys_place();
+}
+
 static void pressed(struct frame *f, int at)
 {
-    if (locked || display_front != NULL || f->screens == 0) return;
+    if (locked || f->screens == 0) return;
     if (at < 0 || !(f->screens >> at & 1)) {
         if (focused() == f) return;
         at = f->screens >> hover_place & 1 ? hover_place : place_find(PLACE_FRAME, f);
     }
-    focus_place = at;
-    if (desk() == desk_lent()) keys_place();
-    else handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    if (!front_on(at)) focus_on(at);
 }
 
 static void apps_publish(void)
 {
     apps_publish_due = 0;
-    struct task *t = shared_display_task();
+    struct task *t = shared_display_task(DISPLAY_LIVE);
     struct frame *f = t ? &t->f[0] : NULL;
     if (!f || f->pid <= 0 || f->reaped || f->frozen || !f->display_ready) return;
     char msg[CONTROL_MAX] = "apps";
@@ -2611,7 +2797,7 @@ int init_session_caps(int desired)
         session_caps_owned = 1;
         keys_set_caps(desired);
         update_caps_owner();
-        struct task *sh = shared_display_task();
+        struct task *sh = shared_display_task(DISPLAY_LIVE);
         if (sh && sh->f[0].pid > 0 && sh->f[0].nkbd > 0)
             (void)control_send_fields(sh->f[0].ctl, (const char *[]){ "caps", desired ? "1" : "0", NULL });
     }
@@ -2627,7 +2813,7 @@ void init_session_caps_release(void)
 static void unplace(struct task *t)
 {
     if (display_front == t) { t->f[0].stay_on_display = 0; display_front = NULL; }
-    for (int i = 0; i < nplaces; i++) if (places[i].task == t) places[i].task = NULL;
+    for (int i = 0; i <= VIEW_PLACE; i++) if (places[i].task == t) places[i].task = NULL;
 }
 
 enum { PENDING_SEAT_STAY = 1, PENDING_SEAT_RETAIN = 2, PENDING_SEAT_BOOT = 4 };
@@ -2645,7 +2831,7 @@ static void pending_seat_cancel(int resume)
     pending_seat_flags = 0;
     if (!(flags & PENDING_SEAT_BOOT) && ((flags & PENDING_SEAT_RETAIN) || !(flags & PENDING_SEAT_STAY)))
         answer_home(pending_seat_key, "ended", "-1", HOME_ALWAYS);
-    if (resume && exclusive) (void)apps_seat_suspend(-1);
+    if (resume && exclusive) (void)apps_seat_suspend(APPS_SEAT_LEAVE);
 }
 
 /* argv in the free slot t (NULL: none is). */
@@ -2697,10 +2883,9 @@ static int links_stop(const struct task *keep, const char *why)
 /* Kill those that did not end in time; when to look again (ms), or -1. */
 static double links_stop_step(double now)
 {
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
     double next = -1;
-    for (int k = 0, n = frames(all); k < n; k++) {
-        struct frame *f = all[k];
+    int at = 0;
+    for (struct frame *f; (f = frame_next(&at));) {
         if (f->pid <= 0 || f->stop_deadline <= 0 || f->reaped || f->stop_killed) continue;
         if (now < f->stop_deadline) {
             if (next < 0 || f->stop_deadline < next) next = f->stop_deadline;
@@ -2718,6 +2903,42 @@ enum lock_flags { LOCK_GRACE = 1, LOCK_FAIL_CLOSED = 2 };
 static void lock_enter(unsigned flags);
 static void latch_lock_due(void);
 
+static int lock_when_unheld(void)
+{
+    if (!lock_due || held_in_front(1)) return 0;
+    lock_enter(0);
+    return 1;
+}
+
+/* The catalog's program for an exclusive session's command: as a window of its
+ * own it runs on the shared display (BASE_NATIVE_SEAT). */
+static const struct base_native_program *seat_window(char *const argv[])
+{
+    const char *base = argv[0] && argv[1] ? strrchr(argv[1], '/') : NULL;
+    const struct base_native_program *p = base ? base_native_find(base + 1) : NULL;
+    return p && (p->flags & BASE_NATIVE_SEAT) && !strcmp(p->binary, argv[1]) ? p : NULL;
+}
+
+static int do_open(int at, char *const argv[]);
+
+/* In a view, where no exclusive session can be, its program is opened as a
+ * window of the shared display; and it is afterwards, while that window is there. */
+static int open_seat_window(const struct base_native_program *p, const char *key)
+{
+    char why[192] = "it cannot run as a window";
+    struct task *t = shared_display_task(DISPLAY_LIVE);
+    if (t && t->f[0].frozen) frame_set_frozen(&t->f[0], 0);
+    int rc = p ? apps_window_open(p->program, "", why, sizeof why) : -1;
+    say("init: %s on the shared display: %s", key, why);
+    if (rc == 0 && do_open(-1, desktop_argv) == 0) {
+        if (display_front && display_front->f[0].shared_display) display_front->f[0].stay_on_display = 1;
+        display_sync_due = 1;
+        return 0;
+    }
+    answer_home(key, "ended", "-1", HOME_UNTRACKED);
+    return -1;
+}
+
 static int do_open(int at, char *const argv[])
 {
     char open_key[128];
@@ -2726,15 +2947,15 @@ static int do_open(int at, char *const argv[])
         if (!strcmp(pending_seat_key, open_key)) return 0;
         pending_seat_cancel(0);
     }
-    struct task *free_slot = NULL, *t = task_find(open_key, &free_slot);
+    struct task *free_slot = NULL, *t = task_find(open_key, NULL, &free_slot);
     if (t && (!t->f[0].pid || t->f[0].stop_deadline > 0)) {
         if (free_slot) t->key[0] = t->open_key[0] = 0; /* its end is not the next opening's */
         t = NULL;
     }
     int desktop_req = argv[0] && !strcmp(argv[0], desktop_argv[0]) && argv[1] && !strcmp(argv[1], desktop_argv[1]);
     int exclusive_req = argv[0] && !strcmp(argv[0], desktop_argv[0]) && argv[1] && strcmp(argv[1], desktop_argv[1]) != 0;
-    if (!t && desktop_req) t = shared_display_task();
-    if (!t && ((exclusive_req && apps_seat_suspend(2)) || (desktop_req && shared_display_stopping()))) {
+    if (!t && desktop_req) t = shared_display_task(DISPLAY_LIVE);
+    if (!t && ((exclusive_req && apps_seat_suspend(APPS_SEAT_PRESTOP)) || (desktop_req && shared_display_task(DISPLAY_STOPPING)))) {
         int argc = 0;
         while (argc < (int)(sizeof pending_seat_args / sizeof *pending_seat_args) && argv[argc] &&
                strlen(argv[argc]) < sizeof pending_seat_args[0]) {
@@ -2753,32 +2974,42 @@ static int do_open(int at, char *const argv[])
             return 0;
         }
     }
+    if (!t && exclusive_req && (view.client >= 0 || apps_window_runs(BASE_NATIVE_SEAT)))
+        return open_seat_window(seat_window(argv), open_key);
     if (!t && !(t = task_start(free_slot, argv, open_key))) {
         answer_home(open_key, "ended", "-1", HOME_UNTRACKED);
         return -1;
     }
     latch_lock_due();
-    if (link_program(&t->f[0])) links_stop(t, "another way to link is opened"); /* there is one broker */
+    const int link = link_program(&t->f[0]);
+    if (link) links_stop(t, "another way to link is opened"); /* there is one broker */
     if (t->f[0].seat || t->f[0].shared_display) {
         if (display_front && display_front != t) display_front->f[0].stay_on_display = 0;
         display_front = t;
-    } else {
+        if (front_on(VIEW_PLACE) == t) focus_place = VIEW_PLACE;
+    } else if (view.client >= 0 && !link) {
+        /* The session is in the view; the link program stays on this computer's own screens. */
         unplace(t);
-        int dst = at >= 0 && at < nplaces ? at : -1, internal = place_find(PLACE_INTERNAL, NULL);
+        places[VIEW_PLACE].task = t;
+        focus_place = VIEW_PLACE;
+    } else {
+        int dst = at >= 0 && at < nplaces ? at : link && view.client >= 0 ? place_find(PLACE_TASK, t) : -1;
+        const int internal = place_find(PLACE_INTERNAL, NULL);
+        unplace(t);
         if (dst < 0) {
             if (focus_place >= 0 && focus_place < nplaces && !places[focus_place].task) dst = focus_place;
             else if (internal >= 0 && internal < nplaces && !places[internal].task) dst = internal;
             else {
                 for (int i = 0; i < nplaces && dst < 0; i++) if (!places[i].task) dst = i;
-                if (dst < 0) dst = focus_place >= 0 && focus_place < MAX_SCREENS ? focus_place : 0;
+                if (dst < 0) dst = focus_place >= 0 && focus_place < MAX_SCREENS ? focus_place : hover_place;
             }
         }
         if (dst >= 0 && dst < MAX_SCREENS) {
             places[dst].task = t;
-            if (focus_place < 0 || focus_place >= MAX_SCREENS || places[focus_place].task != t) focus_place = dst;
+            if (focus_place < 0 || focus_place > VIEW_PLACE || places[focus_place].task != t) focus_place = dst;
         }
     }
-    if (lock_due && !held_in_front(1)) lock_enter(0);
+    lock_when_unheld();
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     return 0;
 }
@@ -2837,7 +3068,7 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     if (reap_pending) say("init: %s (pid %d) still awaiting exit after SIGKILL", f->name, (int)f->pid);
     if (!forced && !f->reaped && f->pid > 0 && code == 255) waitpid(f->pid, NULL, WNOHANG);
     /* Holds present during our own stop arrived meanwhile and get the next display. */
-    if (f->shared_display && !was_stopping) holds_say("stopped", 1);
+    if (f->shared_display && !was_stopping) power_broadcast(display_holds, "stopped", 1);
     if (f->shared_display) {
         static const char *const socks[] = {
             DESKTOP_RUNTIME "/seatd.sock", DESKTOP_RUNTIME "/locachy-0", DESKTOP_RUNTIME "/locachy-control.sock",
@@ -2870,47 +3101,63 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     return code;
 }
 
+/* Home on screen at (-1: where the seat's session in front is). With a view it
+ * is there: from another screen the keyboard and the mouse go to it, and the
+ * link program stays. */
 static void go_home(int at)
 {
     pending_seat_cancel(1);
-    if (desk() && (at < 0 || at == focus_place)) {
-        /* From the desktop the way home goes by the program that shows where the keys are. */
-        say("init: keyboard and mouse: %s", focused()->name);
-        hold_say(focused(), BASE_HOLD_BACKGROUND);
-        handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
-        return;
-    }
-    struct task *t = display_front ? display_front : at >= 0 && at < nplaces ? places[at].task : NULL;
-    if (!t) return;
-    if (!strcmp(t->key, search_argv[0])) search_prev = NULL;
+    struct task *t = at < 0 ? display_front : front_on(at) ? front_on(at) : place_on(at) ? places[at].task : NULL;
+    const int to_view = view.client >= 0 && at >= 0 && at != VIEW_PLACE && !exclusive_seat_front();
+    if (to_view) {
+        if (t == link_task()) t = NULL;
+        focus_place = VIEW_PLACE;
+    } else if (!t) return;
     latch_lock_due();
-    for (int d = 0; d < t->depth; d++) {
-        struct frame *f = &t->f[d];
-        if (f->pid > 0 && f->holding == BASE_HOLD_DESKTOP) hold_say(f, BASE_HOLD_BACKGROUND);
+    if (t) {
+        if (!strcmp(t->key, search_argv[0])) search_prev = NULL;
+        unplace(t);
+        answer_home(task_key(t), "back", NULL, HOME_WAIT_ONLY);
     }
-    unplace(t);
-    answer_home(task_key(t), "back", NULL, HOME_WAIT_ONLY);
-    if (lock_due && !held_in_front(1)) lock_enter(0);
+    lock_when_unheld();
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     display_sync_due = 1;
 }
 
+/* The home key on screen at. At home in the view it is the way to the link
+ * program's panel, which no edge leads to; from there it leads back. */
+static void home_key(int at, int viewer)
+{
+    const struct frame *panel = top(link_task());
+    int to = 0;
+    while (panel && to < nplaces && showing(to) != panel) to++;
+    if (at == VIEW_PLACE && !viewer && showing(at) == &home && panel && to < nplaces) focus_on(to);
+    else go_home(at);
+}
+
+/* A link to another computer is on the screen the shared display would take. */
+static int link_in_the_way(void)
+{
+    return view.client < 0 && held_in_front(0);
+}
+
 static void do_switch(int at, int dir)
 {
-    if (at < 0 || at >= nplaces) return;
-    struct task *ring[MAX_TASKS + 1], *now = display_front ? display_front : places[at].task;
+    if (!place_on(at) || (view.client >= 0 && at != VIEW_PLACE)) return;
+    struct task *ring[MAX_TASKS + 1], *now = front_on(at) ? front_on(at) : places[at].task;
     int n = 0, k = 0;
     ring[n++] = NULL;
     for (int i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
         if (t->depth == 0 || t->f[0].stop_deadline > 0 ||
             (t != now && t != places[at].task && place_find(PLACE_TASK, t) >= 0)) continue;
+        if (at == VIEW_PLACE && (link_program(&t->f[0]) || (t->f[0].seat && !t->f[0].shared_display))) continue; /* never there */
         if (t == now) k = n;
         ring[n++] = t;
     }
     struct task *to = ring[(k + dir + n) % n];
     if (n < 2 || dir == 0 || to == now) return;
-    if (to && to->f[0].shared_display && to->f[0].display_retained && held_in_front(0)) return;
+    if (to && to->f[0].shared_display && to->f[0].display_retained && link_in_the_way()) return;
     pending_seat_cancel(1);
     latch_lock_due();
     if (now && !strcmp(now->key, search_argv[0])) search_prev = NULL;
@@ -2922,10 +3169,11 @@ static void do_switch(int at, int dir)
         now->f[0].stay_on_display = 0;
         display_front = NULL;
         places[at].task = to;
-    } else {
+    } else if (at == VIEW_PLACE) places[at].task = to;
+    else {
         for (int i = 0; i < nplaces; i++) if (now ? places[i].task == now : i == at) places[i].task = to;
     }
-    if (lock_due && !held_in_front(1)) lock_enter(0);
+    lock_when_unheld();
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     display_sync_due = 1;
 }
@@ -2971,13 +3219,13 @@ static void lock_enter(unsigned flags)
         locked = installed ? LOCK_STARTING : LOCK_CLOSED;
         own_page(); /* and on each screen as its program gives it back (reclaim) */
         state_flag(LOCK_STATE_FILE, 1);
-        holds_say("locked", 0);
-        if (installed) apps_sessions_locked(1);
+        power_broadcast(holds_ready, "locked", 0);
+        apps_sessions_locked(1);
         if (display_front) display_front->f[0].stay_on_display = 0;
         if (installed) lock_start();
         else { lock_start_at = -1; handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE); }
+        if ((flags & LOCK_GRACE) && lock_grace > 0) lock_grace_until = base_monotonic_ms() + lock_grace * 1e3;
     }
-    if ((flags & LOCK_GRACE) && lock_grace > 0) lock_grace_until = base_monotonic_ms() + lock_grace * 1e3;
 }
 
 static void idle_blank_enter(void)
@@ -2986,14 +3234,19 @@ static void idle_blank_enter(void)
     if (screen_idle_power(0) < 0) idle_wake(IDLE_WAKE);
 }
 
-/* A person at another computer uses this desktop: that counts as somebody
- * here, unless this computer is locked. The report alone does not say so: its
- * sender may be frozen since. */
-static int view_in_use(void) { return view_active && display_holds && !locked; }
+/* A person at another computer uses this one: that counts as somebody here,
+ * unless this computer is locked. The compositor's report alone does not say
+ * so: its sender may be frozen since. It knows of no controller: a session
+ * played in the view counts by itself. */
+static int view_in_use(void)
+{
+    return display_holds && !locked && (view_active || (view.client >= 0 && view_front_now() == FRONT_GAMING));
+}
 
+/* The first of this computer's own screens decides: with a view the keyboard can be there. */
 static double idle_blank_at(void)
 {
-    struct frame *f = focused();
+    struct frame *f = view.client >= 0 ? showing(0) : focused();
     if (blank_after <= 0 || keep_awake || (blank_state & (BLANK_TRIED | BLANK_DIRECT)) || restart_asked ||
         shutdown_how >= 0 || !f || f->seat || f->shared_display || !f->screens ||
         (locked && locked != LOCK_RENDERED) || held_in_front(1) || view_in_use())
@@ -3006,7 +3259,7 @@ static void unlock(void)
     if (!locked) return;
     locked = LOCK_UNLOCKED;
     state_flag(LOCK_STATE_FILE, 0);
-    holds_say("unlocked", 0);
+    power_broadcast(holds_ready, "unlocked", 0);
     apps_sessions_locked(0);
     lock_start_at = -1;
     idle_wake(IDLE_INPUT);
@@ -3172,17 +3425,16 @@ static void tablet_apply(enum tablet_event ev, const char *reason, int refresh_i
         if (!next.suppress_now || !refresh_inputs) tablet_suppress_reconcile(next.suppress_now);
         if (refresh_inputs) input_refresh();
     }
-    if (prev.ignore_lid_now && !next.ignore_lid_now && switch_active(lid_fds, nlid, SW_LID)) lid_changed(1);
+    if (prev.ignore_lid_now && !next.ignore_lid_now && switch_active(pfd, npfd, SW_LID)) lid_changed(1);
 }
 
 static void runtime_monitors_changed(void)
 {
     sync_places();
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    for (int k = 0, n = frames(all); k < n; k++) {
-        struct frame *f = all[k];
-        if (!f->screens || f->seat || f->shared_display || f->ctl < 0) continue;
-        if (tell_screens(f) < 0) say("init: cannot send screen layout to %s", f->name);
+    int at = 0;
+    for (struct frame *f; (f = frame_next(&at));) {
+        if (!(f->screens & ~VIEW_BIT) || f->seat || f->shared_display || f->ctl < 0) continue;
+        if (tell_screens(f, f->screens) < 0) say("init: cannot send screen layout to %s", f->name);
         if (control_send(f->ctl, "rescale", 7, NULL, 0) < 0 && errno != EAGAIN)
             say("init: cannot send rescale to %s: %s", f->name, strerror(errno));
     }
@@ -3190,15 +3442,14 @@ static void runtime_monitors_changed(void)
 
 static int input_refresh(void)
 {
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH], *to = typed_to();
     if (tablet_last.suppress_now) tablet_suppress_reconcile(1);
     keys_refresh();
-    int seen = activity_open();
-    if (to && to->screens && keys_sync(to->kbd, &to->nkbd, MAX_KBD) &&
-        to->ctl >= 0 && send_with_locks(to, "keys", to->kbd, to->nkbd) < 0)
-        say("init: cannot update keyboards for %s", to->name);
-    for (int k = 0, n = frames(all); k < n; k++)
-        if (all[k]->pointer_kinds) pointer_refresh(all[k], all[k]->pointer_kinds);
+    int seen = activity_open(), at = 0;
+    for (struct frame *f; (f = frame_next(&at));) {
+        if (f->screens && keys_fit(f) && f->ctl >= 0 && send_with_locks(f, (const char *const[]){ "keys", NULL }, f->kbd, f->nkbd) < 0)
+            say("init: cannot update keyboards for %s", f->name);
+        if (f->pointer_kinds) pointer_refresh(f, f->pointer_kinds);
+    }
     pointer_place();
     if (tablet_last.suppress_now) for (int i = 0; i < nsuppressed; i++) suppressed_try_grab(&suppressed[i]);
     return seen;
@@ -3220,7 +3471,7 @@ static void keep_awake_set(int on, const char *who)
 
 static double idle_lock_at(void)
 {
-    if (!auto_lock || lock_after <= 0 || keep_awake || locked || display_front != NULL) return -1;
+    if (!auto_lock || lock_after <= 0 || keep_awake || locked || front_on(0) != NULL) return -1;
     if (lock_due) return held_in_front(1) ? -1 : 0;
     return view_in_use() ? -1 : active_at + lock_after * 1e3;
 }
@@ -3239,7 +3490,7 @@ static int activity_step(enum activity_event event, double now)
 {
     int urgent = (blank_state & (BLANK_DIRECT | BLANK_SHARED)) ||
                  (locked && lock_grace_until >= 0 && (event != ACTIVITY_PREPARE || now < lock_grace_until));
-    int direct = locked || display_front == NULL;
+    int direct = locked || front_on(0) == NULL;
     if (event == ACTIVITY_INPUT) {
         afd_rearm_at = -1;
         if (!urgent && direct) {
@@ -3311,46 +3562,13 @@ static int idle_tick(double now)
 
 static void desktop_open(int releasing, int from_boot);
 
-static int exclusive_seat_front(void)
-{
-    return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
-}
-
-/* What the holds need of the shared display t: started (its seat is told
- * "background" and starts the compositor without the screens), thawed, and
- * `ready` said once it takes programs. 1: it was started. */
-static int display_hold_step(struct task *t)
-{
-    if (!t) {
-        if (shared_display_stopping()) return 0;
-        char key[128];
-        join(desktop_argv, key, sizeof key);
-        (void)task_find(key, &t);
-        if (shutdown_how < 0 && access(desktop_argv[1], X_OK) == 0 && (t = task_start(t, desktop_argv, key)) &&
-            control_send(t->f[0].ctl, "background", sizeof "background" - 1, NULL, 0) >= 0) return 1;
-        say("init: cannot start the shared display for a view");
-        holds_say("stopped", 1);
-        return 0;
-    }
-    struct frame *f = &t->f[0];
-    if (f->frozen && frame_set_frozen(f, 0) < 0) { holds_say("stopped", 1); return 0; }
-    if (!f->display_ready || f->reaped) return 0;
-    unsigned told = display_holds & ~holds_ready;
-    for (int i = 0; i < POWER_CLIENTS; i++) {
-        if (told & 1u << i) power_send(i, "ready");
-        if (told & display_holds & 1u << i) { holds_ready |= 1u << i; power_send(i, locked ? "locked" : "unlocked"); }
-    }
-    if (desk() != desk_lent()) arrange_pending |= HANDOFF_ARRANGE;
-    return 0;
-}
-
 static int sync_display(int apps_changed)
 {
     if (pending_seat_argc > 0) {
         int exclusive_pending = pending_seat_argc >= 2 && strcmp(pending_seat_argv[1], desktop_argv[1]) != 0;
         if (locked || shutdown_how >= 0 || restart_asked || exclusive_seat_front()) {
             pending_seat_cancel(1);
-        } else if (exclusive_pending ? !apps_seat_suspend(2) : !shared_display_stopping()) {
+        } else if (exclusive_pending ? !apps_seat_suspend(APPS_SEAT_PRESTOP) : !shared_display_task(DISPLAY_STOPPING)) {
             unsigned flags = pending_seat_flags;
             pending_seat_argc = 0;
             pending_seat_flags = 0;
@@ -3366,16 +3584,37 @@ static int sync_display(int apps_changed)
             return 1;
         } else return 0;
     }
-    struct task *t = shared_display_task();
+    struct task *t = shared_display_task(DISPLAY_LIVE);
     struct frame *f = t ? &t->f[0] : NULL;
     int exclusive = exclusive_seat_front();
-    if (exclusive) holds_say("gaming", 1);
-    else if (display_holds && display_hold_step(t)) return 1;
+    view_say_front(); /* its session's window can have come or gone */
+    if (display_holds && !f && !shared_display_task(DISPLAY_STOPPING)) {
+        /* A hold starts the shared display in the background, without screens. */
+        char key[128];
+        struct task *slot = NULL;
+        join(desktop_argv, key, sizeof key);
+        (void)task_find(key, NULL, &slot);
+        if (shutdown_how < 0 && access(desktop_argv[1], X_OK) == 0 && (slot = task_start(slot, desktop_argv, key)) &&
+            control_send(slot->f[0].ctl, "background", sizeof "background" - 1, NULL, 0) >= 0) return 1;
+        say("init: cannot start the shared display for a view");
+        power_broadcast(display_holds, "stopped", 1);
+    } else if (display_holds && f) {
+        if (f->frozen && frame_set_frozen(f, 0) < 0) power_broadcast(display_holds, "stopped", 1);
+        else if (f->display_ready && !f->reaped) {
+            unsigned told = display_holds & ~holds_ready;
+            for (int i = 0; i < POWER_CLIENTS; i++) if (told & 1u << i) {
+                power_send(i, "ready");
+                if (!(display_holds & 1u << i)) continue;
+                holds_ready |= 1u << i;
+                power_send(i, locked ? "locked" : "unlocked");
+            }
+        }
+    }
     int held = display_holds != 0;
     int front = t && display_front == t && !arrange_pending && !locked && !f->frozen;
     if (exclusive) {
-        if (!f || f->screens || f->release_deadline > 0 || arrange_pending || f->frozen || apps_seat_suspend(1)) return 0;
-    } else (void)apps_seat_suspend(front || held ? 0 : -1);
+        if (!f || f->screens || f->release_deadline > 0 || arrange_pending || f->frozen || apps_seat_suspend(APPS_SEAT_SUSPEND)) return 0;
+    } else (void)apps_seat_suspend(front || held ? APPS_SEAT_RESUME : APPS_SEAT_LEAVE);
     int state = apps_display_state();
     if (!exclusive && f && f->display_retained) {
         desktop_refresh(f, state, apps_changed);
@@ -3387,7 +3626,7 @@ static int sync_display(int apps_changed)
         if (!f) {
             int all_home = !display_front && !locked;
             for (int i = 0; i < nplaces; i++) all_home &= places[i].task == NULL;
-            if (!shared_display_stopping() && access(desktop_argv[1], X_OK) == 0 && all_home) {
+            if (!shared_display_task(DISPLAY_STOPPING) && access(desktop_argv[1], X_OK) == 0 && all_home) {
                 do_open(-1, desktop_argv);
                 return 1;
             }
@@ -3422,6 +3661,14 @@ static void task_trim(struct task *t)
     while (t->depth > 0 && t->f[t->depth - 1].pid <= 0) t->depth--;
 }
 
+static void lock_retry(void)
+{
+    locked = LOCK_RETRY;
+    lock_start_at = base_monotonic_ms() + 500;
+    lock_grace_until = -1;
+    own_page();
+}
+
 static void gone(struct frame *f)
 {
     latch_lock_due();
@@ -3431,9 +3678,7 @@ static void gone(struct frame *f)
         if (status == 0) unlock();
         else if (locked) {
             say("init: the lock ended (status %d); starting it again", status);
-            locked = LOCK_RETRY;
-            lock_start_at = base_monotonic_ms() + 500;
-            own_page();
+            lock_retry();
         }
         return;
     }
@@ -3444,23 +3689,18 @@ static void gone(struct frame *f)
         handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE); /* or our page */
         return;
     }
-    for (int i = 0; i < MAX_TASKS; i++) {
-        struct task *t = &tasks[i];
-        if (t->depth == 0 || f < t->f || f >= t->f + MAX_DEPTH) continue;
-        if (f != &t->f[t->depth - 1]) { say("init: %s left the middle of task %s", name, t->key); return; }
-        task_trim(t);
-        char code[12];
-        snprintf(code, sizeof code, "%d", status);
-        if (t->depth > 0) {
-            if (lock_due && !held_in_front(1)) lock_enter(0);
-            handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
-            control_send_fields(top(t)->ctl, (const char *[]){ "returned", name, code, NULL });
-            return;
-        }
+    struct task *t = task_find(NULL, f, NULL);
+    if (!t) return;
+    if (f != top(t)) { say("init: %s left the middle of task %s", name, t->key); return; }
+    task_trim(t);
+    char code[12];
+    snprintf(code, sizeof code, "%d", status);
+    int returned = t->depth > 0;
+    if (!returned) {
         int was_search = !strcmp(t->key, search_argv[0]), restore_at = was_search ? place_find(PLACE_TASK, t) : -1;
         if (search_prev == t) search_prev = NULL;
         unplace(t);
-        if (was_search && status == 0 && restore_at >= 0 && restore_at < nplaces && search_prev &&
+        if (was_search && status == 0 && place_on(restore_at) && search_prev &&
             search_prev->depth > 0 && !(search_prev->f[0].seat || search_prev->f[0].shared_display) &&
             place_find(PLACE_TASK, search_prev) < 0) {
             places[restore_at].task = search_prev;
@@ -3468,11 +3708,11 @@ static void gone(struct frame *f)
         }
         if (was_search) search_prev = NULL;
         if (*task_key(t)) answer_home(task_key(t), "ended", code, HOME_WAIT_ONLY);
-        if (lock_due && !held_in_front(1)) lock_enter(0);
-        handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
-        display_sync_due = 1;
-        return;
     }
+    lock_when_unheld();
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+    if (returned) control_send_fields(top(t)->ctl, (const char *[]){ "returned", name, code, NULL });
+    else display_sync_due = 1;
 }
 
 #ifndef SWAP_FLAG_DISCARD_ONCE
@@ -3726,7 +3966,7 @@ static void end_task(struct task *t)
     unplace(t);
     t->depth = 0;
     answer_home(key, "ended", "137", HOME_ALWAYS);
-    if (lock_due && !held_in_front(1)) lock_enter(0);
+    lock_when_unheld();
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
     display_sync_due = 1;
 }
@@ -3775,7 +4015,9 @@ static int audio_key_entry(void *arg)
 
 enum { KEYBOARD_PHYSICAL_POWER = -1 };
 
-static void keyboard_action(int key)
+/* One of process 1's keys, pressed on a keyboard here or on the viewer's: that
+ * one's screen is the view's, an exclusive session has the others. */
+static void key_action_from(int key, int viewer)
 {
     if (key == KEYBOARD_PHYSICAL_POWER) {
         /* The press that woke the machine asks for nothing more: the ACPI button
@@ -3792,10 +4034,12 @@ static void keyboard_action(int key)
         person_asked(action);
         return;
     }
-    int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
-    int answering = shared && display_front->f[0].display_ready; /* until then the way home and the lock are ours */
-    int behind = desk() != NULL; /* the desktop has these keys too, and its own search and tablet mode */
-    int exclusive_seat = exclusive_seat_front();
+    if (viewer && (locked || restart_asked || shutdown_how >= 0)) return; /* they are not seen there */
+    int exclusive_seat = !viewer && exclusive_seat_front();
+    int at = viewer ? VIEW_PLACE : exclusive_seat ? 0 : focus_place;
+    const struct task *front = front_on(at);
+    int shared = front != NULL && front->f[0].shared_display, held = frame_holding(viewer ? showing(at) : focused());
+    int answering = shared && front->f[0].display_ready; /* until then the way home and the lock are ours */
     if (restart_asked) {
         int power = restart_asked == PROMPT_POWER;
         int k = key >= 0 && key <= UCHAR_MAX ? tolower((unsigned char)key) : key;
@@ -3825,18 +4069,19 @@ static void keyboard_action(int key)
         return;
     }
     if (!held) {
-        if (key == K_HOME && !locked && !answering && !exclusive_seat) go_home(focus_place);
-        else if (key == K_ACT_SEARCH && !locked && !display_front && !behind) {
-            struct frame *cur = focused();
+        if (key == K_HOME && !locked && !answering && !exclusive_seat) home_key(at, viewer);
+        else if (key == K_ACT_SEARCH && !locked && !front) {
+            struct frame *cur = showing(at);
             if (nplaces > 0 && (!cur || strcmp(cur->name, "search") != 0)) {
-                struct task *search = task_find(search_argv[0], NULL);
+                struct task *search = task_find(search_argv[0], NULL, NULL);
                 int place = search ? place_find(PLACE_TASK, search) : -1;
-                if (place >= 0 && place < nplaces) { focus_place = place; keys_place(); }
+                if (place >= 0) focus_on(place);
                 else {
                     if (access(search_argv[0], X_OK) != 0) say("init: %s is not installed", search_argv[0]);
                     else {
-                        int at = focus_place >= 0 && focus_place < nplaces ? focus_place : 0;
-                        struct task *prev = at < nplaces ? places[at].task : NULL;
+                        if (view.client >= 0) at = VIEW_PLACE;
+                        else if (!place_on(at)) at = 0;
+                        struct task *prev = place_on(at) ? places[at].task : NULL;
                         if (do_open(at, search_argv) == 0) {
                             search_prev = (prev && strcmp(prev->key, search_argv[0]) != 0) ? prev : NULL;
                             display_sync_due = 1;
@@ -3845,7 +4090,7 @@ static void keyboard_action(int key)
                 }
             }
         } else if (key == K_ACT_LOCK && !answering) lock_enter(0);
-        else if (key == K_ACT_TABLET && !locked && !shared && !behind) tablet_apply(TABLET_EV_CMD_TOGGLE, "key_tablet", 1);
+        else if (key == K_ACT_TABLET && !locked && !shared) tablet_apply(TABLET_EV_CMD_TOGGLE, "key_tablet", 1);
         else if (exclusive_seat && !locked && (key == K_BRI_UP || key == K_BRI_DOWN)) (void)base_brightness_key(key, NULL, 0);
         else if (exclusive_seat && !locked &&
                  (key == K_VOL_UP || key == K_VOL_DOWN || key == K_VOL_MUTE || key == K_MIC_MUTE) &&
@@ -3860,11 +4105,13 @@ static void keyboard_action(int key)
             };
             if (base_child_start(&audio_key_child, &spec) < 0)
                 say("init: cannot start audio key helper: %s", strerror(errno));
-        } else if (!locked && key == K_DEL && (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT))
-            person_asked(RB_AUTOBOOT);
+        } else if (!locked && !viewer && key == K_DEL && (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT))
+            person_asked(RB_AUTOBOOT); /* asked on this computer's own screens */
     }
     if (key != 0 && (key != K_ACT_LOCK || held) && !restart_asked) input_seen();
 }
+
+static void keyboard_action(int key) { key_action_from(key, 0); }
 
 static int token_in_list(const char *list, const char *token)
 {
@@ -3896,20 +4143,21 @@ static const struct setting_key {
     const char *word, *choices, *dflt;
     size_t size;
     int digits, min, max;
+    void *live;
 } setting_keys[] = {
-    { "hibernate_after", offsetof(struct settings_read, hibernate_after), .min = 1, .max = INT_MAX },
-    { "lid_holdoff", offsetof(struct settings_read, lid_holdoff), .digits = 1, .max = INT_MAX },
-    { "battery_critical", offsetof(struct settings_read, battery_critical), .digits = 1, .max = 50 },
-    { "login_skip", offsetof(struct settings_read, login_skip), .word = "1" },
-    { "mem_sleep", offsetof(struct settings_read, mem_sleep), .choices = "deep, s2idle, shallow", .dflt = "", .size = sizeof ((struct settings_read *)0)->mem_sleep },
-    { "power_profile", offsetof(struct settings_read, power_profile), .choices = "auto, power, balanced, performance", .dflt = "auto", .size = sizeof ((struct settings_read *)0)->power_profile },
-    { "power_button", offsetof(struct settings_read, power_button), .choices = "sleep, lock, ask, poweroff, ignore", .dflt = "sleep", .size = sizeof ((struct settings_read *)0)->power_button },
-    { "boot_session", offsetof(struct settings_read, boot_session), .choices = "home, desktop, gaming", .dflt = "home", .size = sizeof ((struct settings_read *)0)->boot_session },
-    { "zram", offsetof(struct settings_read, zram), .choices = "0, 1", .dflt = "1" },
+    { "hibernate_after", offsetof(struct settings_read, hibernate_after), .min = 1, .max = INT_MAX, .live = &hibernate_after },
+    { "lid_holdoff", offsetof(struct settings_read, lid_holdoff), .digits = 1, .max = INT_MAX, .live = &lid_holdoff },
+    { "battery_critical", offsetof(struct settings_read, battery_critical), .digits = 1, .max = 50, .live = &battery_critical },
+    { "login_skip", offsetof(struct settings_read, login_skip), .word = "1", .live = &login_skip },
+    { "mem_sleep", offsetof(struct settings_read, mem_sleep), .choices = "deep, s2idle, shallow", .dflt = "", .size = sizeof mem_sleep, .live = mem_sleep },
+    { "power_profile", offsetof(struct settings_read, power_profile), .choices = "auto, power, balanced, performance", .dflt = "auto", .size = sizeof power_profile, .live = power_profile },
+    { "power_button", offsetof(struct settings_read, power_button), .choices = "sleep, lock, ask, poweroff, ignore", .dflt = "sleep", .size = sizeof power_button, .live = power_button },
+    { "boot_session", offsetof(struct settings_read, boot_session), .choices = "home, desktop, gaming", .dflt = "home", .size = sizeof boot_session, .live = boot_session },
+    { "zram", offsetof(struct settings_read, zram), .choices = "0, 1", .dflt = "1", .live = &zram_enabled },
     { "tablet_disable_input", offsetof(struct settings_read, tablet_disable_input), .choices = "off, tablet, on", .dflt = "off", .size = sizeof ((struct settings_read *)0)->tablet_disable_input },
-    { "tablet_ignore_lid", offsetof(struct settings_read, tablet_ignore_lid), .choices = "0, 1", .dflt = "0" },
-    { "update_apply", offsetof(struct settings_read, update_apply), .choices = "all, services, off", .dflt = "all", .size = sizeof ((struct settings_read *)0)->update_apply },
-    { "kernel_swap", offsetof(struct settings_read, kernel_swap), .choices = "kexec, reboot", .dflt = "kexec", .size = sizeof ((struct settings_read *)0)->kernel_swap },
+    { "tablet_ignore_lid", offsetof(struct settings_read, tablet_ignore_lid), .choices = "0, 1", .dflt = "0", .live = &tablet.ignore_lid },
+    { "update_apply", offsetof(struct settings_read, update_apply), .choices = "all, services, off", .dflt = "all", .size = sizeof update_apply, .live = update_apply },
+    { "kernel_swap", offsetof(struct settings_read, kernel_swap), .choices = "kexec, reboot", .dflt = "kexec", .size = sizeof kernel_swap, .live = kernel_swap },
 };
 
 static void setting(const char *name, const char *value, void *arg)
@@ -4042,6 +4290,16 @@ static void reconcile_services(struct settings_read *next, pid_t ended, int stat
     if (!kept) { free(services); services = NULL; }
 }
 
+static void lock_grace_clamp(void)
+{
+    if (lock_grace_until < 0) return;
+    if (lock_grace <= 0) lock_grace_until = -1;
+    else {
+        double cap = base_monotonic_ms() + lock_grace * 1e3;
+        if (lock_grace_until > cap) lock_grace_until = cap;
+    }
+}
+
 static void read_settings(void)
 {
     char hname[65] = "locachy", hraw[128];
@@ -4066,7 +4324,7 @@ static void read_settings(void)
     auto_lock = idle.auto_lock;
     lock_after = idle.lock_minutes * 60;
     lock_grace = idle_read < 0 ? 0 : idle.grace_seconds;
-    if (lock_grace <= 0) lock_grace_until = -1;
+    lock_grace_clamp();
     int seconds = idle.auto_blank ? idle.blank_minutes * 60 : 0;
     if (blank_after != seconds) { blank_after = seconds; idle_wake(IDLE_RESET); }
     if (!auto_lock || lock_after <= 0) lock_due = 0;
@@ -4100,20 +4358,10 @@ static void read_settings(void)
         next.services = p;
     }
     reconcile_services(&next, 0, 0, base_monotonic_ms(), 0);
-    hibernate_after = next.hibernate_after;
-    lid_holdoff = next.lid_holdoff;
-    battery_critical = next.battery_critical;
-    zram_enabled = next.zram;
-    snprintf(mem_sleep, sizeof mem_sleep, "%s", next.mem_sleep);
-    snprintf(power_profile, sizeof power_profile, "%s", next.power_profile[0] ? next.power_profile : "auto");
-    snprintf(power_button, sizeof power_button, "%s", next.power_button);
-    snprintf(boot_session, sizeof boot_session, "%s", next.boot_session);
-    snprintf(update_apply, sizeof update_apply, "%s", next.update_apply);
-    snprintf(kernel_swap, sizeof kernel_swap, "%s", next.kernel_swap);
-    login_skip = next.login_skip;
+    for (const struct setting_key *k = setting_keys; k < setting_keys + sizeof setting_keys / sizeof *k; k++)
+        if (k->live) memcpy(k->live, (const char *)&next + k->offset, k->size ? k->size : sizeof(int));
     tablet.input_policy = !strcmp(next.tablet_disable_input, "tablet") ? TABLET_INPUT_TABLET :
                           !strcmp(next.tablet_disable_input, "on") ? TABLET_INPUT_ON : TABLET_INPUT_OFF;
-    tablet.ignore_lid = next.tablet_ignore_lid;
     input_match_parse(next.internal_input, &internal_inputs);
     keys_reload();
     say("init: settings: hibernate_after %d s, lid_holdoff %d s, battery_critical %d %%, mem_sleep %s, "
@@ -4144,13 +4392,13 @@ static void reap(void)
             continue;
         }
         if (apps_reap(pid, status)) { display_sync_due = 1; continue; }
-        struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-        for (int k = 0, n = frames(all); k < n; k++) {
-            if (all[k]->reclaim_pid == pid) all[k]->reclaim_pid = 0;
-            if (all[k]->pid == pid) {
-                all[k]->reaped = 1;
-                all[k]->status = status;
-                if (all[k] != &home && all[k] != &locker) frame_kill(all[k]);
+        int at = 0;
+        for (struct frame *f; (f = frame_next(&at));) {
+            if (f->reclaim_pid == pid) f->reclaim_pid = 0;
+            if (f->pid == pid) {
+                f->reaped = 1;
+                f->status = status;
+                if (f != &home && f != &locker) frame_kill(f);
             }
         }
         reconcile_services(NULL, pid, status, base_monotonic_ms(), 0);
@@ -4159,12 +4407,12 @@ static void reap(void)
 
 static void desktop_open(int releasing, int from_boot)
 {
-    struct task *t = shared_display_task();
+    struct task *t = shared_display_task(DISPLAY_LIVE);
     const struct frame *df = t ? &t->f[0] : NULL;
     int home_available = home.screens || (from_boot && arrange_pending);
     int denied = releasing || locked || shutdown_how >= 0 || restart_asked || !home_available ||
-                 held_in_front(0) || (df && (t->depth != 1 || df->reaped || df->display_bar_lost));
-    if (!denied && !t && shared_display_stopping()) {
+                 link_in_the_way() || (df && (t->depth != 1 || df->reaped || df->display_bar_lost));
+    if (!denied && !t && shared_display_task(DISPLAY_STOPPING)) {
         if (do_open(-1, desktop_argv) == 0 && pending_seat_argc > 0) {
             pending_seat_flags |= PENDING_SEAT_RETAIN | (from_boot ? PENDING_SEAT_BOOT : 0);
             if (!from_boot) home_wait(desktop_argv);
@@ -4214,10 +4462,20 @@ static void boot_session_start(void)
         say("init: boot_session=gaming skipped: program_gaming is not installed");
     else if (strcmp(argv[0], desktop_argv[0]) != 0 || strcmp(argv[1], desktop_argv[1]) == 0)
         say("init: boot_session=gaming skipped: program_gaming must run an exclusive seat");
-    else if (do_open(-1, argv) == 0 && display_front) {
+    else if (do_open(-1, argv) == 0 && exclusive_seat_front()) {
         base_copy_z(display_front->open_key, sizeof display_front->open_key, display_front->key);
         base_copy_z(display_front->key, sizeof display_front->key, "gaming");
     }
+}
+
+static int call_target_allowed(const char *path)
+{
+    if (!path || path[0] != '/' || strstr(path, "..")) return 0;
+    if (!strncmp(path, "/usr/local/bin/", 15) && strchr(path + 15, '/') == NULL) return 1;
+    if (!strncmp(path, "/usr/local/lib/locachy/", 23) && strchr(path + 23, '/') == NULL) return 1;
+    const char *base = strrchr(path, '/');
+    const struct base_native_program *p = base ? base_native_find(base + 1) : NULL;
+    return p && p->binary && strcmp(p->binary, path) == 0;
 }
 
 static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_phase phase)
@@ -4258,11 +4516,12 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     while (verb < sizeof route / sizeof *route && strcmp(fields[0], route[verb].verb) != 0) verb++;
     if (verb == sizeof route / sizeof *route || !(route[verb].phase & phase)) return 0;
     int lock_denied = locked && phase == DISPATCH_NORMAL && f != &locker &&
-        (verb == CALL || verb == APP || verb == WINDOW || verb == OPEN || (verb == OPEN_ON && n >= 3));
+        (verb == CALL || verb == APP || verb == WINDOW || verb == OPEN || (verb == OPEN_ON && n >= 3) ||
+         verb == REBOOT || verb == POWEROFF);
     if (!lock_denied && (n < route[verb].min || n > route[verb].max)) return 0;
     int roles = (f == &home ? HOME : 0) | (f == &locker ? LOCKER : 0) |
                 ((f->seat || f->shared_display) && f->stop_deadline <= 0 ? SEAT : 0) |
-                (f->shared_display && f->stop_deadline <= 0 ? SHARED : 0) | (f->screens ? SCREENS : 0) |
+                (f->shared_display && f->stop_deadline <= 0 ? SHARED : 0) | (f->screens || f == showing(VIEW_PLACE) ? SCREENS : 0) |
                 (f->shared_display && f->screens && f == top(display_front) ? FRONT : 0) |
                 (!strcmp(f->name, "search") ? SEARCH : 0) |
                 (!strcmp(f->name, "settings") || !strncmp(f->name, "settings ", 9) ? SETTINGS : 0) |
@@ -4308,10 +4567,9 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         break;
     }
     case CALL: {
-        struct task *t = NULL;
-        for (int i = 0; !lock_denied && i < MAX_TASKS; i++)
-            if (tasks[i].depth > 0 && f >= tasks[i].f && f < tasks[i].f + tasks[i].depth) { t = &tasks[i]; break; }
-        if (!t || f->stop_deadline > 0 || f != top(t) || t->depth == MAX_DEPTH || start(&t->f[t->depth], fields + 1) < 0)
+        struct task *t = lock_denied ? NULL : task_find(NULL, f, NULL);
+        if (!t || f->stop_deadline > 0 || f != top(t) || t->depth == MAX_DEPTH ||
+            !call_target_allowed(fields[1]) || start(&t->f[t->depth], fields + 1) < 0)
             control_send_fields(f->ctl, (const char *[]){ "returned", n > 1 ? fields[1] : "", "-1", NULL });
         else { t->depth++; handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE); }
         break;
@@ -4319,7 +4577,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case KILL: {
         char key[128];
         join(fields + 1, key, sizeof key);
-        struct task *t = task_find(key, NULL);
+        struct task *t = task_find(key, NULL, NULL);
         if (t) { say("init: killing task %s", t->key); end_task(t); }
         else answer_home(key, "ended", "0", HOME_UNTRACKED);
         break;
@@ -4362,13 +4620,15 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
                       n == 3 && (is_open || ((roles & (SHARED | SETTINGS)) && is_stop) ||
                                  ((roles & SETTINGS) && !(roles & SHARED) && is_start));
         const char *reply[] = { window ? "window-result" : "app-result", "error", name, NULL, NULL };
+        const struct base_native_program *direct = window ? base_native_find(name) : NULL;
         if (lock_denied) reply[3] = "the screen is locked";
         else if (!window && !allowed) reply[3] = "action not permitted";
-        else if (window && !(roles & HOME) && !strcmp(name, "extdisplay")) reply[3] = "no such window program";
+        else if (direct && (direct->flags & BASE_NATIVE_DIRECT_ONLY) && (!(roles & HOME) || (direct->flags & BASE_NATIVE_SEAT)))
+            reply[3] = "no such window program";
         if (reply[3]) { control_send_fields(f->ctl, reply); break; }
         int front = window || is_open || !strcmp(action, "show");
         if (front || is_stop || is_start || !strcmp(action, "start-own-tor") || !strcmp(action, "resume")) {
-            struct task *t = shared_display_task();
+            struct task *t = shared_display_task(DISPLAY_LIVE);
             if (t && t->f[0].frozen) frame_set_frozen(&t->f[0], 0);
         }
         char why[192];
@@ -4382,7 +4642,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         if (raise && !window) {
             if (roles & SEARCH) {
                 search_prev = NULL;
-                struct task *search = task_find(search_argv[0], NULL);
+                struct task *search = task_find(search_argv[0], NULL, NULL);
                 if (search) unplace(search);
             }
             control_send_fields(f->ctl, reply);
@@ -4406,7 +4666,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case PRESS: pressed(f, n > 1 ? place_find(PLACE_NAME, fields[1]) : -1); break;
     case TAKE_FAILED: reclaim(f); own_page(); screen_failed(f, "use"); break;
     case MASTER:
-        if (f->screens & ~PLACE_INPUT) {
+        if (f->screens & ~VIEW_BIT) {
             const char *reply = screen_drop_master(f->lessee) == 0 ? "mastered" : "master-error";
             f->lessee = 0;
             control_send(f->ctl, reply, strlen(reply), NULL, 0);
@@ -4429,13 +4689,13 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case LOCKS: if (f->nkbd > 0) keys_set_locks(atoi(fields[1])); break;
     case GO_HOME:
         if (locked || frame_holding(f)) break;
-        if (f->holding == BASE_HOLD_DESKTOP) hold_say(f, BASE_HOLD_BACKGROUND); /* touched there: all the way home */
         go_home(place_find(PLACE_FRAME, f));
         break;
     case LOCK: lock_enter(0); break;
-    case INPUT_ACTIVITY: if (f->screens == PLACE_INPUT && f == desk()) input_seen(); break;
+    case INPUT_ACTIVITY: if (f->screens == VIEW_BIT && !locked) input_seen(); break;
     case IDLE_LOCK:
-        if (auto_lock && lock_after > 0 && !keep_awake && !held_in_front(1)) {
+        /* A session played there with a controller is no input to the compositor. */
+        if (!locked && auto_lock && lock_after > 0 && !keep_awake && !held_in_front(1) && !apps_window_runs(BASE_NATIVE_SEAT)) {
             lock_enter(activity_step(ACTIVITY_DISCARD, 0) ? 0 : LOCK_GRACE);
             if (locked && lock_grace_until >= 0) activity_step(ACTIVITY_ARM, 0);
         }
@@ -4455,21 +4715,20 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         if ((blank_state & BLANK_LOCK_DARK) && blank_after > 0) idle_blank_enter();
         break;
     case SWITCH:
-        if (!locked && !frame_holding(focused()) && !frame_holding(f))
-            do_switch(display_front ? focus_place : place_find(PLACE_FRAME, f),
+        if (!locked && !frame_holding(f) && (view.client >= 0 || !frame_holding(focused())))
+            do_switch(display_front && view.client < 0 ? focus_place : place_find(PLACE_FRAME, f),
                       !strcmp(fields[1], "next") ? 1 : !strcmp(fields[1], "prev") ? -1 : 0);
         break;
     case HOLD: {
         int hold = atoi(fields[1]), link = hold == BASE_HOLD_LINK;
-        if (hold < BASE_HOLD_NONE || hold > BASE_HOLD_DESKTOP) break;
+        if (hold < BASE_HOLD_NONE || hold > BASE_HOLD_BACKGROUND) break;
         if (!link) latch_lock_due();
-        if (f->holding == BASE_HOLD_DESKTOP && hold != BASE_HOLD_DESKTOP) hold_say(f, hold);
-        else f->holding = hold;
+        f->holding = hold;
         if (!link) f->caps_owned = 0;
         if (f->screens && link) idle_wake(IDLE_WAKE);
         update_caps_owner();
-        if (!link && lock_due && !held_in_front(1)) lock_enter(0);
-        if (desk() != desk_lent()) handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+        if (view.extend) arrange_pending |= HANDOFF_ARRANGE; /* front_on */
+        if (!link) lock_when_unheld();
         break;
     }
     case CAPS:
@@ -4494,8 +4753,9 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
             if (request_sleep(f->name, why, sizeof why) < 0) say("init: %s: cannot sleep: %s", f->name, why);
         }
         break;
-    case REBOOT: shutdown_request(RB_AUTOBOOT, 0, -1); break;
-    case POWEROFF: shutdown_request(RB_POWER_OFF, 0, -1); break;
+    case REBOOT: case POWEROFF:
+        if (!lock_denied) shutdown_request(verb == REBOOT ? RB_AUTOBOOT : RB_POWER_OFF, 0, -1);
+        break;
     }
     return 0;
 }
@@ -4528,7 +4788,6 @@ static int system_input_visit(const char *path, void *arg)
     int tablet_sw = base_input_bit(sw, SW_TABLET_MODE);
     if (!(power || home_key || lid || tablet_sw)) { close(fd); return 0; }
     s->fds[s->n++] = fd;
-    if (lid && nlid < (int)(sizeof lid_fds / sizeof *lid_fds)) lid_fds[nlid++] = fd;
     if (tablet_sw && ntablet_sw < (int)(sizeof tablet_sw_fds / sizeof *tablet_sw_fds))
         tablet_sw_fds[ntablet_sw++] = fd;
     return s->n == s->max;
@@ -4537,7 +4796,7 @@ static int system_input_visit(const char *path, void *arg)
 static int system_inputs(int *fds, int max)
 {
     struct system_input_scan s = { .fds = fds, .max = max };
-    nlid = ntablet_sw = 0;
+    ntablet_sw = 0;
     if (max > 0 && base_input_event_each(system_input_visit, &s) < 0)
         say("init: scan system inputs: %s", strerror(errno));
     return s.n;
@@ -4567,25 +4826,21 @@ static void tablet_probe_hardware(enum tablet_probe probe)
                  probe == TABLET_PROBE_RELOAD ? "SIGHUP" : NULL, hotplug);
 }
 
-/* Process 1's own: power buttons, home keys, lid and tablet switches; how many there were at the start, and
- * whether one has gone since. */
-static int pfd[8], npfd, npfd_boot, system_lost;
-
 /* What the kernel and udev say of devices, lost events included: the outputs to compare, the keyboards and
  * pointers that came or went, our own switches. Returns modules_event's. */
 static int device_events(void)
 {
     int events = modules_event(), input_ev = modules_input_changed(), lid_again = 0;
     if (events & MODULES_DISPLAY) display_changed(modules_display_event(), 1);
-    if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh()) input_seen();
+    if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh() && !locked) input_seen();
     if (input_ev || (system_lost && (events & MODULES_DISPLAY))) {
         for (int i = 0; i < npfd; i++) close(pfd[i]);
         npfd = system_inputs(pfd, 8);
         system_lost = npfd < npfd_boot;
-        lid_again = nlid > 0;
+        lid_again = 1;
         tablet_probe_hardware(TABLET_PROBE_HOTPLUG);
     }
-    if ((lid_again || (events & MODULES_DISPLAY)) && switch_active(lid_fds, nlid, SW_LID)) lid_changed(0);
+    if ((lid_again || (events & MODULES_DISPLAY)) && switch_active(pfd, npfd, SW_LID)) lid_changed(0);
     return events;
 }
 
@@ -5009,6 +5264,95 @@ static void view_input(void)
     idle_wake(IDLE_INPUT);
 }
 
+/* What a stream can carry, as extdisplay-protocol.h has it (EXTDISPLAY_DIM_MIN
+ * and _MAX, EXTDISPLAY_PIXELS_MAX, hello's scale in thousandths). */
+enum { VIEW_SIDE_MIN = 64, VIEW_SIDE_MAX = 8192, VIEW_PIXELS_MAX = 8192 * 4608, VIEW_SCALE_MIN = 500, VIEW_SCALE_MAX = 4000 };
+
+/* The view's screen goes, as an unplugged one does. The shared display, if it
+ * was there alone, is on this computer's again unless the link program has one
+ * of them, then behind it. */
+static void view_end(void)
+{
+    struct task *t = places[VIEW_PLACE].task, *link = link_task();
+    struct task *front = front_on(0) ? NULL : front_on(VIEW_PLACE);
+    base_close(view.memfd);
+    base_close(view.event);
+    view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
+    places[VIEW_PLACE].task = NULL;
+    if (front && link && place_find(PLACE_TASK, link) >= 0) unplace(front);
+    int to = t ? place_left(t, VIEW_NAME) : -1;
+    if (focus_place == VIEW_PLACE) focus_place = to >= 0 ? to : hover_place;
+    arrange_pending |= HANDOFF_ARRANGE;
+    display_sync_due = 1;
+}
+
+static void view_place(struct task *t)
+{
+    const uint32_t scale = view.scale ? view.scale : 1000;
+    places[VIEW_PLACE] = (struct place){ .name = VIEW_NAME, .task = t, .w = (int)((view.w * 1000 + scale / 2) / scale),
+                                         .h = (int)((view.h * 1000 + scale / 2) / scale) };
+}
+
+/* A screen for client i, of the memory in fds (view-screen.h), which are its:
+ * the first time what this computer was used for goes there, with the keyboard
+ * and the mouse; later another size of the same screen. */
+static void view_begin(int i, const uint32_t numbers[3], int extend, const int fds[2])
+{
+    struct task *t = places[VIEW_PLACE].task;
+    if (view.client < 0) {
+        t = !display_front && place_on(focus_place) && places[focus_place].task != link_task() ? places[focus_place].task : NULL;
+        if (t) places[focus_place].task = NULL;
+        focus_place = VIEW_PLACE;
+    }
+    base_close(view.memfd);
+    base_close(view.event);
+    view = (struct view_screen){ .client = i, .memfd = fds[0], .event = fds[1], .w = numbers[0], .h = numbers[1],
+                                 .scale = numbers[2], .extend = extend, .renewed = 1 };
+    view_place(t);
+    say("init: a view's screen: %" PRIu32 "x%" PRIu32 " pixels, scale %.2f", view.w, view.h, view.scale / 1000.0);
+    handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+}
+
+/* An eventfd: only the kernel says what an anonymous inode is (Documentation/filesystems/proc.rst, fdinfo). */
+static int view_event_valid(int fd)
+{
+    char path[48], text[256];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    return base_read_text(path, text, sizeof text) > 0 && strstr(text, "eventfd-count:") != NULL;
+}
+
+/* "view-screen W H SCALE_MILLI [extend]" with the memory and its eventfd, or
+ * "view-screen off", from client i: args, and what came with it, which is closed or kept.
+ * The answer to the first is "front ..." once it is taken, else an error. */
+static void view_command(int i, const char *args, const int fds[2], size_t nfds)
+{
+    uint32_t n[3] = { 0 };
+    struct view_screen_header head;
+    const char *why = NULL, *p = args;
+    if (!strcmp(args, "off") && !nfds) {
+        if (view.client == i) view_end();
+        return;
+    }
+    for (int k = 0; k < 3 && p; k++) {
+        size_t digits = strspn(p, "0123456789");
+        n[k] = digits > 0 && digits < 8 ? (uint32_t)strtoul(p, NULL, 10) : 0;
+        p = k == 2 ? p + digits : p[digits] == ' ' ? p + digits + 1 : NULL;
+    }
+    const int extend = p && !strcmp(p, " extend");
+    if (!(holds_ready & 1u << i)) why = "without a display hold that is ready";
+    else if (!p || (*p && !extend) || nfds != 2) why = "not W H SCALE_MILLI [extend] with two descriptors";
+    else if (n[0] < VIEW_SIDE_MIN || n[0] > VIEW_SIDE_MAX || n[1] < VIEW_SIDE_MIN || n[1] > VIEW_SIDE_MAX ||
+             (uint64_t)n[0] * n[1] > VIEW_PIXELS_MAX || n[2] < VIEW_SCALE_MIN || n[2] > VIEW_SCALE_MAX) why = "a size or scale out of range";
+    else if (!view_screen_check(fds[0], &head) || head.width != n[0] || head.height != n[1]) why = "its header, size or seals are wrong";
+    else if (!view_event_valid(fds[1])) why = "the second descriptor is no eventfd";
+    if (!why) { view_begin(i, n, extend, fds); return; }
+    while (nfds) close(fds[--nfds]);
+    char reply[96];
+    say("init: a view's screen refused: %s", why);
+    snprintf(reply, sizeof reply, "error view-screen: %s", why);
+    power_send(i, reply);
+}
+
 static void power_drop(int i)
 {
     const unsigned bit = 1u << i;
@@ -5019,8 +5363,8 @@ static void power_drop(int i)
     power_subscribed &= ~bit;
     display_holds &= ~bit;
     view_active &= ~bit;
-    if (holds_ready == bit) desk_end();
     holds_ready &= ~bit;
+    if (view.client == i) view_end();
 }
 
 static void power_send(int i, const char *text)
@@ -5029,12 +5373,11 @@ static void power_send(int i, const char *text)
     if (send(power_fds[i], text, len, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)len) power_drop(i);
 }
 
-/* A line to the holds that know the display runs; with end, to all of them,
- * as their last. */
-static void holds_say(const char *line, int end)
+/* All broadcasts use the nonblocking send and drop a failed peer. */
+static void power_broadcast(unsigned clients, const char *line, int end)
 {
-    for (int i = 0; i < POWER_CLIENTS; i++) {
-        if ((end ? display_holds : holds_ready) & 1u << i) power_send(i, line);
+    for (int i = 0; i < POWER_CLIENTS; i++) if (clients & 1u << i) {
+        power_send(i, line);
         if (end && (display_holds & 1u << i)) power_drop(i);
     }
 }
@@ -5043,9 +5386,15 @@ static void power_accept(void)
 {
     int fd = accept4(power_listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) return;
-    struct ucred peer;
-    socklen_t len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && len == sizeof peer && peer.uid == 0) {
+    static const uid_t root_uid = 0;
+    const struct base_unix_policy pol = {
+        .uids = &root_uid, .nuids = 1, .flags = BASE_UNIX_ALLOW_NO_PIDFD,
+    };
+    struct base_unix_peer peer;
+    int ok = base_unix_peer(fd, &pol, &peer) == 0;
+    enum base_cgroup_peer_kind kind = ok ? base_cgroup_peer_kind(peer.cgroup) : BASE_PEER_UNKNOWN;
+    if (ok) base_unix_peer_close(&peer);
+    if (ok && kind != BASE_PEER_CONTAINER && kind != BASE_PEER_UNKNOWN) {
         for (int i = 0; i < POWER_CLIENTS; i++) {
             if (power_fds[i] >= 0) continue;
             power_fds[i] = fd;
@@ -5063,12 +5412,23 @@ static void power_command(int i)
         [ACTIVE] = "view-active", [IDLE] = "view-idle", [STATUS] = "status",
         [SUSPEND] = "sleep", [RESTART] = "reboot", [OFF] = "poweroff",
     };
-    char cmd[65], reply[128] = "ok";
-    ssize_t n = recv(power_fds[i], cmd, sizeof cmd - 1, MSG_DONTWAIT | MSG_TRUNC);
+    char cmd[64], reply[128] = "ok";
+    static const char view_screen[] = "view-screen ";
+    int fds[2];
+    size_t nfds;
+    ssize_t n = base_packet_recv(power_fds[i], cmd, sizeof cmd - 1, fds, 2, &nfds, MSG_DONTWAIT);
+    if (n < 0 && errno == EMSGSIZE) { power_send(i, "error unknown command"); return; }
     if (n <= 0) {
-        if (n == 0 || (errno != EAGAIN && errno != EINTR)) power_drop(i);
+        while (nfds) close(fds[--nfds]);
+        if (n == 0 || errno != EAGAIN) power_drop(i);
         return;
     }
+    cmd[n] = '\0';
+    if (!strncmp(cmd, view_screen, sizeof view_screen - 1) && strlen(cmd) == (size_t)n) {
+        view_command(i, cmd + sizeof view_screen - 1, fds, nfds);
+        return;
+    }
+    while (nfds) close(fds[--nfds]);
     size_t action = 0;
     while (action < sizeof commands / sizeof *commands &&
            ((size_t)n != strlen(commands[action]) || memcmp(cmd, commands[action], (size_t)n))) action++;
@@ -5092,13 +5452,11 @@ static void power_command(int i)
         if (request_sleep("power.sock", why, sizeof why) < 0) snprintf(reply, sizeof reply, "error %s", why);
     } else {
         int jobs = jobs_running_cgroups_at(JOBS_CGROUP, -1, NULL);
-        if (jobs != 0) {
-            power_send(i, jobs > 0 ? "error system job running" : "error cannot confirm system job state");
-            return;
-        }
+        power_send(i, jobs > 0 ? "error system job running" : jobs < 0 ? "error cannot confirm system job state" : reply);
+        if (!jobs) shutdown_request(action == RESTART ? RB_AUTOBOOT : RB_POWER_OFF, 0, -1);
+        return;
     }
     power_send(i, reply);
-    if (action == RESTART || action == OFF) shutdown_request(action == RESTART ? RB_AUTOBOOT : RB_POWER_OFF, 0, -1);
 }
 
 /* One prepare/resume pair even when a closed lid goes from mem to disk. */
@@ -5107,9 +5465,7 @@ static void power_notify_sleep(int preparing)
     static int announced;
     if (preparing == announced) return;
     announced = preparing;
-    for (int i = 0; i < POWER_CLIENTS; i++) {
-        if (power_subscribed & (1u << i)) power_send(i, preparing ? "prepare-sleep 1" : "prepare-sleep 0");
-    }
+    power_broadcast(power_subscribed, preparing ? "prepare-sleep 1" : "prepare-sleep 0", 0);
 }
 
 static void sleep_finished(int slept, double seconds)
@@ -5130,7 +5486,7 @@ static int hibernate_attempt(const char *asked, enum hibernate_wake wake)
 {
     double started = 0;
     if (wake == HIBERNATE_STANDALONE) { started = uptime(); lid_holdoff_until = base_monotonic_ms() + lid_holdoff * 1e3; }
-    int closed = switch_active(lid_fds, nlid, SW_LID), failed;
+    int closed = switch_active(pfd, npfd, SW_LID), failed;
     if (closed) lid_wake(lid_wakes_from_disk);
     for (;;) {
         say("init: hibernating to %s", swap_dev);
@@ -5149,7 +5505,7 @@ static int hibernate_attempt(const char *asked, enum hibernate_wake wake)
         if (failed) say("init: cannot hibernate: %s", strerror(err));
         else say("init: back from hibernation");
         if (zram_enabled) zram_swap_set(1, NULL);
-        if (failed || !closed || !lid_wakes_from_disk || !switch_active(lid_fds, nlid, SW_LID)) break;
+        if (failed || !closed || !lid_wakes_from_disk || !switch_active(pfd, npfd, SW_LID)) break;
         say("init: the closed lid woke the machine from disk; again without lid wakeup");
         lid_wakes_from_disk = 0;
         lid_wake(0);
@@ -5172,7 +5528,7 @@ static double suspend(int lid)
     if (lid && !resume_dev[0]) say("init: timed hibernation unavailable: no resume device");
     for (;;) {
         lid_holdoff_until = base_monotonic_ms() + lid_holdoff * 1e3;
-        if (lid && !switch_active(lid_fds, nlid, SW_LID)) {
+        if (lid && !switch_active(pfd, npfd, SW_LID)) {
             say("init: the lid is open again: not sleeping");
             hibernate_at = -1;
             break;
@@ -5206,7 +5562,7 @@ static double suspend(int lid)
                 break;
             } else {
                 slept = 1;
-                if (!lid || !switch_active(lid_fds, nlid, SW_LID)) { hibernate_at = -1; break; }
+                if (!lid || !switch_active(pfd, npfd, SW_LID)) { hibernate_at = -1; break; }
                 low = batteries_read(NULL, 0);
                 due = fired || low || (hibernate_at >= 0 && left < ALARM_MIN_S);
                 if (!due && lid_holdoff > 0) {
@@ -5235,7 +5591,7 @@ static double suspend(int lid)
             shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS);
             break;
         }
-        if (!switch_active(lid_fds, nlid, SW_LID)) break;
+        if (!switch_active(pfd, npfd, SW_LID)) break;
     }
     double b = uptime();
     sleep_finished(slept, b - a);
@@ -5278,7 +5634,7 @@ static int pending_sleep_step(double now, enum pending_sleep_kind request)
         }
         return 1;
     }
-    if (!switch_active(lid_fds, nlid, SW_LID) || tablet_derive(&tablet).ignore_lid_now || docked()) return 1;
+    if (!switch_active(pfd, npfd, SW_LID) || tablet_derive(&tablet).ignore_lid_now || docked()) return 1;
     /* A session that keeps the machine awake (apps.c) holds a closed lid's
      * sleep, not its lock: looked at again, as the session may end. */
     if (apps_sleep_inhibited()) {
@@ -5289,13 +5645,13 @@ static int pending_sleep_step(double now, enum pending_sleep_kind request)
     double slept = suspend(1);
     if (slept >= 0) {
         suspend_failures = 0;
-    } else if (++suspend_failures >= 2 && resume_dev[0] && switch_active(lid_fds, nlid, SW_LID)) {
+    } else if (++suspend_failures >= 2 && resume_dev[0] && switch_active(pfd, npfd, SW_LID)) {
         say("init: the kernel refused to suspend %d times with the lid closed: hibernating", suspend_failures);
         hibernate_at = -1;
         if (hibernate_attempt("hibernate", HIBERNATE_STANDALONE) == 0) suspend_failures = 0;
         else say("init: POWER: cannot suspend or hibernate; the machine is up with the lid closed");
     }
-    if (switch_active(lid_fds, nlid, SW_LID)) {
+    if (switch_active(pfd, npfd, SW_LID)) {
         /* Refused again and again (no resume device): 2, 4, 8, 16, then 32 s apart at least. */
         int n = suspend_failures < 5 ? suspend_failures : 5;
         double retry = n > 0 ? base_monotonic_ms() + ALARM_MIN_S * 1e3 * (double)(1 << (n - 1)) : 0;
@@ -5321,7 +5677,7 @@ static int request_sleep(const char *who, char *err, size_t err_size)
 static void lid_changed(int edge)
 {
     if (shutdown_how >= 0) return;
-    int closed = switch_active(lid_fds, nlid, SW_LID);
+    int closed = switch_active(pfd, npfd, SW_LID);
     if (!closed || tablet_derive(&tablet).ignore_lid_now) {
         if (!closed) {
             if (lid_check_at >= 0 || hibernate_at >= 0 || suspend_failures) say("init: the lid is open");
@@ -5460,30 +5816,32 @@ static const size_t reexec_type_size[UCHAR_MAX + 1] = {
     ['q'] = sizeof(uint64_t), ['d'] = sizeof(double),
 };
 
+/* This build can carry the field: its variable is as wide as the record's type. */
+static int reexec_field_valid(const struct reexec_field *f)
+{
+    size_t exact = reexec_type_size[(unsigned char)f->type];
+    return (!exact || f->size == exact) && (f->type != 'x' || f->size <= sizeof ((struct screen_handover *)0)->mode) &&
+           (f->size || f->type == 'k' || f->type == 'p');
+}
+
 void reexec_put(FILE *out, const char *object, const struct reexec_field *fields, size_t n, const void *base)
 {
     for (size_t i = 0; i < n; i++) {
         const struct reexec_field *f = &fields[i];
         const char *p = base ? (const char *)base + f->offset : (const char *)f->ptr;
-        size_t exact = reexec_type_size[(unsigned char)f->type];
-        if ((exact && f->size != exact) || (f->type == 'x' && f->size > sizeof ((struct screen_handover *)0)->mode) ||
-            (!f->size && f->type != 'k' && f->type != 'p')) continue;
+        if (!reexec_field_valid(f)) continue;
         int fd;
-        const int *fds = NULL;
+        const int *fds = &fd;
         size_t count = 0;
         fprintf(out, "%s.%s=", object, f->key);
         if (f->type == 'i' || f->type == 'f') {
             int v;
             memcpy(&v, p, sizeof v);
             fprintf(out, "%d", v);
-            if (f->type == 'f') { fd = v; fds = &fd; count = 1; }
-        } else if (f->type == 'u') {
-            uint32_t v;
-            memcpy(&v, p, sizeof v);
-            fprintf(out, "%" PRIu32, v);
-        } else if (f->type == 'q') {
-            uint64_t v;
-            memcpy(&v, p, sizeof v);
+            if (f->type == 'f') { fd = v; count = 1; }
+        } else if (f->type == 'u' || f->type == 'q') {
+            uint64_t v = 0;
+            memcpy(&v, p, f->size); /* little-endian */
             fprintf(out, "%" PRIu64, v);
         } else if (f->type == 'd') {
             double v;
@@ -5532,21 +5890,12 @@ int reexec_get(const char *key, const char *value, const struct reexec_field *fi
 {
     const struct reexec_field *f = fields;
     while (f < fields + n && strcmp(f->key, key) != 0) f++;
-    if (f == fields + n) return 0;
-    size_t exact = reexec_type_size[(unsigned char)f->type];
-    if ((exact && f->size != exact) || (f->type == 'x' && f->size > sizeof ((struct screen_handover *)0)->mode) ||
-        (!f->size && f->type != 'k' && f->type != 'p')) return 0;
+    if (f == fields + n || !reexec_field_valid(f)) return 0;
     char *p = base ? (char *)base + f->offset : (char *)f->ptr;
-    if (f->type == 'i' || f->type == 'f') {
-        int v = (int)strtol(value, NULL, 10);
-        if (f->type == 'f') v = reexec_fd(v);
-        memcpy(p, &v, sizeof v);
-    } else if (f->type == 'u') {
-        uint32_t v = (uint32_t)strtoul(value, NULL, 10);
-        memcpy(p, &v, sizeof v);
-    } else if (f->type == 'q') {
-        uint64_t v = (uint64_t)strtoull(value, NULL, 10);
-        memcpy(p, &v, sizeof v);
+    if (f->type == 'i' || f->type == 'f' || f->type == 'u' || f->type == 'q') {
+        uint64_t v = strtoull(value, NULL, 10); /* a minus sign wraps: the low bytes are the number */
+        if (f->type == 'f') v = (uint64_t)reexec_fd((int)v);
+        memcpy(p, &v, f->size);
     } else if (f->type == 'd') {
         double v = strtod(value, NULL);
         memcpy(p, &v, sizeof v);
@@ -5586,17 +5935,43 @@ int reexec_get(const char *key, const char *value, const struct reexec_field *fi
 
 /* What crosses the execve beside the frames: computed values and those read
  * back once the record is in (places by name, the screen's outputs, services). */
-#define RX_SERVICES_MAX 64
+enum { REEXEC_MAX_BYTES = 16 << 20 };
 struct rx_place { char name[32]; int task; };
 struct rx_service { char name[48]; pid_t pid, tree; };
+
+static int adopt_service_member(pid_t pid, void *arg)
+{
+    struct rx_service *r = arg;
+    struct base_proc_stat stat;
+    char path[64];
+    snprintf(path, sizeof path, PROC_ROOT "/%ld/stat", (long)pid);
+    if (base_proc_stat(AT_FDCWD, path, &stat) < 0) return 0;
+    if (stat.parent == getpid() && stat.session == pid) r->pid = r->tree = pid;
+    else if (!r->tree) r->tree = stat.session;
+    return 0;
+}
 static struct {
-    int front, search, card, locks, noutputs, nplaces, nservices;
+    int front, search, card, locks, noutputs, nplaces, view_task;
     double reexec_at;
     char focus[32], hover[32];
     struct rx_place places[MAX_SCREENS];
     struct screen_handover outputs[SCREEN_HANDOVER_MAX];
-    struct rx_service services[RX_SERVICES_MAX];
-} rx = { .front = -1, .search = -1, .card = -1 };
+    struct rx_service *services;
+    size_t nservices, service_capacity;
+} rx = { .front = -1, .search = -1, .card = -1, .view_task = -1 };
+
+static struct rx_service *rx_service_at(size_t i)
+{
+    if (i >= rx.service_capacity) {
+        size_t cap = rx.service_capacity ? rx.service_capacity * 2 : 16;
+        struct rx_service *p = cap > SIZE_MAX / sizeof *p ? NULL : realloc(rx.services, cap * sizeof *p);
+        if (!p) { say("init: cannot reserve service handover records"); return NULL; }
+        rx.services = p;
+        rx.service_capacity = cap;
+    }
+    while (rx.nservices <= i) rx.services[rx.nservices++] = (struct rx_service){ 0 };
+    return &rx.services[i];
+}
 
 _Static_assert(sizeof (enum lock_phase) == sizeof (int), "the lock phase is recorded as an int");
 /* Keep the v1 booleans on the wire in both directions. */
@@ -5640,6 +6015,15 @@ static const struct reexec_field reexec_globals[] = {
     REEXEC_VAR(display_holds, "display_holds", 'u'),
     REEXEC_VAR(holds_ready, "holds_ready", 'u'),
     REEXEC_VAR(view_active, "view_active", 'u'),
+    REEXEC_VAR(view.client, "view_client", 'i'),
+    REEXEC_VAR(view.memfd, "view_memory", 'f'),
+    REEXEC_VAR(view.event, "view_event", 'f'),
+    REEXEC_VAR(view.w, "view_w", 'u'),
+    REEXEC_VAR(view.h, "view_h", 'u'),
+    REEXEC_VAR(view.scale, "view_scale", 'u'),
+    REEXEC_VAR(view.extend, "view_extend", 'i'),
+    REEXEC_VAR(view.front, "view_front", 'i'),
+    REEXEC_VAR(rx.view_task, "view_task", 'i'),
     REEXEC_VAR(display_dirty, "display_dirty", 'i'),
     REEXEC_VAR(session_caps_owned, "session_caps_owned", 'i'),
     REEXEC_VAR(home_waits, "home_waits", 's'),
@@ -5709,48 +6093,78 @@ static const struct reexec_field output_fields[] = {
     REEXEC_MEMBER(struct screen_handover, size[1], "size1", 'q'),
 };
 
+static const struct {
+    const char *prefix;
+    int slots;
+    size_t stride;
+    void *base;
+    const struct reexec_field *fields;
+    size_t count;
+    int *used;
+} reexec_objects[] = {
+    { "t.", MAX_TASKS, sizeof *tasks, tasks, task_fields, REEXEC_COUNT(task_fields), NULL },
+    { "pl.", MAX_SCREENS, sizeof *rx.places, rx.places, place_fields, REEXEC_COUNT(place_fields), &rx.nplaces },
+    { "o.", SCREEN_HANDOVER_MAX, sizeof *rx.outputs, rx.outputs, output_fields, REEXEC_COUNT(output_fields), &rx.noutputs },
+};
+
+/* Version 2 readers retain at most 64 service records. The wire format is
+ * otherwise unchanged, so keep writing v2 when it can represent the state. */
+enum { REEXEC_SERVICE_LIMIT_V2 = 64, REEXEC_VERSION_WIDE = REEXEC_VERSION + 1 };
+
+static int reexec_version(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < nservices; i++)
+        if ((services[i].pid > 0 || services[i].tree > 0) && ++count > REEXEC_SERVICE_LIMIT_V2)
+            return REEXEC_VERSION_WIDE;
+    return REEXEC_VERSION;
+}
+
 static void reexec_save(FILE *out)
 {
     char object[24];
+    fprintf(out, REEXEC_MAGIC " %d\n", reexec_version());
     rx.front = display_front ? (int)(display_front - tasks) : -1;
     rx.search = search_prev ? (int)(search_prev - tasks) : -1;
     rx.locks = keys_locks();
     rx.reexec_at = base_monotonic_ms();
     rx.card = screen_handover_export(rx.outputs, SCREEN_HANDOVER_MAX, &rx.noutputs);
-    snprintf(rx.focus, sizeof rx.focus, "%s", focus_place >= 0 && focus_place < nplaces ? places[focus_place].name : "");
+    rx.view_task = view.client >= 0 && places[VIEW_PLACE].task ? (int)(places[VIEW_PLACE].task - tasks) : -1;
+    snprintf(rx.focus, sizeof rx.focus, "%s", place_on(focus_place) ? places[focus_place].name : "");
     snprintf(rx.hover, sizeof rx.hover, "%s", hover_place >= 0 && hover_place < nplaces ? places[hover_place].name : "");
     reexec_put(out, "g", reexec_globals, REEXEC_COUNT(reexec_globals), NULL);
     for (size_t i = 0; i < REEXEC_COUNT(reexec_blank); i++)
         fprintf(out, "g.%s=%d\n", reexec_blank[i].key, !!(blank_state & reexec_blank[i].bit));
-    for (int i = 0; i < MAX_TASKS; i++) {
-        if (!tasks[i].depth) continue;
-        snprintf(object, sizeof object, "t.%d", i);
-        reexec_put(out, object, task_fields, REEXEC_COUNT(task_fields), &tasks[i]);
-        for (int d = 0; d < tasks[i].depth; d++) {
-            snprintf(object, sizeof object, "f.%d.%d", i, d);
-            if (tasks[i].f[d].pid > 0)
-                reexec_put(out, object, frame_fields, REEXEC_COUNT(frame_fields), &tasks[i].f[d]);
-        }
-    }
-    if (home.pid > 0) reexec_put(out, "f.home", frame_fields, REEXEC_COUNT(frame_fields), &home);
-    if (locker.pid > 0) reexec_put(out, "f.locker", frame_fields, REEXEC_COUNT(frame_fields), &locker);
-    for (int i = 0; i < nplaces && i < MAX_SCREENS; i++) {
-        struct rx_place p = { .task = places[i].task ? (int)(places[i].task - tasks) : -1 };
-        base_copy_z(p.name, sizeof p.name, places[i].name);
-        snprintf(object, sizeof object, "pl.%d", i);
-        reexec_put(out, object, place_fields, REEXEC_COUNT(place_fields), &p);
-    }
-    for (int i = 0; i < rx.noutputs; i++) {
-        snprintf(object, sizeof object, "o.%d", i);
-        reexec_put(out, object, output_fields, REEXEC_COUNT(output_fields), &rx.outputs[i]);
+    rx.nplaces = nplaces < MAX_SCREENS ? nplaces : MAX_SCREENS;
+    for (int i = 0; i < rx.nplaces; i++) {
+        rx.places[i].task = places[i].task ? (int)(places[i].task - tasks) : -1;
+        base_copy_z(rx.places[i].name, sizeof rx.places[i].name, places[i].name);
     }
     for (size_t i = 0, sv = 0; i < nservices; i++) {
-        if (services[i].pid <= 0 && services[i].tree <= 0) continue;
-        if (sv >= RX_SERVICES_MAX) { handed_short = 1; break; }
-        struct rx_service r = { .pid = services[i].pid, .tree = services[i].tree };
-        base_copy_z(r.name, sizeof r.name, services[i].name);
+        const struct service *s = &services[i];
+        if (s->pid <= 0 && s->tree <= 0) continue;
+        struct rx_service r = { .pid = s->pid, .tree = s->tree };
+        base_copy_z(r.name, sizeof r.name, s->name);
         snprintf(object, sizeof object, "sv.%zu", sv++);
         reexec_put(out, object, service_fields, REEXEC_COUNT(service_fields), &r);
+    }
+    for (size_t k = 0; k < REEXEC_COUNT(reexec_objects); k++) {
+        int n = reexec_objects[k].used ? *reexec_objects[k].used : reexec_objects[k].slots;
+        for (int i = 0; i < n; i++) {
+            const void *slot = (const char *)reexec_objects[k].base + i * reexec_objects[k].stride;
+            const struct task *t = reexec_objects[k].base == tasks ? slot : NULL;
+            if (t && !t->depth) continue;
+            snprintf(object, sizeof object, "%s%d", reexec_objects[k].prefix, i);
+            reexec_put(out, object, reexec_objects[k].fields, reexec_objects[k].count, slot);
+            for (int d = 0; t && d < t->depth; d++) if (t->f[d].pid > 0) {
+                snprintf(object, sizeof object, "f.%d.%d", i, d);
+                reexec_put(out, object, frame_fields, REEXEC_COUNT(frame_fields), &t->f[d]);
+            }
+        }
+        if (reexec_objects[k].base == tasks) {
+            if (home.pid > 0) reexec_put(out, "f.home", frame_fields, REEXEC_COUNT(frame_fields), &home);
+            if (locker.pid > 0) reexec_put(out, "f.locker", frame_fields, REEXEC_COUNT(frame_fields), &locker);
+        }
     }
     apps_reexec_save(out);
 }
@@ -5771,7 +6185,7 @@ static char *reexec_open(const char *env, char *why, size_t size)
     int fd = reexec_env_fd(env);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) < 0 || st.st_size <= 0 ||
-        st.st_size > 16 << 20) {
+        st.st_size > REEXEC_MAX_BYTES) {
         snprintf(why, size, "%s=%s names no state record", REEXEC_ENV, env);
         return NULL;
     }
@@ -5786,9 +6200,9 @@ static char *reexec_open(const char *env, char *why, size_t size)
     text[st.st_size] = '\0';
     munmap(map, (size_t)st.st_size);
     int version = 0;
-    if (sscanf(text, REEXEC_MAGIC " %d", &version) != 1 || version < REEXEC_VERSION_MIN || version > REEXEC_VERSION) {
+    if (sscanf(text, REEXEC_MAGIC " %d", &version) != 1 || version < REEXEC_VERSION_MIN || version > REEXEC_VERSION_WIDE) {
         snprintf(why, size, "state record version %d; this process 1 reads %d to %d", version, REEXEC_VERSION_MIN,
-                 REEXEC_VERSION);
+                 REEXEC_VERSION_WIDE);
         free(text);
         return NULL;
     }
@@ -5798,20 +6212,6 @@ static char *reexec_open(const char *env, char *why, size_t size)
 
 static void reexec_apply(char *text)
 {
-    static const struct {
-        const char *prefix;
-        int slots;
-        size_t stride;
-        void *base;
-        const struct reexec_field *fields;
-        size_t count;
-        int *used;
-    } objects[] = {
-        { "t.", MAX_TASKS, sizeof *tasks, tasks, task_fields, REEXEC_COUNT(task_fields), NULL },
-        { "pl.", MAX_SCREENS, sizeof *rx.places, rx.places, place_fields, REEXEC_COUNT(place_fields), &rx.nplaces },
-        { "o.", SCREEN_HANDOVER_MAX, sizeof *rx.outputs, rx.outputs, output_fields, REEXEC_COUNT(output_fields), &rx.noutputs },
-        { "sv.", RX_SERVICES_MAX, sizeof *rx.services, rx.services, service_fields, REEXEC_COUNT(service_fields), &rx.nservices },
-    };
     char *save;
     if (!strtok_r(text, "\n", &save)) return;
     for (char *object; (object = strtok_r(NULL, "\n", &save));) {
@@ -5834,17 +6234,24 @@ static void reexec_apply(char *text)
             continue;
         }
         if (apps_reexec_line(object, key, value)) continue;
+        size_t sv;
+        if (sscanf(object, "sv.%zu%c", &sv, &extra) == 1) {
+            /* Writers number their live services consecutively. Do not allocate for sparse indices. */
+            struct rx_service *r = sv <= rx.nservices ? rx_service_at(sv) : NULL;
+            if (r) reexec_get(key, value, service_fields, REEXEC_COUNT(service_fields), r);
+            continue;
+        }
         struct frame *f = !strcmp(object, "f.home") ? &home : !strcmp(object, "f.locker") ? &locker :
                           sscanf(object, "f.%d.%d%c", &a, &b, &extra) == 2 && a >= 0 && a < MAX_TASKS && b >= 0 &&
                           b < MAX_DEPTH ? &tasks[a].f[b] : NULL;
         if (f) reexec_get(key, value, frame_fields, REEXEC_COUNT(frame_fields), f);
-        else for (size_t i = 0; i < REEXEC_COUNT(objects); i++) {
-            size_t prefix = strlen(objects[i].prefix);
-            if (strncmp(object, objects[i].prefix, prefix) ||
-                sscanf(object + prefix, "%d%c", &a, &extra) != 1 || a < 0 || a >= objects[i].slots) continue;
-            void *slot = (char *)objects[i].base + a * objects[i].stride;
-            if (reexec_get(key, value, objects[i].fields, objects[i].count, slot) && objects[i].used && a >= *objects[i].used)
-                *objects[i].used = a + 1;
+        else for (size_t i = 0; i < REEXEC_COUNT(reexec_objects); i++) {
+            size_t prefix = strlen(reexec_objects[i].prefix);
+            if (strncmp(object, reexec_objects[i].prefix, prefix) ||
+                sscanf(object + prefix, "%d%c", &a, &extra) != 1 || a < 0 || a >= reexec_objects[i].slots) continue;
+            void *slot = (char *)reexec_objects[i].base + a * reexec_objects[i].stride;
+            if (reexec_get(key, value, reexec_objects[i].fields, reexec_objects[i].count, slot) && reexec_objects[i].used && a >= *reexec_objects[i].used)
+                *reexec_objects[i].used = a + 1;
             break;
         }
     }
@@ -5889,7 +6296,7 @@ static void swaps_read(char *disk, size_t size)
 
 /* Under the compute parent, the person's environments are env-NAME and
  * vm-NAME; anything else there is compute's own infrastructure (its
- * container runtime clients), never listed and never waited for. */
+ * container runtime clients, its service), never waited for. */
 static int compute_env(const char *name)
 {
     return !strncmp(name, "env-", 4) || !strncmp(name, "vm-", 3);
@@ -6026,12 +6433,15 @@ static void boot_target_line(const char *key, const char *value, void *arg)
 static void image_names(char installed[64], char running[64])
 {
     struct boot_target t = { 0 };
-    char cmdline[4096];
+    char cmdline[4096] = "";
     conf_kv_read(LOCACHY_BOOT_TARGET, boot_target_line, &t);
-    if (base_read_text(PROC_ROOT "/cmdline", cmdline, sizeof cmdline) < 0) cmdline[0] = '\0';
-    const char *in = strstr(t.cmdline, IMAGE_NAME), *run = strstr(cmdline, IMAGE_NAME);
-    snprintf(installed, 64, "%.*s", in ? (int)strcspn(in, " \n") : 0, in ? in : "");
-    snprintf(running, 64, "%.*s", run ? (int)strcspn(run, " \n") : 0, run ? run : "");
+    if (running && base_read_text(PROC_ROOT "/cmdline", cmdline, sizeof cmdline) < 0) cmdline[0] = '\0';
+    const char *lines[] = { t.cmdline, cmdline };
+    char *dest[] = { installed, running };
+    for (size_t i = 0; i < sizeof dest / sizeof *dest && dest[i]; i++) {
+        const char *at = strstr(lines[i], IMAGE_NAME);
+        snprintf(dest[i], 64, "%.*s", at ? (int)strcspn(at, " \n") : 0, at ? at : "");
+    }
 }
 
 /* A person went back to the previous image, or the firmware could not start the installed one: this system then
@@ -6039,9 +6449,9 @@ static void image_names(char installed[64], char running[64])
  * the installed image's name at this start, when it was not the one started). 1 when held back (error set). */
 static int update_held(void)
 {
-    char installed[64], running[64];
+    char installed[64];
     if (!upd.avoided[0]) return 0;
-    image_names(installed, running);
+    image_names(installed, NULL);
     if (strcmp(installed, upd.avoided)) { upd.avoided[0] = '\0'; return 0; }
     snprintf(upd.error, sizeof upd.error, "this system was started from another boot image than the installed one, "
              "and stays on it until you restart or update");
@@ -6072,7 +6482,7 @@ static int check_reexec(void)
         puts("this system was started from the boot image before; it takes effect at the next restart");
         return 1;
     }
-    printf(REEXEC_MAGIC " %d %d\n", REEXEC_VERSION_MIN, REEXEC_VERSION);
+    printf(REEXEC_MAGIC " %d %d\n", REEXEC_VERSION_MIN, REEXEC_VERSION_WIDE);
     return 0;
 }
 
@@ -6150,12 +6560,15 @@ static void update_scan_done(int ok, const char *status, double now)
             } else if (!strncmp(key, "/app_", 5)) name = key + 5;
             else if (!strcmp(key, SSH_SESSIONS)) name = "ssh";
             else if (!strncmp(key, COMPUTE_PARENT "/", sizeof COMPUTE_PARENT)) {
-                if (!compute_env(key + sizeof COMPUTE_PARENT)) continue;
+                /* The service itself is only named: started again, it would
+                 * start the autostart environments a person has stopped. */
                 name = key + sizeof COMPUTE_PARENT;
+                if (!strcmp(name, "service")) name = "compute";
+                else if (!compute_env(name)) continue;
             } else {
-                struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-                for (int k = 0, n = frames(all); k < n && !name; k++)
-                    if (all[k]->pid > 0 && !strcmp(all[k]->cgroup, cgroup)) name = all[k]->name;
+                int at = 0;
+                for (struct frame *f; !name && (f = frame_next(&at));)
+                    if (f->pid > 0 && !strcmp(f->cgroup, cgroup)) name = f->name;
             }
             if (!name) { say("init: update: %s (cgroup %s) runs replaced files; nothing restarts it", path, key); continue; }
             if (upd.nprograms == UPDATE_PROGRAMS) continue;
@@ -6231,10 +6644,9 @@ static void update_blockers(struct blockers *b, int restart)
         lid_ext_deadline > 0)
         blocker(b, "handover", "display");
     if (shutdown_how >= 0 || restart_asked) blocker(b, "handover", "restart");
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    for (int k = 0, n = frames(all); k < n; k++)
-        if (all[k]->pid > 0 && (all[k]->release_deadline > 0 || all[k]->stop_deadline > 0 || all[k]->reaped))
-            blocker(b, "handover", all[k]->name);
+    int at = 0;
+    for (struct frame *f; (f = frame_next(&at));)
+        if (f->pid > 0 && (f->release_deadline > 0 || f->stop_deadline > 0 || f->reaped)) blocker(b, "handover", f->name);
     for (size_t i = 0; i < nservices; i++)
         if (services[i].state == SERVICE_RETIRING_WANTED && (services[i].pid > 0 || services[i].tree > 0))
             blocker(b, "handover", services[i].name);
@@ -6298,12 +6710,11 @@ static void update_reexec(void)
     nhanded = 0;
     handed_short = 0;
     if (!out) { update_fail("cannot write the state record: %s", strerror(errno)); return; }
-    fprintf(out, REEXEC_MAGIC " %d\n", REEXEC_VERSION);
     reexec_save(out);
     int bad = ferror(out);
     bad |= fclose(out) != 0;
-    int memfd = bad || handed_short ? -1 : base_memfd_sealed("locachy-reexec", len, text);
-    int error = bad || handed_short ? ENOMEM : errno;
+    int memfd = bad || handed_short || len > REEXEC_MAX_BYTES ? -1 : base_memfd_sealed("locachy-reexec", len, text);
+    int error = bad || handed_short ? ENOMEM : len > REEXEC_MAX_BYTES ? EFBIG : errno;
     free(text);
     if (memfd < 0) { update_fail("cannot hand the state over: %s", strerror(error)); return; }
     int old = open("/proc/self/exe", O_RDONLY);
@@ -6382,14 +6793,14 @@ static int update_child_step(double now, const struct pollfd *fds, size_t n)
         else update_scan_done(ok, why, now);
         update_watch_sync();
     } else if (kind == UPDATE_CHILD_CHECK) {
-        int min = 0, max = 0;
+        int min = 0, max = 0, version = reexec_version();
         const char *at = strstr(upd.child_out, REEXEC_MAGIC " ");
         if (!ok || !at || sscanf(at + sizeof REEXEC_MAGIC, "%d %d", &min, &max) != 2)
             update_fail("the new process 1 (" INIT_PATH ") did not run: %s%s%s", why,
                         *said ? ": " : "", said);
-        else if (REEXEC_VERSION < min || REEXEC_VERSION > max)
+        else if (version < min || version > max)
             update_fail("the new process 1 reads state records %d to %d, this one writes %d: it takes effect at the next restart",
-                        min, max, REEXEC_VERSION);
+                        min, max, version);
         else if (update_blockers(&b, 0), !b.n) update_reexec();
     } else if (kind == UPDATE_CHILD_KEXEC) {
         if (ok && (update_blockers(&b, 1), b.n)) {
@@ -6462,6 +6873,27 @@ static int update_tick(double now)
     return 0;
 }
 
+/* The view's screen as the record has it: whoever is there keeps it. One that
+ * did not come across whole is asked for again: its connection ends, and its
+ * program begins anew. */
+static void view_restore(void)
+{
+    const int i = view.client;
+    if (i < 0) return;
+    view_place(rx.view_task >= 0 && rx.view_task < MAX_TASKS && tasks[rx.view_task].depth > 0 ? &tasks[rx.view_task] : NULL);
+    if (i < POWER_CLIENTS && power_fds[i] >= 0 && view.memfd >= 0 && view.event >= 0) return;
+    say("init: the view's screen did not come across; ending its connection");
+    if (i < POWER_CLIENTS) power_drop(i);
+    else view_end();
+}
+
+/* The last release had the input alone as a bit of its own, for a hold it called 3. */
+static void frame_restore(struct frame *f)
+{
+    if (f->screens & 1u << 31) f->screens = VIEW_BIT;
+    if (f->holding > BASE_HOLD_BACKGROUND) f->holding = BASE_HOLD_BACKGROUND;
+}
+
 /* The new image takes over from the record (reexec_open): settings and
  * drivers first, then the record's lines, the screens as they were, the
  * places, and the services from their cgroups. */
@@ -6473,6 +6905,7 @@ static void reexec_restore(char *record)
     say("init: drivers ready at %.3f s", uptime());
     apps_init();
     reexec_apply(record);
+    lock_grace_clamp();
     int adopted = screen_handover_adopt(rx.card, rx.outputs, rx.noutputs, BASE_FONT);
     if (adopted < 0) {
         say("init: the DRM card did not come across; opening the screens again");
@@ -6487,18 +6920,20 @@ static void reexec_restore(char *record)
                  i < nplaces && !places[i].name[0] ? i : -1;
         if (at >= 0 && t >= 0 && t < MAX_TASKS && tasks[t].depth > 0) places[at].task = &tasks[t];
     }
-    int at = place_find(PLACE_NAME, rx.focus);
-    if (at >= 0) focus_place = at;
-    if ((at = place_find(PLACE_NAME, rx.hover)) >= 0) hover_place = at;
     display_front = rx.front >= 0 && rx.front < MAX_TASKS && tasks[rx.front].depth > 0 ? &tasks[rx.front] : NULL;
     search_prev = rx.search >= 0 && rx.search < MAX_TASKS && tasks[rx.search].depth > 0 ? &tasks[rx.search] : NULL;
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    for (int k = 0, n = frames(all); k < n; k++) {
-        struct frame *f = all[k];
+    view_restore();
+    int at = place_find(PLACE_NAME, rx.focus);
+    if (at >= 0) focus_place = at;
+    if ((at = place_find(PLACE_NAME, rx.hover)) >= 0 && at != VIEW_PLACE) hover_place = at;
+    at = 0;
+    for (struct frame *f; (f = frame_next(&at));) {
         if (f->pid <= 0) continue;
+        frame_restore(f);
         if (f->ctl < 0) {
             say("init: %s (pid %d) lost its control socket in the re-exec; ending it", f->name, (int)f->pid);
             frame_finish(f, FRAME_KILL, 0);
+            if (f == &locker && locked) lock_retry();
             continue;
         }
         char events[96];
@@ -6516,30 +6951,25 @@ static void reexec_restore(char *record)
     {
         double now = base_monotonic_ms();
         DIR *d = opendir(CGROUP);
-        for (struct dirent *e; d && (e = readdir(d)) != NULL && rx.nservices < RX_SERVICES_MAX;) {
+        for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
             if (strncmp(e->d_name, "svc-", 4) != 0 || strlen(e->d_name + 4) >= sizeof rx.services[0].name) continue;
             int seen = 0;
-            for (int i = 0; i < rx.nservices && !seen; i++) seen = !strcmp(rx.services[i].name, e->d_name + 4);
+            for (size_t i = 0; i < rx.nservices && !seen; i++) seen = !strcmp(rx.services[i].name, e->d_name + 4);
             if (seen) continue;
             char path[sizeof CGROUP + NAME_MAX + 16];
             snprintf(path, sizeof path, CGROUP "/%s/cgroup.procs", e->d_name);
-            FILE *f = fopen(path, "re");
             struct rx_service r = { 0 };
             base_copy_z(r.name, sizeof r.name, e->d_name + 4);
-            for (long member; f && fscanf(f, "%ld", &member) == 1;) {
-                struct base_proc_stat stat;
-                char member_stat[64];
-                if (member <= 0 || member > INT_MAX) continue;
-                snprintf(member_stat, sizeof member_stat, PROC_ROOT "/%ld/stat", member);
-                if (base_proc_stat(AT_FDCWD, member_stat, &stat) < 0) continue;
-                if (stat.parent == getpid() && stat.session == member) r.pid = r.tree = (pid_t)member;
-                else if (!r.tree) r.tree = stat.session;
+            if (cgroup_procs_each(AT_FDCWD, path, adopt_service_member, &r) < 0 && errno != ENOENT)
+                say("init: cannot inspect %s: %s", path, strerror(errno));
+            if (r.pid || r.tree) {
+                struct rx_service *slot = rx_service_at(rx.nservices);
+                if (!slot) break;
+                *slot = r;
             }
-            if (f) fclose(f);
-            if (r.pid || r.tree) rx.services[rx.nservices++] = r;
         }
         if (d) closedir(d);
-        for (int i = 0; i < rx.nservices; i++) {
+        for (size_t i = 0; i < rx.nservices; i++) {
             const struct rx_service *r = &rx.services[i];
             if (!r->name[0] || (r->pid <= 0 && r->tree <= 0)) continue;
             struct base_proc_stat stat;
@@ -6562,23 +6992,23 @@ static void reexec_restore(char *record)
                 *s = (struct service){ .state = SERVICE_RETIRING };
                 base_copy_z(s->name, sizeof s->name, r->name);
             }
+            s->tree = r->tree > 0 ? r->tree : r->pid;
             if (alive_pid) {
                 s->pid = r->pid;
-                s->tree = r->tree > 0 ? r->tree : r->pid;
                 if (s->state != SERVICE_RETIRING) s->state = SERVICE_RUNNING;
-            } else {
-                s->tree = r->tree;
-                s->kill_at = now + SERVICE_STOP_MS;
-            }
+            } else s->kill_at = now + SERVICE_STOP_MS;
             say("init: service %s taken over (pid %d, session %d)", s->name, (int)s->pid, (int)s->tree);
         }
+        free(rx.services);
+        rx.services = NULL;
+        rx.nservices = rx.service_capacity = 0;
     }
     swaps_read(NULL, 0);
-    struct task *sh = shared_display_task();
-    if (sh && sh->f[0].display_ready) apps_display_ready();
-    if (sh && sh->f[0].display_retained && (desktop_watch = apps_display_watch_open()) < 0) desktop_forget(&sh->f[0], 0);
-    if (power_listen_fd < 0 && (power_listen_fd = base_unix_listen(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600)) < 0)
-        say("init: cannot open %s: %s", LOCACHY_POWER_SOCK, strerror(errno));
+    struct task *sh = shared_display_task(DISPLAY_LIVE);
+    if (sh) {
+        if (sh->f[0].display_ready) apps_display_ready();
+        if (sh->f[0].display_retained && (desktop_watch = apps_display_watch_open()) < 0) desktop_forget(&sh->f[0], 0);
+    }
     for (int i = 0; i < POWER_CLIENTS; i++) if (power_fds[i] < 0) power_drop(i); /* one that did not come across */
     if (adopted <= 0) display_changed("process 1 replaced itself", 0);
     display_sync_due = apps_publish_due = 1;
@@ -6595,10 +7025,11 @@ static void reexec_restore(char *record)
  * record, else a clean restart. Process 1 never exits. */
 static void signal_event(int sig, void *arg)
 {
+    (void)arg;
     switch (sig) {
     case SIGCHLD: reap(); break;
     case SIGHUP:
-        if (!*(const int *)arg) break;
+        if (!rooted) break;
         char apply[sizeof update_apply], swap[sizeof kernel_swap];
         memcpy(apply, update_apply, sizeof apply);
         memcpy(swap, kernel_swap, sizeof swap);
@@ -6607,18 +7038,16 @@ static void signal_event(int sig, void *arg)
         if (strcmp(apply, update_apply) != 0 || strcmp(swap, kernel_swap) != 0) upd.scan_due = 1;
         upd.dirty = 1;
         tablet_probe_hardware(TABLET_PROBE_RELOAD);
-        if (input_refresh()) input_seen();
+        if (input_refresh() && !locked) input_seen();
         if (zram_enabled && !zram_active) zram_swap_set(1, NULL);
         else if (!zram_enabled && zram_active) zram_swap_set(0, "rc.conf zram=0");
         battery_check();
         apply_power_profile(1);
         break;
-    case SIGTERM: shutdown_request(RB_AUTOBOOT, 0, -1); break;
     case SIGINT: person_asked(RB_AUTOBOOT); break;
-    case SIGUSR2: shutdown_request(RB_POWER_OFF, 0, -1); break;
-    case SIG_POWEROFF_NOW:
-    case SIG_REBOOT_NOW:
-        shutdown_request(sig == SIG_POWEROFF_NOW ? RB_POWER_OFF : RB_AUTOBOOT, 1, -1);
+    case SIGTERM: case SIGUSR2: case SIG_POWEROFF_NOW: case SIG_REBOOT_NOW:
+        shutdown_request(sig == SIGUSR2 || sig == SIG_POWEROFF_NOW ? RB_POWER_OFF : RB_AUTOBOOT,
+                         sig == SIG_POWEROFF_NOW || sig == SIG_REBOOT_NOW, -1);
         break;
     }
 }
@@ -6682,11 +7111,17 @@ int main(int argc, char **argv)
         unsetenv(REEXEC_ENV);
     }
     int takeover = record != NULL;
-    if (!takeover) mount_system_fs(0);
+    if (!takeover) {
+        mount_system_fs(0);
+        if (base_write_file(AT_FDCWD, "/proc/sys/kernel/sysrq", "0") < 0)
+            say("init: cannot disable kernel sysrq: %s", strerror(errno));
+    }
     if ((console_vt = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0)
         say("init: /dev/tty0: %s", strerror(errno));
     else {
         if (ioctl(console_vt, KDSKBMODE, K_OFF) < 0) say("init: console keyboard off (K_OFF): %s", strerror(errno));
+        if (ioctl(console_vt, VT_LOCKSWITCH, 1) < 0 && errno != ENOTTY && errno != EINVAL)
+            say("init: console VT_LOCKSWITCH: %s", strerror(errno));
         tcflush(console_vt, TCIFLUSH);
     }
     const char *data = "(taken over)";
@@ -6699,7 +7134,7 @@ int main(int argc, char **argv)
     say("init: started at %.3f s", started);
     prepare_boot_storage();
     unlock_luks();
-    luks_only = luks_root_dev[0] != '\0';
+    luks_only = policy_require_luks || luks_root_dev[0] != '\0';
     each_block_dev(check_resume_dev); /* does not return when a hibernated system resumes */
     winmaint_try_shrink();
     explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
@@ -6751,28 +7186,27 @@ int main(int argc, char **argv)
         say("init: drivers loaded at %.3f s", uptime());
         if (zram_enabled) zram_swap_set(1, NULL);
         apply_power_profile(1);
-        double t0;
-        if (access("/usr/local/bin/settings", X_OK) == 0) {
-            say("init: applying settings at %.3f s", (t0 = uptime()));
-            int sstatus = run(settings_argv[0], settings_argv + 1, 0, NULL, 0);
-            if (sstatus == 0) say("init: settings applied at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
-            else say("init: settings --apply did not finish cleanly (status %d) at %.3f s; going on", sstatus, uptime());
+        char *const storage[] = { STORAGE_TOOL, "locachy-storage", "mount-all", NULL };
+        const struct { const char *name, *needs; void (*step)(void); char *const *command; unsigned flags; } steps[] = {
+            { "settings", NULL, NULL, settings_argv, 0 },
+            { "ESP check", NULL, esp_mount, NULL, 0 },
+            { "storage mounts", "/etc/locachy/volumes.json", NULL, storage, SPAWN_LOG },
+            { "application discovery", NULL, apps_init, NULL, 0 },
+        };
+        for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+            char *const *command = steps[i].command;
+            if (steps[i].needs && access(steps[i].needs, R_OK) < 0) continue;
+            if (command && access(command[0], X_OK) < 0) continue;
+            if (steps[i].step == apps_init) mkdir(MONITOR_RUNTIME_DIR, 0755);
+            double t0 = uptime();
+            if (command) {
+                say("init: %s %s started at %.3f s", command[1], command[2], t0);
+                int st = run(command[0], command + 1, steps[i].flags, NULL, 0);
+                if (st != 0) say("init: %s %s exited with status %d (continuing boot)", command[1], command[2], st);
+            } else steps[i].step();
+            double end = uptime();
+            say("init: %s finished at %.3f s (%.0f ms)", steps[i].name, end, (end - t0) * 1000);
         }
-        t0 = uptime();
-        esp_mount();
-        say("init: ESP checked at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
-        if (access("/etc/locachy/volumes.json", R_OK) == 0 && access(STORAGE_TOOL, X_OK) == 0) {
-            say("init: mounting storage volumes at %.3f s", (t0 = uptime()));
-            int st = run(STORAGE_TOOL, (char *const[]){ "locachy-storage", "mount-all", NULL }, SPAWN_LOG, NULL, 0);
-            if (st != 0) say("init: locachy-storage mount-all exited with status %d (continuing boot)", st);
-            say("init: storage volumes checked at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
-        }
-        mkdir(MONITOR_RUNTIME_DIR, 0755);
-        power_listen_fd = base_unix_listen(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
-        if (power_listen_fd < 0) say("init: cannot open %s: %s", LOCACHY_POWER_SOCK, strerror(errno));
-        t0 = uptime();
-        apps_init();
-        say("init: applications discovered at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
     }
     say("init: opening screen at %.3f s", uptime());
     int shown = screen_open(rooted ? BASE_FONT : "/font.psf");
@@ -6790,6 +7224,9 @@ int main(int argc, char **argv)
         else draw_page(&none, 1);
     }
 running:
+    if (rooted && power_listen_fd < 0 &&
+        (power_listen_fd = base_unix_listen(LOCACHY_POWER_SOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600)) < 0)
+        say("init: cannot open %s: %s", LOCACHY_POWER_SOCK, strerror(errno));
     mkdir("/run/lock", 0755); /* where /var/lock points: without it no program that locks there runs (alsactl) */
     keys_leds(1);
     int nk = keys_open();
@@ -6802,7 +7239,7 @@ running:
     activity_open();
     if (!takeover) {
         lid_holdoff_until = lid_holdoff * 1e3;
-        if (switch_active(lid_fds, nlid, SW_LID) && !tablet_last.ignore_lid_now) lid_check_at = lid_holdoff_until;
+        if (switch_active(pfd, npfd, SW_LID) && !tablet_last.ignore_lid_now) lid_check_at = lid_holdoff_until;
         active_at = blank_active_at = base_monotonic_ms();
     }
     battery_check();
@@ -6860,25 +7297,27 @@ running:
         if (update_tick(top_now)) continue;
         struct pollfd p[1 + 8 + MAX_KBD + MAX_SUPPRESSED + MAX_ACTIVITY + 3 + MAX_TASKS * MAX_DEPTH +
                         6 + BASE_CHILD_POLL_MAX + APPS_POLL_MAX + POWER_CLIENTS];
-        struct frame *who[sizeof p / sizeof p[0]] = { 0 }, *all[2 + MAX_TASKS * MAX_DEPTH];
+        struct frame *who[sizeof p / sizeof p[0]] = { 0 };
         int n = 0, nkfd = keys_fds(kfd, MAX_KBD);
-        p[n++] = (struct pollfd){ .fd = sfd, .events = POLLIN };
-        for (int i = 0; i < npfd; i++) p[n++] = (struct pollfd){ .fd = pfd[i], .events = POLLIN };
-        for (int i = 0; i < nkfd; i++) p[n++] = (struct pollfd){ .fd = kfd[i], .events = POLLIN };
+        const struct { const int *fds; int count; } input_sets[] = { { &sfd, 1 }, { pfd, npfd }, { kfd, nkfd } };
+        for (size_t k = 0; k < sizeof input_sets / sizeof *input_sets; k++)
+            for (int i = 0; i < input_sets[k].count; i++)
+                p[n++] = (struct pollfd){ .fd = input_sets[k].fds[i], .events = POLLIN };
         int suppressed_j = n;
         for (int i = 0; i < nsuppressed; i++) p[n++] = (struct pollfd){ .fd = suppressed[i].fd, .events = POLLIN };
         int suppressed_end = n;
         if (activity_step(ACTIVITY_PREPARE, top_now))
             for (size_t i = 0; i < nafd; i++) p[n++] = (struct pollfd){ .fd = afd[i], .events = POLLIN };
         int activity_end = n;
-        for (int i = 0, count = frames(all); i < count; i++) {
-            if ((all[i] == &home || all[i] == &locker) && all[i]->pid == 0) continue;
-            who[n] = all[i];
-            p[n++] = (struct pollfd){ .fd = all[i]->ctl, .events = POLLIN };
+        int frame_at = 0;
+        for (struct frame *f; (f = frame_next(&frame_at));) {
+            if ((f == &home || f == &locker) && f->pid == 0) continue;
+            who[n] = f;
+            p[n++] = (struct pollfd){ .fd = f->ctl, .events = POLLIN };
         }
         int desktop_j = n, uevent_j = n + 1, jobs_j = n + 2, drain_j = n + 3, runtime_j = n + 4;
         int update_watch_j = n + 5;
-        int sources[] = { desktop_watch, modules_fd(), jobs_watch, drain_fd, runtime_watch, upd.watch };
+        const int sources[] = { desktop_watch, modules_fd(), jobs_watch, drain_fd, runtime_watch, upd.watch };
         for (size_t i = 0; i < sizeof sources / sizeof *sources; i++) p[n++] = (struct pollfd){ .fd = sources[i], .events = POLLIN };
         int update_j = n;
         if (upd.child_kind != UPDATE_CHILD_NONE) n += (int)base_child_pollfds(&upd.child, p + n, NULL);
@@ -6889,11 +7328,13 @@ running:
         for (int i = 0; i < POWER_CLIENTS; i++) p[n++] = (struct pollfd){ .fd = power_fds[i], .events = POLLIN };
         p[n++] = (struct pollfd){ .fd = power_listen_fd, .events = POLLIN };
 
+        static const struct { const double *at; void (*work)(void); } due[] = {
+            { &battery_act_at, battery_act }, { &battery_check_at, battery_check }, { &shutdown_at, shutdown_look },
+        };
         double next = -1, timers[] = {
             display_pending ? display_refresh_at : -1, handoff_deadline,
             pending_sleep != SLEEP_NONE && handoff_deadline < 0 ? pending_lock_deadline : -1, lock_start_at, lid_check_at,
             links_stop_step(top_now),
-            battery_act_at, battery_check_at, shutdown_at,
             afd_state == AFD_COOLDOWN ? afd_rearm_at : -1, idle_lock_at(), idle_blank_at(),
             upd.child_kind == UPDATE_CHILD_NONE ? -1 : upd.child.phase == BC_KILL_SENT || upd.child.phase == BC_TERM_SENT ?
                 upd.child.phase_until : upd.child.deadline.at_ms,
@@ -6904,6 +7345,10 @@ running:
             double at = i >= nservices ? timers[i - nservices] :
                         services[i].pid > 0 ? -1 : services[i].tree > 0 ? (services[i].kill_at ? services[i].kill_at : -1) :
                         services[i].state == SERVICE_SCHEDULED ? services[i].restart_at : -1;
+            if (at >= 0 && (next < 0 || at < next)) next = at;
+        }
+        for (size_t i = 0; i < sizeof due / sizeof *due; i++) {
+            double at = *due[i].at;
             if (at >= 0 && (next < 0 || at < next)) next = at;
         }
         if (reboot_s > 0) {
@@ -6921,7 +7366,7 @@ running:
 
         int apps_changed = 0, apps_fd_ready = 0;
         if (ready > 0 && p[desktop_j].revents) {
-            struct task *t = shared_display_task();
+            struct task *t = shared_display_task(DISPLAY_LIVE);
             if (t && t->f[0].display_retained) apps_changed = desktop_watch_drain(&t->f[0]) > 0;
             display_sync_due = 1;
         }
@@ -6932,20 +7377,20 @@ running:
             apps_tick();
             if (apps_fd_ready || busy_before != apps_busy()) display_sync_due = 1;
             apps_publish();
-            if (apps_fd_ready && lock_due && !held_in_front(1)) { lock_enter(0); continue; }
+            if (apps_fd_ready && lock_when_unheld()) continue;
         }
         if (display_sync_due || apps_changed) {
             display_sync_due = 0;
-            if ((desktop_watch >= 0 || display_holds || ready == 0 || !apps_busy() || !shared_display_task() ||
-                 exclusive_seat_front() || display_front == shared_display_task() || pending_seat_argc > 0) && sync_display(apps_changed))
+            if ((desktop_watch >= 0 || display_holds || ready == 0 || !apps_busy() || !shared_display_task(DISPLAY_LIVE) ||
+                 exclusive_seat_front() || display_front == shared_display_task(DISPLAY_LIVE) || pending_seat_argc > 0) && sync_display(apps_changed))
                 continue;
         }
         reconcile_services(NULL, 0, 0, now, 1);
         if (locked == LOCK_RETRY && lock_start_at <= now) { lock_start(); continue; }
         if (lid_check_at >= 0 && lid_check_at <= now) { lid_check_at = -1; lid_changed(0); continue; }
-        if (battery_act_at >= 0 && battery_act_at <= now) { battery_act(); continue; }
-        if (battery_check_at >= 0 && battery_check_at <= now) { battery_check(); continue; }
-        if (shutdown_at >= 0 && shutdown_at <= now) { shutdown_look(); continue; }
+        size_t timer = 0;
+        while (timer < sizeof due / sizeof *due && !(*due[timer].at >= 0 && *due[timer].at <= now)) timer++;
+        if (timer < sizeof due / sizeof *due) { due[timer].work(); continue; }
         if (ready == 0) { activity_step(ACTIVITY_TIMEOUT, now); if (idle_tick(base_monotonic_ms())) continue; }
         if (reboot_s > 0 && uptime() >= (measured.t == 0 ? MEASURE_FROM : reboot_s)) {
             if (measured.t == 0) {
@@ -7003,7 +7448,7 @@ running:
             }
             if (j == 0) {
                 if (!(ev & POLLIN)) continue;
-                int ds = base_signalfd_drain(sfd, signal_event, &rooted);
+                int ds = base_signalfd_drain(sfd, signal_event, NULL);
                 if (ds < 0) say("init: cannot read signals: %s", strerror(errno));
                 if (ds != 0) break;
                 continue;
@@ -7037,7 +7482,6 @@ running:
                 if (err) {
                     int k = j - 1;
                     say("init: a power button, home key, lid or tablet switch device has gone");
-                    for (int i = 0; i < nlid; i++) if (lid_fds[i] == pfd[k]) lid_fds[i--] = lid_fds[--nlid];
                     for (int i = 0; i < ntablet_sw; i++) if (tablet_sw_fds[i] == pfd[k]) tablet_sw_fds[i--] = tablet_sw_fds[--ntablet_sw];
                     close(pfd[k]);
                     memmove(pfd + k, pfd + k + 1, (size_t)(npfd - k - 1) * sizeof *pfd);
@@ -7050,8 +7494,8 @@ running:
                 struct input_event iev[64];
                 ssize_t got = read(p[j].fd, iev, sizeof iev);
                 int lid = 0, closing = 0, saw_key = 0, sw_tablet = -1, typed = 0;
-                /* A keyboard's home key comes there too (keyboard_action): from the desktop twice is too far. */
-                for (int i = 0; desk() && i < nkfd; i++) typed |= input_same(kfd[i], p[j].fd);
+                /* A keyboard's home key comes there too (keyboard_action): in a view twice is there and back. */
+                for (int i = 0; view.client >= 0 && i < nkfd; i++) typed |= input_same(kfd[i], p[j].fd);
                 for (ssize_t k = 0; got > 0 && k < got / (ssize_t)sizeof *iev; k++) {
                     if (iev[k].type == EV_KEY && iev[k].value == 1) {
                         if (iev[k].code == KEY_POWER) keyboard_action(KEYBOARD_PHYSICAL_POWER);
@@ -7060,7 +7504,7 @@ running:
                             if (!typed && iev[k].code >= KEY_MUTE && keys_action_for(-1, iev[k].code, 0) == K_HOME &&
                                 !locked && !frame_holding(focused()) && !exclusive_seat_front()) {
                                 say("init: key_home key %d -> home", iev[k].code);
-                                go_home(focus_place);
+                                home_key(focus_place, 0);
                             }
                         }
                     } else if (iev[k].type == EV_SW && iev[k].code == SW_LID) { lid = 1; closing |= iev[k].value == 1; }
@@ -7071,22 +7515,14 @@ running:
                 if (lid) lid_changed(closing);
                 break;
             }
-            if (j < suppressed_j) {
-                if (err) { if (input_refresh()) input_seen(); break; }
-                if (ev & POLLIN) { keyboard_action(keys_event(p[j].fd)); break; }
-                continue;
-            }
-            if (j < suppressed_end) {
-                int idx = j - suppressed_j;
-                if (err) { suppressed_drop_at(idx); if (input_refresh()) input_seen(); }
-                else if (ev & POLLIN) suppressed_event(idx);
-                break;
-            }
-            if (j < activity_end) {
-                if (err) { if (input_refresh()) input_seen(); }
-                else { activity_read(p[j].fd, 0); input_seen(); }
-                break;
-            }
+            if (j >= activity_end || (j < suppressed_j && !err && !(ev & POLLIN))) continue;
+            if (err) {
+                if (j >= suppressed_j && j < suppressed_end) suppressed_drop_at(j - suppressed_j);
+                if (input_refresh() && !locked) input_seen();
+            } else if (j < suppressed_j) key_action_from(keys_event(p[j].fd), viewer_device(p[j].fd));
+            else if (j < suppressed_end) { if (ev & POLLIN) suppressed_event(j - suppressed_j); }
+            else { activity_read(p[j].fd, 0); if (!locked || !viewer_device(p[j].fd)) input_seen(); }
+            break;
         }
     }
 }

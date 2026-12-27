@@ -43,6 +43,7 @@ const char *buffer_chunk(const struct buffer *b, size_t at, size_t *len);
 const char *buffer_text(struct buffer *b);
 
 size_t buffer_line_start(const struct buffer *b, size_t line);
+size_t buffer_line_end(const struct buffer *b, size_t line);
 size_t buffer_line_length(const struct buffer *b, size_t line); /* without its "\n" */
 size_t buffer_line_of(const struct buffer *b, size_t at);
 

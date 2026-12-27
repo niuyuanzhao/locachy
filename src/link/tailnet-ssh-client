@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Native OpenSSH in locachy-net. The listener runs in one cgroup; PAM moves each opened session into another."""
 
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import errno
 from functools import partial
@@ -508,12 +508,11 @@ def receive_key(user, timeout):
     if use_netns and not lsys.in_target_netns():
         if not NS.exists():
             raise RuntimeError(f"network namespace not available: {NS}")
-        # Enrollment only needs network entry, not a new mount namespace.
         exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else CLIENT
         os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", exe, "--receive-key", user, "--timeout", str(timeout)))
 
     listen_mode, _port, _password_auth = read_rc()
-    override = os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip()
+    override = os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip() if not use_netns else ""
     if override:
         targets = []
         for raw in (s.strip() for s in override.split(",") if s.strip()):
@@ -524,7 +523,8 @@ def receive_key(user, timeout):
                 raise RuntimeError("non-loopback SSH key receive requires root privileges")
             targets.append(("lo" if addr.is_loopback else DEVICE, addr))
     else:
-        targets = addresses(listen_mode)
+        with interface_sysfs(listen_mode == "lan" and use_netns) as sys_net:
+            targets = addresses(listen_mode, sys_net=sys_net)
     if not targets:
         raise RuntimeError(f"no listen addresses available for SSH key receive ({listen_mode})")
     use_enroll_fw = listen_mode == "lan" and use_netns
@@ -578,54 +578,46 @@ def receive_key(user, timeout):
         print(f"READY\t{url}\t{timeout}", flush=True)
 
         interrupted = set()
-        previous = {sig: signal.signal(sig, lambda signum, _: interrupted.add(signum))
-                    for sig in (signal.SIGTERM, signal.SIGINT)}
-        pidfd = os.pidfd_open(pid)
-        try:
-            with child, child.makefile("rw", encoding="utf-8") as channel:
-                while not interrupted:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return 124
-                    if not select.select([child], [], [], min(remaining, 0.1))[0]:
-                        continue
-                    line = channel.readline()  # empty: the child ended
-                    if not line:
-                        return 124 if time.monotonic() >= deadline else 1
-                    req = json.loads(line)
-                    peer_ip = str(req.get("peer_ip", "")).replace("\t", " ").replace("\n", " ")
-                    try:
-                        key_lines = _key_lines(req.get("body", ""))
-                        if len(key_lines) != 1:
-                            raise ValueError("expected exactly one SSH public key")
-                        parsed = _parse_pubkey_line(key_lines[0], allow_tab=True)
-                    except (ValueError, subprocess.SubprocessError) as exc:
-                        print(json.dumps({"accepted": False, "status": "400 Bad Request",
-                                          "body": f"Invalid SSH public key: {exc}\n"}), file=channel, flush=True)
-                        continue
-                    with suppress(OSError):
-                        print(json.dumps({"accepted": True, "status": "200 OK",
-                                          "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n"}),
-                              file=channel, flush=True)
-                    select.select([pidfd], [], [], 1.0)  # the child ends once it has sent the reply
-                    host, login = tailnet_identity(peer_ip)
-                    if host:
-                        print(f"HOST\t{host}\t{login}", flush=True)
-                    print(f"KEY\t{peer_ip}\t{parsed['type']}\t{parsed['fingerprint']}"
-                          f"\t{parsed['comment']}\t{parsed['line']}", flush=True)
-                    return 0
-                return 130
-        finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-            with suppress(ProcessLookupError):
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    signal.pidfd_send_signal(pidfd, sig)
-                    if select.select([pidfd], [], [], 2.0)[0]:
-                        break
-            os.close(pidfd)
-            with suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+        handlers = dict.fromkeys((signal.SIGTERM, signal.SIGINT), lambda sig, _: interrupted.add(sig))
+        with lsys.owned_fd(os.pidfd_open(pid)) as pidfd, lsys.SignalWakeup(handlers) as wakeup:
+            try:
+                with child, child.makefile("rw", encoding="utf-8") as channel:
+                    while not interrupted:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return 124
+                        if child not in select.select([child, wakeup], [], [], remaining)[0] or interrupted:
+                            continue
+                        line = channel.readline()  # empty: the child ended
+                        if not line:
+                            return 124 if time.monotonic() >= deadline else 1
+                        req = json.loads(line)
+                        peer_ip = str(req.get("peer_ip", "")).replace("\t", " ").replace("\n", " ")
+                        try:
+                            key_lines = _key_lines(req.get("body", ""))
+                            if len(key_lines) != 1:
+                                raise ValueError("expected exactly one SSH public key")
+                            parsed = _parse_pubkey_line(key_lines[0], allow_tab=True)
+                        except (ValueError, subprocess.SubprocessError) as exc:
+                            print(json.dumps({"accepted": False, "status": "400 Bad Request",
+                                              "body": f"Invalid SSH public key: {exc}\n"}), file=channel, flush=True)
+                            continue
+                        with suppress(OSError):
+                            print(json.dumps({"accepted": True, "status": "200 OK",
+                                              "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n"}),
+                                  file=channel, flush=True)
+                        select.select([pidfd], [], [], 1.0)  # the child ends once it has sent the reply
+                        host, login = tailnet_identity(peer_ip)
+                        if host:
+                            print(f"HOST\t{host}\t{login}", flush=True)
+                        print(f"KEY\t{peer_ip}\t{parsed['type']}\t{parsed['fingerprint']}"
+                              f"\t{parsed['comment']}\t{parsed['line']}", flush=True)
+                        return 0
+                    return 130
+            finally:
+                lsys.pidfd_stop(pidfd, 2.0)
+                with suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
     finally:
         for _i, _a, _p, sock in bound_sockets:
             with suppress(OSError):
@@ -677,21 +669,36 @@ def signal_reload():
         return False
 
 
-def addresses(listen_mode="tailscale"):
-    from locachy_network import interface_addresses, is_lan_interface
+@contextmanager
+def interface_sysfs(enabled=True):
+    if not enabled:
+        yield None
+        return
+    # setns changes rtnetlink's view, but inherited sysfs still belongs to the
+    # host network namespace. Mount after entry, without hiding /sys/fs/cgroup.
+    os.unshare(os.CLONE_NEWNS)
+    checked(("mount", "--make-rprivate", "/"))
+    with tempfile.TemporaryDirectory(prefix="locachy-ssh-sysfs-", dir="/run") as root:
+        checked(("mount", "-t", "sysfs", "-o", "ro,nosuid,nodev,noexec", "sysfs", root))
+        try:
+            yield Path(root) / "class/net"
+        finally:
+            checked(("umount", root))
 
-    result = set()
+
+def addresses(listen_mode="tailscale", *, sys_net=None):
+    from locachy_network import is_lan_interface, select_interface_addresses
+
+    def accepts(entry):
+        addr = entry.address
+        if entry.ifname == DEVICE:
+            return any(addr in network for network in TAILNET_RANGES)
+        return (listen_mode == "lan" and is_lan_interface(entry)
+                and not (addr.is_loopback or addr.is_multicast or addr.is_link_local))
+
     prefix = () if listen_mode == "lan" else (DEVICE,)
-    for entry in interface_addresses(prefix=prefix):
-        if "UP" not in entry.link_flags or entry.scope != "global" or entry.flags & {"tentative", "dadfailed"}:
-            continue
-        ifname, addr = entry.ifname, entry.address
-        if ifname == DEVICE:
-            if any(addr in network for network in TAILNET_RANGES):
-                result.add((ifname, addr))
-        elif (listen_mode == "lan" and is_lan_interface(entry)
-              and not (addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_unspecified)):
-            result.add((ifname, addr))
+    result = {(e.ifname, e.address) for e in select_interface_addresses(
+        prefix=prefix, require_up=True, scopes=("global",), predicate=accepts, sys_net=sys_net)}
     return tuple(sorted(result, key=lambda item: (item[0], item[1].version, int(item[1]))))
 
 
@@ -765,7 +772,7 @@ def drain(server, group):
     # Kill the cgroup and all below it, including processes that called setsid().
     if server is not None and server.poll() is None:
         server.terminate()
-    lsys.write_sysfs_attr(group / "cgroup.kill", "1\n")
+    lsys.cgroup_kill(group)
     if server is not None:
         server.wait(timeout=5)
     if not lsys.cgroup_wait_empty(group, deadline=time.monotonic() + 5, missing="error"):
@@ -800,14 +807,6 @@ def session_open():
     lsys.write_sysfs_attr(SESSIONS / "cgroup.procs", f"{pid}\n")
 
 
-def identity(path, *, with_meta=False):
-    try:
-        info = path.stat()
-        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) if with_meta else (info.st_dev, info.st_ino)
-    except FileNotFoundError:
-        return None
-
-
 def write_ssh_config(text, target=None):
     """Stage sshd_config in the same directory, validate with sshd -t, then replace atomically."""
     dest = CONFIG if target is None else Path(target).absolute()
@@ -827,16 +826,11 @@ def serve(*, enter_namespace=False):
         # Wait for the network service, never start the listener on the host.
         while not NS.exists() or not RESOLVER.is_file():
             time.sleep(1)
-        os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", "unshare", "--mount",
-                             "--propagation", "slave", "--", CLIENT, "--serve"))
-    wake_read, wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-    signal.set_wakeup_fd(wake_write)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, stop)
-    from locachy_network import drain_fd  # the shared wakeup-pipe drain of the link/ services
+        os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", CLIENT, "--serve"))
+    from locachy_network import drain_fd
 
-    net_id, resolv_id = identity(NS), identity(RESOLVER)
-    if not net_id or net_id != identity(Path("/proc/self/ns/net")) or not resolv_id:
+    net_id, resolv_id = lsys.file_identity(NS), lsys.file_identity(RESOLVER)
+    if not net_id or net_id != lsys.file_identity("/proc/self/ns/net") or not resolv_id:
         raise RuntimeError("not in locachy-net with its resolver")
     if not stat.S_ISREG(RESOLVER.lstat().st_mode):
         raise RuntimeError("locachy-net resolver is not a regular file")
@@ -848,7 +842,8 @@ def serve(*, enter_namespace=False):
                              deadline=time.monotonic())
     except BlockingIOError:
         raise RuntimeError("another SSH supervisor already holds the service lock") from None
-    with lock:
+    handlers = dict.fromkeys((signal.SIGTERM, signal.SIGINT, signal.SIGHUP), stop)
+    with lock, lsys.SignalWakeup(handlers) as wake_read, ExitStack() as stack:
         GROUP.mkdir(exist_ok=True)
         for group in (DAEMON, SESSIONS):
             group.mkdir(exist_ok=True)
@@ -864,57 +859,54 @@ def serve(*, enter_namespace=False):
             if not PAM_FILE.is_file():
                 raise RuntimeError(f"{PAM_FILE} is missing (make.sh installs it): "
                                    "without its PAM service OpenSSH opens no session")
-            # Keep the host cgroup mount; bind its namespace resolver privately.
+            sys_net = stack.enter_context(interface_sysfs())
             checked(("mount", "--bind", RESOLVER, "/etc/resolv.conf"))
             active = last_rc_sig = last_host_key_id = None
+            waiting_mode = None
             sync_fw = False
             events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
             events.bind((0, ADDR_EVENTS))
             with events:
                 # Subscribe before the first snapshot, to avoid missing late addresses.
                 pending = True
-                print(f"tailnet-ssh-client: waiting for listen addresses ({DEVICE})", file=sys.stderr, flush=True)
-                while not stopping and net_id == identity(NS) and resolv_id == identity(RESOLVER):
+                while not stopping and net_id == lsys.file_identity(NS) and resolv_id == lsys.file_identity(RESOLVER):
                     if pending:
                         reloading = False
-                        last_rc_sig = identity(RC, with_meta=True)
+                        last_rc_sig = lsys.file_identity(RC, with_meta=True)
                         listen_mode, port, password_auth = read_rc()
-                        current_bound = addresses(listen_mode)
-                        last_host_key_id = identity(HOST_KEY)
+                        current_bound = addresses(listen_mode, sys_net=sys_net)
+                        if not current_bound and waiting_mode != listen_mode:
+                            print(_("tailnet-ssh-client: no eligible addresses for SSH mode {mode}; not listening").format(
+                                mode=listen_mode), file=sys.stderr, flush=True)
+                        waiting_mode = None if current_bound else listen_mode
+                        last_host_key_id = lsys.file_identity(HOST_KEY)
                         desired = (current_bound, port, password_auth, last_host_key_id)
                         if desired != active:
                             start_listener = current_bound and not stopping
                             if start_listener:
                                 ensure_host_key()
-                                last_host_key_id = identity(HOST_KEY)
+                                last_host_key_id = lsys.file_identity(HOST_KEY)
                                 desired = (*desired[:3], last_host_key_id)
-                                try:
-                                    write_ssh_config(ssh_config(current_bound, port=port, password_auth=password_auth))
-                                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                                    print(f"tailnet-ssh-client: refusing invalid SSH configuration; keeping previous config: {exc}",
-                                          file=sys.stderr, flush=True)
-                                    if server is None:
-                                        raise
-                                    desired = active
-                            if desired != active:
-                                if server is not None:
-                                    drain(server, DAEMON)  # open sessions stay
-                                    os.close(pidfd)
-                                    pidfd = server = None
-                                firewall(current_bound, port)
-                                active = desired
-                                if start_listener:
-                                    # Attach before exec; each connection inherits DAEMON until PAM moves its session.
-                                    server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)), preexec_fn=lambda:
-                                                              lsys.write_sysfs_attr(DAEMON / "cgroup.procs", f"{os.getpid()}\n"))
-                                    pidfd = os.pidfd_open(server.pid)
-                                else:
-                                    CONFIG.unlink(missing_ok=True)
-                                sync_fw = False  # Replacing the listener already updated it.
+                                # A failed validation must not leave a broader listener running.
+                                write_ssh_config(ssh_config(current_bound, port=port, password_auth=password_auth))
+                            if server is not None:
+                                drain(server, DAEMON)  # open sessions stay
+                                os.close(pidfd)
+                                pidfd = server = None
+                            firewall(current_bound, port)
+                            active = desired
+                            if start_listener:
+                                # Attach before exec; each connection inherits DAEMON until PAM moves its session.
+                                server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)), preexec_fn=lambda:
+                                                          lsys.write_sysfs_attr(DAEMON / "cgroup.procs", f"{os.getpid()}\n"))
+                                pidfd = os.pidfd_open(server.pid)
+                            else:
+                                CONFIG.unlink(missing_ok=True)
+                            sync_fw = False  # Replacing the listener already updated it.
                         if sync_fw and active is not None:
                             firewall(active[0], active[1])
                         pending = sync_fw = False
-                    ready, _, _ = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]), [], [], 10)
+                    ready = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]), [], [], 10)[0]
                     if wake_read in ready:
                         drain_fd(wake_read)
                         if stopping:
@@ -945,7 +937,7 @@ def serve(*, enter_namespace=False):
                             if exc.errno != errno.ENOBUFS:
                                 raise
                         pending = True  # Reconcile after a notification or queue overflow.
-                    if not ready and (identity(RC, with_meta=True) != last_rc_sig or identity(HOST_KEY) != last_host_key_id):
+                    if not ready and (lsys.file_identity(RC, with_meta=True) != last_rc_sig or lsys.file_identity(HOST_KEY) != last_host_key_id):
                         # Reconcile rc.conf and host key changes periodically without idle spawns.
                         pending = True
         finally:

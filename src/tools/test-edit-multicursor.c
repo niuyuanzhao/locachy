@@ -12,7 +12,7 @@ static struct tab *mc_fixture(const char *text)
 {
     for (int s = 0; s < nspaces; s++) for (int i = 0; i < spaces[s].ntabs; i++) mc_free(&spaces[s].tabs[i]);
     reset();
-    new_document();
+    editor_dispatch(EA_NEW, active, EDITOR_KEY);
     struct tab *t = cur_tab();
     CHECK(t && doc_set_text(t->doc, text, strlen(text), DOC_TEXT_COPY) == 0);
     t->cursor = t->anchor = 0;
@@ -92,14 +92,16 @@ static void mc_edit_test(void)
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
     mc_check_caret(t, 2, 1); mc_check_caret(t, 6, 5);
     char paste_data[] = "P\r\nQ";
-    paste_text(0, t, paste_data, strlen(paste_data));
+    mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = 0,
+        .text = paste_data, .len = file_normalize_lf(paste_data, strlen(paste_data), 1, NULL) });
     CHECK(text_is(d, "aPc\naQc\n"));
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
     mc_key('x', KEYS_CTRL); CHECK(text_is(d, "ac\nac\n"));
     CHECK(strcmp(clip[0], "b\nb") == 0);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
     mc_deselect(t); char fallback[] = "x\ny\nz";
-    paste_text(0, t, fallback, strlen(fallback)); CHECK(text_is(d, "abx\ny\nzc\nabx\ny\nzc\n"));
+    mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = 0,
+        .text = fallback, .len = file_normalize_lf(fallback, strlen(fallback), 1, NULL) }); CHECK(text_is(d, "abx\ny\nzc\nabx\ny\nzc\n"));
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
     puts("PASS edit: typing, selection replacement, UTF-8 clipboard normalization, backspace/delete/cut and one-step undo/redo restore every caret/anchor");
 }
@@ -172,7 +174,8 @@ static void mc_block_test(void)
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abcd\nABCD\nx\n"));
     CHECK(mc_block(t) && mc_count(t) == 3 && t->mc->rectangle);
     char paste_rows[] = "11\n22\n33";
-    paste_text(0, t, paste_rows, strlen(paste_rows));
+    mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = 0,
+        .text = paste_rows, .len = file_normalize_lf(paste_rows, strlen(paste_rows), 1, NULL) });
     CHECK(text_is(d, "a11d\nA22D\nx33\n"));
     mc_key('z', KEYS_CTRL); mc_key('x', KEYS_CTRL); CHECK(text_is(d, "ad\nAD\nx\n"));
     mc_key('z', KEYS_CTRL); mc_key('b', KEYS_CTRL | KEYS_SHIFT); CHECK(!mc_block(t));
@@ -237,7 +240,7 @@ static void mc_overlap_test(void)
     t = mc_fixture("aa\n\nbb\n");
     t->cursor = t->anchor = 2;
     mc_add_vertical(0, t, 1); mc_add_vertical(0, t, 1);
-    CHECK(mc_count(t) == 3); mc_remove_empty(t); CHECK(mc_count(t) == 2);
+    CHECK(mc_count(t) == 3); editor_dispatch(EA_REMOVE_EMPTY, active, EDITOR_MENU); CHECK(mc_count(t) == 2);
     CHECK(doc_set_text(t->doc, "reload\n", 7, DOC_TEXT_COPY) == 0 && mc_count(t) == 1 && !t->mc->nhistory);
     puts("PASS overlaps: replacement/removal unions, deduplicated line indent/Tab/Delete Line/comment, remove-empty-cursors, restored pre-removal carets and read-only protection");
 }
@@ -259,7 +262,7 @@ static void mc_views_test(void)
     CHECK(text_is(d, "abc\nQabc\n")); active = 0; t = cur_tab();
     mc_check_caret(t, 0, 0); mc_check_caret(t, 5, 5);
     /* Reallocation and array compaction retain owned state, never a tab* map. */
-    for (int i = 0; i < 20; i++) new_document();
+    for (int i = 0; i < 20; i++) editor_dispatch(EA_NEW, active, EDITOR_KEY);
     show_doc(0, d); t = cur_tab(); CHECK(mc_count(t) == 2);
     drop_tab(0, 1); show_doc(0, d); CHECK(mc_count(cur_tab()) == 2);
     puts("PASS per-view isolation: split independence, external edit movement, undo from another view, tab realloc/compaction");

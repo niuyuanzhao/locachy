@@ -72,7 +72,8 @@ def _print_disks_text(disks: list[dict]) -> None:
         print("No internal non-system disks found.")
         return
     for d in disks:
-        state = "available" if d["available_for_format"] else f"in-use ({d['in_use_reason']})"
+        state = "available" if d["available_for_format"] else \
+            f"{'in-use' if d['in_use'] else 'not available'} ({d['in_use_reason'] or 'read-only'})"
         tail = d.get("free_tail_bytes")
         tail_txt = lsys.format_bytes(tail) if tail is not None else "unknown"
         print(f"{d['path']}\t{lsys.format_bytes(d['size'])}\t{d.get('tran') or '-'}\t"

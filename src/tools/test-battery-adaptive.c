@@ -24,6 +24,7 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,17 +37,89 @@
 /* Emulate kernel sysfs charge_behaviour readback formatting on plain fixture
  * files after bat_write_charge_behaviour() performs the real write. */
 static int g_behav_write_count;
-static int g_behav_fail_readback;
+static int g_behav_fail_readback, g_current_fail_readback;
 static char g_behav_extra_tokens[64];
+static unsigned g_ec_versions, g_ec_other_versions;
+static int g_ec_gets, g_ec_sets, g_ec_last_version, g_ec_mode, g_ec_start, g_ec_end, g_ec_short_reply, g_ec_refuse_get;
+static int g_ec_reject_normal, g_ec_round;
+static int g_threshold_round, g_threshold_fail_start = -1;
+
+int power_charge_limit_store(int dir, const char *attr, const char *value)
+{
+    int end = !strcmp(attr, "charge_control_end_threshold"), pct = atoi(value);
+    if (!end && g_threshold_fail_start == pct) { errno = EIO; return -1; }
+    if (!end || !g_threshold_round) return 0;
+    int fd = openat(dir, attr, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = dprintf(fd, "%d\n", (pct + 4) / 5 * 5);
+    close(fd);
+    return rc > 0 ? 1 : -1;
+}
+
+int power_charge_ec_ioctl(int fd, unsigned long request, void *message)
+{
+    uint32_t h[5];
+    memcpy(h, message, sizeof h);
+    uint8_t *wire = (uint8_t *)message + sizeof h;
+    if (fd < 0 || request != 0xc014ec00u || h[4]) abort();
+    if (h[1] == 8) {
+        if (h[0] != 1 || h[2] != 2 || h[3] != 4) abort();
+        unsigned cmd = wire[0] | (unsigned)wire[1] << 8;
+        if (cmd != 0x96 && cmd != 0x3e03) abort();
+        unsigned versions = cmd == 0x96 ? g_ec_versions : g_ec_other_versions;
+        for (unsigned i = 0; i < 4; i++) wire[i] = (uint8_t)(versions >> (8 * i));
+        if (!versions) { h[4] = 3; memcpy(message, h, sizeof h); return 0; }
+        return 4;
+    }
+    if (h[1] != 0x96 || h[0] < 1 || h[0] > 3 || !(g_ec_versions & (1u << h[0]))) abort();
+    g_ec_last_version = (int)h[0];
+    if (h[0] > 1 && wire[4] == 1) {
+        if (h[2] != 8 || h[3] != 8) abort();
+        g_ec_gets++;
+        if (g_ec_refuse_get) { h[4] = 3; memcpy(message, h, sizeof h); return 0; }
+        memset(wire, 0, 8);
+        wire[0] = (uint8_t)g_ec_mode;
+        wire[4] = (uint8_t)g_ec_start;
+        wire[5] = (uint8_t)g_ec_end;
+        return g_ec_short_reply ? 4 : 8;
+    }
+    if (h[2] != (h[0] == 1 ? 4u : 8u) || h[3] || wire[1] || wire[2] || wire[3]) abort();
+    if (g_ec_reject_normal && wire[0] == 0 && (h[0] == 1 || (int8_t)wire[7] == -1)) {
+        errno = EIO;
+        return -1;
+    }
+    g_ec_mode = wire[0];
+    if (h[0] > 1) {
+        if (wire[4] || wire[5] || g_ec_mode) abort();
+        g_ec_start = (int8_t)wire[6];
+        g_ec_end = (int8_t)wire[7];
+        if (g_ec_round && g_ec_end >= 0) g_ec_end = (g_ec_end + 4) / 5 * 5;
+    }
+    g_ec_sets++;
+    return 0;
+}
 
 static void test_emulate_kernel_behaviour_write(const char *path, const char *mode)
 {
+    const char *attr = strrchr(path, '/');
+    if (attr && !strcmp(attr, "/charge_control_limit")) {
+        if (g_current_fail_readback && !strcmp(mode, "0")) {
+            FILE *f = fopen(path, "w");
+            if (f) { fputs("2500000\n", f); fclose(f); }
+        }
+        return;
+    }
     g_behav_write_count++;
-    if (g_behav_fail_readback)
-        return; /* Leave raw unbracketed write or wrong value to verify readback failure. */
+    if (g_behav_fail_readback > 0) {
+        g_behav_fail_readback--;
+        return; /* Leave raw unbracketed write to verify readback failure. */
+    }
     FILE *f = fopen(path, "w");
     if (!f) return;
-    if (strcmp(mode, "auto") == 0) {
+    if (!strcmp(mode, "Long_Life")) fputs("Standard [Long_Life] Fast\n", f);
+    else if (!strcmp(mode, "Standard")) fputs("[Standard] Long_Life Fast\n", f);
+    else if (!strcmp(mode, "Fast")) fputs("Standard Long_Life [Fast]\n", f);
+    else if (strcmp(mode, "auto") == 0) {
         fprintf(f, "[auto] inhibit-charge%s%s\n",
                 g_behav_extra_tokens[0] ? " " : "", g_behav_extra_tokens);
     } else if (strcmp(mode, "inhibit-charge") == 0) {
@@ -58,7 +131,7 @@ static void test_emulate_kernel_behaviour_write(const char *path, const char *mo
     fclose(f);
 }
 
-#define BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode) test_emulate_kernel_behaviour_write((path), (mode))
+#define BAT_CHARGE_FIXTURE_WRITE test_emulate_kernel_behaviour_write
 
 #define main battery_history_main
 #include "../progs/battery-history.c"
@@ -155,10 +228,18 @@ static void setup_case(const char *sub)
     active_dis_dpct = 0;
     daemon_mode = 0;
     sw_behaviour_allow_inhibit = 1;
+    charge_suspending = false;
+    recovery_failures = 0;
     sw_near_cap_poll = 0;
     g_behav_write_count = 0;
-    g_behav_fail_readback = 0;
+    g_behav_fail_readback = g_current_fail_readback = 0;
     g_behav_extra_tokens[0] = '\0';
+    g_ec_versions = g_ec_other_versions = 0;
+    g_ec_gets = g_ec_sets = g_ec_last_version = g_ec_mode = g_ec_short_reply = 0;
+    g_ec_start = g_ec_end = -1;
+    g_ec_reject_normal = g_ec_round = g_threshold_round = 0;
+    g_threshold_fail_start = -1;
+    unsetenv("LOCACHY_CROS_EC_DEV");
     last_full_scan_ts = 0;
     all_packs_idle_ac = 0;
     cancelled_full_until = 0;
@@ -1369,9 +1450,8 @@ static bool test_sw_parse_and_precedence(void)
     CHECK(bat_parse_charge_behaviour(NULL, &bh, active, sizeof active) == -1);
 
     struct bat_device hw = { 0 }, sw = { 0 }, none = { 0 };
-    hw.has_end_thresh = 1;
-    hw.has_charge_behaviour = 1;
-    sw.has_charge_behaviour = 1;
+    hw.control.backend = POWER_CHARGE_THRESHOLD;
+    sw.control.backend = POWER_CHARGE_BEHAVIOUR;
     CHECK(bat_charge_control_kind(&hw) == BAT_CTL_HW_THRESHOLD);
     CHECK(bat_charge_control_kind(&sw) == BAT_CTL_SW_BEHAVIOUR);
     CHECK(bat_charge_control_kind(&none) == BAT_CTL_NONE);
@@ -1385,7 +1465,7 @@ static bool test_sw_parse_and_precedence(void)
     CHECK(bat_scan_live(devs, 4, &ac) == 1);
     CHECK(devs[0].has_end_thresh && devs[0].has_charge_behaviour);
     CHECK(bat_charge_control_kind(&devs[0]) == BAT_CTL_HW_THRESHOLD);
-    CHECK(devs[0].charge_behaviour == BAT_BEHAV_AUTO && strcmp(devs[0].charge_behaviour_active, "auto") == 0);
+    CHECK(devs[0].charge_behaviour == BAT_BEHAV_AUTO);
 
     /* Keep decipercent and signed-current magnitude for charge-only packs,
      * including cached reference voltage on routine timer samples. */
@@ -1502,7 +1582,7 @@ static bool test_sw_manual_hysteresis(void)
           strcmp(line, "[auto] inhibit-charge") == 0);
     CHECK(!case_exists(baseline));
 
-    /* A readback that does not confirm the write leaves the slot in error; the baseline stays for release. */
+    /* A failed hold readback leaves an error, but the verified rollback clears ownership. */
     setup_case("sw-readback");
     create_sw_pack(1, 85, "Charging", "[auto] inhibit-charge\n");
     case_put_txt("rc.conf", "battery_charge_end=\"80\"\n");
@@ -1510,8 +1590,8 @@ static bool test_sw_manual_hysteresis(void)
     set_clock(t0, 100.0);
     CHECK(record_snapshot(0) == 1);
     CHECK(read_slot_status("BAT0", &ss, NULL) && strcmp(ss.state, "error") == 0 && ss.actual_end == -1);
-    CHECK(case_exists(baseline));
-    g_behav_fail_readback = 0;
+    CHECK(!case_exists(baseline) && case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
+          !strcmp(line, "[auto] inhibit-charge"));
     return true;
 }
 
@@ -1805,6 +1885,247 @@ static bool test_sw_lifecycle_and_polling(void)
     return true;
 }
 
+static void fixture_ec(unsigned versions)
+{
+    char path[1400];
+    snprintf(path, sizeof path, "%s/ec", g_case);
+    case_put_txt("ec", "fixture\n");
+    setenv("LOCACHY_CROS_EC_DEV", path, 1);
+    g_ec_versions = versions;
+}
+
+static bool test_embedded_charge_protocol(void)
+{
+    const int64_t now = 1769817600LL;
+    struct bat_charge_slot_status ss;
+    struct bat_device pack[4];
+    for (unsigned version = 2; version <= 3; version++) {
+        setup_case("ec-sustain");
+        create_sw_pack(1, 65, "Charging", "[auto] inhibit-charge\n");
+        fixture_ec((1u << (version + 1)) - 2);
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_EC_SUSTAIN);
+        CHECK(g_ec_last_version == (int)version && g_ec_gets == 1 && pack[0].start_thresh == 0 && pack[0].end_thresh == 100);
+        case_put_txt("rc.conf", "battery_charge_start=\"75\"\nbattery_charge_end=\"80\"\n");
+        set_clock(now, 100.0);
+        CHECK(record_snapshot(1) == 1 && g_ec_start == 75 && g_ec_end == 80 && g_ec_sets == 1);
+        CHECK(read_slot_status("BAT0", &ss, NULL) && ss.actual_end == 80);
+        case_put_txt("rc.conf", "battery_charge_end=\"100\"\n");
+        CHECK(record_snapshot(1) == 1 && g_ec_start == -1 && g_ec_end == -1 && g_ec_sets == 2);
+        g_ec_short_reply = 1;
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.error && !pack[0].control.backend);
+        g_ec_short_reply = 0;
+        /* Named but refused: what there is besides it, and without that the older command. */
+        g_ec_refuse_get = 1;
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_BEHAVIOUR && !pack[0].control.error);
+        case_unlink("sys/BAT0/charge_behaviour");
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_EC_IDLE && pack[0].control.version == 1);
+        case_put_txt("sys/BAT0/charge_behaviour", "[auto] inhibit-charge\n");
+        g_ec_refuse_get = 0;
+        case_put_txt("sys/BAT0/charge_control_end_threshold", "90\n");
+        g_ec_gets = 0;
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_THRESHOLD && !g_ec_gets);
+        case_unlink("sys/BAT0/charge_control_end_threshold");
+        g_ec_other_versions = 1;
+        CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_BEHAVIOUR && !g_ec_gets);
+    }
+    setup_case("ec-idle");
+    create_sw_pack(1, 82, "Charging", "[auto] inhibit-charge\n");
+    fixture_ec(1u << 1);
+    CHECK(bat_scan_live(pack, 4, NULL) == 1 && pack[0].control.backend == POWER_CHARGE_BEHAVIOUR);
+    case_unlink("sys/BAT0/charge_behaviour");
+    g_ec_mode = 1; /* Orphan from a previous process. */
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && g_ec_mode == 0 && g_ec_sets == 1 && !g_ec_gets);
+    case_put_txt("rc.conf", "battery_charge_end=\"80\"\n");
+    CHECK(record_snapshot(1) == 1 && g_ec_mode == 1 && g_ec_sets == 2);
+    CHECK(read_slot_status("BAT0", &ss, NULL) && ss.requested_end == 80 && ss.actual_end == -1);
+    case_put_txt("sys/BAT0/status", "Not charging\n");
+    case_put_txt("sys/BAT0/current_now", "0\n");
+    CHECK(record_snapshot(0) == 1 && read_slot_status("BAT0", &ss, NULL) && ss.actual_end == 80);
+    CHECK(handle_low_power(BAT_LOW_POWER_SUSPEND) == 0);
+    CHECK(g_ec_mode == 0 && g_ec_sets == 3);
+    CHECK(record_snapshot(0) == 1 && g_ec_mode == 0);
+    charge_suspending = false; /* The daemon receives this from the post hook. */
+    CHECK(record_snapshot(0) == 1 && g_ec_mode == 1);
+    case_put_txt("sys/BAT0/status", "Charging\n");
+    case_put_txt("sys/BAT0/current_now", "200000\n");
+    CHECK(record_snapshot(0) == 1 && g_ec_mode == 1);
+    CHECK(record_snapshot(0) == 1 && g_ec_mode == 0 && read_slot_status("BAT0", &ss, NULL) &&
+          !strcmp(ss.state, "unsupported"));
+    slots[0].current_rejected = false;
+    CHECK(record_snapshot(0) == 1 && g_ec_mode == 1);
+    case_mkd("sys/BAT1");
+    case_put_txt("sys/BAT1/type", "Battery\n");
+    g_ec_reject_normal = 1;
+    CHECK(record_snapshot(0) == 2 && g_ec_mode == 1 && case_exists("hist/.charge-@ec"));
+    CHECK(handle_low_power(BAT_LOW_POWER_SHUTDOWN) != 0 && case_exists("hist/.charge-@ec"));
+    /* Restart with both packs gone: recovery must not rely on the probe. */
+    memset(slots, 0, sizeof slots);
+    nslots = 0;
+    charge_suspending = false;
+    case_put_txt("sys/BAT0/present", "0\n");
+    case_put_txt("sys/BAT1/present", "0\n");
+    g_ec_reject_normal = 0;
+    CHECK(record_snapshot(1) == 0 && g_ec_mode == 0 && !case_exists("hist/.charge-@ec"));
+    return true;
+}
+
+static bool test_current_limit_and_fixed_profile(void)
+{
+    const int64_t now = 1769817600LL;
+    const char *current = "sys/BAT0/charge_control_limit", *profile = "sys/BAT0/charge_types";
+    const char *marker = "hist/.charge-BAT0.Lenovo_5B10W139_4242";
+    struct bat_charge_slot_status ss;
+    char line[80];
+    setup_case("current");
+    create_single_pack(1, 83, "Charging", -1, -1);
+    case_put_txt(current, "1500000\n");
+    case_put_txt("sys/BAT0/current_now", "1000000\n");
+    case_put_txt("sys/BAT0/charge_control_limit_max", "2500000\n");
+    case_put_txt(profile, "[Standard] Long_Life\n");
+    case_put_txt("rc.conf", "battery_charge_end=\"80\"\n");
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && case_get_int(current) == 0 && case_exists(marker));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && ss.requested_end == 80 && ss.actual_end == -1);
+    case_put_txt("sys/BAT0/status", "Not charging\n");
+    case_put_txt("sys/BAT0/current_now", "0\n");
+    CHECK(record_snapshot(0) == 1 && read_slot_status("BAT0", &ss, NULL) && ss.actual_end == 80);
+    CHECK(case_get_int(current) == 0 && case_exists(marker));
+    CHECK(handle_low_power(BAT_LOW_POWER_SUSPEND) == 0);
+    CHECK(case_get_int(current) == 1500000 && !case_exists(marker));
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1500000);
+    charge_suspending = false;
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0);
+    case_put_txt("sys/BAT0/energy_now", "37000000\n");
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1500000 && !case_exists(marker));
+    case_put_txt("sys/BAT0/energy_now", "42000000\n");
+    g_current_fail_readback = 1;
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1500000 && !case_exists(marker));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && !strcmp(ss.state, "unsupported") && ss.actual_end == -1);
+    /* A zero readback without a physical stop is not a working backend. */
+    slots[0].current_rejected = false;
+    g_current_fail_readback = 0;
+    case_put_txt("sys/BAT0/status", "Charging\n");
+    case_put_txt("sys/BAT0/current_now", "1000000\n");
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0 && case_exists(marker));
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0);
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1500000 && !case_exists(marker));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && !strcmp(ss.state, "unsupported") && ss.actual_end == -1);
+    case_unlink(current);
+    case_put_txt(profile, "Standard Long_Life [Fast]\n");
+    CHECK(record_snapshot(0) == 1 && case_get_line(profile, line, sizeof line) && !strcmp(line, "Standard [Long_Life] Fast"));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && ss.requested_end == -1 && ss.actual_end == -1);
+    handle_low_power(BAT_LOW_POWER_SUSPEND);
+    CHECK(case_get_line(profile, line, sizeof line) && !strcmp(line, "Standard Long_Life [Fast]") && !case_exists(marker));
+    charge_suspending = false;
+    case_put_txt("rc.conf", "battery_charge_end=\"100\"\n");
+    CHECK(record_snapshot(1) == 1 && case_get_line(profile, line, sizeof line) && !strcmp(line, "[Standard] Long_Life Fast"));
+    handle_low_power(BAT_LOW_POWER_SHUTDOWN);
+    CHECK(case_get_line(profile, line, sizeof line) && !strcmp(line, "Standard Long_Life [Fast]") && !case_exists(marker));
+    return true;
+}
+
+static bool test_charge_release_and_rounding(void)
+{
+    const int64_t now = 1769817600LL;
+    const char *current = "sys/BAT0/charge_control_limit", *max = "sys/BAT0/charge_control_limit_max";
+    const char *behaviour = "sys/BAT0/charge_behaviour", *end = "sys/BAT0/charge_control_end_threshold";
+    const char *marker = "hist/.charge-BAT0.Lenovo_5B10W139_4242";
+    struct bat_charge_slot_status ss;
+    char line[80];
+    setup_case("restore-old-current");
+    create_single_pack(1, 85, "Charging", -1, -1);
+    case_put_txt(current, "1500000\n");
+    case_put_txt(max, "2500000\n");
+    case_put_txt("rc.conf", "battery_charge_end=\"80\"\n");
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && case_get_int(current) == 0 && case_exists(marker));
+    case_put_txt(max, "1000000\n");
+    case_put_txt(end, "90\n"); /* A new preferred backend must not strand the previous owner. */
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1000000 && !case_exists(marker));
+    case_unlink(end);
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0);
+    case_unlink(max);
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 1000000 && !case_exists(marker));
+    case_put_txt(max, "2500000\n");
+    case_put_txt(current, "0\n");
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0 && !case_exists(marker));
+    case_put_txt(current, "1500000\n");
+    CHECK(record_snapshot(0) == 1 && case_get_int(current) == 0);
+    char rc[128];
+    snprintf(rc, sizeof rc, "battery_charge_end=\"80\"\nbattery_charge_full_until=\"%lld\"\n", (long long)(now + 3600));
+    case_put_txt("rc.conf", rc);
+    CHECK(record_snapshot(1) == 1 && case_get_int(current) == 1500000 && !case_exists(marker));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && !strcmp(ss.state, "full") && ss.requested_end == -1 && ss.actual_end == -1);
+
+    setup_case("raw-full-idle-and-rounding");
+    create_single_pack(1, 85, "Not charging", -1, -1);
+    fixture_ec(1u << 3);
+    g_ec_mode = 1;
+    case_put_txt("rc.conf", rc);
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && g_ec_mode == 0 && g_ec_start == -1 && g_ec_end == -1 && g_ec_sets == 1);
+    case_put_txt("rc.conf", "battery_charge_end=\"77\"\n");
+    g_ec_round = 1;
+    CHECK(record_snapshot(1) == 1 && g_ec_end == 80);
+    CHECK(read_slot_status("BAT0", &ss, NULL) && ss.requested_end == 77 && ss.actual_end == 80);
+    CHECK(case_exists("hist/.charge-@ec"));
+    case_put_txt("sys/BAT0/present", "0\n");
+    CHECK(record_snapshot(0) == 0 && g_ec_end == -1 && !case_exists("hist/.charge-@ec"));
+
+    setup_case("sysfs-full-releases-inhibit");
+    create_single_pack(1, 85, "Not charging", 75, 80);
+    case_put_txt(behaviour, "auto [inhibit-charge]\n");
+    case_put_txt("rc.conf", rc);
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && case_get_line(behaviour, line, sizeof line) && !strcmp(line, "[auto] inhibit-charge"));
+    CHECK(read_slot_status("BAT0", &ss, NULL) && !strcmp(ss.state, "full") && ss.actual_end == 100);
+
+    setup_case("start-only");
+    create_single_pack(1, 70, "Charging", 50, -1);
+    case_put_txt("rc.conf", "battery_charge_adaptive=\"1\"\nbattery_charge_start=\"60\"\n");
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 1 && case_get_int("sys/BAT0/charge_control_start_threshold") == 60);
+    CHECK(read_slot_status("BAT0", &ss, NULL) && !strcmp(ss.state, "unsupported") && ss.actual_end == -1);
+
+    setup_case("sysfs-rounded-pair-rollback");
+    create_single_pack(1, 70, "Charging", 50, 70);
+    g_threshold_round = 1;
+    struct power_supply_limits actual, wanted = { .start_pct = 75, .end_pct = 77, .valid = POWER_LIMIT_START | POWER_LIMIT_END };
+    CHECK(power_supply_set_limits(NULL, "BAT0", &wanted, &actual) == 0 && actual.start_pct == 75 && actual.end_pct == 80);
+    wanted.start_pct = 85;
+    wanted.end_pct = 87;
+    g_threshold_fail_start = 85;
+    CHECK(power_supply_set_limits(NULL, "BAT0", &wanted, &actual) < 0 && actual.start_pct == 75 && actual.end_pct == 80);
+    return true;
+}
+
+static bool test_manual_without_pack_identity(void)
+{
+    const int64_t now = 1769817600LL;
+    const char *end = "charge_control_end_threshold";
+    struct bat_device pack[4];
+    struct bat_charge_slot_status ss;
+    setup_case("manual-no-identity");
+    create_single_pack(1, 70, "Charging", 50, 90);
+    case_unlink("sys/BAT0/serial_number");
+    case_mkd("sys/BAT1");
+    case_put_txt("sys/BAT1/type", "Battery\n");
+    case_put_txt("sys/BAT1/serial_number", "0\n");
+    case_put_txt("sys/BAT1/charge_control_end_threshold", "90\n");
+    case_put_txt("rc.conf", "battery_charge_adaptive=\"1\"\nbattery_charge_end=\"80\"\n");
+    CHECK(bat_scan_live(pack, 4, NULL) == 2);
+    for (int i = 0; i < 2; i++) CHECK(!bat_manual_charge_support(&pack[i]) && !strcmp(bat_charge_support(&pack[i]), "unsupported"));
+    set_clock(now, 100.0);
+    CHECK(record_snapshot(1) == 2);
+    for (int i = 0; i < 2; i++) {
+        long long actual;
+        CHECK(base_read_attr_ll(power_supply_root(), pack[i].name, end, &actual) == 0 && actual == 80);
+        CHECK(read_slot_status(pack[i].name, &ss, NULL) && !strcmp(ss.state, "unsupported"));
+    }
+    return true;
+}
+
 /* base/power-supply.c, the one AC reader: Mains, USB types and Wireless count unless
  * scope is Device; online 2 (USB-PD programmable) is online; an unreadable
  * online on a system input leaves the state unknown rather than offline. */
@@ -1851,6 +2172,10 @@ int main(void)
 
     run_test("manifest pin consistency: battery-model-pins.h matches battery-adaptive-manifest.json",
              test_manifest_pin_consistency);
+    run_test("embedded controller ioctl: protocol versions, precedence, verification and release", test_embedded_charge_protocol);
+    run_test("current limiting and fixed charging profiles: verification and baseline restoration", test_current_limit_and_fixed_profile);
+    run_test("stale charging owners, changed maximum, truthful full and rounded readback", test_charge_release_and_rounding);
+    run_test("manual thresholds on two packs with no usable serial, adaptive remains unsupported", test_manual_without_pack_identity);
     run_test("power_supply AC rules: USB-PD online 2, scope=Device excluded, unreadable online unknown",
              test_power_supply_ac_rules);
     run_test("model gate: missing, wrong size, wrong hash, symlink, parse fail, and valid fixture",

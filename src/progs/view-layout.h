@@ -43,8 +43,13 @@ struct vl_crop { double x0, y0, x1, y1; };
 /* Okular updateItemSize: rotate the normalized bounds, expand margins by
  * .04 * average dimension, clip, then enforce .5/.2 minimum dimensions. */
 struct vl_crop vl_crop_box(struct vl_crop box, int rotate, int margins);
-/* Lay out the pages, using full pages when crop is NULL. */
-void vl_layout_crop(const struct vl_params *p, int n, const float *pw, const float *ph,
+/* Leave headroom for viewport offsets, distances and overlay arithmetic. */
+#define VL_COORD_LIMIT (INT32_MAX / 4)
+/* The renderer does not accept a raster longer than this on either axis. */
+#define VL_RASTER_EDGE 1000000
+/* Lay out the pages, using full pages when crop is NULL. -1 if geometry
+ * would not fit or could not be allocated; the caller must discard items. */
+int vl_layout_crop(const struct vl_params *p, int n, const float *pw, const float *ph,
                     const struct vl_crop *crop, struct vl_item *items, int *full_w, int *full_h);
 
 struct vl_fit { int w; double width, page, automatic; };
@@ -63,10 +68,12 @@ void vl_item_to_point(int rotate, float pw, float ph, double z, double x, double
 int vl_item_at(int n, const struct vl_item *items, int x, int y, int nearest);
 
 /* A screen pixel (X, Y) to a page and its point: the document area starts
- * at (ax, ay) on the screen and shows the content from (sx, sy). The page,
- * or -1. And a page's point to the screen. */
+ * at (ax, ay) on the screen and shows the content from (sx, sy). page: the
+ * one hit, the nearest, or (a drag) a given one, clamped to its item. The
+ * page, or -1. And a page's point to the screen. */
+enum { PAGE_HIT = -2, PAGE_NEAREST = -1 };
 int vl_screen_to_page(const struct vl_params *p, int n, const struct vl_item *items, const float *pw,
-                      const float *ph, int ax, int ay, int sx, int sy, int X, int Y, int nearest,
+                      const float *ph, int ax, int ay, int sx, int sy, int X, int Y, int page,
                       double *px, double *py);
 void vl_page_to_screen(const struct vl_params *p, const struct vl_item *it, float pw, float ph, int ax, int ay,
                        int sx, int sy, double px, double py, double *X, double *Y);

@@ -146,7 +146,7 @@ static void file_io(void)
         char **got;
         size_t count;
         int got_cut;
-        assert(clipboard_get_files(&got, &count, &got_cut) == CLIPBOARD_OK && count == 2 && got_cut == cut);
+        assert(clipboard_get_files_tracked(&got, &count, &got_cut, NULL) == CLIPBOARD_OK && count == 2 && got_cut == cut);
         for (size_t i = 0; i < count; i++) { assert(!strcmp(got[i], paths[i])); free(got[i]); }
         free(got);
     }
@@ -201,6 +201,16 @@ int main(int argc, char **argv)
     const char text[] = "中文 🌍\n";
     assert(clipboard_set(0, text, sizeof text - 1) == CLIPBOARD_OK);
     text_is(text, sizeof text - 1, 0);
+    /* Consecutive raw reads without lseek must each get an independent OFD at offset 0. */
+    for (int pass = 0; pass < 2; pass++) {
+        int rfd = -1;
+        size_t rsize = 0;
+        char rbuf[64] = { 0 };
+        assert(clipboard_get(0, &rfd, &rsize) == CLIPBOARD_OK && rfd >= 0 && rsize == sizeof text - 1);
+        assert(read(rfd, rbuf, sizeof rbuf) == (ssize_t)(sizeof text - 1) && !memcmp(rbuf, text, sizeof text - 1));
+        close(rfd);
+    }
+    puts("PASS consecutive CLIPBOARD_GET calls receive independent read-only OFDs at offset 0");
     assert(clipboard_set(1, "primary", 7) == CLIPBOARD_OK);
     text_is(text, sizeof text - 1, 0);
     text_is("primary", 7, 1);

@@ -13,6 +13,8 @@
 #include <strings.h>
 
 #include "base.h"
+#include "config.h"
+#include "ui.h"
 #include "osk.h"
 #include "panel.h"
 
@@ -55,7 +57,8 @@ struct osk_key {
 };
 
 struct osk_row {
-    const struct osk_key *keys;
+    const struct osk_key *keys; /* fixed labels and actions, or prefix/suffix of chars */
+    const char *chars;          /* successive US symbol keys */
     int count;
     int indent; /* hundredths of 1u on each side */
 };
@@ -84,97 +87,32 @@ static const struct osk_key strip_keys[] = {
 };
 #define STRIP_COUNT ((int)(sizeof strip_keys / sizeof strip_keys[0]))
 
-/* Layer 0: OSK_LAYER_ALPHA */
-static const struct osk_key alpha_r0[] = {
-    { "q", K_CHAR, 0, 100, KEY_Q, 'q', 0 }, { "w", K_CHAR, 0, 100, KEY_W, 'w', 0 },
-    { "e", K_CHAR, 0, 100, KEY_E, 'e', 0 }, { "r", K_CHAR, 0, 100, KEY_R, 'r', 0 },
-    { "t", K_CHAR, 0, 100, KEY_T, 't', 0 }, { "y", K_CHAR, 0, 100, KEY_Y, 'y', 0 },
-    { "u", K_CHAR, 0, 100, KEY_U, 'u', 0 }, { "i", K_CHAR, 0, 100, KEY_I, 'i', 0 },
-    { "o", K_CHAR, 0, 100, KEY_O, 'o', 0 }, { "p", K_CHAR, 0, 100, KEY_P, 'p', 0 },
+/* Letter and symbol rows have ordinary unit-width keys. Only their edge
+ * controls have a different width; these pairs bracket the third row. */
+static const struct osk_key row_edges[][2] = {
+    [OSK_LAYER_ALPHA] = {
+        { "Shift", K_MOD, 0, 150, 0, 0, OSK_MOD_SHIFT },
+        { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
+    },
+    [OSK_LAYER_SYM] = {
+        { "#+", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM2 },
+        { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
+    },
+    [OSK_LAYER_SYM2] = {
+        { "123", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM },
+        { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
+    },
 };
-static const struct osk_key alpha_r1[] = {
-    { "a", K_CHAR, 0, 100, KEY_A, 'a', 0 }, { "s", K_CHAR, 0, 100, KEY_S, 's', 0 },
-    { "d", K_CHAR, 0, 100, KEY_D, 'd', 0 }, { "f", K_CHAR, 0, 100, KEY_F, 'f', 0 },
-    { "g", K_CHAR, 0, 100, KEY_G, 'g', 0 }, { "h", K_CHAR, 0, 100, KEY_H, 'h', 0 },
-    { "j", K_CHAR, 0, 100, KEY_J, 'j', 0 }, { "k", K_CHAR, 0, 100, KEY_K, 'k', 0 },
-    { "l", K_CHAR, 0, 100, KEY_L, 'l', 0 },
+static const struct osk_key bottom_switch[] = {
+    [OSK_LAYER_ALPHA] = { "123", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM },
+    [OSK_LAYER_SYM] = { "ABC", K_LAYER, 0, 150, 0, 0, OSK_LAYER_ALPHA },
 };
-static const struct osk_key alpha_r2[] = {
-    { "Shift", K_MOD,  0,            150, 0,             0,    OSK_MOD_SHIFT },
-    { "z",     K_CHAR, 0,            100, KEY_Z,         'z',  0 },
-    { "x",     K_CHAR, 0,            100, KEY_X,         'x',  0 },
-    { "c",     K_CHAR, 0,            100, KEY_C,         'c',  0 },
-    { "v",     K_CHAR, 0,            100, KEY_V,         'v',  0 },
-    { "b",     K_CHAR, 0,            100, KEY_B,         'b',  0 },
-    { "n",     K_CHAR, 0,            100, KEY_N,         'n',  0 },
-    { "m",     K_CHAR, 0,            100, KEY_M,         'm',  0 },
-    { "Bksp",  K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
-};
-static const struct osk_key alpha_r3[] = {
-    { "123",   K_LAYER, 0,            150, 0,         0,    OSK_LAYER_SYM },
-    { "IME",   K_IME,   0,            120, 0,         0,    OSK_ACT_IME_TOGGLE },
-    { ",",     K_CHAR,  0,            100, KEY_COMMA, ',',  0 },
-    { "Space", K_SPEC,  KFLAG_REPEAT, 360, KEY_SPACE, ' ',  0 },
-    { ".",     K_CHAR,  0,            100, KEY_DOT,   '.',  0 },
-    { "Enter", K_SPEC,  0,            170, KEY_ENTER, '\n', 0 },
-};
-
-/* Layer 1: OSK_LAYER_SYM, as the first symbol layer of Gboard and AOSP's
- * keyboard: digits, then the punctuation people type most (! ? @ ...). */
-static const struct osk_key sym_r0[] = {
-    { "1", K_CHAR, 0, 100, KEY_1, '1', 0 }, { "2", K_CHAR, 0, 100, KEY_2, '2', 0 },
-    { "3", K_CHAR, 0, 100, KEY_3, '3', 0 }, { "4", K_CHAR, 0, 100, KEY_4, '4', 0 },
-    { "5", K_CHAR, 0, 100, KEY_5, '5', 0 }, { "6", K_CHAR, 0, 100, KEY_6, '6', 0 },
-    { "7", K_CHAR, 0, 100, KEY_7, '7', 0 }, { "8", K_CHAR, 0, 100, KEY_8, '8', 0 },
-    { "9", K_CHAR, 0, 100, KEY_9, '9', 0 }, { "0", K_CHAR, 0, 100, KEY_0, '0', 0 },
-};
-static const struct osk_key sym_r1[] = {
-    { "@", K_CHAR, 0, 100, KEY_2,     '@', 0 }, { "#", K_CHAR, 0, 100, KEY_3,     '#', 0 },
-    { "$", K_CHAR, 0, 100, KEY_4,     '$', 0 }, { "_", K_CHAR, 0, 100, KEY_MINUS, '_', 0 },
-    { "&", K_CHAR, 0, 100, KEY_7,     '&', 0 }, { "-", K_CHAR, 0, 100, KEY_MINUS, '-', 0 },
-    { "+", K_CHAR, 0, 100, KEY_EQUAL, '+', 0 }, { "(", K_CHAR, 0, 100, KEY_9,     '(', 0 },
-    { ")", K_CHAR, 0, 100, KEY_0,     ')', 0 }, { "/", K_CHAR, 0, 100, KEY_SLASH, '/', 0 },
-};
-static const struct osk_key sym_r2[] = {
-    { "#+", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM2 },
-    { "*",  K_CHAR, 0, 100, KEY_8,          '*', 0 }, { "\"", K_CHAR, 0, 100, KEY_APOSTROPHE, '"',  0 },
-    { "'",  K_CHAR, 0, 100, KEY_APOSTROPHE, '\'', 0 }, { ":",  K_CHAR, 0, 100, KEY_SEMICOLON,  ':',  0 },
-    { ";",  K_CHAR, 0, 100, KEY_SEMICOLON,  ';', 0 }, { "!",  K_CHAR, 0, 100, KEY_1,          '!',  0 },
-    { "?",  K_CHAR, 0, 100, KEY_SLASH,      '?', 0 },
-    { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
-};
-static const struct osk_key sym_r3[] = {
-    { "ABC",   K_LAYER, 0,            150, 0,         0,    OSK_LAYER_ALPHA },
-    { "IME",   K_IME,   0,            120, 0,         0,    OSK_ACT_IME_TOGGLE },
-    { ",",     K_CHAR,  0,            100, KEY_COMMA, ',',  0 },
-    { "Space", K_SPEC,  KFLAG_REPEAT, 360, KEY_SPACE, ' ',  0 },
-    { ".",     K_CHAR,  0,            100, KEY_DOT,   '.',  0 },
-    { "Enter", K_SPEC,  0,            170, KEY_ENTER, '\n', 0 },
-};
-
-/* Layer 2: OSK_LAYER_SYM2: the rest of ASCII, the shifted digit row first as
- * on a hardware keyboard; the bottom row is the first symbol layer's. */
-static const struct osk_key sym2_r0[] = {
-    { "!", K_CHAR, 0, 100, KEY_1, '!', 0 }, { "@", K_CHAR, 0, 100, KEY_2, '@', 0 },
-    { "#", K_CHAR, 0, 100, KEY_3, '#', 0 }, { "$", K_CHAR, 0, 100, KEY_4, '$', 0 },
-    { "%", K_CHAR, 0, 100, KEY_5, '%', 0 }, { "^", K_CHAR, 0, 100, KEY_6, '^', 0 },
-    { "&", K_CHAR, 0, 100, KEY_7, '&', 0 }, { "*", K_CHAR, 0, 100, KEY_8, '*', 0 },
-    { "(", K_CHAR, 0, 100, KEY_9, '(', 0 }, { ")", K_CHAR, 0, 100, KEY_0, ')', 0 },
-};
-static const struct osk_key sym2_r1[] = {
-    { "`", K_CHAR, 0, 100, KEY_GRAVE,      '`', 0 }, { "~", K_CHAR, 0, 100, KEY_GRAVE,      '~', 0 },
-    { "-", K_CHAR, 0, 100, KEY_MINUS,      '-', 0 }, { "_", K_CHAR, 0, 100, KEY_MINUS,      '_', 0 },
-    { "=", K_CHAR, 0, 100, KEY_EQUAL,      '=', 0 }, { "+", K_CHAR, 0, 100, KEY_EQUAL,      '+', 0 },
-    { "[", K_CHAR, 0, 100, KEY_LEFTBRACE,  '[', 0 }, { "]", K_CHAR, 0, 100, KEY_RIGHTBRACE, ']', 0 },
-    { "{", K_CHAR, 0, 100, KEY_LEFTBRACE,  '{', 0 }, { "}", K_CHAR, 0, 100, KEY_RIGHTBRACE, '}', 0 },
-};
-static const struct osk_key sym2_r2[] = {
-    { "123", K_LAYER, 0, 150, 0, 0, OSK_LAYER_SYM },
-    { "\\", K_CHAR, 0, 100, KEY_BACKSLASH,  '\\', 0 }, { "|",  K_CHAR, 0, 100, KEY_BACKSLASH,  '|', 0 },
-    { "<",  K_CHAR, 0, 100, KEY_COMMA,      '<',  0 }, { ">",  K_CHAR, 0, 100, KEY_DOT,        '>', 0 },
-    { "'",  K_CHAR, 0, 100, KEY_APOSTROPHE, '\'', 0 }, { "\"", K_CHAR, 0, 100, KEY_APOSTROPHE, '"', 0 },
-    { "?",  K_CHAR, 0, 100, KEY_SLASH,      '?',  0 },
-    { "Bksp", K_SPEC, KFLAG_REPEAT, 150, KEY_BACKSPACE, '\b', 0 },
+static const struct osk_key bottom_keys[] = {
+    { "IME",   K_IME,  0,            120, 0,         0,    OSK_ACT_IME_TOGGLE },
+    { NULL,    K_CHAR, 0,            100, KEY_COMMA, ',',  0 },
+    { "Space", K_SPEC, KFLAG_REPEAT, 360, KEY_SPACE, ' ',  0 },
+    { NULL,    K_CHAR, 0,            100, KEY_DOT,   '.',  0 },
+    { "Enter", K_SPEC, 0,            170, KEY_ENTER, '\n', 0 },
 };
 
 /* Layer 3: OSK_LAYER_FN */
@@ -209,13 +147,40 @@ static const struct osk_key fn_r3[] = {
     { "PrtSc", K_SPEC,  0,            100, KEY_SYSRQ,    0,      0 },
 };
 
-#define ROW_DEF(arr, ind) { (arr), (int)(sizeof(arr) / sizeof((arr)[0])), (ind) }
+/* SYM and SYM2 follow Gboard/AOSP's common punctuation and the shifted
+ * hardware digit row, respectively, and share the same bottom row. */
 static const struct osk_row layers[4][4] = {
-    [OSK_LAYER_ALPHA] = { ROW_DEF(alpha_r0, 0), ROW_DEF(alpha_r1, 50), ROW_DEF(alpha_r2, 0), ROW_DEF(alpha_r3, 0) },
-    [OSK_LAYER_SYM]   = { ROW_DEF(sym_r0, 0),   ROW_DEF(sym_r1, 0),    ROW_DEF(sym_r2, 0),   ROW_DEF(sym_r3, 0)   },
-    [OSK_LAYER_SYM2]  = { ROW_DEF(sym2_r0, 0),  ROW_DEF(sym2_r1, 0),   ROW_DEF(sym2_r2, 0),  ROW_DEF(sym_r3, 0)   },
-    [OSK_LAYER_FN]    = { ROW_DEF(fn_r0, 0),    ROW_DEF(fn_r1, 0),     ROW_DEF(fn_r2, 0),    ROW_DEF(fn_r3, 0)    },
+    [OSK_LAYER_ALPHA] = {
+        { .chars = "qwertyuiop", .count = 10 }, { .chars = "asdfghjkl", .count = 9, .indent = 50 },
+        { .keys = row_edges[OSK_LAYER_ALPHA], .chars = "zxcvbnm", .count = 9 }, { .count = 6 },
+    },
+    [OSK_LAYER_SYM] = {
+        { .chars = "1234567890", .count = 10 }, { .chars = "@#$_&-+()/", .count = 10 },
+        { .keys = row_edges[OSK_LAYER_SYM], .chars = "*\"':;!?", .count = 9 }, { .count = 6 },
+    },
+    [OSK_LAYER_SYM2] = {
+        { .chars = "!@#$%^&*()", .count = 10 }, { .chars = "`~-_=+[]{}", .count = 10 },
+        { .keys = row_edges[OSK_LAYER_SYM2], .chars = "\\|<>'\"?", .count = 9 }, { .count = 6 },
+    },
+    [OSK_LAYER_FN] = {
+        { .keys = fn_r0, .count = sizeof fn_r0 / sizeof *fn_r0 },
+        { .keys = fn_r1, .count = sizeof fn_r1 / sizeof *fn_r1 },
+        { .keys = fn_r2, .count = sizeof fn_r2 / sizeof *fn_r2 },
+        { .keys = fn_r3, .count = sizeof fn_r3 / sizeof *fn_r3 },
+    },
 };
+
+static struct osk_key osk_main_key(const struct osk *osk, int row, int col)
+{
+    const struct osk_row *r = &layers[osk->layer][row];
+    if (!r->chars) {
+        if (r->keys) return r->keys[col];
+        return col ? bottom_keys[col - 1] : bottom_switch[osk->layer != OSK_LAYER_ALPHA];
+    }
+    if (r->keys && (!col || col == r->count - 1)) return r->keys[col != 0];
+    unsigned char ch = (unsigned char)r->chars[col - !!r->keys];
+    return (struct osk_key){ .type = K_CHAR, .key = ch, .weight = 100 };
+}
 
 static const char *const policy_names[] = {
     [OSK_POLICY_OFF]    = "off",
@@ -282,8 +247,10 @@ static const char *osk_key_label(const struct osk *osk, const struct osk_key *k,
 {
     if (k->type == K_IME) return osk->ime_label[0] ? osk->ime_label : "RAW";
     if (k->type == K_DOCK) return osk->dock ? _("Dock") : _("Float");
-    if (k->type == K_CHAR && k->key >= 'a' && k->key <= 'z' && (osk_effective_mods(osk) & KEYS_SHIFT)) {
-        tmp[0] = (char)(k->key - 'a' + 'A');
+    if (k->type == K_CHAR) {
+        int ch = k->key;
+        if (ch >= 'a' && ch <= 'z' && (osk_effective_mods(osk) & KEYS_SHIFT)) ch += 'A' - 'a';
+        tmp[0] = (char)ch;
         tmp[1] = '\0';
         return tmp;
     }
@@ -310,22 +277,6 @@ static int osk_row0_max_scroll(const struct osk *osk, int cand)
     int vp_w = cand ? (osk->cand_vp_x1 - osk->cand_vp_x0) : (osk->strip_vp_x1 - osk->strip_vp_x0);
     int cw = cand ? osk->cand_content_w : osk->strip_content_w;
     return cw > vp_w ? cw - vp_w : 0;
-}
-
-static int osk_set_scroll(struct osk *osk, int value, int from_pointer)
-{
-    int max = osk_row0_max_scroll(osk, 0);
-    if (!max) return 0;
-    if (from_pointer) {
-        int width = osk->strip_vp_x1 - osk->strip_vp_x0;
-        if (width <= 0) return 0;
-        value = (int)((int64_t)(value - osk->strip_vp_x0) * max / width);
-    }
-    value = base_clamp(value, 0, max);
-    if (value == osk->strip_scroll) return 0;
-    osk->strip_scroll = value;
-    osk->dirty = 1;
-    return 1;
 }
 
 static void osk_cand_measure(struct osk *osk)
@@ -357,93 +308,76 @@ static void osk_cand_measure(struct osk *osk)
 /* Keep at least one viewport of preloaded candidates ahead (and behind when
  * cand_base > 0) by sliding the inline OSK_CAND_WIN window without moving any
  * visible candidate on screen. */
-static void osk_cand_preload(struct osk *osk)
+static void osk_cand_slide(struct osk *osk, int dir, int vp_w)
 {
-    if (!osk || !osk->cand_fetch || osk->cand_h <= 0) return;
-    int vp_w = osk->cand_vp_x1 - osk->cand_vp_x0;
-    if (vp_w <= 0) return;
-
-    for (int tries = 0; tries < 8 && osk->cand_more &&
-                        osk->cand_content_w - (osk->cand_scroll + vp_w) < vp_w; tries++) {
-        int eff_scroll = osk->cand_scroll > 0 ? osk->cand_scroll : 0;
-        int max_drop_l = 0;
-        while (max_drop_l + 1 < osk->cand_n && osk->cand_x0[max_drop_l + 1] <= eff_scroll)
-            max_drop_l++;
-        int want = (OSK_CAND_WIN - osk->cand_n) + max_drop_l;
+    if (!osk->cand_fetch || osk->cand_h <= 0 || vp_w <= 0) return;
+    int left = dir < 0;
+    for (int tries = 0; tries < 8 && (left ? osk->cand_base > 0 && osk->cand_scroll < vp_w :
+             osk->cand_more && osk->cand_content_w - osk->cand_scroll - vp_w < vp_w); tries++) {
+        int visible = osk->cand_scroll > 0 ? osk->cand_scroll : 0;
+        int drop = 0, n = osk->cand_n;
+        if (left) {
+            while (drop < n && osk->cand_x0[n - 1 - drop] >= visible + vp_w) drop++;
+        } else {
+            while (drop + 1 < n && osk->cand_x0[drop + 1] <= visible) drop++;
+        }
+        int want = OSK_CAND_WIN - n + drop;
+        if (left && want > osk->cand_base) want = osk->cand_base;
         if (want > OSK_CAND_CHUNK) want = OSK_CAND_CHUNK;
         if (want <= 0) break;
 
         char tmp[OSK_CAND_CHUNK][48];
-        int more = 0;
-        int got = osk->cand_fetch(osk->cand_base + osk->cand_n, tmp, want, &more, osk->cand_fetch_arg);
+        int more = 0, start = osk->cand_base + (left ? -want : n);
+        int got = osk->cand_fetch(start, tmp, want, &more, osk->cand_fetch_arg);
+        if (left && got != want) break;
+        if (!left) osk->cand_more = got > 0 && more;
+        if (got <= 0) break;
         if (got > want) got = want;
-        if (got <= 0) { osk->cand_more = 0; break; }
-        osk->cand_more = more ? 1 : 0;
-
-        int drop = osk->cand_n + got - OSK_CAND_WIN;
-        if (drop > 0) {
-            int shift = osk->cand_x0[drop];
-            memmove(osk->cand_text, osk->cand_text + drop,
-                    (size_t)(osk->cand_n - drop) * sizeof osk->cand_text[0]);
-            osk->cand_base += drop;
-            osk->cand_n -= drop;
-            osk->cand_scroll -= shift;
-            for (int i = 0; i < OSK_SLOTS_MAX; i++) {
-                struct osk_slot *s = &osk->slots[i];
-                if (s->active && s->region == OSK_REG_CAND && s->key_idx >= 0)
-                    s->key_idx = s->key_idx >= drop ? s->key_idx - drop : -1;
+        drop = n + got > OSK_CAND_WIN ? n + got - OSK_CAND_WIN : 0;
+        int shift = left ? got : -drop;
+        if (left || drop) {
+            memmove(osk->cand_text + (left ? got : 0), osk->cand_text + (left ? 0 : drop),
+                    (size_t)(n - drop) * sizeof osk->cand_text[0]);
+        }
+        if (left && drop) osk->cand_more = 1;
+        if (!left && drop) osk->cand_scroll -= osk->cand_x0[drop];
+        osk->cand_base -= shift;
+        osk->cand_n = n - drop + got;
+        memcpy(osk->cand_text + (left ? 0 : n - drop), tmp, (size_t)got * sizeof osk->cand_text[0]);
+        for (int i = 0; shift && i < OSK_SLOTS_MAX; i++) {
+            struct osk_slot *s = &osk->slots[i];
+            if (s->active && s->region == OSK_REG_CAND && s->key_idx >= 0) {
+                int idx = s->key_idx + shift;
+                s->key_idx = idx >= 0 && idx < osk->cand_n ? idx : -1;
             }
         }
-        memcpy(osk->cand_text + osk->cand_n, tmp, (size_t)got * sizeof osk->cand_text[0]);
-        osk->cand_n += got;
         osk_cand_measure(osk);
-    }
-
-    for (int tries = 0; tries < 8 && osk->cand_base > 0 && osk->cand_scroll < vp_w; tries++) {
-        int right_vis = (osk->cand_scroll > 0 ? osk->cand_scroll : 0) + vp_w;
-        int max_drop_r = 0;
-        while (max_drop_r < osk->cand_n && osk->cand_x0[osk->cand_n - 1 - max_drop_r] >= right_vis)
-            max_drop_r++;
-        int want = (OSK_CAND_WIN - osk->cand_n) + max_drop_r;
-        if (want > osk->cand_base) want = osk->cand_base;
-        if (want > OSK_CAND_CHUNK) want = OSK_CAND_CHUNK;
-        if (want <= 0) break;
-
-        char tmp[OSK_CAND_CHUNK][48];
-        int dummy = 0, new_base = osk->cand_base - want;
-        int got = osk->cand_fetch(new_base, tmp, want, &dummy, osk->cand_fetch_arg);
-        if (got != want) break;
-
-        int drop_r = osk->cand_n + got - OSK_CAND_WIN;
-        if (drop_r > 0) {
-            osk->cand_n -= drop_r;
-            osk->cand_more = 1;
-        }
-        memmove(osk->cand_text + got, osk->cand_text, (size_t)osk->cand_n * sizeof osk->cand_text[0]);
-        memcpy(osk->cand_text, tmp, (size_t)got * sizeof osk->cand_text[0]);
-        osk->cand_base = new_base;
-        osk->cand_n += got;
-        for (int i = 0; i < OSK_SLOTS_MAX; i++) {
-            struct osk_slot *s = &osk->slots[i];
-            if (s->active && s->region == OSK_REG_CAND && s->key_idx >= 0)
-                s->key_idx = s->key_idx + got < osk->cand_n ? s->key_idx + got : -1;
-        }
-        osk_cand_measure(osk);
-        osk->cand_scroll += osk->cand_x0[got];
+        if (left) osk->cand_scroll += osk->cand_x0[got];
     }
 }
 
-static int osk_cand_scroll_by(struct osk *osk, int delta)
+static int osk_set_scroll(struct osk *osk, int cand, int value)
 {
-    if (!osk || osk->cand_h <= 0 || osk->cand_n <= 0 || delta == 0) return 0;
-    int old_base = osk->cand_base, old_scroll = osk->cand_scroll;
-    osk->cand_scroll += delta;
-    osk_cand_preload(osk);
-    int max = osk_row0_max_scroll(osk, 1);
-    osk->cand_scroll = base_clamp(osk->cand_scroll, 0, max);
-    if (osk->cand_base == old_base && osk->cand_scroll == old_scroll) return 0;
+    int *scroll = cand ? &osk->cand_scroll : &osk->strip_scroll;
+    int old_scroll = *scroll, old_base = osk->cand_base;
+    *scroll = value;
+    if (cand) {
+        int vp_w = osk->cand_vp_x1 - osk->cand_vp_x0;
+        osk_cand_slide(osk, 1, vp_w);
+        osk_cand_slide(osk, -1, vp_w);
+    }
+    *scroll = base_clamp(*scroll, 0, osk_row0_max_scroll(osk, cand));
+    if (*scroll == old_scroll && osk->cand_base == old_base) return 0;
     osk->dirty = 1;
     return 1;
+}
+
+/* Scroll the accessory strip to pointer position x on its scrollbar. */
+static int osk_scroll_to(struct osk *osk, int x)
+{
+    int width = osk->strip_vp_x1 - osk->strip_vp_x0;
+    if (width <= 0) return 0;
+    return osk_set_scroll(osk, 0, (int)((int64_t)(x - osk->strip_vp_x0) * osk_row0_max_scroll(osk, 0) / width));
 }
 
 static void osk_layout_update(struct osk *osk)
@@ -454,19 +388,11 @@ static void osk_layout_update(struct osk *osk)
     memset(osk->strip_x0, 0, sizeof osk->strip_x0);
     memset(osk->strip_x1, 0, sizeof osk->strip_x1);
     osk->pin_x0[0] = osk->pin_x0[1] = osk->pin_x1[0] = osk->pin_x1[1] = 0;
+    osk->row_h = osk->cand_h = osk->pinned_w = 0;
+    osk->strip_content_w = osk->strip_vp_x0 = osk->strip_vp_x1 = osk->strip_nav_w = osk->strip_sb_h = 0;
+    osk->cand_content_w = osk->cand_vp_x0 = osk->cand_vp_x1 = osk->cand_pre_x0 = osk->cand_pre_x1 = 0;
     if (osk->vis == OSK_HIDDEN || osk->width <= 0 || osk->height <= 0) {
-        osk->row_h = 0;
-        osk->cand_h = 0;
-        osk->pinned_w = 0;
-        osk->strip_content_w = 0;
-        osk->strip_vp_x0 = osk->strip_vp_x1 = 0;
-        osk->strip_nav_w = 0;
-        osk->strip_sb_h = 0;
-        osk->strip_scroll = 0;
-        osk->cand_scroll = 0;
-        osk->cand_content_w = 0;
-        osk->cand_vp_x0 = osk->cand_vp_x1 = 0;
-        osk->cand_pre_x0 = osk->cand_pre_x1 = 0;
+        osk->strip_scroll = osk->cand_scroll = 0;
         return;
     }
 
@@ -539,14 +465,10 @@ static void osk_layout_update(struct osk *osk)
         osk->strip_sb_h = (osk->strip_content_w > osk->strip_vp_x1 - osk->strip_vp_x0) ? sb_h : 0;
     }
 
-    int max_scroll = osk_row0_max_scroll(osk, 0);
-    osk->strip_scroll = base_clamp(osk->strip_scroll, 0, max_scroll);
+    osk_set_scroll(osk, 0, osk->strip_scroll);
 
     if (!has_cand) {
         osk->cand_scroll = 0;
-        osk->cand_content_w = 0;
-        osk->cand_vp_x0 = osk->cand_vp_x1 = 0;
-        osk->cand_pre_x0 = osk->cand_pre_x1 = 0;
         return;
     }
 
@@ -575,15 +497,12 @@ static void osk_layout_update(struct osk *osk)
     }
 
     if (n == 0) {
-        osk->cand_content_w = 0;
         osk->cand_scroll = 0;
         return;
     }
 
     osk_cand_measure(osk);
-    osk_cand_preload(osk);
-    int cand_max = osk_row0_max_scroll(osk, 1);
-    osk->cand_scroll = base_clamp(osk->cand_scroll, 0, cand_max);
+    osk_set_scroll(osk, 1, osk->cand_scroll);
 }
 
 static void osk_rect(const struct osk *osk, int region, int key_idx,
@@ -626,12 +545,13 @@ static void osk_rect(const struct osk *osk, int region, int key_idx,
         int total = 2 * r->indent;
         int before = r->indent;
         for (int i = 0; i < r->count; i++) {
-            if (i < col) before += r->keys[i].weight;
-            total += r->keys[i].weight;
+            int weight = osk_main_key(osk, row, i).weight;
+            if (i < col) before += weight;
+            total += weight;
         }
         int inner_w = osk->width - 2 * pad;
         if (inner_w < 1) inner_w = 1;
-        int after = before + r->keys[col].weight;
+        int after = before + osk_main_key(osk, row, col).weight;
         int lx0 = pad + (before * inner_w) / total + (col > 0 ? gap / 2 : 0);
         int lx1 = pad + (after * inner_w) / total - (col + 1 < r->count ? (gap - gap / 2) : 0);
         if (lx1 < lx0) lx1 = lx0;
@@ -646,17 +566,19 @@ static void osk_rect(const struct osk *osk, int region, int key_idx,
     if (y1) *y1 = top + height;
 }
 
-static const struct osk_key *osk_key_for(const struct osk *osk, int region, int key_idx)
+static int osk_key_for(const struct osk *osk, int region, int key_idx, struct osk_key *out)
 {
-    if (region == OSK_REG_STRIP)
-        return (key_idx >= 0 && key_idx < STRIP_COUNT) ? &strip_keys[key_idx] : NULL;
-    if (region == OSK_REG_MAIN) {
-        int r = key_idx >> 4;
-        int c = key_idx & 0xF;
-        if (r >= 0 && r < 4 && c >= 0 && c < layers[osk->layer][r].count)
-            return &layers[osk->layer][r].keys[c];
+    if (region == OSK_REG_STRIP && key_idx >= 0 && key_idx < STRIP_COUNT) {
+        *out = strip_keys[key_idx];
+        return 1;
     }
-    return NULL;
+    if (region == OSK_REG_MAIN && key_idx >= 0 && key_idx < 64) {
+        int row = key_idx >> 4, col = key_idx & 0xf;
+        if (col >= layers[osk->layer][row].count) return 0;
+        *out = osk_main_key(osk, row, col);
+        return 1;
+    }
+    return 0;
 }
 
 static void osk_build_event(struct osk *osk, const struct osk_key *k, struct osk_event *ev)
@@ -671,31 +593,20 @@ static void osk_build_event(struct osk *osk, const struct osk_key *k, struct osk
 
     switch (k->type) {
     case K_CHAR: {
-        int ch = k->key;
-        if (ch >= 'a' && ch <= 'z') {
+        int ch = k->key, letter = ch >= 'a' && ch <= 'z';
+        ev->code = k->code;
+        for (int i = 1; !ev->code && i < KEYS_US_CHARS; i++)
+            if (keys_us_chars[0][i] == ch || keys_us_chars[1][i] == ch) ev->code = i;
+        ev->key = ch;
+        if (letter || (mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
             ev->kind = OSK_EV_KEY;
-            ev->code = k->code;
             ev->mods = mods;
-            if (mods & KEYS_CTRL) ev->key = ch - 'a' + 1;
-            else if (mods & KEYS_SHIFT) ev->key = ch - 'a' + 'A';
-            else ev->key = ch;
-        } else if (mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) {
-            ev->kind = OSK_EV_KEY;
-            ev->code = k->code;
-            ev->mods = mods;
-            if ((mods & KEYS_CTRL) && !(mods & (KEYS_ALT | KEYS_SHIFT)) && ch >= '0' && ch <= '9') {
-                ev->key = K_CTRL_0 + (ch - '0');
-            } else if ((mods & KEYS_CTRL) && ch >= '[' && ch <= '_') {
-                ev->key = ch & 0x1F;
-            } else {
-                ev->key = ch;
-            }
+            int translated = keys_sym_to_key((uint32_t)ch, 0, mods);
+            if (translated) ev->key = translated;
+            else if (letter && (mods & KEYS_SHIFT)) ev->key = ch - 'a' + 'A';
         } else {
             ev->kind = OSK_EV_TEXT;
-            ev->code = k->code;
-            ev->key = (unsigned char)ch;
             ev->text[0] = (char)ch;
-            ev->text[1] = '\0';
         }
         break;
     }
@@ -711,8 +622,7 @@ static void osk_build_event(struct osk *osk, const struct osk_key *k, struct osk
         ev->action = (enum osk_action)k->arg;
         break;
     case K_DOCK:
-        osk->dock = !osk->dock;
-        osk_layout_update(osk);
+        osk_set_dock(osk, !osk->dock);
         ev->kind = OSK_EV_ACTION;
         ev->action = OSK_ACT_DOCK_TOGGLE;
         ev->arg = osk->dock;
@@ -782,6 +692,37 @@ void osk_set_row_height(struct osk *osk, int row_px)
         osk->dirty = 1;
         osk_layout_update(osk);
     }
+}
+
+int osk_load_rc(struct osk *osk, enum osk_policy *policy_out)
+{
+    char policy[32] = "tablet", dock[32] = "1", height[32] = "";
+    struct conf_field fields[] = {
+        { "osk", policy, sizeof policy, 0 }, { "osk_dock", dock, sizeof dock, 0 },
+        { "osk_height", height, sizeof height, 0 },
+    };
+    int r = rc_read_fields(fields, sizeof fields / sizeof *fields);
+    if (policy_out) *policy_out = osk_policy_parse(policy);
+    osk_set_dock(osk, strcmp(dock, "0") && strcmp(dock, "float"));
+    long row_px = strtol(height, NULL, 10);
+    osk_set_row_height(osk, row_px <= 0 ? 0 : row_px > OSK_ROW_HEIGHT_MAX ? OSK_ROW_HEIGHT_MAX : (int)row_px);
+    return r;
+}
+
+int osk_has_slot(const struct osk *osk, int32_t id)
+{
+    for (int i = 0; osk && i < OSK_SLOTS_MAX; i++)
+        if (osk->slots[i].active && osk->slots[i].id == id) return 1;
+    return 0;
+}
+
+int osk_action_to_syskey(enum osk_action act)
+{
+    static const int keys[] = {
+        [OSK_ACT_VOL_DOWN] = K_VOL_DOWN, [OSK_ACT_VOL_MUTE] = K_VOL_MUTE, [OSK_ACT_VOL_UP] = K_VOL_UP,
+        [OSK_ACT_MIC_MUTE] = K_MIC_MUTE, [OSK_ACT_BRI_DOWN] = K_BRI_DOWN, [OSK_ACT_BRI_UP] = K_BRI_UP,
+    };
+    return (unsigned)act < sizeof keys / sizeof *keys ? keys[act] : 0;
 }
 
 int osk_text_input(struct osk *osk, int active, enum osk_policy policy, int tablet_on)
@@ -895,9 +836,9 @@ void osk_set_ime(struct osk *osk, const char *mode_label, const struct ime_menu 
     if (global_hi >= osk->cand_base && global_hi < osk->cand_base + osk->cand_n) {
         int vp_w = osk->cand_vp_x1 - osk->cand_vp_x0, hi = global_hi - osk->cand_base;
         if (osk->cand_x0[hi] < osk->cand_scroll)
-            osk_cand_scroll_by(osk, osk->cand_x0[hi] - osk->cand_scroll);
+            osk_set_scroll(osk, 1, osk->cand_x0[hi]);
         else if (vp_w > 0 && osk->cand_x1[hi] > osk->cand_scroll + vp_w)
-            osk_cand_scroll_by(osk, osk->cand_x1[hi] - (osk->cand_scroll + vp_w));
+            osk_set_scroll(osk, 1, osk->cand_x1[hi] - vp_w);
     }
 }
 
@@ -973,10 +914,12 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
         if (key_idx == 0) vis_changed = osk_set_visibility(osk, osk->vis == OSK_FULL ? OSK_VIS_COLLAPSE : OSK_VIS_EXPAND);
         else if (key_idx == 1) vis_changed = osk_set_visibility(osk, OSK_VIS_HIDE);
     } else {
-        const struct osk_key *k = osk_key_for(osk, region, key_idx);
-        if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
+        struct osk_key key;
+        if (!osk_key_for(osk, region, key_idx, &key)) return;
+        const struct osk_key *k = &key;
+        if (k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
             osk->mod_state[k->arg] = (uint8_t)((osk->mod_state[k->arg] + 1) % 3);
-        } else if (k && k->type == K_LAYER) {
+        } else if (k->type == K_LAYER) {
             if (k->arg < 0) {
                 if (osk->vis == OSK_BAR) {
                     osk->layer = OSK_LAYER_FN;
@@ -987,7 +930,7 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
             } else {
                 osk->layer = (enum osk_layer)k->arg;
             }
-        } else if (k) {
+        } else {
             struct osk_event ev;
             osk_build_event(osk, k, &ev);
             if (k->type == K_CHAR || k->type == K_SPEC) osk_consume_armed(osk);
@@ -1039,7 +982,7 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
             else if (!cand && !in_view && osk->strip_nav_w > 0 && y < pad + key_h) { region = OSK_REG_STRIP_NAV; count = 2; }
             else if (in_view) {
                 if (!cand && osk->strip_sb_h > 0 && osk_row0_max_scroll(osk, 0) > 0 && y >= pad + key_h) {
-                    osk_set_scroll(osk, x, 1);
+                    osk_scroll_to(osk, x);
                     region = OSK_REG_STRIP_NAV; key_idx = 2;
                 } else {
                     region = cand ? OSK_REG_CAND : OSK_REG_STRIP;
@@ -1062,12 +1005,12 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
         if (key_idx < 0 && region != OSK_REG_STRIP && region != OSK_REG_CAND) return changed;
         *s = (struct osk_slot){ .active = 1, .id = id, .start_x = x, .cur_x = x, .start_y = y,
                                 .region = region, .key_idx = key_idx, .armed = key_idx >= 0, .mod_idx = -1 };
-        if (s->armed) {
-            const struct osk_key *k = osk_key_for(osk, region, key_idx);
-            if (k && k->type == K_MOD && k->arg >= 0 && k->arg < OSK_MOD_COUNT) {
-                s->mod_idx = k->arg;
-                osk->mod_held[k->arg]++;
-            } else if (k && (k->flags & KFLAG_REPEAT)) {
+        struct osk_key key;
+        if (s->armed && osk_key_for(osk, region, key_idx, &key)) {
+            if (key.type == K_MOD && key.arg >= 0 && key.arg < OSK_MOD_COUNT) {
+                s->mod_idx = key.arg;
+                osk->mod_held[key.arg]++;
+            } else if (key.flags & KFLAG_REPEAT) {
                 s->next_ms = (now_ms < 0 ? 0 : now_ms) + OSK_REPEAT_DELAY_MS;
             }
         }
@@ -1079,7 +1022,7 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
         int dx_prev = x - slot->cur_x, dx_tot = x - slot->start_x, dy_tot = y - slot->start_y;
         slot->cur_x = x;
         int slop = px_scale(OSK_SLOP_LOGICAL_PX, osk->scale120);
-        if (slot->region == OSK_REG_STRIP_NAV && slot->key_idx == 2) return osk_set_scroll(osk, x, 1);
+        if (slot->region == OSK_REG_STRIP_NAV && slot->key_idx == 2) return osk_scroll_to(osk, x);
         if ((slot->region == OSK_REG_STRIP || slot->region == OSK_REG_CAND) &&
             (slot->scrolling || abs(dx_tot) > slop)) {
             int cand = slot->region == OSK_REG_CAND;
@@ -1089,8 +1032,8 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
                 release_slot_mod(osk, slot);
                 osk->dirty = 1;
             }
-            int moved = cand ? osk_cand_scroll_by(osk, delta)
-                             : osk_set_scroll(osk, osk->strip_scroll + delta, 0);
+            int moved = delta && (!cand || (osk->cand_h > 0 && osk->cand_n > 0)) &&
+                osk_set_scroll(osk, cand, (cand ? osk->cand_scroll : osk->strip_scroll) + delta);
             return moved || entered;
         }
         if (slot->armed && (abs(dx_tot) > slop || abs(dy_tot) > slop)) {
@@ -1148,8 +1091,9 @@ int osk_scroll_strip(struct osk *osk, int delta_px)
 {
     if (!osk || osk->vis == OSK_HIDDEN || delta_px == 0) return 0;
     if (osk->row_h <= 0 && osk->width > 0 && osk->height > 0) osk_layout_update(osk);
-    if (osk->cand_h > 0) return osk_cand_scroll_by(osk, delta_px);
-    return osk_set_scroll(osk, osk->strip_scroll + delta_px, 0);
+    int cand = osk->cand_h > 0;
+    if (cand && !osk->cand_n) return 0;
+    return osk_set_scroll(osk, cand, (cand ? osk->cand_scroll : osk->strip_scroll) + delta_px);
 }
 
 int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg)
@@ -1159,13 +1103,13 @@ int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg)
     for (int i = 0; i < OSK_SLOTS_MAX; i++) {
         struct osk_slot *s = &osk->slots[i];
         if (!s->active || !s->armed || s->next_ms <= 0 || now_ms < s->next_ms) continue;
-        const struct osk_key *k = osk_key_for(osk, s->region, s->key_idx);
-        if (!k || !(k->flags & KFLAG_REPEAT)) {
+        struct osk_key key;
+        if (!osk_key_for(osk, s->region, s->key_idx, &key) || !(key.flags & KFLAG_REPEAT)) {
             s->next_ms = 0;
             continue;
         }
         if (!s->fired) {
-            osk_build_event(osk, k, &s->repeat_ev);
+            osk_build_event(osk, &key, &s->repeat_ev);
             s->repeat_ev.repeat = 1;
             s->fired = 1;
         }
@@ -1213,21 +1157,14 @@ static void draw_keycap(uint32_t *px, int w, int h, int stride,
 {
     if (bw <= 0 || bh <= 0) return;
     panel_fill(px, w, h, stride, x0, y0, bw, bh, bg);
-    const struct { int inset, t; uint32_t col; } frames[2] = {
-        { 0, border_px, border },
-        { 1, 2, lock_frame },
-    };
-    int nf = (locked && bw > 6 && bh > 8) ? 2 : 1;
-    for (int i = 0; i < nf; i++) {
-        int fx = x0 + frames[i].inset, fy = y0 + frames[i].inset;
-        int fbw = bw - 2 * frames[i].inset, fbh = bh - 2 * frames[i].inset;
-        int t = frames[i].t;
-        if (2 * t > fbw) t = fbw / 2;
-        if (2 * t > fbh) t = fbh / 2;
-        if (t <= 0) continue;
-        panel_outline(px, w, h, stride, fx, fy, fbw, fbh, t, frames[i].col);
+    int t = border_px;
+    if (2 * t > bw) t = bw / 2;
+    if (2 * t > bh) t = bh / 2;
+    if (t > 0) panel_outline(px, w, h, stride, x0, y0, bw, bh, t, border);
+    if (locked && bw > 6 && bh > 8) {
+        panel_outline(px, w, h, stride, x0 + 1, y0 + 1, bw - 2, bh - 2, 2, lock_frame);
+        panel_fill(px, w, h, stride, x0 + 4, y0 + bh - 5, bw - 8, 3, lock_frame);
     }
-    if (nf == 2) panel_fill(px, w, h, stride, x0 + 4, y0 + bh - 5, bw - 8, 3, lock_frame);
     if (icon != PANEL_ICON_NONE) {
         panel_icon(px, w, h, stride, x0, y0, bw, bh, icon, fg);
     } else if (f && label && label[0]) {
@@ -1311,7 +1248,6 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
     const struct panel_font *font = osk_pick_font(osk->row_h, 55, 0);
     const struct panel_font *font_b = osk_pick_font(osk->row_h, 55, 1);
     const struct panel_font *sfont = osk_pick_font(osk->row_h, 42, 0);
-    const struct panel_font *sfont_b = osk_pick_font(osk->row_h, 42, 1);
 
     /* Background and top separator */
     panel_fill(dst, draw_w, draw_h, stride, 0, 0, draw_w, draw_h, pal.bg);
@@ -1322,74 +1258,66 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
     int strip_end = draw_w - osk->pinned_w;
     if (strip_end < 0) strip_end = 0;
 
-    if (osk->cand_h > 0) {
-        const struct panel_font *cf = osk_pick_font(osk->cand_h, 55, 0);
-        int cfh = 0;
-        panel_font_size(cf, &(int){0}, &cfh);
-        if (strip_end > 0)
-            panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, strip_end, osk->cand_h, pal.surface);
-        int vp_x0 = osk->cand_vp_x0 < strip_end ? osk->cand_vp_x0 : strip_end;
-        int vp_x1 = osk->cand_vp_x1 < strip_end ? osk->cand_vp_x1 : strip_end;
-        for (int i = 0; i < osk->cand_n; i++) {
-            if (osk->cand_x1[i] <= osk->cand_x0[i]) continue;
-            int bx0, bx1;
-            osk_rect(osk, OSK_REG_CAND, i, &bx0, NULL, &bx1, NULL);
-            if (bx1 <= vp_x0 || bx0 >= vp_x1) continue;
-            int pr = slot_pressing(osk, OSK_REG_CAND, i);
-            int hi = osk->cand_highlighted >= 0 && osk->cand_base + i == osk->cand_highlighted;
-            draw_keycap(dst, vp_x1, draw_h, stride, bx0, strip_y0, bx1 - bx0, osk->cand_h,
-                        osk->cand_text[i], PANEL_ICON_NONE,
-                        pr || hi ? pal.sel : pal.key, pal.fg,
-                        pal.border, 1, 0, 0, cf);
+    int cand = osk->cand_h > 0;
+    int cap = cand ? strip_end : draw_w;
+    int vp_x0 = base_clamp(cand ? osk->cand_vp_x0 : osk->strip_vp_x0, 0, cap);
+    int vp_x1 = base_clamp(cand ? osk->cand_vp_x1 : osk->strip_vp_x1, 0, cap);
+    int key_h = cand ? osk->cand_h : osk_strip_key_h(osk);
+    int region = cand ? OSK_REG_CAND : OSK_REG_STRIP;
+    int count = cand ? osk->cand_n : STRIP_COUNT;
+    uint32_t strip_bg = cand ? pal.surface : pal.bg;
+    if (cand && strip_end > 0)
+        panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, strip_end, osk->row_h, strip_bg);
+    for (int i = 0; i < count; i++) {
+        int bx0, bx1;
+        osk_rect(osk, region, i, &bx0, NULL, &bx1, NULL);
+        if (bx1 <= vp_x0 || bx0 >= vp_x1) continue;
+        if (!cand) {
+            draw_osk_key(osk, dst, vp_x1, draw_h, stride, region, i,
+                         bx0, strip_y0, bx1 - bx0, key_h, &strip_keys[i], &pal, sfont);
+        } else {
+            int selected = slot_pressing(osk, region, i) || osk->cand_base + i == osk->cand_highlighted;
+            draw_keycap(dst, vp_x1, draw_h, stride, bx0, strip_y0, bx1 - bx0, key_h,
+                        osk->cand_text[i], PANEL_ICON_NONE, selected ? pal.sel : pal.key, pal.fg,
+                        pal.border, 1, 0, 0, font);
         }
-        /* Mask outside candidate viewport so scrolled candidates clip cleanly behind preedit. */
-        if (vp_x0 > 0) panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, vp_x0, osk->cand_h, pal.surface);
-        if (vp_x1 < strip_end)
-            panel_fill(dst, draw_w, draw_h, stride, vp_x1, strip_y0, strip_end - vp_x1, osk->cand_h, pal.surface);
+    }
+    /* Mask scrolled keys outside the viewport, before the controls and preedit. */
+    if (vp_x0 > 0) panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, vp_x0, osk->row_h, strip_bg);
+    if (vp_x1 < strip_end)
+        panel_fill(dst, draw_w, draw_h, stride, vp_x1, strip_y0, strip_end - vp_x1, osk->row_h, strip_bg);
 
+    if (cand) {
         int pre_x0 = osk->cand_pre_x0 < strip_end ? osk->cand_pre_x0 : strip_end;
         int pre_x1 = osk->cand_pre_x1 < strip_end ? osk->cand_pre_x1 : strip_end;
         if (osk->cand_n > 0 && pre_x0 > vp_x0 && pre_x0 < strip_end)
             panel_fill(dst, draw_w, draw_h, stride, pre_x0, strip_y0 + 4, 1, osk->cand_h - 8, pal.border);
         int pre_avail = pre_x1 - pre_x0 - 2 * gap;
-        if (cf && osk->cand_preedit[0] && pre_avail > 0) {
+        if (font && osk->cand_preedit[0] && pre_avail > 0) {
+            int cfh;
+            panel_font_size(font, &(int){0}, &cfh);
             char pfit[sizeof osk->cand_preedit];
             const char *src = osk->cand_preedit;
-            int pw = panel_text_width(src, cf);
+            int pw = panel_text_width(src, font);
             if (pw > pre_avail) {
-                int ell_w = panel_text_width("..", cf);
+                int ell_w = panel_text_width("..", font);
                 if (ell_w > 0 && ell_w < pre_avail) {
                     const uint8_t *p = (const uint8_t *)src, *end = p + strlen(src);
-                    while (p < end && panel_text_width((const char *)p, cf) + ell_w > pre_avail)
+                    while (p < end && panel_text_width((const char *)p, font) + ell_w > pre_avail)
                         (void)base_utf8_decode(&p, end);
                     snprintf(pfit, sizeof pfit, "..%s", (const char *)p);
                 } else {
-                    panel_text_fit(pfit, sizeof pfit, src, pre_avail, cf);
+                    panel_text_fit(pfit, sizeof pfit, src, pre_avail, font);
                 }
                 src = pfit;
-                pw = panel_text_width(src, cf);
+                pw = panel_text_width(src, font);
             }
             int tx = pre_x1 - gap - pw;
             if (tx < pre_x0 + gap) tx = pre_x0 + gap;
             panel_text(dst, pre_x1, draw_h, stride, tx, strip_y0 + (osk->cand_h - cfh) / 2,
-                       src, pal.dim, pal.surface, cf);
+                       src, pal.dim, pal.surface, font);
         }
     } else {
-        int vp_x0 = osk->strip_vp_x0 < draw_w ? osk->strip_vp_x0 : draw_w;
-        int vp_x1 = osk->strip_vp_x1 < draw_w ? osk->strip_vp_x1 : draw_w;
-        int key_h = osk_strip_key_h(osk);
-
-        for (int i = 0; i < STRIP_COUNT; i++) {
-            int bx0, bx1;
-            osk_rect(osk, OSK_REG_STRIP, i, &bx0, NULL, &bx1, NULL);
-            if (bx1 <= vp_x0 || bx0 >= vp_x1) continue;
-            draw_osk_key(osk, dst, vp_x1, draw_h, stride, OSK_REG_STRIP, i,
-                         bx0, strip_y0, bx1 - bx0, key_h, &strip_keys[i], &pal, sfont);
-        }
-        /* Mask left and right of strip viewport before painting nav arrows and pinned buttons */
-        if (vp_x0 > 0) panel_fill(dst, draw_w, draw_h, stride, 0, strip_y0, vp_x0, osk->row_h, pal.bg);
-        if (vp_x1 < strip_end) panel_fill(dst, draw_w, draw_h, stride, vp_x1, strip_y0, strip_end - vp_x1, osk->row_h, pal.bg);
-
         int max_scroll = osk_row0_max_scroll(osk, 0);
         if (osk->strip_nav_w > 0) {
             static const enum panel_icon nav_icon[2] = { PANEL_ICON_CHEVRON_LEFT, PANEL_ICON_CHEVRON_RIGHT };
@@ -1400,7 +1328,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
                 int pr = slot_pressing(osk, OSK_REG_STRIP_NAV, i);
                 draw_keycap(dst, draw_w, draw_h, stride, nx0, strip_y0, nx1 - nx0, key_h,
                             NULL, nav_icon[i], pr ? pal.sel : pal.key_alt, nav_on[i] ? pal.fg : pal.dim,
-                            pal.border, 1, 0, 0, sfont_b ? sfont_b : sfont);
+                            pal.border, 1, 0, 0, NULL);
             }
         }
         /* Horizontal scrollbar track + proportional thumb when accessory strip overflows */
@@ -1408,11 +1336,9 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
         if (osk->strip_sb_h > 0 && max_scroll > 0 && vp_w > 4 && osk->strip_content_w > 0) {
             int sb_y = strip_y0 + osk->row_h - osk->strip_sb_h;
             panel_fill(dst, draw_w, draw_h, stride, vp_x0, sb_y, vp_w, osk->strip_sb_h, pal.surface);
-            int min_thumb = px_scale(24, osk->scale120);
-            int thumb_w = base_clamp((int)((int64_t)vp_w * vp_w / osk->strip_content_w),
-                                     min_thumb < vp_w ? min_thumb : vp_w, vp_w);
-            int thumb_x = vp_x0 + (int)((int64_t)(vp_w - thumb_w) * osk->strip_scroll / max_scroll);
-            panel_fill(dst, draw_w, draw_h, stride, thumb_x, sb_y, thumb_w, osk->strip_sb_h, pal.accent);
+            struct ui_scrollbar_geom g = ui_scrollbar_layout(vp_x0, vp_w, vp_w, osk->strip_content_w,
+                                                             osk->strip_scroll, px_scale(24, osk->scale120));
+            panel_fill(dst, draw_w, draw_h, stride, g.thumb_start, sb_y, g.thumb_len, osk->strip_sb_h, pal.accent);
         }
     }
 
@@ -1429,8 +1355,7 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
         osk_rect(osk, OSK_REG_PINNED, i, &bx0, NULL, &bx1, NULL);
         int pr = slot_pressing(osk, OSK_REG_PINNED, i);
         draw_keycap(dst, draw_w, draw_h, stride, bx0, strip_y0, bx1 - bx0, osk->row_h,
-                    NULL, pin_icons[i], pr ? pal.sel : pal.key_alt, pal.fg, pal.border, 1, 0, 0,
-                    sfont_b ? sfont_b : sfont);
+                    NULL, pin_icons[i], pr ? pal.sel : pal.key_alt, pal.fg, pal.border, 1, 0, 0, NULL);
     }
 
     /* 4. Main 4-row keyboard */
@@ -1440,10 +1365,10 @@ void osk_draw(struct osk *osk, uint32_t *px, int w, int h, int stride, int y_off
             for (int c = 0; c < row->count; c++) {
                 int bx0, by0, bx1, by1;
                 osk_rect(osk, OSK_REG_MAIN, (r << 4) | c, &bx0, &by0, &bx1, &by1);
-                const struct osk_key *k = &row->keys[c];
+                struct osk_key key = osk_main_key(osk, r, c);
                 draw_osk_key(osk, dst, draw_w, draw_h, stride, OSK_REG_MAIN, (r << 4) | c,
-                             bx0, by0, bx1 - bx0, by1 - by0, k, &pal,
-                             k->type == K_CHAR && font_b ? font_b : font);
+                             bx0, by0, bx1 - bx0, by1 - by0, &key, &pal,
+                             key.type == K_CHAR && font_b ? font_b : font);
             }
         }
     }

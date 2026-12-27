@@ -127,49 +127,95 @@ static int each_connector(int (*use)(int fd, uint32_t id, void *arg), void *arg)
 
 struct modes_arg { const char *name; struct monitor_mode *out; int max; };
 
+int drm_read_connector(int fd, uint32_t id, enum drm_connector_probe probe, const char *name,
+                       struct drm_mode_get_connector *connector, struct drm_mode_modeinfo **modes,
+                       uint32_t **encoders)
+{
+    for (int attempt = 0; attempt < 4; attempt++) {
+        struct drm_mode_modeinfo cached_modes[64];
+        uint32_t cached_encs[8];
+        struct drm_mode_get_connector c = { .connector_id = id };
+        int cached = probe != PROBE_FORCE;
+        if (cached) {
+            c.count_modes = sizeof cached_modes / sizeof *cached_modes;
+            c.count_encoders = sizeof cached_encs / sizeof *cached_encs;
+            c.modes_ptr = (uintptr_t)cached_modes;
+            c.encoders_ptr = (uintptr_t)cached_encs;
+        }
+        if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
+        if (name) {
+            char actual[64];
+            snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
+            if (strcmp(name, actual)) return -2;
+        }
+        if (cached && (c.connection == 3 || (c.connection == 1 && !c.count_modes)) && probe == PROBE_LEASE) {
+            c = (struct drm_mode_get_connector){ .connector_id = id };
+            cached = 0;
+            if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
+        }
+        if (c.connection != 1 || !c.count_modes) return 0;
+        uint32_t nm = c.count_modes, ne = c.count_encoders;
+        if (nm > 4096 || ne > 4096) { errno = EOVERFLOW; return -1; }
+        struct drm_mode_modeinfo *m = calloc(nm, sizeof *m);
+        uint32_t *e = encoders && ne ? calloc(ne, sizeof *e) : NULL;
+        if (!m || (encoders && ne && !e)) { free(m); free(e); errno = ENOMEM; return -1; }
+        if (cached && nm <= sizeof cached_modes / sizeof *cached_modes &&
+            (!encoders || ne <= sizeof cached_encs / sizeof *cached_encs)) {
+            memcpy(m, cached_modes, nm * sizeof *m);
+            if (e) memcpy(e, cached_encs, ne * sizeof *e);
+        } else {
+            c.modes_ptr = (uintptr_t)m;
+            c.encoders_ptr = (uintptr_t)e;
+            c.count_props = 0;
+            if (!e) c.count_encoders = 0;
+            int r = DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
+            if (r < 0 || c.connection != 1 || !c.count_modes || c.count_modes > nm || (encoders && c.count_encoders > ne)) {
+                int saved = errno;
+                free(m); free(e);
+                if (r < 0) { errno = saved; return -1; }
+                if (c.connection != 1 || !c.count_modes) return 0;
+                continue;
+            }
+        }
+        c.modes_ptr = c.encoders_ptr = c.props_ptr = c.prop_values_ptr = 0;
+        *connector = c;
+        *modes = m;
+        if (encoders) *encoders = e;
+        return 1;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
 static int modes_of(int fd, uint32_t id, void *arg)
 {
     struct modes_arg *a = arg;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        struct drm_mode_get_connector c = { .connector_id = id };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
-        char actual[64];
-        snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
-        if (strcmp(a->name, actual)) return -2;
-        if (c.connection != 1 || !c.count_modes) return 0;
-        uint32_t count = c.count_modes;
-        if (count > 4096) return -1;
-        struct drm_mode_modeinfo *modes = calloc(count, sizeof *modes);
-        if (!modes) return -1;
-        c.modes_ptr = (uintptr_t)modes;
-        c.count_props = c.count_encoders = 0;
-        int got = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
-        if (got < 0 || c.connection != 1) { free(modes); return -1; }
-        if (c.count_modes > count) { free(modes); continue; }
-        struct drm_mode_modeinfo current = { 0 };
-        struct drm_mode_get_encoder enc = { .encoder_id = c.encoder_id };
-        if (c.encoder_id && ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id) {
-            struct drm_mode_crtc crtc = { .crtc_id = enc.crtc_id };
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) current = crtc.mode;
-        }
-        int n = 0;
-        for (uint32_t i = 0; i < c.count_modes; i++) {
-            const struct drm_mode_modeinfo *m = &modes[i];
-            if (!m->hdisplay || !m->vdisplay) continue;
-            int refresh = monitor_mode_millihz(m), j = 0;
-            while (j < n && (a->out[j].width != m->hdisplay || a->out[j].height != m->vdisplay ||
-                             a->out[j].refresh_mhz != refresh)) j++;
-            if (j == n) {
-                if (n == a->max) continue;
-                a->out[n++] = (struct monitor_mode){ .width = m->hdisplay, .height = m->vdisplay, .refresh_mhz = refresh };
-            }
-            a->out[j].preferred |= !!(m->type & DRM_MODE_TYPE_PREFERRED);
-            a->out[j].current |= current.hdisplay && monitor_mode_same(m, &current);
-        }
-        free(modes);
-        return n;
+    struct drm_mode_get_connector c;
+    struct drm_mode_modeinfo *modes;
+    int got = drm_read_connector(fd, id, PROBE_FORCE, a->name, &c, &modes, NULL);
+    if (got <= 0) return got;
+    struct drm_mode_modeinfo current = { 0 };
+    struct drm_mode_get_encoder enc = { .encoder_id = c.encoder_id };
+    if (c.encoder_id && ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id) {
+        struct drm_mode_crtc crtc = { .crtc_id = enc.crtc_id };
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) current = crtc.mode;
     }
-    return -1;
+    int n = 0;
+    for (uint32_t i = 0; i < c.count_modes; i++) {
+        const struct drm_mode_modeinfo *m = &modes[i];
+        if (!m->hdisplay || !m->vdisplay) continue;
+        int refresh = monitor_mode_millihz(m), j = 0;
+        while (j < n && (a->out[j].width != m->hdisplay || a->out[j].height != m->vdisplay ||
+                         a->out[j].refresh_mhz != refresh)) j++;
+        if (j == n) {
+            if (n == a->max) continue;
+            a->out[n++] = (struct monitor_mode){ .width = m->hdisplay, .height = m->vdisplay, .refresh_mhz = refresh };
+        }
+        a->out[j].preferred |= !!(m->type & DRM_MODE_TYPE_PREFERRED);
+        a->out[j].current |= current.hdisplay && monitor_mode_same(m, &current);
+    }
+    free(modes);
+    return n;
 }
 
 int monitor_modes(const char *name, struct monitor_mode *out, int max)

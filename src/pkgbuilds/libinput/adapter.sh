@@ -16,5 +16,5 @@ pkgname=(libinput)
 epoch=$((_locachy_upstream_epoch + 1))
 
 prepare() {
-    patch --batch --forward --fuzz=0 -d "$srcdir/libinput" -Np1 -i "$srcdir/circular-scroll.patch"
+    _locachy_apply_patches "$srcdir/libinput" circular-scroll.patch
 }

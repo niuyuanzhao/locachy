@@ -115,7 +115,7 @@ class GateErrors(unittest.TestCase):
         # needs sealed artifacts).
         text = (SOURCE / "link/locachy_transaction.py").read_text()
         start = text.index("        expected = (tx.AUR_SMOKE_GATE if name in data.get('aur', {})")
-        end = text.index("        shutil.copyfile(", start)
+        end = text.index("        _copy_regular_file(", start)
         code = "for name in builds:\n" + textwrap.indent(textwrap.dedent(text[start:end]), "    ")
         with self.assertRaises(RuntimeError) as failed:
             exec(code, {"builds": {"labwc-locachy": {}}, "_": str,

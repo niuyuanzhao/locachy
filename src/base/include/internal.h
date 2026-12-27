@@ -49,6 +49,10 @@ static inline int input_same(int a, int b)
  *     take [LOCKS]         with fds: a DRM lease, then keyboards; the
  *                          program owns them until "release"; LOCKS
  *                          (KEYS_LOCK_* in decimal) the locks it starts with
+ *     take-view W H SCALE NAME [LOCKS]
+ *                          with fds: a view's screen (its memfd and eventfd,
+ *                          view-screen.h), then keyboards; as "take", for the
+ *                          screen NAME of W by H pixels at SCALE thousandths
  *     keys [LOCKS]         with fds: current keyboard leases, including zero;
  *                          keep unchanged queues, no new screen activation;
  *                          LOCKS taken only by a program that held none
@@ -65,8 +69,9 @@ static inline int input_same(int a, int b)
  *     tasks LINE...        (home) the answer to "tasks?"
  *   program -> process 1
  *     released             done: the fds are closed
- *     take-failed          nothing can be shown on the lease: process 1 takes
- *                          it back, shows its page and gives one again later
+ *     take-failed          nothing can be shown on the lease or the view's
+ *                          screen: process 1 takes it back, shows its page and
+ *                          gives one again later
  *     locks LOCKS          (the shared display, through its seat) the locks
  *                          as its keyboards have them now: its bar can hold
  *                          the keyboards (EVIOCGRAB), out of process 1's sight
@@ -83,7 +88,7 @@ static inline int input_same(int a, int b)
  * Process 1 revokes the screen and keyboards after "release" whether or not
  * the answer comes, so a program that hangs cannot keep them.
  */
-#define CONTROL_MAX_FDS 13
+#define CONTROL_MAX_FDS 14 /* a view's screen is two, and process 1 lends at most 12 keyboards */
 #define CONTROL_MAX 16384
 int control_fd(void); /* -1 if this program was not started by process 1 */
 int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds);
@@ -106,14 +111,15 @@ void control_wait_take(void);
 int control_shown(void);
 
 /* The screen, program side: show the shadow buffer on this lease, or stop
- * showing it. */
+ * showing it. On a view's screen: screen_take_view (view-screen.h). */
 int screen_take(int lease);
 void screen_release(void);
 /* The desktop's screens as process 1 gives them (fields NAME X Y W H, for
  * each screen), before a take; their number. A point of the picture (the
  * pointer's pixels) on the desktop and back: 0, or -1 without a place.
- * Whether a desktop point is on a screen another program has. The output the
- * pointer is on (-1: none), framed green when there are several screens. */
+ * Whether a desktop point is on a screen another program has (never when none
+ * of this program's is on that desktop). The output the pointer is on (-1:
+ * none), framed green when there are several screens. */
 void screen_desk(char *const *fields, int n);
 int screen_desk_count(void);
 int screen_desk_project(int to_desk, int x, int y, int *ox, int *oy);
@@ -132,8 +138,8 @@ int screen_places(struct screen_output *out, int max);
 int screen_drop_master(uint32_t lessee);
 /* Connector DPMS of the outputs this process drives as DRM master: process 1
  * as lessor for idle power (also during direct leases), and a direct program
- * on its own lease (extdisplay following its sender's screen). Never use this
- * while the compositor owns master. */
+ * on its own lease (extdisplay following its sender's screen); -1 on a view's
+ * screen, which has none. Never use this while the compositor owns master. */
 int screen_idle_power(int on);
 /* The outputs of a lease (0: DRM master) back: 0, or -1 when master is not
  * free. What the program showed stays until the next one, or screen_show,
@@ -171,7 +177,6 @@ void keys_caps_owner(int on);
 void keys_set_caps(int on);
 void keys_release(void);
 void keys_refresh(void); /* process 1: rescan, preserving live queues */
-int keys_sync(int *fds, int *n, int max); /* reconcile leases; nonzero if changed */
 int keys_lend(int *fds, int max);
 void keys_take_back(const int *fds, int n);
 
@@ -255,7 +260,7 @@ int screen_mode_millihz(void);
 /* Built-in input matching (input-match.c): rc.conf / machine profile
  * internal_input="BUS:VENDOR:PRODUCT ..." (hexadecimal vendor and product).
  * Process 1 sets the active suppression list when tablet_disable_input takes
- * effect so keys_sync and pointer_lend leave those devices out. */
+ * effect so keys_lend and pointer_lend leave those devices out. */
 #define INPUT_MATCH_MAX 16
 struct input_id;
 struct input_match_rule {

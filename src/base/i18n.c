@@ -16,12 +16,6 @@
 static int ready;
 static char language[32];
 
-static int english(const char *l)
-{
-    return !l[0] || strncmp(l, "en", 2) == 0 || strcmp(l, "C") == 0 || strncmp(l, "C.", 2) == 0 ||
-           strcmp(l, "POSIX") == 0;
-}
-
 void base_language_reload(void)
 {
     if (!ready) {
@@ -43,14 +37,14 @@ void base_language_reload(void)
     } else {
         rc_get("language", language, sizeof language);
     }
-    if (english(language)) {
+    if (!language[0] || !strncmp(language, "en", 2) || !strcmp(language, "C") ||
+        !strncmp(language, "C.", 2) || !strcmp(language, "POSIX")) {
         language[0] = '\0';
-        setlocale(LC_MESSAGES, "C.UTF-8");
     } else if (!setlocale(LC_MESSAGES, language)) {
         say("i18n: locale %s is not generated; the interface stays English", language);
         language[0] = '\0';
-        setlocale(LC_MESSAGES, "C.UTF-8");
     }
+    if (!language[0]) setlocale(LC_MESSAGES, "C.UTF-8");
 }
 
 const char *base_language(void)

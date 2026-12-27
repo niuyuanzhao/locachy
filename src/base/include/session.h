@@ -23,17 +23,12 @@ int base_sleep_inhibit(int enabled);
  * other computer's, so the local keys for home, the lock and a switch wait.
  * BACKGROUND: they work, the program only goes on behind. A report, not a
  * request: no answer is awaited.
- * DESKTOP, for a direct program only: BACKGROUND, and while this program is on
- * the focused screen and the display runs for a view (base_display_hold), the
- * shared display has this computer's keyboard and mouse, its screens stay this
- * program's (touch screens and their pens too). Asked for earlier, it waits for
- * the display. Process 1 makes it BACKGROUND when the person asks for home there
- * or the last such view ends; a lock in between does not end it. */
-enum base_hold { BASE_HOLD_NONE, BASE_HOLD_LINK, BASE_HOLD_BACKGROUND, BASE_HOLD_DESKTOP };
+ * While this computer is shown on another one (base_display_hold) such a
+ * program keeps a screen here and the rest of the session is in the view: home
+ * from here leads there, with the keyboard and the mouse, and the home key at
+ * home there leads back. */
+enum base_hold { BASE_HOLD_NONE, BASE_HOLD_LINK, BASE_HOLD_BACKGROUND };
 int base_session_hold(enum base_hold hold);
-/* The hold as process 1 has it: DESKTOP once the keys went there, what it was
- * before until then. It changes in key_poll_many, which returns 0 for it. */
-enum base_hold base_session_held(void);
 /* Authoritative Caps Lock sync for a negotiated link (extdisplay): desired
  * 0/1 sets Caps Lock without touching Num Lock; -1 queries availability and
  * current Caps Lock state (0/1), or -1 when unavailable/refused. */
@@ -44,6 +39,10 @@ int base_session_caps(int desired);
  * reject the whole message and close every received FD. Payload is raw bytes.
  * flags is zero or MSG_DONTWAIT. */
 int base_packet_send(int fd, const void *buf, size_t len, const int *fds, size_t count, int flags);
+/* Format one nonempty packet of at most 512 bytes, without adding a newline.
+ * Use send_fd = -1 for no FD; flags as in base_packet_send. */
+int base_packet_printf(int fd, int send_fd, int flags, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
 ssize_t base_packet_recv(int fd, void *buf, size_t len, int *fds, size_t capacity, size_t *count, int flags);
 /* NUL-separated fields, without the final NUL on the wire. The split buffer
  * must include storage for the NUL at buf[len]. */
@@ -92,8 +91,12 @@ void base_unix_peer_close(struct base_unix_peer *p);
 int base_cgroup_peer_name(const char *cgroup, const char *prefix, char *out, size_t cap);
 
 enum base_native_target { BASE_NATIVE_NONE, BASE_NATIVE_FILE, BASE_NATIVE_FOLDER, BASE_NATIVE_PAGE };
+/* SEAT: a session with a compositor of its own, which has the whole seat as an
+ * exclusive one (locachy-seat BINARY). Where that cannot be, in a view, process
+ * 1 alone opens it as one window of the shared display (its argument says so):
+ * it reports no first window, and is raised by window_id. */
 enum base_native_flags { BASE_NATIVE_ALLOW_DIR = 1, BASE_NATIVE_ALLOW_NEW = 2,
-                         BASE_NATIVE_DIRECT_ONLY = 4, BASE_NATIVE_HOLD_LINK = 8 };
+                         BASE_NATIVE_DIRECT_ONLY = 4, BASE_NATIVE_HOLD_LINK = 8, BASE_NATIVE_SEAT = 16 };
 #define BASE_NATIVE_TARGET_MAX 1024
 struct base_native_program {
     const char *program, *title, *binary, *argument;
@@ -101,6 +104,7 @@ struct base_native_program {
     enum base_native_target target;
     int floating;
     unsigned flags;
+    const char *window_id; /* its window's app id; NULL: the one process 1 gives it */
 };
 const struct base_native_program *base_native_find(const char *program);
 /* check_fs is false for client-side lexical validation, true at launch. */

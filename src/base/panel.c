@@ -92,7 +92,53 @@ void panel_outline(uint32_t *px, int w, int h, int stride, int x, int y, int bw,
     panel_fill(px, w, h, stride, x + bw - t, y, t, bh, color);
 }
 
-struct icon_seg { uint8_t x0, y0, x1, y1; }; /* 0..48 half-grid on a 24x24 icon box */
+/* Bordered button; a positive inset left-aligns text, otherwise centre it. */
+void panel_button(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh,
+                  const char *label, int inset, const struct panel_font *f,
+                  uint32_t fg, uint32_t bg, uint32_t border)
+{
+    if (!px || bw <= 0 || bh <= 0) return;
+    panel_fill(px, w, h, stride, x, y, bw, bh, bg);
+    panel_outline(px, w, h, stride, x, y, bw, bh, 1, border);
+    if (!f || !label || !*label) return;
+    int cw, ch;
+    panel_font_size(f, &cw, &ch);
+    char fit[160];
+    int avail = bw - (inset > 0 ? 2 * inset : 6);
+    panel_text_fit(fit, sizeof fit, label, avail > 0 ? avail : 0, f);
+    int tx = inset > 0 ? inset : (bw - panel_text_width(fit, f)) / 2;
+    panel_text(px, w, h, stride, x + tx, y + (bh - ch) / 2, fit, fg, bg, f);
+}
+
+/* The strokes of each icon on the 0..48 half-grid of a 24x24 box; a stroke
+ * ending at x 0 ends the list. The filled shifts are icon_cov_shift's. */
+#define ICON_STROKES 11
+static const struct icon_seg { uint8_t x0, y0, x1, y1; } icon_segs[][ICON_STROKES] = {
+    [PANEL_ICON_LEFT] = { {38,24,10,24}, {10,24,22,12}, {10,24,22,36} },
+    [PANEL_ICON_RIGHT] = { {10,24,38,24}, {38,24,26,12}, {38,24,26,36} },
+    [PANEL_ICON_UP] = { {24,38,24,10}, {24,10,12,22}, {24,10,36,22} },
+    [PANEL_ICON_DOWN] = { {24,10,24,38}, {24,38,12,26}, {24,38,36,26} },
+    [PANEL_ICON_RETURN] = { {38,12,38,28}, {38,28,10,28}, {10,28,20,18}, {10,28,20,38} },
+    [PANEL_ICON_BACKSPACE] = {
+        {6,24,16,12}, {16,12,41,12}, {41,12,41,36}, {41,36,16,36}, {16,36,6,24},
+        {23,19,33,29}, {33,19,23,29},
+    },
+    [PANEL_ICON_SHIFT] = {
+        {24,8,8,26}, {8,26,18,26}, {18,26,18,39}, {18,39,30,39}, {30,39,30,26}, {30,26,40,26}, {40,26,24,8},
+    },
+    [PANEL_ICON_SHIFT_LOCK] = { {14,41,34,41} },
+    [PANEL_ICON_TAB] = { {8,24,32,24}, {32,24,22,14}, {32,24,22,34}, {38,12,38,36} },
+    [PANEL_ICON_CHEVRON_LEFT] = { {30,10,16,24}, {16,24,30,38} },
+    [PANEL_ICON_CHEVRON_RIGHT] = { {18,10,32,24}, {32,24,18,38} },
+    [PANEL_ICON_CHEVRON_DOWN] = { {10,17,24,31}, {24,31,38,17} },
+    [PANEL_ICON_CLOSE] = { {12,12,36,36}, {36,12,12,36} },
+    [PANEL_ICON_KEYBOARD] = {
+        {5,12,43,12}, {43,12,43,36}, {43,36,5,36}, {5,36,5,12},
+        {11,19,15,19}, {22,19,26,19}, {33,19,37,19},
+        {11,25,15,25}, {22,25,26,25}, {33,25,37,25},
+        {16,31,32,31},
+    },
+};
 
 /* Anti-aliased round-cap segment into a single-channel coverage map (no libm). */
 static void icon_cov_seg(uint8_t *cov, int sz, float ax, float ay, float bx, float by, float r)
@@ -146,61 +192,22 @@ static void icon_cov_shift(uint8_t *cov, int sz, float tip_y, float wing_y, floa
     }
 }
 
+void panel_icon_button(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh,
+                       enum panel_icon icon, uint32_t fg, uint32_t bg, uint32_t border)
+{
+    panel_button(px, w, h, stride, x, y, bw, bh, NULL, 0, NULL, fg, bg, border);
+    panel_icon(px, w, h, stride, x, y, bw, bh, icon, fg);
+}
+
 void panel_icon(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh,
                 enum panel_icon icon, uint32_t fg)
 {
-    if (!px || icon == PANEL_ICON_NONE || bw <= 0 || bh <= 0 || w <= 0 || h <= 0) return;
+    if (!px || icon == PANEL_ICON_NONE || icon > PANEL_ICON_KEYBOARD || bw <= 0 || bh <= 0 || w <= 0 || h <= 0) return;
     int side = bw < bh ? bw : bh;
     int sz = side * 58 / 100;
     if (sz > side - 4) sz = side - 4;
     if (sz > 48) sz = 48;
     if (sz < 8) return;
-
-    static const struct icon_seg s_left[] = { {38,24,10,24}, {10,24,22,12}, {10,24,22,36} };
-    static const struct icon_seg s_right[] = { {10,24,38,24}, {38,24,26,12}, {38,24,26,36} };
-    static const struct icon_seg s_up[] = { {24,38,24,10}, {24,10,12,22}, {24,10,36,22} };
-    static const struct icon_seg s_down[] = { {24,10,24,38}, {24,38,12,26}, {24,38,36,26} };
-    static const struct icon_seg s_return[] = { {38,12,38,28}, {38,28,10,28}, {10,28,20,18}, {10,28,20,38} };
-    static const struct icon_seg s_bksp[] = {
-        {6,24,16,12}, {16,12,41,12}, {41,12,41,36}, {41,36,16,36}, {16,36,6,24},
-        {23,19,33,29}, {33,19,23,29},
-    };
-    static const struct icon_seg s_shift[] = {
-        {24,8,8,26}, {8,26,18,26}, {18,26,18,39}, {18,39,30,39}, {30,39,30,26}, {30,26,40,26}, {40,26,24,8},
-    };
-    static const struct icon_seg s_lockbar[] = { {14,41,34,41} };
-    static const struct icon_seg s_tab[] = { {8,24,32,24}, {32,24,22,14}, {32,24,22,34}, {38,12,38,36} };
-    static const struct icon_seg s_cleft[] = { {30,10,16,24}, {16,24,30,38} };
-    static const struct icon_seg s_cright[] = { {18,10,32,24}, {32,24,18,38} };
-    static const struct icon_seg s_cdown[] = { {10,17,24,31}, {24,31,38,17} };
-    static const struct icon_seg s_close[] = { {12,12,36,36}, {36,12,12,36} };
-    static const struct icon_seg s_kbd[] = {
-        {5,12,43,12}, {43,12,43,36}, {43,36,5,36}, {5,36,5,12},
-        {11,19,15,19}, {22,19,26,19}, {33,19,37,19},
-        {11,25,15,25}, {22,25,26,25}, {33,25,37,25},
-        {16,31,32,31},
-    };
-    const struct icon_seg *segs = NULL;
-    size_t nsegs = 0;
-    #define ICON_SEGS(a) do { segs = (a); nsegs = sizeof(a) / sizeof((a)[0]); } while (0)
-    switch (icon) {
-    case PANEL_ICON_LEFT:          ICON_SEGS(s_left); break;
-    case PANEL_ICON_RIGHT:         ICON_SEGS(s_right); break;
-    case PANEL_ICON_UP:            ICON_SEGS(s_up); break;
-    case PANEL_ICON_DOWN:          ICON_SEGS(s_down); break;
-    case PANEL_ICON_RETURN:        ICON_SEGS(s_return); break;
-    case PANEL_ICON_BACKSPACE:     ICON_SEGS(s_bksp); break;
-    case PANEL_ICON_SHIFT:         ICON_SEGS(s_shift); break;
-    case PANEL_ICON_SHIFT_LOCK:    ICON_SEGS(s_lockbar); break;
-    case PANEL_ICON_TAB:           ICON_SEGS(s_tab); break;
-    case PANEL_ICON_CHEVRON_LEFT:  ICON_SEGS(s_cleft); break;
-    case PANEL_ICON_CHEVRON_RIGHT: ICON_SEGS(s_cright); break;
-    case PANEL_ICON_CHEVRON_DOWN:  ICON_SEGS(s_cdown); break;
-    case PANEL_ICON_CLOSE:         ICON_SEGS(s_close); break;
-    case PANEL_ICON_KEYBOARD:      ICON_SEGS(s_kbd); break;
-    default: break;
-    }
-    #undef ICON_SEGS
 
     uint8_t cov[48 * 48] = {0};
     float scale = (float)sz / 48.0f;
@@ -208,13 +215,13 @@ void panel_icon(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, 
     if (r < 0.72f) r = 0.72f;
     if (icon == PANEL_ICON_SHIFT_FILL) icon_cov_shift(cov, sz, 8.0f, 26.0f, 39.0f);
     else if (icon == PANEL_ICON_SHIFT_LOCK) icon_cov_shift(cov, sz, 6.0f, 22.0f, 34.0f);
-    for (size_t i = 0; i < nsegs; i++) {
+    const struct icon_seg *segs = icon_segs[icon];
+    for (int i = 0; i < ICON_STROKES && segs[i].x1; i++) {
         icon_cov_seg(cov, sz, segs[i].x0 * scale, segs[i].y0 * scale,
                      segs[i].x1 * scale, segs[i].y1 * scale, r);
     }
 
     int ox = x0 + (bw - sz) / 2, oy = y0 + (bh - sz) / 2;
-    uint32_t fr = (fg >> 16) & 0xFFu, fg_g = (fg >> 8) & 0xFFu, fb = fg & 0xFFu;
     for (int iy = 0; iy < sz; iy++) {
         int dy = oy + iy;
         if (dy < 0 || dy >= h) continue;
@@ -224,15 +231,7 @@ void panel_icon(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, 
             int dx = ox + ix;
             if (!a || dx < 0 || dx >= w) continue;
             uint32_t dst = row[dx];
-            if (a == 255u) {
-                row[dx] = (dst & 0xFF000000u) | (fg & 0xFFFFFFu);
-            } else {
-                uint32_t ia = 255u - a;
-                uint32_t rr = (fr * a + ((dst >> 16) & 0xFFu) * ia + 127u) / 255u;
-                uint32_t gg = (fg_g * a + ((dst >> 8) & 0xFFu) * ia + 127u) / 255u;
-                uint32_t bb = (fb * a + (dst & 0xFFu) * ia + 127u) / 255u;
-                row[dx] = (dst & 0xFF000000u) | (rr << 16) | (gg << 8) | bb;
-            }
+            row[dx] = (dst & 0xFF000000u) | theme_mix(dst, fg, a);
         }
     }
 }
@@ -269,39 +268,21 @@ int panel_text_width(const char *s, const struct panel_font *f)
 void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char *s,
                 uint32_t fg, uint32_t bg, const struct panel_font *f)
 {
-    if (!f) return;
-    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *fglyphs = f->psf.glyphs;
-    const uint32_t fw = f->psf.w, fh = f->psf.h, fbytes = f->psf.bytes, frow = f->psf.row_bytes;
-    const int fmag = f->mag > 0 ? f->mag : 1;
+    if (!f || !px || !s) return;
+    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
+    int fw = (int)f->psf.w, fh = (int)f->psf.h;
     while (p < end && x < w) {
         uint32_t cp = base_utf8_decode(&p, end);
         int cells = base_unicode_char_cells(cp);
-        if (!cells) continue; /* a combining mark or format character takes no cell */
-        int wide = cells == 2, cell_w = wide ? (int)fw * 2 : (int)fw;
-        if (x + cell_w <= 0) { x += cell_w; continue; }
+        if (!cells) continue;
+        struct psf_cell cell = { .x = x, .y = y, .w = fw, .h = fh, .cells = cells,
+            .mag = f->mag > 0 ? f->mag : 1, .cp = cp, .plain = cp, .fg = fg, .bg = bg,
+            .alpha = 0xFF000000u, .descender_divisor = 6 };
 #ifdef CONFIG_FREETYPE
-        const struct font_glyph *fglyph = wide && f->ft_px > 0 ? font_set_glyph(font_mono_set(), cp, f->ft_px) : NULL;
-        if (fglyph) {
-            panel_fill(px, w, h, stride, x, y, cell_w, (int)fh, bg);
-            glyph_mask_blit(px, stride, (struct glyph_clip){ 0, 0, w, h }, fglyph,
-                            x + (cell_w - (int)fglyph->width) / 2,
-                            y + (int)fh - (int)fh / 6 - (int)fglyph->top, fg, &bg, 0xFF000000u);
-            x += cell_w;
-            continue;
-        }
+        cell.ft_px = f->ft_px;
 #endif
-        if (x >= 0) {
-            if (wide) /* The PSF loop below covers one cell; the second one is the bar's background. */
-                panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
-            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->psf.uni, f->psf.count, wide ? '?' : cp, 1) * fbytes;
-            if (y < h && y + (int)fh > 0) {
-                int y0 = y < 0 ? 0 : y, y1 = y + (int)fh < h ? y + (int)fh : h;
-                int span = w - x < (int)fw ? w - x : (int)fw;
-                psf_blit(px + (size_t)y0 * (size_t)stride + (size_t)x, stride, g, frow, (uint32_t)fmag,
-                         (uint32_t)(y0 - y), (uint32_t)span, (uint32_t)(y1 - y0), fg, bg);
-            }
-        }
-        x += cell_w; /* Match width/cut even when the PSF fallback draws '?' in one cell. */
+        if (x + fw * cells > 0) psf_draw_cell(px, stride, (struct psf_rect){ 0, 0, w, h }, &f->psf, &cell);
+        x += fw * cells;
     }
 }
 
@@ -367,10 +348,34 @@ extern int base_periph_status(const char *state_path, const char *pid_path,
 extern int cc_rotation(int tablet_on, int *on, int toggle) __attribute__((weak));
 
 static int panel_osk_state; /* 0 = off, 1 = bar, 2 = full */
+static int panel_locked;
 
 void panel_set_osk_state(int state)
 {
     panel_osk_state = base_clamp(state, 0, 2);
+}
+
+void panel_set_locked(int locked)
+{
+    panel_locked = !!locked;
+}
+
+/* Only what the lock screen may show is taken over: a new field stays hidden. */
+static void redact_locked_snapshot(struct panel_snapshot *s)
+{
+    struct panel_snapshot shown = {
+        .palette = s->palette, .have_status = s->have_status, .locked = 1,
+        .tablet_capable = s->tablet_capable, .tablet_on = s->tablet_on,
+        .osk_capable = s->osk_capable, .osk_state = s->osk_state,
+        .rotate_capable = s->rotate_capable, .rotate_on = s->rotate_on,
+    };
+    base_copy_z(shown.title, sizeof shown.title, s->title);
+    base_copy_z(shown.ime, sizeof shown.ime, s->ime);
+    base_copy_z(shown.status_fields.time, sizeof shown.status_fields.time, s->status_fields.time);
+    base_copy_z(shown.status_fields.date, sizeof shown.status_fields.date, s->status_fields.date);
+    base_copy_z(shown.status_fields.battery, sizeof shown.status_fields.battery, s->status_fields.battery);
+    base_copy_z(shown.status_fields.power, sizeof shown.status_fields.power, s->status_fields.power);
+    *s = shown;
 }
 
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub,
@@ -404,6 +409,7 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
         if (base_periph_status) base_periph_status(NULL, NULL, &ps);
         if (ps.active == 1) base_copy_z(s->status_fields.periph, sizeof s->status_fields.periph, ps.label);
     }
+    if (panel_locked) redact_locked_snapshot(s);
 }
 
 static void hit(struct panel_layout *l, int x0, int x1, enum panel_block id)
@@ -427,6 +433,12 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     int lx = panel_text_width("LOCachy", big) + 2 * bw;
     hit(l, 0, lx < w ? lx : w, PANEL_BLOCK_LOCACHY); /* with the space on each side of it */
     l->mid_x0 = l->mid_x1 = lx;
+    struct panel_snapshot redacted;
+    if (s->locked) {
+        redacted = *s;
+        redact_locked_snapshot(&redacted);
+        s = &redacted;
+    }
     const struct status_fields *f = &s->status_fields;
     int compact = !row || s->compact[0], full = !compact && s->have_status;
     if (compact) row = big;
@@ -438,7 +450,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     if (!compact && (s->tablet_on || s->can_cc || s->can_notes)) {
         const struct panel_font *btnf = panel_font(h / 2, 1);
         if (!btnf) btnf = row;
-        int bfw = rw, bfh = rh, by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
+        int bfw = rw, bfh, by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
         panel_font_size(btnf, &bfw, &bfh);
         int pad_b = bfw / 2 > 4 ? bfw / 2 : 4, nav_full = 0;
         uint32_t ctrl_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
@@ -489,9 +501,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
                 nav_full = !btns[i].at_right;
                 continue;
             }
-            panel_fill(px, w, h, stride, bx, by, nbw, bh_box, btns[i].bg);
-            panel_outline(px, w, h, stride, bx, by, nbw, bh_box, 1, s->palette.border);
-            panel_text(px, w, h, stride, bx + pad_b, by + (bh_box - bfh) / 2, btns[i].label, btns[i].fg, btns[i].bg, btnf);
+            panel_button(px, w, h, stride, bx, by, nbw, bh_box, btns[i].label, pad_b, btnf,
+                         btns[i].fg, btns[i].bg, s->palette.border);
             hit(l, bx, bx + nbw, btns[i].id);
             if (btns[i].at_right) { l->mid_x1 = bx; right = bx - (gap > 3 ? gap / 2 : 2); }
             else left += nbw + (gap > 3 ? gap / 3 : 2);
@@ -520,22 +531,22 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         int side, max, visible, essential; /* max in cells (0 = uncapped) */
         enum panel_block id;
     } blocks[] = {
-        { f->periph, compact ? "" : f->periph_detail, RIGHT, 18, (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
-        { s->compact, "", RIGHT, 0, compact && s->compact[0], 0, PANEL_BLOCK_NONE },
+        { f->periph, compact ? "" : f->periph_detail, RIGHT, 18, !s->locked && (s->have_status || compact) && f->periph[0], 1, PANEL_BLOCK_PERIPH },
+        { s->compact, "", RIGHT, 0, !s->locked && compact && s->compact[0], 0, PANEL_BLOCK_NONE },
         { f->time, f->date, RIGHT, 0, full, 0, PANEL_BLOCK_TIME },
         /* An update taking effect, while not idle; the compact line carries it itself. */
-        { f->update, f->update_detail, RIGHT, 18, full && f->update[0], 0, PANEL_BLOCK_UPDATE },
+        { f->update, f->update_detail, RIGHT, 18, !s->locked && full && f->update[0], 0, PANEL_BLOCK_UPDATE },
         { f->battery, f->power, RIGHT, 0, full, 0, PANEL_BLOCK_BATTERY },
-        { f->network, f->address, RIGHT, 18, full, 0, PANEL_BLOCK_NETWORK },
-        { f->bluetooth, f->bt_device, RIGHT, 0, full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
-        { f->volume, f->mic, RIGHT, 0, full, 1, PANEL_BLOCK_VOLUME },
+        { f->network, f->address, RIGHT, 18, !s->locked && full, 0, PANEL_BLOCK_NETWORK },
+        { f->bluetooth, f->bt_device, RIGHT, 0, !s->locked && full && f->bluetooth[0], 0, PANEL_BLOCK_BLUETOOTH },
+        { f->volume, f->mic, RIGHT, 0, !s->locked && full, 1, PANEL_BLOCK_VOLUME },
         /* TRANSLATORS: status bar: keep short. */
         { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 0, full && s->osk_capable, s->tablet_on, PANEL_BLOCK_OSK },
         /* TRANSLATORS: status bar block in tablet mode: screen rotation, then auto or lock below it; keep short. */
-        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 0, full && s->rotate_capable && s->can_cc, s->tablet_on, PANEL_BLOCK_ROTATE },
+        { _("Rotate"), s->rotate_on ? _("auto") : C_("rotation", "lock"), RIGHT, 0, full && s->rotate_capable && (s->can_cc || s->locked), s->tablet_on, PANEL_BLOCK_ROTATE },
         { _("IME"), s->ime, RIGHT, 0, !compact && s->ime[0], 0, PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
         { s->title, s->sub, LEFT, 18, !compact && (s->title[0] || s->sub[0]), 0, PANEL_BLOCK_NONE },
-        { res_top, res_bot, LEFT, 32, full && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
+        { res_top, res_bot, LEFT, 32, !s->locked && full && (res_top[0] || res_bot[0]), 0, PANEL_BLOCK_MONITOR },
     };
     int left_start = left, widths[sizeof blocks / sizeof *blocks] = {0}, essential_reserve = 0;
     int min_taskbar = reserve > 0 ? (reserve < 16 * rw ? reserve : 16 * rw) : 0;

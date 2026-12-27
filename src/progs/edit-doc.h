@@ -50,7 +50,7 @@ struct doc {
     int disk, disk_shown;     /* DISK_*: what happened to it, and what was last asked */
     /* Called for each change of the text, to move the positions of views. */
     void (*moved)(struct doc *d, size_t at, size_t removed, size_t inserted);
-    void *ui;                 /* the program's own about it */
+    struct docui *ui;                 /* the program's own about it */
 };
 
 enum { DISK_NONE, DISK_MODIFIED, DISK_CREATED, DISK_DELETED };
@@ -68,8 +68,8 @@ void doc_detect_syntax(struct doc *d);
 /* An edit: doc_begin, any insertions and removals, doc_end with where the
  * cursor and selection anchor are then. Outside one they are an edit each. */
 void doc_begin(struct doc *d, size_t cursor, size_t anchor);
-int doc_insert(struct doc *d, size_t at, const char *text, size_t len);
-void doc_remove(struct doc *d, size_t at, size_t len);
+/* Insert len bytes of text, or remove len bytes when text is NULL. */
+int doc_edit(struct doc *d, size_t at, const char *text, size_t len);
 /* Apply borrowed replacement texts in one undo step. Update r's at and len
  * to the new ranges on success; all other fields remain the caller's. */
 int doc_replace_many(struct doc *d, struct replacement *r, size_t n);

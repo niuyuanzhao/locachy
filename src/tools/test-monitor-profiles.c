@@ -186,6 +186,10 @@ int main(int argc,char **argv)
     monitor_conf_parse("right,preferred,1,transform=normal",&c);
     assert(c.transform==0&&monitor_conf_format(value,sizeof value,&c)&&strstr(value,",transform=normal"));
     puts("PASS transform= is optional, placed anywhere after the scale, round-trips and ignores unknown names");
+    assert(monitor_conf_parse("right,,1.5",&c)&&!c.width&&!c.height&&!c.refresh_mhz&&c.scale==1.5&&!c.has_position);
+    assert(monitor_conf_parse("left,,1.25,-1536,-80,transform=90",&c)&&c.scale==1.25&&c.x==-1536&&c.y==-80&&c.transform==1);
+    assert(!monitor_conf_parse("",&c)&&!monitor_conf_parse(",1920x1080,1",&c));
+    puts("PASS an empty field keeps its place: no mode is the preferred one, no place is no setting");
     copies[0].conf.transform=1;copies[1].conf.transform=0;
     assert(!monitor_profiles_save(copies,2));assert(monitor_profiles_select(copy_ids,2));
     assert(monitor_conf("DP-2",&c)&&c.transform==1&&monitor_conf("DP-3",&c)&&c.transform==0);

@@ -11,7 +11,8 @@
 # Exit 0 when it answered "ok", or when it is not running (it holds nothing
 # then); 1 when it answered "error", could not be signalled, or did not
 # answer in time. Process 1 waits 10 s for all hooks, so this waits 8 s.
-# post: nothing to do: the service notices the wake on its own (boot clock).
+# post: tell battery-history that the sleep ended, or failed (SIGUSR2): from
+# SIGUSR1 until then it places no new hold.
 set -u
 name=battery-history
 dir=${LOCACHY_BATTERY_HISTORY_DIR:-/var/lib/locachy/battery}
@@ -24,18 +25,18 @@ fail() {
 }
 
 case "${1:-}" in
-post) exit 0 ;;
-pre) ;;
+pre | post) ;;
 *)
     echo "$name sleep hook: usage: $0 pre|post ACTION" >&2
     exit 2
     ;;
 esac
-what=${2:-sleep}
+when=$1 what=${2:-sleep}
 
 pid=$(cat "$dir/service.pid" 2>/dev/null) || pid=
 case "$pid" in
 '' | *[!0-9]*)
+    [ "$when" = pre ] || exit 0
     # No pid recorded: running only if it still holds its writer lock.
     if command -v flock >/dev/null 2>&1 && [ -e "$dir/.charge.lock" ] &&
         ! flock -n "$dir/.charge.lock" true 2>/dev/null; then
@@ -47,7 +48,13 @@ case "$pid" in
 esac
 comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm=
 if [ "$comm" != "$name" ]; then
+    [ "$when" = pre ] || exit 0
     echo "$name sleep hook: $name is not running (stale $dir/service.pid: $pid); nothing to release before $what"
+    exit 0
+fi
+
+if [ "$when" = post ]; then
+    kill -USR2 "$pid" || fail "cannot tell $name ($pid) that $what ended; it places no hold until its next start"
     exit 0
 fi
 

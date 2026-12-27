@@ -46,7 +46,7 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
 /* Drain available results without waiting for a scan: 1 changed, 0 none,
  * -1 failed. Stored results remain owned by the search until it is freed. */
 int edit_filesearch_read(struct edit_filesearch *);
-void edit_filesearch_free(struct edit_filesearch *); /* kill + reap worker if active */
+void edit_filesearch_free(struct edit_filesearch *); /* stop worker and arrange reaping without waiting */
 
 /* Globs are separated by semicolons or commas (whitespace is literal). A glob
  * without '/' matches basenames; one with '/' matches root-relative paths.
@@ -60,7 +60,7 @@ struct edit_filesearch_plan {
     size_t length, replacements;
     struct file_format format;       /* keep this for file_save; buffers keep theirs */
     uint8_t digest[DIGEST_SIZE], text_digest[DIGEST_SIZE]; /* original disk and normalized snapshots */
-    int from_buffer;
+    int from_buffer, follow_links;
 };
 /* Prepare checked matches for exactly one path, after UI confirmation. The
  * search must be finished successfully. For open buffers pass CURRENT text;

@@ -11,6 +11,7 @@ precedes LOCachy in BootOrder; when it no longer does (Windows' "Return to
 LOCachy" put LOCachy first, or the firmware dropped it) LOCachy is made first
 as usual and the exit status is 3.
 Normal boot-image updates keep the existing order (append if missing).
+--drop-prev removes the previous image and its entries on the mounted ESP.
 """
 import argparse
 from operator import itemgetter
@@ -34,7 +35,8 @@ EFIVARS = EFI / "efivars"
 LABEL = "LOCachy"
 LOADER = r"\EFI\locachy\locachy.efi"
 PREV_LABEL = "LOCachy (Previous)"
-PREV_LOADER = r"\EFI\locachy\locachy-prev.efi"
+PREV_IMAGE = "EFI/locachy/locachy-prev.efi"
+PREV_LOADER = "\\" + PREV_IMAGE.replace("/", "\\")
 WINMAINT_LABEL = "LOCachy Maintenance Windows"
 WINMAINT_LOADER = r"\EFI\Microsoft\Boot\bootmgfw.efi"
 # The entry that starts Maintenance Windows first while locachy-winmaint's
@@ -69,27 +71,28 @@ def private_namespace():
         return False
 
 
-def esp_target(path):
-    path = Path(os.path.abspath(path))
+def _esp_mount(path):
     if path.resolve() != path:
         raise RuntimeError(f"{path}: linked mount paths are not accepted")
     fs = _mounted(path)
     if fs.get("fstype") != "vfat":
         raise RuntimeError(f"{path}: not a FAT ESP")
-    loader = path / "EFI/locachy/locachy.efi"
-    if not loader.is_file() or loader.resolve() != loader:
-        raise RuntimeError(f"{loader}: installed, non-linked boot image required")
     source = os.path.realpath(fs["source"])
     info = os.stat(source)
-    if not stat.S_ISBLK(info.st_mode) or f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}" != fs.get("maj:min"):
+    major_minor = fs.get("maj:min")
+    if not stat.S_ISBLK(info.st_mode) or f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}" != major_minor:
         raise RuntimeError(f"{source}: mount/block identity mismatch")
+    return source, major_minor
+
+
+def _gpt_target(source, major_minor):
     devices = partial(lsys.lsblk_devices, "PATH,TYPE,PKNAME,PARTN,PARTUUID,PARTTYPE,PTTYPE,MAJ:MIN",
                       options=("--nodeps", "--paths", "--properties-by", "blkid"), output=command)
     parts = devices(source)
     if len(parts) != 1:
         raise RuntimeError(f"{source}: one block device is required")
     part = parts[0]
-    if part.get("type") != "part" or part.get("maj:min") != fs.get("maj:min") or \
+    if part.get("type") != "part" or part.get("maj:min") != major_minor or \
             str(part.get("parttype", "")).lower() != ESP_TYPE or part.get("pttype") != "gpt":
         raise RuntimeError(f"{source}: a GPT EFI System Partition is required")
     try:
@@ -106,6 +109,15 @@ def esp_target(path):
     return parent, number, guid
 
 
+def esp_target(path):
+    path = Path(os.path.abspath(path))
+    source, major_minor = _esp_mount(path)
+    loader = path / "EFI/locachy/locachy.efi"
+    if not loader.is_file() or loader.resolve() != loader:
+        raise RuntimeError(f"{loader}: installed, non-linked boot image required")
+    return _gpt_target(source, major_minor)
+
+
 def parse_entries(text):
     """Parse BootOrder, BootNext and HD(...,GPT,...) entries from efibootmgr -v."""
     order = []
@@ -120,8 +132,9 @@ def parse_entries(text):
             continue
         if line.startswith("BootNext:"):
             value = line.partition(":")[2].strip()
-            if re.fullmatch(r"[0-9a-fA-F]{4}", value):
-                bootnext = value.upper()
+            if not re.fullmatch(r"[0-9a-fA-F]{4}", value):
+                raise RuntimeError("efibootmgr returned an invalid BootNext")
+            bootnext = value.upper()
             continue
         match = (re.match(r"^Boot([0-9A-Fa-f]{4})(\*)?\s+(.+?)\t(.+)$", line) or
                  re.match(rf"^Boot([0-9A-Fa-f]{{4}})(\*)?\s+(.+?)\s+({DEVICE_PATH}.+)$", line, re.I))
@@ -129,9 +142,11 @@ def parse_entries(text):
             continue
         devpath = match[4]
         device = re.search(r"HD\((\d+),GPT,([0-9A-Fa-f-]+),[^)]*\)", devpath, re.I)
-        file = re.search(r"File\(([^)]*)\)", devpath, re.I)
-        # efibootmgr/libefivar versions print either File(PATH) or /\\PATH.
-        path = file[1] if file else devpath[device.end() + 1:].strip() if device else ""
+        tail = devpath[device.end():] if device else ""
+        file = re.match(r"/File\(([^)]*)\)", tail, re.I)
+        # efibootmgr/libefivar versions print either /File(PATH) or /\\PATH.
+        # Nothing in an entry's optional data can identify its loader.
+        path = file[1] if file else tail[1:].split("\t", 1)[0].strip() if tail.startswith("/") else ""
         if device and path.startswith(("\\", "/")):
             found.append({"number": match[1].upper(), "active": bool(match[2]), "label": match[3].strip(),
                           "part": int(device[1]), "guid": device[2].lower(),
@@ -139,7 +154,7 @@ def parse_entries(text):
     return order, bootnext, found
 
 
-def require_writable_efivars():
+def require_writable_efivars(*, writable=True):
     if not EFI.is_dir():
         raise RuntimeError("not booted in UEFI mode")
     # Under `ip netns exec` /sys has its own sysfs without efivarfs; mount it
@@ -151,8 +166,8 @@ def require_writable_efivars():
             raise RuntimeError(f"{EFIVARS}: efivarfs is not mounted") from None
         command(["mount", "-t", "efivarfs", "-o", "nosuid,nodev,noexec", "efivarfs", str(EFIVARS)])
         variables = _mounted(EFIVARS)
-    if variables.get("fstype") != "efivarfs" or "rw" not in variables.get("options", "").split(",") or \
-            not os.access(EFIVARS, os.W_OK):
+    if variables.get("fstype") != "efivarfs" or (writable and (
+            "rw" not in variables.get("options", "").split(",") or not os.access(EFIVARS, os.W_OK))):
         raise RuntimeError("EFI variables are unavailable or read-only")
 
 
@@ -204,7 +219,7 @@ def register(esp="/efi", first=False, strip_winmaint=False, winmaint_guid=None, 
             return register(esp, first, strip_winmaint, winmaint_guid, keep_windows_first, windows_first, locked=True)
     esp_path = Path(os.path.abspath(esp))
     disk, partition, guid = esp_target(esp_path)
-    prev_file = esp_path / "EFI/locachy/locachy-prev.efi"
+    prev_file = esp_path / PREV_IMAGE
     if prev_file.is_symlink():
         raise RuntimeError(f"{prev_file}: linked boot image is not accepted")
     want_prev = prev_file.is_file() and prev_file.resolve() == prev_file
@@ -291,26 +306,105 @@ def set_windows_first(disk, partition, partuuid, esp="/efi", loader=WINMAINT_LOA
         return number
 
 
-def remove_entry(label=WINMAINT_LABEL, partuuid=None):
-    """Remove matching UEFI entries from BootOrder, BootNext and NVRAM."""
-    wguid = str(uuid.UUID(partuuid)).lower() if partuuid else None
+def remove_entry(label=WINMAINT_LABEL, partuuid=None, *, previous_esp=None):
+    """Remove matching entries; for Previous, first remove its image from the verified ESP."""
     with locachy_config.file_lock(EFI_LOCK_PATH):
-        require_writable_efivars()
-        order, bootnext, every = parse_entries(command(["efibootmgr", "--verbose"]))
-        key, value = ("guid", wguid) if wguid is not None else ("label", label)
-        targets = list(dict.fromkeys(item["number"] for item in every
-                                     if item["label"] not in (LABEL, PREV_LABEL) and item[key] == value))
+        previous = previous_esp is not None
+        if previous:
+            esp = Path(os.path.abspath(previous_esp))
+            source, major_minor = _esp_mount(esp)
+            image = esp / PREV_IMAGE
+            if image.parent.resolve() != image.parent:
+                raise RuntimeError(f"{image}: linked parent path is not accepted")
+            image.unlink(missing_ok=True)
+            if image.parent.is_dir():
+                lsys.sync_directory(image.parent, nofollow=True)
+            try:
+                _, part, guid = _gpt_target(source, major_minor)
+            except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"locachy-efi: warning: {PREV_LABEL} image is absent, but EFI entries cannot be identified: {exc}; "
+                      "left untouched; check with sudo efibootmgr --verbose", file=sys.stderr)
+                return 0
+            identity = PREV_LABEL, part, guid, PREV_LOADER.lower()
+            matches = lambda item: ENTRY_IDENTITY(item) == identity
+        else:
+            key, value = ("guid", str(uuid.UUID(partuuid))) if partuuid else ("label", label)
+            matches = lambda item: item["label"] not in (LABEL, PREV_LABEL) and item[key] == value
+        verbose = ["efibootmgr", "--verbose"]
+        try:
+            require_writable_efivars(writable=not previous)
+            order, bootnext, every = parse_entries(command(verbose))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if not previous:
+                raise
+            print(f"locachy-efi: warning: {PREV_LABEL} image removed, but cannot read EFI entries: {exc}; "
+                  "check with sudo efibootmgr --verbose", file=sys.stderr)
+            return 0
+        targets = dict.fromkeys(item["number"] for item in every if matches(item))
         if not targets:
             return 0
-        if bootnext in targets:
-            command(["efibootmgr", "--delete-bootnext"])
+        delete = {n: ["efibootmgr", "--bootnum", n, "--delete-bootnum"] for n in targets}
         new_order = [n for n in order if n not in targets]
-        if new_order != order and new_order:
-            command(["efibootmgr", "--bootorder", ",".join(new_order)])
-        for num in targets:
-            command(["efibootmgr", "--bootnum", num, "--delete-bootnum"])
-        print(f"locachy-efi: removed entries {', '.join('Boot' + n for n in targets)}")
+        order_cmd = ["efibootmgr", "--bootorder", ",".join(new_order)] if new_order else ["efibootmgr", "--delete-bootorder"]
+        next_cmd = ["efibootmgr", "--delete-bootnext"]
+        writes = ([next_cmd] if bootnext in targets else [])
+        if new_order != order and (new_order or previous):
+            writes.append(order_cmd)
+        failures = {}
+        for argv in [*writes, *delete.values()]:
+            try:
+                command(argv)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                if not previous:
+                    raise
+                failures[tuple(argv)] = str(exc)
+        if previous:
+            try:
+                text = command(verbose)
+                after_order, after_next, after = parse_entries(text)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"locachy-efi: warning: cannot verify EFI entry removal: {exc}", file=sys.stderr)
+                remaining = set(targets)
+                for argv in delete.values():
+                    failures.setdefault(tuple(argv), "entry could not be confirmed absent")
+            else:
+                remaining = {i["number"] for i in after if matches(i)}
+                numbered = {n.upper() for n in re.findall(r"^Boot([0-9a-fA-F]{4})(?:\*|[ \t]|$)", text, re.M)}
+                for num, argv in delete.items():
+                    if num in numbered and num not in remaining:
+                        print(f"locachy-efi: warning: Boot{num} no longer has the expected identity; left untouched",
+                              file=sys.stderr)
+                    if num not in remaining:
+                        failures.pop(tuple(argv), None)
+                for num in sorted(remaining):
+                    failures.setdefault(("efibootmgr", "--bootnum", num, "--delete-bootnum"),
+                                        "entry could not be confirmed absent")
+                next_error = failures.pop(tuple(next_cmd), None)
+                order_error = failures.pop(tuple(order_cmd), None)
+                stale_refs = (targets.keys() - numbered) | remaining
+                if after_next in stale_refs:
+                    failures[tuple(next_cmd)] = f"BootNext still references Boot{after_next}"
+                    if next_error:
+                        failures[tuple(next_cmd)] += f" ({next_error})"
+                cleaned = [n for n in after_order if n not in stale_refs]
+                if cleaned != after_order:
+                    argv = ("efibootmgr", "--bootorder", ",".join(cleaned)) if cleaned else ("efibootmgr", "--delete-bootorder")
+                    stale = ", ".join("Boot" + n for n in after_order if n not in cleaned)
+                    failures[argv] = f"BootOrder still references {stale}"
+                    if order_error:
+                        failures[argv] += f" ({order_error})"
+            for argv, reason in failures.items():
+                print(f"locachy-efi: warning: {PREV_LABEL} image is absent; after checking EFI state with "
+                      f"sudo efibootmgr --verbose, retry sudo {' '.join(argv)}: {reason}", file=sys.stderr)
+            targets = targets.keys() - remaining
+        if targets:
+            print(f"locachy-efi: removed entries {', '.join('Boot' + n for n in sorted(targets))}")
         return 0
+
+
+def drop_previous(esp="/efi"):
+    """Remove Previous on esp; firmware cleanup after verified file removal is best effort."""
+    return remove_entry(previous_esp=esp)
 
 
 def main():
@@ -328,8 +422,11 @@ def main():
                         help="optional Maintenance Windows ESP PARTUUID to strip from BootOrder or delete")
     parser.add_argument("--bootnext-entry", action="store_true",
                         help="create/reuse a BootNext-only entry without adding it to BootOrder")
-    parser.add_argument("--remove-entry", action="store_true",
-                        help="delete Maintenance Windows UEFI entries by label/PARTUUID")
+    removal = parser.add_mutually_exclusive_group()
+    removal.add_argument("--remove-entry", action="store_true",
+                         help="delete Maintenance Windows UEFI entries by label/PARTUUID")
+    removal.add_argument("--drop-prev", action="store_true",
+                         help="remove the previous image and matching UEFI entries on this ESP")
     parser.add_argument("--disk")
     parser.add_argument("--part", type=int)
     parser.add_argument("--partuuid")
@@ -339,6 +436,10 @@ def main():
     try:
         if os.geteuid() != 0:
             raise RuntimeError("must run as root")
+        if args.drop_prev:
+            if args.bootnext_entry or args.windows_first or args.ensure_first or args.first:
+                raise RuntimeError("--drop-prev cannot be combined with registration")
+            return drop_previous(args.esp)
         if args.bootnext_entry or args.windows_first:
             if not args.disk or args.part is None or not args.partuuid:
                 flag = "--bootnext-entry" if args.bootnext_entry else "--windows-first"
@@ -353,8 +454,11 @@ def main():
                                 keep_windows_first=args.keep_windows_first)
         return register(args.esp, args.first)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"locachy-efi: boot entry not ready: {exc}; fallback EFI/BOOT/{lsys.arch_info()['efi_fallback']} is retained",
-              file=sys.stderr)
+        if args.drop_prev:
+            print(f"locachy-efi: cannot remove the previous image: {exc}", file=sys.stderr)
+        else:
+            print(f"locachy-efi: boot entry not ready: {exc}; fallback EFI/BOOT/{lsys.arch_info()['efi_fallback']} is retained",
+                  file=sys.stderr)
         return 1
 
 

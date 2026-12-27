@@ -44,10 +44,9 @@ void apps_display_ready(void);
 int apps_reap(pid_t pid, int status);
 int apps_busy(void);
 int apps_display_state(void);
-/* Suspend/resume running desktop apps around an exclusive seat (>0 freeze,
- * 0 resume seat-frozen apps, <0 clear retry-skip marks). Returns 1 while any
- * transition is still in flight. */
-int apps_seat_suspend(int suspend);
+enum apps_seat_action { APPS_SEAT_LEAVE = -1, APPS_SEAT_RESUME, APPS_SEAT_SUSPEND, APPS_SEAT_PRESTOP };
+/* Applies an apps_seat_action. Returns 1 while a transition is in flight. */
+int apps_seat_suspend(int action);
 /* Opt in to app cgroup notifications before reading display state. The caller
  * polls and closes the returned nonblocking fd. Drain returns 1 to re-read
  * state, 0 for unrelated events, or -1 on failure (close the fd). It may
@@ -60,6 +59,8 @@ int apps_request(const char *action, const char *name, const char *target, char 
  * window. Process 1 validates the filesystem target and controls the launch;
  * repeated settings requests update the page without a second instance. */
 int apps_window_open(const char *program, const char *target, char *why, size_t size);
+/* A window of a program with all these flags (enum base_native_flags) runs. */
+int apps_window_runs(unsigned flags);
 
 /* Process 1 replacing itself (reexec.h): the containers and native windows
  * with their launchers, request pipes and session owner channels, as record

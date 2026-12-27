@@ -84,22 +84,20 @@ static void modload_reset_for_test(void)
     }
     free(modules); modules = NULL; nmodules = 0;
     free(mod_hash); mod_hash = NULL; mod_hash_size = 0;
-    free(aliases); aliases = NULL; naliases = 0; aliases_indexed = 0;
-    for (int i = 0; i < nbuckets; i++) free(buckets[i].indices);
-    free(buckets); buckets = NULL; nbuckets = capbuckets = 0;
-    free(wild_aliases); wild_aliases = NULL; nwild_aliases = capwild_aliases = 0;
-    for (int i = 0; i < nmod_options; i++) { free(mod_options[i].name); free(mod_options[i].params); }
-    free(mod_options); mod_options = NULL; nmod_options = capmod_options = 0;
-    for (int i = 0; i < nblacklist; i++) free(blacklist[i]);
-    free(blacklist); blacklist = NULL; nblacklist = capblacklist = 0;
-    for (int i = 0; i < nsoftdeps; i++) {
-        free(softdeps[i].name);
-        for (int j = 0; j < softdeps[i].npre; j++) free(softdeps[i].pre[j]);
-        free(softdeps[i].pre);
-        for (int j = 0; j < softdeps[i].npost; j++) free(softdeps[i].post[j]);
-        free(softdeps[i].post);
+    free(aliases); aliases = NULL; naliases = capaliases = 0;
+    free(groups); groups = NULL; ngroups = capgroups = 0;
+    wild_aliases = (struct alias_group){ 0 };
+    for (int i = 0; i < nconfigs; i++) {
+        struct mod_config *c = &configs[i];
+        free(c->name);
+        free(c->params);
+        const struct targets *sets[] = { &c->pre, &c->post };
+        for (size_t k = 0; k < sizeof sets / sizeof *sets; k++) {
+            for (int j = 0; j < sets[k]->count; j++) free(sets[k]->items[j]);
+            free(sets[k]->items);
+        }
     }
-    free(softdeps); softdeps = NULL; nsoftdeps = capsoftdeps = 0;
+    free(configs); configs = NULL; nconfigs = capconfigs = 0;
     free(dep_buf); dep_buf = NULL;
     free(alias_buf); alias_buf = NULL;
     dir[0] = '\0';

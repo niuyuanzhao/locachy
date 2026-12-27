@@ -575,6 +575,20 @@ static void test_symlink_and_dir_rejected(void)
         record(ok3, "FIFO target rejected without blocking", ok3 ? NULL : r3.err);
         run_result_free(&r3);
     }
+
+    char realdir[PATH_MAX], linkdir[PATH_MAX], nested[PATH_MAX], via_link[PATH_MAX];
+    join_path(realdir, sizeof realdir, "real-sub");
+    join_path(linkdir, sizeof linkdir, "link-sub");
+    if (mkdir(realdir, 0711) == 0 && symlink(realdir, linkdir) == 0) {
+        snprintf(nested, sizeof nested, "%s/doc.txt", realdir);
+        snprintf(via_link, sizeof via_link, "%s/doc.txt", linkdir);
+        write_file_bytes(nested, "behind intermediate symlink\n", 28);
+        struct run_result r4 = run_docscan(via_link);
+        int ok4 = r4.exit_code != 0 && r4.out_len == 0 &&
+                  r4.err_len > 0 && stderr_is_at_most_one_short_line(r4.err, r4.err_len);
+        record(ok4, "intermediate directory symlink rejected (component O_NOFOLLOW)", ok4 ? NULL : r4.err);
+        run_result_free(&r4);
+    }
 }
 
 static void test_sigpipe_quiet_exit(void)

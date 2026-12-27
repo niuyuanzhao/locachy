@@ -190,14 +190,14 @@ def cmd_apply(args):
     prev = read_applied_state()
     rc = lsys.read_rc_layered(root=root)
     want_powerd = rc.get("nvidia_powerd") == "1"
-    if prof is None and args.mode is not None:
-        raise RuntimeError("this machine has no GPU power control (its machine profile has no gpu_power_method)")
     if prof is not None:
         mode = args.mode or rc.get("gpu_power_mode") or "auto"
         eff = resolve_effective_mode(prof, mode)
         params = next(m["params"] for m in prof["modes"] if m["name"] == eff)
         if args.mode:
             lsys.write_rc_key("gpu_power_mode", mode, root=root)
+    elif args.mode is not None:
+        raise RuntimeError("this machine has no GPU power control (its machine profile has no gpu_power_method)")
     unloaded = switch_out(prev, prof["module"] if prof else "")
     if locachy_drivers.named(rc) and shutil.which("dkms") is None:
         lsys.run_domain_cmd([LOCACHY_PKG, "sync"], check=False)  # what it could not do is said, and shows below

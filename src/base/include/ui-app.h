@@ -2,8 +2,7 @@
  * Owns layout geometry (sidebar/tabs, header, scrollable list or custom body,
  * optional split ui_pane, notice + clickable footer), focus cycling, pointer
  * routing, standard key_list_action handling, resize/K_SHOWN and poll loop.
- * Does not link textsel, clipboard, i18n or say: callers opt into textsel by
- * setting pane->put = textsel_put and supply translated strings. */
+ * Pane text selection is opt-in, and can also capture text in custom regions. */
 #ifndef LOCACHY_UI_APP_H
 #define LOCACHY_UI_APP_H
 
@@ -148,6 +147,17 @@ struct ui_app {
     const char *const *tab_labels; /* tab_count untranslated labels when tab_label is unset */
     int translate_buttons; /* labels are msgids; a K_F1 button opens configured help */
     int auto_help_btn; /* append an accented F1 button when help is configured */
+    int pane_textsel; /* capture and select text from the pane and optional custom regions */
+    int *pane_select_all; /* opt into Ctrl+A; the optional copy source receives its value */
+    const char *pane_no_selection, *pane_all_selected, *pane_copy_fallback;
+    int pane_select_hit; /* additional selectable hit ID (0 = none) */
+    int pane_select_body, pane_select_footer;
+    /* Returns owned fallback/all text; may set notice itself if no text is available. */
+    char *(*pane_copy_source)(int all, void *arg);
+    int pane_quiet_pointer_copy;
+    int button_back; /* nonzero footer id that returns UI_APP_BACK */
+    /* Prepare a pinned region and the remaining viewport, including its top and count. */
+    struct ui_rect (*pane_prepare)(struct ui_app *, struct ui_rect, void *);
 };
 
 /* Compute layout rectangles for (cols, rows) without drawing. */
@@ -162,6 +172,11 @@ struct ui_kv_row ui_app_log_pane_line(int i, char *buf, size_t size, void *arg);
  * pane line callback and arg. Errors other than a racing writer go to
  * notice_buf when set. The caller owns the log and title. */
 void ui_app_sync_log_pane(struct ui_app *app, struct ui_log *l, const char *path, const char *title);
+/* UI_APP_PASS if the event is not a selection/copy operation. */
+int ui_app_pane_input(struct ui_app *app, const struct ui_input *in);
+/* Copy the selection, or an optional caller-provided fallback/all source. */
+int ui_app_copy_pane(struct ui_app *app);
+int ui_app_clear_pane_selection(struct ui_app *app);
 /* Process one key/pointer event (useful for unit tests driving without a loop). */
 int ui_app_step(struct ui_app *app, int key, int mods);
 /* Run until exit (0), opt-in back (UI_APP_BACK), or quit (UI_FORM_QUIT).

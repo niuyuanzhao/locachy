@@ -51,6 +51,7 @@
 #include "exec.h"
 #include "file-io.h"
 #include "json-helpers.h"
+#include "peers.h"
 #include "session.h"
 
 #ifndef MSG_NOSIGNAL
@@ -135,8 +136,41 @@ static void identity_tests(void)
              EXTDISPLAY_BROKER_SESSION, "session identity selects enabled session key");
 }
 
+static void peer_directory_test(void)
+{
+    char root[] = "/tmp/locachy-peer-watch-XXXXXX";
+    if (!mkdtemp(root)) { check(0, "create peer directory fixture"); return; }
+    static const char id[] = "0011223344556677", file[] = "0011223344556677.json";
+    static const char record[] = "{\"version\":1,\"peer_id\":\"0011223344556677\",\"name\":\"Host\","
+        "\"scopes\":[\"extdisplay\"],\"extdisplay_identity\":\"locachy-peer-0011223344556677\","
+        "\"extdisplay_psk_hex\":\"00000000000000000000000000000000\"}";
+    const unsigned char key[BASE_PEER_PSK_SIZE] = {0};
+    int parent = base_peer_open(AT_FDCWD, root, 1), records = -1, watch = -1;
+    int dir = parent < 0 ? -1 : base_peer_mkdir(parent, "peers");
+    int fd = dir < 0 ? -1 : openat(dir, file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int ready = fd >= 0 && base_write_all(fd, record, sizeof record - 1, 0) == 0;
+    base_close(fd);
+    if (ready) ready = base_peer_watch_update(dir, &records, &watch) == 1;
+    else base_close(dir);
+    dir = ready && renameat(parent, "peers", parent, "old") == 0 ? base_peer_mkdir(parent, "peers") : -1;
+    check(dir >= 0, "watch a verified directory, then replace its path");
+    if (dir >= 0) {
+        check(base_peer_verify_record(records, id, BASE_PEER_PSK, key, sizeof key, NULL) == 0 &&
+              base_peer_verify_record(dir, id, BASE_PEER_PSK, key, sizeof key, NULL) < 0,
+              "verification reads the pinned inode rather than a replacement path");
+        check(base_peer_watch_update(dir, &records, &watch) == 1 &&
+              base_peer_verify_record(records, id, BASE_PEER_PSK, key, sizeof key, NULL) < 0,
+              "rebinding switches both the watch and the records read");
+    }
+    base_close(watch);
+    base_close(records);
+    base_close(parent);
+    check(base_remove_tree(root) == 0, "remove peer directory fixture");
+}
+
 static int code_tests(void)
 {
+    peer_directory_test();
     unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], back[EXTDISPLAY_BROKER_KEY_BYTES];
     char text[EXTDISPLAY_BROKER_CODE_TEXT];
     int round = 1, shape = 1;

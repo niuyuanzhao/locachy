@@ -6,6 +6,7 @@ no action prints them. The service owns sshd's cgroup and private shadow mount.
 Only this service's network interface and files are cleaned up, never targets.
 """
 import contextlib
+from gettext import gettext as _
 import ipaddress
 import json
 import os
@@ -41,11 +42,11 @@ def command(args, *, data=None, timeout=15, check=True):
     try:
         result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=ENV, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise LinkError("Command unavailable or timed out: " + args[0]) from exc
+    except (OSError, subprocess.TimeoutExpired):
+        raise LinkError("Command unavailable or timed out: " + args[0]) from None
     if check and result.returncode:
-        # Tool output may echo sensitive input. Never relay it to UI or journal.
-        raise LinkError("Command failed: " + " ".join(str(arg) for arg in args))
+        # Never relay child diagnostics or arguments to the UI or journal.
+        raise LinkError(_("Command failed: {command} (status {status})").format(command=args[0], status=result.returncode))
     return result
 
 
@@ -58,14 +59,14 @@ def ip(*args, ns=False, check=True):
 
 
 def secure_directory(path, *, uid=0, exact=False, error=None, create=True):
-    if create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    error = error or LinkError("Unsafe rescue runtime directory")
     try:
-        info = os.fstat(fd)
-        mode = stat.S_IMODE(info.st_mode)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (mode != 0o700 if exact else mode & 0o077):
-            raise error or LinkError("Unsafe rescue runtime directory")
+        fd = lsys.open_checked_dir(path, owner=uid, forbidden_mode=0o077, create_mode=0o700 if create else None)
+    except PermissionError as exc:
+        raise error from exc
+    try:
+        if exact and stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise error
     except BaseException:
         os.close(fd)
         raise
@@ -75,21 +76,16 @@ def secure_directory(path, *, uid=0, exact=False, error=None, create=True):
 @contextlib.contextmanager
 def locked(name):
     os.close(secure_directory(ROOT.parent))
-    dir_fd = secure_directory(ROOT)
-    try:
-        with lsys.flock_at(dir_fd, name, lsys.LockSpec(owners=frozenset({0}), forbidden_mode=0o7177)):
-            yield
-    finally:
-        os.close(dir_fd)
+    with (lsys.owned_fd(secure_directory(ROOT)) as dir_fd,
+          lsys.flock_at(dir_fd, name, lsys.LockSpec(owners=frozenset({0}), forbidden_mode=0o7177))):
+        yield
 
 
-def save(state):
-    dir_fd = secure_directory(STATE.parent, create=False)
-    try:
-        locachy_config.write_json_record(STATE.name, state, locked=False, err_cls=LinkError,
+def save(record, **changes):
+    record.update(changes)
+    with lsys.owned_fd(secure_directory(STATE.parent, create=False)) as dir_fd:
+        locachy_config.write_json_record(STATE.name, record, locked=False, err_cls=LinkError,
                                          indent=None, sort_keys=False, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
 
 
 def load():
@@ -97,11 +93,9 @@ def load():
         dir_fd = secure_directory(STATE.parent, create=False)
     except FileNotFoundError:
         return None
-    try:
+    with lsys.owned_fd(dir_fd):
         return locachy_config.read_json_record(STATE.name, dir_fd=dir_fd, default=None, expect_dict=True,
             err_cls=LinkError, policy=locachy_config.RecordPolicy(1 << 20, frozenset({0}), 0o077))
-    finally:
-        os.close(dir_fd)
 
 
 def valid_name(name):
@@ -202,18 +196,28 @@ def start(interface, password):
         if Path("/run/netns", NETNS).exists():
             raise LinkError("The rescue network namespace is already owned")
         path = Path("/sys/class/net") / interface
-        link = json.loads(ip("-j", "link", "show", "dev", interface).stdout)[0]
+        link = json.loads(ip("-j", "address", "show", "dev", interface).stdout)[0]
         # A device with existing unmanaged L3 state cannot be faithfully rebuilt
         # from only a profile UUID. Refuse it instead of silently losing routes.
         nm = service_active("NetworkManager.service")
-        managed = nm and text(["nmcli", "-g", "GENERAL.NM-MANAGED", "device", "show", interface]) == "yes"
-        uuid = text(["nmcli", "-g", "GENERAL.CON-UUID", "device", "show", interface]) if managed else ""
-        if uuid == "--":
-            uuid = ""
-        nm_state = text(["nmcli", "-g", "GENERAL.STATE", "device", "show", interface]) if managed else ""
-        nm_active = bool(re.match(r"^100\b", nm_state))
-        addresses = json.loads(ip("-j", "address", "show", "dev", interface).stdout)[0].get("addr_info", [])
-        if not managed and addresses:
+        fields = ("GENERAL.NM-MANAGED", "GENERAL.CON-UUID", "GENERAL.STATE", "GENERAL.AUTOCONNECT")
+        if nm:
+            output = text(["nmcli", "--terse", "--mode", "multiline", "--fields", ",".join(fields),
+                           "device", "show", interface])
+            lines = [line.partition(":") for line in output.splitlines()]
+            rows = {key: value for key, sep, value in lines if sep}
+            if len(lines) != len(fields) or set(rows) != set(fields):
+                raise LinkError(_("The port's NetworkManager state is unavailable"))
+            nm_managed, uuid, nm_state, autoconnect = (rows[field] for field in fields)
+        else:
+            nm_managed, uuid, nm_state, autoconnect = "no", "", "", "no"
+        if (nm_managed not in ("yes", "no") or
+                (nm_managed == "yes" and (not re.match(r"^[0-9]+\b", nm_state) or autoconnect not in ("yes", "no")))):
+            raise LinkError(_("The port's NetworkManager state is unavailable"))
+        managed = nm_managed == "yes"
+        uuid = uuid if managed and uuid != "--" else ""
+        nm_active = managed and bool(re.match(r"^100\b", nm_state))
+        if not managed and link.get("addr_info"):
             raise LinkError("The unmanaged port has configured addresses; release it first")
         if managed and nm_active and not uuid:
             raise LinkError("The connected port has no restorable NetworkManager profile")
@@ -223,7 +227,7 @@ def start(interface, password):
                  "ifindex": link["ifindex"], "mac": link["address"],
                  "up": "UP" in link.get("flags", []), "nm_running": nm,
                  "nm_managed": managed, "nm_uuid": uuid, "nm_active": nm_active,
-                 "nm_autoconnect": text(["nmcli", "-g", "GENERAL.AUTOCONNECT", "device", "show", interface]) if managed else "no",
+                 "nm_autoconnect": autoconnect if managed else "no",
                  "address": "", "fingerprint": "", "state": "preparing",
                  "detached": False, "namespace": False, "moved": False}
         save(state)  # All subsequent side effects have a rollback record.
@@ -231,16 +235,13 @@ def start(interface, password):
             private_auth(password)
             command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ROOT / "host_ed25519")])
             fingerprint = text(["ssh-keygen", "-l", "-E", "sha256", "-f", str(ROOT / "host_ed25519.pub")])
-            state["fingerprint"] = fingerprint.split()[1]
-            save(state)
-            if state["nm_managed"]:
-                state["detached"] = True
-                save(state)
+            save(state, fingerprint=fingerprint.split()[1])
+            if managed:
+                save(state, detached=True)
                 command(["nmcli", "device", "set", interface, "autoconnect", "no"])
                 command(["nmcli", "device", "set", interface, "managed", "no"])
             ip("netns", "add", NETNS)
-            state["namespace"] = True
-            save(state)
+            save(state, namespace=True)
             # Namespace defaults must be set before the physical interface moves in.
             ipv6 = "net.ipv6.conf."
             sysctl = ["ip", "netns", "exec", NETNS, "sysctl", "-q", "-w"]
@@ -248,8 +249,7 @@ def start(interface, password):
                      ipv6 + "default.autoconf=0", ipv6 + "default.disable_ipv6=0"])
             ip("link", "set", "dev", interface, "down")
             ip("link", "set", "dev", interface, "netns", NETNS)
-            state["moved"] = True
-            save(state)
+            save(state, moved=True)
             ip("address", "flush", "dev", interface, ns=True)
             ip("-6", "address", "flush", "dev", interface, ns=True)
             # Toggling IPv6 regenerates only the kernel link-local address, with DAD.
@@ -268,8 +268,7 @@ def start(interface, password):
                     tentative = item.get("tentative") or "tentative" in flags
                     if (item.get("family") == "inet6" and item.get("scope") == "link"
                             and not tentative and ipaddress.ip_address(item["local"]).is_link_local):
-                        state["address"] = item["local"]
-                        save(state)
+                        save(state, address=item["local"])
                         break
                 if not state["address"]:
                     time.sleep(0.1)
@@ -278,8 +277,7 @@ def start(interface, password):
             locachy_config.atomic_write_bytes(ROOT / "sshd_config", ssh_config(state["address"], interface).encode(),
                                               mode=0o600, parent_nofollow=True)
             command(["ip", "netns", "exec", NETNS, "sshd", "-t", "-f", str(ROOT / "sshd_config")])
-            state["state"] = "starting"
-            save(state)
+            save(state, state="starting")
             command(["systemctl", "start", SERVICE], timeout=25)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -287,8 +285,7 @@ def start(interface, password):
                     break
                 ss = command(["ip", "netns", "exec", NETNS, "ss", "-H", "-lnt", "sport", "=", str(PORT)], check=False)
                 if ss.returncode == 0 and ss.stdout.strip():
-                    state["state"] = "active"
-                    save(state)
+                    save(state, state="active")
                     return "Authenticated rescue cable enabled"
                 time.sleep(0.1)
             raise LinkError("The rescue SSH service did not start listening")
@@ -313,8 +310,7 @@ def cleanup():
         state = load()
         if state is None:
             return "No rescue cable session to clean up"
-        state["state"] = "stopping"
-        save(state)
+        save(state, state="stopping")
         if Path("/run/netns", NETNS).exists() and state["namespace"]:
             pids = text(["ip", "netns", "pids", NETNS]).split()
             if pids:
@@ -336,8 +332,7 @@ def cleanup():
             ip("address", "flush", "dev", interface)
             ip("-6", "address", "flush", "dev", interface)
             ip("link", "set", "dev", interface, "address", state["mac"])
-            state["moved"] = False
-            save(state)
+            save(state, moved=False)
         if state["detached"]:
             if not service_active("NetworkManager.service"):
                 raise LinkError("NetworkManager is unavailable; retry cleanup after it returns")
@@ -347,8 +342,7 @@ def cleanup():
                 command(["nmcli", "--wait", "10", "connection", "up", "uuid", state["nm_uuid"],
                          "ifname", interface], timeout=15)
             command(["nmcli", "device", "set", interface, "autoconnect", state["nm_autoconnect"]])
-            state["detached"] = False
-            save(state)
+            save(state, detached=False)
         if state["up"] and not state.get("nm_active"):
             ip("link", "set", "dev", interface, "up")
         for path in ROOT.iterdir():
@@ -401,19 +395,15 @@ def main():
         if action == "start" and len(sys.argv) == 3:
             password = sys.stdin.buffer.read(257)
             output = start(sys.argv[2], password)
-        elif action == "stop" and len(sys.argv) == 2:
-            output = stop()
-        elif action == "cleanup" and len(sys.argv) == 2:
-            output = cleanup()
-        elif action == "serve" and len(sys.argv) == 2:
-            serve()
-        elif action in ("status", "interfaces") and len(sys.argv) == 2:
-            pass
+        elif len(sys.argv) == 2 and action in ("stop", "cleanup", "serve", "status", "interfaces"):
+            if operation := {"stop": stop, "cleanup": cleanup, "serve": serve}.get(action):
+                output = operation() or ""
         else:
             raise LinkError("Usage: rescue-link.py status|interfaces|start INTERFACE|stop|serve|cleanup")
     except Exception as exc:
         error = str(exc) if isinstance(exc, LinkError) else "Rescue cable operation failed"
-    link = {"active": False, "interface": "", "address": "", "port": PORT, "fingerprint": "", "state": "off"}
+    default_link = {"active": False, "interface": "", "address": "", "port": PORT, "fingerprint": "", "state": "off"}
+    link = default_link.copy()
     try:
         if sys.platform == "linux" and os.geteuid() == 0:
             state = load()
@@ -425,7 +415,7 @@ def main():
                     link["state"] = "failed"
         ports = interfaces() if sys.platform == "linux" else []
     except Exception:
-        link = {"active": False, "interface": "", "address": "", "port": PORT, "fingerprint": "", "state": "failed"}
+        link = dict(default_link, state="failed")
         ports = []
         error = error or "Cannot read rescue cable state"
     print(json.dumps({"ok": not bool(error), "link": link, "interfaces": ports,

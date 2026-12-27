@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,19 @@
 
 #include "duress.h"
 /* The implementation itself, for its hash functions' known answers. */
+static char pending_dir_buf[512];
+#define DURESS_TPM_PENDING_DIR pending_dir_buf
+/* The wipe's writes: never more than 40000 bytes at a time, and none over bad_offset. */
+static off_t bad_offset = -1;
+static ssize_t short_pwrite(int fd, const void *data, size_t n, off_t off)
+{
+    if (n > 40000) n = 40000;
+    if (bad_offset >= off && bad_offset < off + (off_t)n) { errno = EIO; return -1; }
+    return pwrite(fd, data, n, off);
+}
+#define pwrite short_pwrite
 #include "../base/duress.c"
+#undef pwrite
 
 static const char *scratch;
 
@@ -105,6 +118,20 @@ static void known_answers(void)
     memset(longsalt, 's', sizeof longsalt);
     pbkdf2_sha256(longpw, sizeof longpw, (const uint8_t *)longsalt, sizeof longsalt, 3, out);
     assert(eq_hex(out, 32, "680f82699c21d6fe4e72fe739abc439358c93aeeb367b3630a689ab84d59f7ce"));
+    int input[2], copied[2];
+    assert(pipe(input) == 0 && pipe(copied) == 0);
+    assert(write(input[1], "abc", 3) == 3 && close(input[1]) == 0);
+    char hex[65], data[3];
+    long long bytes;
+    assert(base_sha256_stream(input[0], copied[1], 3, &bytes, hex) == 0 && bytes == 3);
+    assert(!strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert(read(copied[0], data, sizeof data) == 3 && !memcmp(data, "abc", 3));
+    close(input[0]); close(copied[0]); close(copied[1]);
+    assert(pipe(input) == 0);
+    assert(write(input[1], "abc", 3) == 3 && close(input[1]) == 0);
+    assert(base_sha256_stream(input[0], -1, 2, &bytes, hex) == -1 && errno == EFBIG);
+    close(input[0]);
+    puts("PASS streamed digest copies input and rejects bytes beyond its limit");
     puts("PASS SHA-256 and PBKDF2-HMAC-SHA256 known answers (hashlib)");
 }
 
@@ -140,10 +167,32 @@ int main(int argc, char **argv)
     assert(exists("pcr.pem") && duress_configured());
     puts("PASS without LOCachy's LUKS2 partitions the wipe does nothing");
 
-    /* LOCachy's partitions (root and swap), one of another label, one LUKS1. */
+    /* A LUKS2 header with JSON > 12 KiB (hdr_size = 32768) still locates its
+     * segment offset and wipes pending TPM keys under DURESS_TPM_PENDING_DIR. */
+    snprintf(pending_dir_buf, sizeof pending_dir_buf, "%s/tpm-pending", scratch);
+    assert(mkdir(pending_dir_buf, 0700) == 0);
+    put("tpm-pending/root.key", "ephemeral-secret-key", 20);
+    put("tpm-pending/request.json", "{\"devices\":{}}", 14);
     const size_t total = 40u << 20;
     luks_image("sda2", "locachy-crypt", 16u << 20, total);
-    luks_image("sda3", "locachy-swap-crypt", 24u << 20, total);
+    {
+        char *img = calloc(1, total);
+        assert(img);
+        memcpy(img, "LUKS\xba\xbe\x00\x02", 8);
+        /* big-endian hdr_size = 32768 at offset 8 */
+        img[14] = 0x80;
+        img[15] = 0x00;
+        snprintf(img + 24, 48, "locachy-swap-crypt");
+        /* Place segments past 16 KiB inside the 28 KiB JSON area (offset 4096 + 14000). */
+        memset(img + 4096, ' ', 14000);
+        img[4096] = '{';
+        snprintf(img + 4096 + 14000, 256, "\"keyslots\":{},\"segments\":{\"0\":{\"type\":\"crypt\",\"offset\":\"%llu\"}}}",
+                 (unsigned long long)(24u << 20));
+        memset(img + 32768, 'K', 4096);
+        memset(img + (24u << 20), 'D', total - (24u << 20));
+        put("sda3", img, total);
+        free(img);
+    }
     luks_image("sdb1", "someone-else", 16u << 20, total);
     char luks1[512] = "LUKS\xba\xbe\x00\x01";
     put("sdc1", luks1, sizeof luks1);
@@ -158,6 +207,15 @@ int main(int argc, char **argv)
     assert(byte_at("sdb1", 0) == 'L' && byte_at("sdb1", 32768) == 'K');
     assert(byte_at("sdc1", 0) == 'L');
     assert(!exists("pcr.pem") && !duress_configured());
-    puts("PASS wipe: both LOCachy headers and key slots up to the data offset, others untouched, keys gone");
+    assert(!exists("tpm-pending/root.key") && !exists("tpm-pending/request.json") && !exists("tpm-pending"));
+    puts("PASS wipe: both LOCachy headers (including >12 KiB JSON) and key slots up to data offset, others untouched, keys and tpm-pending gone");
+
+    /* A block that cannot be written does not save what is behind it, nor the keys. */
+    luks_image("sda2", "locachy-crypt", 16u << 20, total);
+    put("pcr.pem", "PCR KEY", 7);
+    bad_offset = 5 * 65536 + 1;
+    duress_wipe();
+    assert(all_zero("sda2", 0, 5 * 65536) && all_zero("sda2", 6 * 65536, 16u << 20) && !exists("pcr.pem"));
+    puts("PASS wipe: short writes are completed, and past a bad block the rest and the keys still go");
     return 0;
 }

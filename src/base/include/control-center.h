@@ -104,6 +104,11 @@ enum cc_action {
     CC_ACT_TOOL_EDIT,
 };
 
+/* Resolve a native tool, or return zero; toggle returns 1 only when sent. */
+int cc_action_native(enum cc_action act, const char **program, const char **page);
+struct cc_state;
+int cc_toggle_control(struct cc_state *cc, enum cc_action act, int ctl_fd);
+
 struct cc_hit {
     int x0, y0, x1, y1; /* panel-local buffer pixels */
     enum cc_hit_kind kind;

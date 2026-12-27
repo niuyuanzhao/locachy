@@ -9,7 +9,6 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +34,7 @@
 #include "file-io.h"
 #include "json-helpers.h"
 #include "session.h"
+#include "tls.h"
 #include <linux/seccomp.h>
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
 #include <ifaddrs.h>
@@ -42,27 +42,12 @@
 
 enum { PUMP_STATUS = 3, FIRST_LISTENER = 4, PLACEHOLDER = FIRST_LISTENER + BROKER_LISTENERS };
 
-static int __attribute__((format(printf, 2, 3))) status_line(int fd, const char *format, ...)
-{
-    char line[EXTDISPLAY_BROKER_LINE_MAX + 1];
-    va_list ap;
-    va_start(ap, format);
-    int n = vsnprintf(line, sizeof line, format, ap);
-    va_end(ap);
-    ssize_t wrote;
-    if (n <= 0 || (size_t)n >= sizeof line) return -1;
-    do wrote = send(fd, line, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT); while (wrote < 0 && errno == EINTR);
-    return wrote == n ? 0 : -1;
-}
-
 static void __attribute__((noreturn)) fail(const char *what)
 {
-    (void)status_line(PUMP_STATUS, "error %s", what);
+    (void)base_packet_printf(PUMP_STATUS, -1, MSG_DONTWAIT, "error %s", what);
     _exit(1);
 }
 
-#define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
-                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
 #define ONLY_FD(call, fd) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 4), \
                           BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])), \
                           BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (fd), 1, 0), \
@@ -72,34 +57,38 @@ static void __attribute__((noreturn)) fail(const char *what)
 static int sandbox(void)
 {
     const struct sock_filter filter[] = {
-        DENY(accept), ONLY_FD(recvmsg, PUMP_STATUS),
+        ONLY_FD(recvmsg, PUMP_STATUS),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_accept4, 0, 5),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, FIRST_LISTENER, 0, 2),
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, PLACEHOLDER, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-        DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
-        DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
-#ifdef SYS_fork
-        DENY(fork), DENY(vfork),
-#endif
-        DENY(ptrace), DENY(kill), DENY(tkill), DENY(tgkill), DENY(pidfd_open), DENY(pidfd_send_signal),
-        DENY(process_vm_readv), DENY(process_vm_writev), DENY(setns), DENY(unshare), DENY(mount),
-        DENY(umount2), DENY(pivot_root), DENY(chroot), DENY(open_tree), DENY(move_mount), DENY(fsopen),
-        DENY(fsmount), DENY(fsconfig), DENY(fspick), DENY(open_by_handle_at), DENY(name_to_handle_at),
-        DENY(io_uring_setup), DENY(io_uring_enter), DENY(io_uring_register), DENY(bpf), DENY(perf_event_open),
-        DENY(userfaultfd), DENY(keyctl), DENY(add_key), DENY(request_key), DENY(memfd_create),
-        DENY(setuid), DENY(setgid), DENY(setreuid), DENY(setregid), DENY(setresuid), DENY(setresgid),
-        DENY(setgroups), DENY(capset), DENY(sendmsg), DENY(sendmmsg), DENY(recvmmsg),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    static const int denied[] = {
+        SYS_accept,
+        SYS_socket, SYS_socketpair, SYS_connect, SYS_bind, SYS_listen,
+        SYS_execve, SYS_execveat, SYS_clone, SYS_clone3,
+#ifdef SYS_fork
+        SYS_fork, SYS_vfork,
+#endif
+        SYS_ptrace, SYS_kill, SYS_tkill, SYS_tgkill, SYS_pidfd_open, SYS_pidfd_send_signal,
+        SYS_process_vm_readv, SYS_process_vm_writev, SYS_setns, SYS_unshare, SYS_mount,
+        SYS_umount2, SYS_pivot_root, SYS_chroot, SYS_open_tree, SYS_move_mount, SYS_fsopen,
+        SYS_fsmount, SYS_fsconfig, SYS_fspick, SYS_open_by_handle_at, SYS_name_to_handle_at,
+        SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register, SYS_bpf, SYS_perf_event_open,
+        SYS_userfaultfd, SYS_keyctl, SYS_add_key, SYS_request_key, SYS_memfd_create,
+        SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
+        SYS_setgroups, SYS_capset, SYS_sendmsg, SYS_sendmmsg, SYS_recvmmsg,
     };
     /* Stdio, status, five listener slots, one placeholder, eight peers,
      * two active streams and room for a received fd (a stream or the peers
      * table) or an excess accept. Botan's locked-memory pool was mapped
      * when the broker loaded it: nothing here mlocks (RLIMIT_MEMLOCK 0). */
     const struct base_sandbox_limits lim = { .as = 256ul << 20, .nofile = 22 };
-    return base_sandbox_harden(&lim, filter, sizeof filter / sizeof *filter);
+    if (base_sandbox_harden(&lim, filter, sizeof filter / sizeof *filter) < 0) return -1;
+    return base_seccomp_deny_syscalls(denied, sizeof denied / sizeof *denied, EPERM);
 }
 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
@@ -116,7 +105,7 @@ static void netns_probe(void)
         }
         freeifaddrs(list);
     }
-    (void)status_line(PUMP_STATUS, "probe netns=%s", loopback && !other ? "loopback-only" : "unexpected");
+    (void)base_packet_printf(PUMP_STATUS, -1, MSG_DONTWAIT, "probe netns=%s", loopback && !other ? "loopback-only" : "unexpected");
 }
 
 static void probes(void)
@@ -137,7 +126,7 @@ static void probes(void)
     if (s >= 0) close(s);
     if (ns >= 0) close(ns);
     if (file >= 0) close(file);
-    (void)status_line(PUMP_STATUS, "%s", line);
+    (void)base_packet_printf(PUMP_STATUS, -1, MSG_DONTWAIT, "%s", line);
 }
 #endif
 
@@ -151,7 +140,7 @@ enum pair_step { PAIR_SHARE, PAIR_CONFIRM, PAIR_PERSON, PAIR_LAST };
  * queued, then written, answered by remember-name, then remembered queued. */
 enum remember { REMEMBER_NONE, REMEMBER_ASK, REMEMBER_ASKED, REMEMBER_NAMED, REMEMBER_SAVED };
 enum staged { STAGED_NONE, STAGED_HELD, STAGED_REMEMBER, STAGED_CREDENTIAL, STAGED_VIEWING };
-enum { RATE_SOURCES = 64, RATE_WINDOW_MS = 60000, CLOSE_MS = 250,
+enum { RATE_SOURCES = 64, RATE_WINDOW_MS = 60000, RATE_MAX_CONCURRENT = 2, CLOSE_MS = 250,
        LEFT_MS = 5000 /* what an engine that ended has left goes out in this time, or its viewer reads no more */ };
 enum read_retry { READ_NORMAL, READ_LOBBY, READ_ACTIVE };
 static const char request[] = EXTDISPLAY_REQUEST_JSON;
@@ -161,7 +150,7 @@ static const char request[] = EXTDISPLAY_REQUEST_JSON;
 
 struct rate {
     struct in6_addr address;
-    long long failed[3], blocked_until;
+    long long failed[3], blocked_until, last_seen;
     unsigned scope;
     int handshakes;
 };
@@ -187,18 +176,20 @@ struct slot {
     struct extdisplay_pair_session pair;
     /* One inbound frame: a lobby frame inside TLS, or a pairing frame. */
     unsigned char in[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX];
-    size_t in_used, in_size;
+    struct base_be_framer in_frame;
     /* The worker sends control frames only. Stage a complete one before TLS
      * writes so that a takeover can finish a started frame before replaced. */
     unsigned char up[sizeof(uint32_t) + EXTDISPLAY_CONTROL_MAX];
-    size_t up_used, up_size, up_sent;
+    struct base_be_framer up_frame;
+    size_t up_sent;
 };
 
 /* Bytes relayed as they come. The next read waits until the last one is
  * written, so a slow side stops the other. In a view frame_used and frame_size
  * (as in frame_take, with the length in head) follow the frames passing. */
 struct stream {
-    size_t size, sent, frame_used, frame_size;
+    size_t size, sent;
+    struct base_be_framer frame;
     unsigned char head[sizeof(uint32_t)], bytes[EXTDISPLAY_BROKER_PUMP_BUFFER];
 };
 
@@ -225,17 +216,22 @@ struct pump {
 
 static struct rate *source_for(struct pump *p, const struct sockaddr_in6 *peer, long long now)
 {
-    struct rate *free_entry = NULL;
+    struct rate *free_entry = NULL, *oldest = NULL;
     for (size_t i = 0; i < RATE_SOURCES; i++) {
         struct rate *r = &p->sources[i];
         if (!r->handshakes && r->blocked_until <= now && (!r->failed[2] || r->failed[2] + RATE_WINDOW_MS <= now)) {
             if (!free_entry) free_entry = r;
         } else if (r->scope == peer->sin6_scope_id && !memcmp(&peer->sin6_addr, &r->address, sizeof r->address)) {
-            return r->blocked_until > now ? NULL : r;
+            if (r->blocked_until > now || r->handshakes >= RATE_MAX_CONCURRENT) return NULL;
+            r->last_seen = now;
+            return r;
+        } else if (!r->handshakes && (!oldest || r->last_seen < oldest->last_seen)) {
+            oldest = r;
         }
     }
-    if (free_entry) *free_entry = (struct rate){ .address = peer->sin6_addr, .scope = peer->sin6_scope_id };
-    return free_entry;
+    struct rate *slot = free_entry ? free_entry : oldest;
+    if (slot) *slot = (struct rate){ .address = peer->sin6_addr, .scope = peer->sin6_scope_id, .last_seen = now };
+    return slot;
 }
 
 /* A finished handshake or an answered pairing share no longer counts
@@ -246,9 +242,10 @@ static void release_source(struct slot *s)
     s->source = NULL;
 }
 
-/* Wrong codes (bounded separately) do not count against the source. When
- * the receiver abandons pairing, count neither a wrong code nor a failure
- * of the source. Junk (malformed or oversized frames) still counts. */
+/* Wrong pairing codes (bounded separately by EXTDISPLAY_PAIR_ATTEMPTS) do not
+ * ban a source IP, while stalling to timeout after pair-verify or sending junk
+ * frames still counts against the source. When the receiver abandons pairing
+ * (pair-close), count neither a wrong code nor a failure of the source. */
 enum slot_end { END_ABORTIVE, END_GRACEFUL, END_UNBLAMED, END_PAIR_ABANDON };
 
 /* The slot's plain stream closes, and what was on its way goes with it. */
@@ -344,7 +341,8 @@ static int accept_slot(struct pump *p, int id, long long now)
         setsockopt(tcp, IPPROTO_TCP, TCP_KEEPIDLE, &(int){5}, sizeof(int)) < 0 ||
         setsockopt(tcp, IPPROTO_TCP, TCP_KEEPINTVL, &(int){2}, sizeof(int)) < 0 ||
         setsockopt(tcp, IPPROTO_TCP, TCP_KEEPCNT, &(int){3}, sizeof(int)) < 0 ||
-        setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int)) < 0) {
+        setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int)) < 0 ||
+        setsockopt(tcp, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){EXTDISPLAY_UNSENT_MAX}, sizeof(int)) < 0) {
         end_slot(p, s, "cannot configure peer socket", 0, now);
     } else {
         s->source = source;
@@ -411,41 +409,21 @@ static int stage_lobby(struct slot *s)
         s->staged = STAGED_CREDENTIAL;
     }
     if (n < 0) return -1;
-    s->up_used = s->up_size = (size_t)n;
+    s->up_frame.used = s->up_frame.size = (size_t)n;
     return 0;
 }
 
-/* A frame collected in buf (lobby, pairing, or the worker's): used of its size
- * bytes, a size of 0 until its length is in. Read at most frame_want bytes.
- * frame_take accounts n bytes: 1 complete, 0 more, -1 when the length is
- * outside min..max. */
-static size_t frame_want(size_t used, size_t size) { return (size ? size : sizeof(uint32_t)) - used; }
-
-static int frame_take(const unsigned char *buf, size_t *used, size_t *size, size_t n, size_t min, size_t max)
-{
-    *used += n;
-    if (!*size && *used == sizeof(uint32_t)) {
-        uint32_t length;
-        memcpy(&length, buf, sizeof length);
-        length = ntohl(length);
-        if (length < min || length > max) return -1;
-        *size = sizeof length + length;
-    }
-    return *size && *used == *size;
-}
-
-/* n bytes were read into a view's stream: follow its frames, -1 when one is
- * empty or longer than max. */
+/* Account for frame boundaries even when forwarding a partial frame. */
 static int stream_take(struct stream *t, size_t n, size_t max)
 {
     t->size = n;
     for (size_t at = 0, part; at < n; at += part) {
-        part = frame_want(t->frame_used, t->frame_size);
+        part = base_be_frame_want(&t->frame);
         if (part > n - at) part = n - at;
-        if (!t->frame_size) memcpy(t->head + t->frame_used, t->bytes + at, part);
-        int done = frame_take(t->head, &t->frame_used, &t->frame_size, part, 1, max);
+        if (!t->frame.size) memcpy(t->head + t->frame.used, t->bytes + at, part);
+        int done = base_be_frame_take(&t->frame, t->head, part, 1, max);
         if (done < 0) return -1;
-        if (done) t->frame_used = t->frame_size = 0;
+        if (done) t->frame = (struct base_be_framer){0};
     }
     return 0;
 }
@@ -455,12 +433,12 @@ static int stream_take(struct stream *t, size_t n, size_t max)
 static int lobby_heard(struct pump *p, struct slot *s, int i, const char **why)
 {
     const unsigned char *payload = s->in + sizeof(uint32_t);
-    size_t len = s->in_size - sizeof(uint32_t);
-    s->in_used = s->in_size = 0;
+    size_t len = s->in_frame.size - sizeof(uint32_t);
+    s->in_frame = (struct base_be_framer){0};
     if (len == sizeof request - 1 && !memcmp(payload, request, len)) {
         if (s->state != HELD || s->requested) return 0;
         s->requested = 1; /* one report per change of the shown host */
-        return status_line(p->status, "request %d", i);
+        return base_packet_printf(p->status, -1, MSG_DONTWAIT, "request %d", i);
     }
     struct json_object *o = s->remember == REMEMBER_ASKED ? extdisplay_pair_parse(payload, len, "remember-name", 2) : NULL;
     const char *name = jobj_str_strict(o, "name");
@@ -469,7 +447,7 @@ static int lobby_heard(struct pump *p, struct slot *s, int i, const char **why)
     else {
         /* An empty name: the sender cannot store a credential. */
         s->remember = REMEMBER_NAMED;
-        if (s->state == HELD) rc = status_line(p->status, "remember-name %d %s", i, name);
+        if (s->state == HELD) rc = base_packet_printf(p->status, -1, MSG_DONTWAIT, "remember-name %d %s", i, name);
     }
     json_object_put(o);
     return rc;
@@ -513,7 +491,7 @@ static int pair_share(struct pump *p, struct slot *s, int i, size_t len, long lo
     }
     if (n < 0) end_slot(p, s, "cannot encode a pairing frame", END_ABORTIVE, now);
     else {
-        s->up_size = (size_t)n;
+        s->up_frame.size = (size_t)n;
         s->step = s->reason ? PAIR_LAST : PAIR_CONFIRM;
     }
     return 0;
@@ -541,7 +519,7 @@ static int pair_confirm(struct pump *p, struct slot *s, int i, size_t len, long 
         release_source(s);
         s->named = 1;
         s->step = PAIR_PERSON;
-        rc = status_line(p->status, "pair-name %d %s", i, name);
+        rc = base_packet_printf(p->status, -1, MSG_DONTWAIT, "pair-name %d %s", i, name);
     }
     json_object_put(box);
     OPENSSL_cleanse(plain, sizeof plain);
@@ -560,7 +538,7 @@ static int pair_finish(struct slot *s, const char *line, long long now)
     ssize_t n = ok && extdisplay_pair_box(&s->pair, 1, "pair-done", plain, box, sizeof box) > 0
                 ? extdisplay_pair_frame(s->up, PAIR_FRAME_SIZE, "{\"type\":\"pair-done\",\"box\":\"%s\"}", box) : -1;
     if (n >= 0) {
-        s->up_size = (size_t)n;
+        s->up_frame.size = (size_t)n;
         s->step = PAIR_LAST;
     }
     OPENSSL_cleanse(&c, sizeof c);
@@ -572,14 +550,14 @@ static int pair_finish(struct slot *s, const char *line, long long now)
 /* One step of a pairing slot: finish the staged frame, or read the next. */
 static int pair_io(struct pump *p, struct slot *s, int i, short ev, long long now)
 {
-    if (s->up_size) {
+    if (s->up_frame.size) {
         if (!(ev & (POLLOUT | POLLHUP | POLLERR))) return 0;
-        ssize_t n = send(s->tcp, s->up + s->up_sent, s->up_size - s->up_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        ssize_t n = send(s->tcp, s->up + s->up_sent, s->up_frame.size - s->up_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
         /* Only pair-verify's slot still holds a source. */
         if (n <= 0) end_slot(p, s, "peer-closed", END_UNBLAMED, now);
-        else if ((s->up_sent += (size_t)n) == s->up_size) {
-            s->up_sent = s->up_size = s->up_used = 0;
+        else if ((s->up_sent += (size_t)n) == s->up_frame.size) {
+            s->up_sent = s->up_frame.size = s->up_frame.used = 0;
             if (s->step == PAIR_LAST) end_slot(p, s, s->named ? "finished" : s->reason, 1, now);
         }
         return 0;
@@ -587,20 +565,20 @@ static int pair_io(struct pump *p, struct slot *s, int i, short ev, long long no
     if (!(ev & (POLLIN | POLLHUP | POLLERR | POLLRDHUP))) return 0;
     unsigned char extra;
     ssize_t n = s->step == PAIR_PERSON ? recv(s->tcp, &extra, 1, MSG_DONTWAIT)
-                                       : recv(s->tcp, s->in + s->in_used, frame_want(s->in_used, s->in_size), MSG_DONTWAIT);
+                                       : recv(s->tcp, s->in + s->in_frame.used, base_be_frame_want(&s->in_frame), MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     int done = n > 0 && s->step != PAIR_PERSON
-               ? frame_take(s->in, &s->in_used, &s->in_size, (size_t)n, 1, EXTDISPLAY_PAIR_FRAME_MAX) : -1;
+               ? base_be_frame_take(&s->in_frame, s->in, (size_t)n, 1, EXTDISPLAY_PAIR_FRAME_MAX) : -1;
     if (done < 0) {
         const char *why = !n ? "peer-closed" : n < 0 ? "pairing connection failed" :
                           s->step == PAIR_PERSON ? "data while waiting for the person" : "invalid pairing frame length";
-        /* The prover leaving after pair-verify is how a wrong code ends. */
+        /* The prover leaving after pair-verify is how a wrong code ends; timeouts still count as abortive. */
         end_slot(p, s, why, n <= 0 && s->attempt ? END_UNBLAMED : END_ABORTIVE, now);
         return 0;
     }
     if (!done) return 0;
-    size_t len = s->in_size - sizeof(uint32_t);
-    s->in_used = s->in_size = 0;
+    size_t len = s->in_frame.size - sizeof(uint32_t);
+    s->in_frame = (struct base_be_framer){0};
     return s->step == PAIR_SHARE ? pair_share(p, s, i, len, now) : pair_confirm(p, s, i, len, now);
 }
 
@@ -703,14 +681,13 @@ static int listener_command(struct pump *p, int id, const char *arg, int fd, lon
     if (flags < 0 || !(flags & O_NONBLOCK)) return -1;
     if (*end) {
         const char *hex = end + 1;
-        if (strlen(hex) != 2 * sizeof p->cable->key || strspn(hex, "0123456789abcdef") != strlen(hex) ||
-            base_hex_decode(hex, p->cable->key, sizeof p->cable->key) < 0) return -1;
+        if (base_hex_decode_lower(hex, p->cable->key, sizeof p->cable->key) < 0) return -1;
         p->cable->set = 1;
     }
     if (dup3(fd, target, O_CLOEXEC) < 0) return -1;
     p->listeners[id].ifindex = (int)idx;
     p->listeners[id].installed = 1;
-    return status_line(p->status, "listening %d", id);
+    return base_packet_printf(p->status, -1, MSG_DONTWAIT, "listening %d", id);
 }
 
 /* One command from the broker with fds descriptors (0 or 1), the first in *fd: 0,
@@ -750,17 +727,17 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
          * a pending SSL_write's args. */
         if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) {
             if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_NONE;
-            s->up_size = s->up_used = 0;
+            s->up_frame.size = s->up_frame.used = 0;
             s->staged = STAGED_NONE;
         }
         if (s->remember == REMEMBER_ASK && s->staged != STAGED_REMEMBER) s->remember = REMEMBER_NONE;
         s->lobby_type = NULL;
-        if (!s->up_used && s->credential.psk[0] && stage_lobby(s) < 0) return -1;
+        if (!s->up_frame.used && s->credential.psk[0] && stage_lobby(s) < 0) return -1;
         s->state = ACTIVE;
         s->plain = *fd;
         *fd = -1;
         p->active[VIEW(s)] = 1;
-        if (!VIEW(s)) return status_line(p->status, "active %d", i);
+        if (!VIEW(s)) return base_packet_printf(p->status, -1, MSG_DONTWAIT, "active %d", i);
         s->notice = EXTDISPLAY_VIEWING_JSON; /* active is reported once it is out */
         s->due = 0;                          /* until its engine ends (LEFT_MS) */
         return 0;
@@ -806,7 +783,7 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
     }
     if (s->state != ACTIVE || strncmp(arg, "replaced ", 9) || strlen(arg + 9) >= sizeof s->lobby_name) return -1;
     unplug(p, s);
-    if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) s->up_size = s->up_used = 0;
+    if (!s->up_sent && !s->write_want && s->staged != STAGED_CREDENTIAL) s->up_frame.size = s->up_frame.used = 0;
     s->state = REPLACING;
     s->due = now + CLOSE_MS;
     s->lobby_type = "replaced";
@@ -841,8 +818,8 @@ static int pump_command(struct pump *p, long long now)
  * the view ends). 0: what it sent is not written yet. */
 static size_t plain_want(const struct pump *p, const struct slot *s)
 {
-    if (!VIEW(s)) return frame_want(s->up_used, s->up_size);
-    size_t want = frame_want(p->pictures.frame_used, p->pictures.frame_size);
+    if (!VIEW(s)) return base_be_frame_want(&s->up_frame);
+    size_t want = base_be_frame_want(&p->pictures.frame);
     return p->pictures.size ? 0 : s->state == ACTIVE || want > sizeof p->pictures.bytes ? sizeof p->pictures.bytes : want;
 }
 
@@ -850,9 +827,9 @@ static size_t plain_want(const struct pump *p, const struct slot *s)
  * up, else a view's pictures. */
 static size_t tls_ready(const struct pump *p, const struct slot *s, const unsigned char **from)
 {
-    if (s->up_size || s->plain < 0 || !VIEW(s)) {
+    if (s->up_frame.size || s->plain < 0 || !VIEW(s)) {
         *from = s->up + s->up_sent;
-        return s->up_used == s->up_size ? s->up_size - s->up_sent : 0;
+        return s->up_frame.used == s->up_frame.size ? s->up_frame.size - s->up_sent : 0;
     }
     *from = p->pictures.bytes + p->pictures.sent;
     return p->pictures.size - p->pictures.sent;
@@ -875,10 +852,10 @@ static const char *relay_plain(struct pump *p, struct slot *s, short events)
     }
     size_t want = plain_want(p, s);
     if (want && (events & (POLLIN | POLLHUP | POLLERR))) {
-        ssize_t n = recv(s->plain, VIEW(s) ? p->pictures.bytes : s->up + s->up_used, want, MSG_DONTWAIT);
+        ssize_t n = recv(s->plain, VIEW(s) ? p->pictures.bytes : s->up + s->up_frame.used, want, MSG_DONTWAIT);
         if (n > 0) {
             if ((VIEW(s) ? stream_take(&p->pictures, (size_t)n, EXTDISPLAY_WIRE_MAX)
-                         : frame_take(s->up, &s->up_used, &s->up_size, (size_t)n, 1, EXTDISPLAY_CONTROL_MAX)) < 0)
+                         : base_be_frame_take(&s->up_frame, s->up, (size_t)n, 1, EXTDISPLAY_CONTROL_MAX)) < 0)
                 return "error invalid worker frame size";
         } else if (n == 0 || errno == ECONNRESET) return "peer-closed";
         else if (errno != EAGAIN && errno != EINTR) return "error reading from worker";
@@ -891,52 +868,41 @@ static const char *relay_plain(struct pump *p, struct slot *s, short events)
  * written). A read that wants write also takes precedence. */
 static const char *relay_tls(struct pump *p, struct slot *s, int i, short events)
 {
-    int lobby_read = s->state == HELD || s->in_used || s->read_want == READ_LOBBY;
+    int lobby_read = s->state == HELD || s->in_frame.used || s->read_want == READ_LOBBY;
     struct stream *down = &p->down[VIEW(s)];
     const unsigned char *from = NULL;
     size_t left = s->read_want ? 0 : tls_ready(p, s, &from);
     if (left && (events & ((s->write_want ? s->write_want : POLLOUT) | POLLERR | POLLHUP))) {
-        size_t n;
-        ERR_clear_error(); errno = 0;
-        int r = SSL_write_ex(s->ssl, from, left, &n);
-        if (r == 1) {
-            s->write_want = 0;
-            if (!s->up_size) {
+        struct base_tls_io io = { .fd = s->tcp, .ssl = s->ssl };
+        ssize_t sent = base_tls_io_rw(&io, (void *)from, left, 1);
+        s->write_want = io.write_wait;
+        if (sent > 0) {
+            size_t n = (size_t)sent;
+            if (!s->up_frame.size) {
                 p->pictures.sent += n;
                 if (p->pictures.sent == p->pictures.size) p->pictures.size = p->pictures.sent = 0;
-            } else if ((s->up_sent += n) == s->up_size) {
+            } else if ((s->up_sent += n) == s->up_frame.size) {
                 /* A sent remember question can now be answered. */
                 if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_ASKED;
-                if (s->staged == STAGED_CREDENTIAL) OPENSSL_cleanse(s->up, s->up_size);
+                if (s->staged == STAGED_CREDENTIAL) OPENSSL_cleanse(s->up, s->up_frame.size);
                 int viewing = s->staged == STAGED_VIEWING;
                 s->staged = STAGED_NONE;
-                s->up_sent = s->up_size = s->up_used = 0;
-                if (viewing && status_line(p->status, "active %d", i) < 0) return "error reporting the view";
+                s->up_sent = s->up_frame.size = s->up_frame.used = 0;
+                if (viewing && base_packet_printf(p->status, -1, MSG_DONTWAIT, "active %d", i) < 0) return "error reporting the view";
             }
-        } else {
-            int e = SSL_get_error(s->ssl, r);
-            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
-                s->write_want = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-            else return e == SSL_ERROR_ZERO_RETURN || (e == SSL_ERROR_SYSCALL && (!errno || errno == EPIPE || errno == ECONNRESET))
-                        ? "peer-closed" : "error writing TLS";
-        }
+        } else if (sent != BASE_IO_AGAIN)
+            return sent == BASE_IO_EOF || sent == BASE_IO_LOST ? "peer-closed" : "error writing TLS";
     }
     if (s->state == REPLACING || s->write_want || (s->state == ACTIVE && down->size)) return NULL;
     if (!(events & ((s->read_want ? POLLOUT : POLLIN) | POLLHUP | POLLERR)) &&
         (s->read_want || !SSL_pending(s->ssl))) return NULL;
-    size_t n;
-    ERR_clear_error(); errno = 0;
-    int r = SSL_read_ex(s->ssl, lobby_read ? s->in + s->in_used : down->bytes,
-                        lobby_read ? frame_want(s->in_used, s->in_size) : sizeof down->bytes, &n);
-    if (r != 1) {
-        int e = SSL_get_error(s->ssl, r);
-        s->read_want = e == SSL_ERROR_WANT_WRITE ? (lobby_read ? READ_LOBBY : READ_ACTIVE) : READ_NORMAL;
-        if (s->read_want || e == SSL_ERROR_WANT_READ) return NULL;
-        if (e == SSL_ERROR_ZERO_RETURN || (e == SSL_ERROR_SYSCALL && (!errno || errno == ECONNRESET || errno == ETIMEDOUT)) ||
-            ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) return "peer-closed";
-        return "error reading TLS";
-    }
-    s->read_want = 0;
+    struct base_tls_io io = { .fd = s->tcp, .ssl = s->ssl };
+    ssize_t got = base_tls_io_rw(&io, lobby_read ? s->in + s->in_frame.used : down->bytes,
+                                 lobby_read ? base_be_frame_want(&s->in_frame) : sizeof down->bytes, 0);
+    s->read_want = io.read_wait == POLLOUT ? (lobby_read ? READ_LOBBY : READ_ACTIVE) : READ_NORMAL;
+    if (got == BASE_IO_AGAIN) return NULL;
+    if (got < 0) return got == BASE_IO_EOF || got == BASE_IO_LOST ? "peer-closed" : "error reading TLS";
+    size_t n = (size_t)got;
     if (!lobby_read) {
         down->size = n;
         /* A viewer sends control frames only. */
@@ -947,7 +913,7 @@ static const char *relay_tls(struct pump *p, struct slot *s, int i, short events
         /* Only the exact request, unless remember is out (then remember-name too). */
         size_t min = s->remember == REMEMBER_ASKED ? 1 : sizeof request - 1;
         size_t max = s->remember == REMEMBER_ASKED ? EXTDISPLAY_PAIR_FRAME_MAX : sizeof request - 1;
-        if (frame_take(s->in, &s->in_used, &s->in_size, n, min, max) < 0) return "invalid lobby frame length";
+        if (base_be_frame_take(&s->in_frame, s->in, n, min, max) < 0) return "invalid lobby frame length";
     }
     return NULL;
 }
@@ -973,15 +939,15 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
             short events = 0;
             if (s->state == PEEK) events = POLLIN;
             else if (s->state == HANDSHAKE) events = s->handshake_events;
-            else if (s->state == PAIRING) events = s->up_size ? POLLOUT : POLLIN | (s->step == PAIR_PERSON ? POLLRDHUP : 0);
+            else if (s->state == PAIRING) events = s->up_frame.size ? POLLOUT : POLLIN | (s->step == PAIR_PERSON ? POLLRDHUP : 0);
             else if (s->state == AUTHENTICATED) events = POLLRDHUP | (VIEW(s) ? POLLIN : 0);
             else if (s->state == DRAINING) events = POLLIN;
             else if (s->state == HELD || s->state == ACTIVE || s->state == REPLACING) {
                 const struct stream *down = &p.down[VIEW(s)];
                 const unsigned char *from;
                 /* A view that ends: its last picture is complete, closing can follow. */
-                if (s->state == REPLACING && s->plain >= 0 && !p.pictures.size && !p.pictures.frame_used) unplug(&p, s);
-                if (!s->up_used && ((s->notice && (s->state == ACTIVE || s->plain < 0)) || s->lobby_type ||
+                if (s->state == REPLACING && s->plain >= 0 && !p.pictures.size && !p.pictures.frame.used) unplug(&p, s);
+                if (!s->up_frame.used && ((s->notice && (s->state == ACTIVE || s->plain < 0)) || s->lobby_type ||
                                    (s->state == HELD && s->remember == REMEMBER_ASK) ||
                                    (s->state != REPLACING && s->credential.psk[0])) && stage_lobby(s) < 0) {
                     end_slot(&p, s, "error encoding lobby frame", END_ABORTIVE, now);
@@ -1035,12 +1001,12 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                 else {
                     release_source(s);
                     s->state = AUTHENTICATED;
-                    result = status_line(status, "%s %d %d %d", VIEW(s) ? "view" : "auth", i, s->match.peer, s->listener);
+                    result = base_packet_printf(status, -1, MSG_DONTWAIT, "%s %d %d %d", VIEW(s) ? "view" : "auth", i, s->match.peer, s->listener);
                 }
             } else if (s->state == PAIRING && (ev || (s->step != PAIR_PERSON && now >= s->due))) {
                 if (s->step == PAIR_PERSON || now < s->due) result = pair_io(&p, s, i, ev, now);
                 else end_slot(&p, s, s->attempt ? "pairing timed out after pair-verify" : "pairing timed out",
-                              s->attempt ? END_UNBLAMED : END_ABORTIVE, now);
+                              END_ABORTIVE, now);
             } else if (s->state == AUTHENTICATED && ev) {
                 end_slot(&p, s, VIEW(s) ? "closed or spoke before viewing" : "peer-closed", 1, now);
             } else if (s->state == DRAINING) {
@@ -1051,8 +1017,8 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                  * (a wrong code's pair-wrong first) and waits for forget; a
                  * finished pairing needs neither. */
                 int retire = s->terminal != NULL;
-                if (!stopping && retire && s->attempt) result = status_line(status, "pair-wrong %d", i);
-                if (!stopping && retire && !result) result = status_line(status, "%s %d %s", s->terminal, i, s->reason);
+                if (!stopping && retire && s->attempt) result = base_packet_printf(status, -1, MSG_DONTWAIT, "pair-wrong %d", i);
+                if (!stopping && retire && !result) result = base_packet_printf(status, -1, MSG_DONTWAIT, "%s %d %s", s->terminal, i, s->reason);
                 SSL_free(s->ssl);
                 close(s->tcp);
                 OPENSSL_cleanse(s, sizeof *s);
@@ -1071,9 +1037,9 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                 }
                 if (s->plain >= 0) why = relay_plain(&p, s, fds[PLAIN + VIEW(s)].revents);
                 if (!why && !(s->state == REPLACING && now >= s->due)) why = relay_tls(&p, s, i, ev);
-                if (!why && s->in_size && s->in_used == s->in_size) result = lobby_heard(&p, s, i, &why);
+                if (!why && s->in_frame.size && s->in_frame.used == s->in_frame.size) result = lobby_heard(&p, s, i, &why);
                 if (s->state == REPLACING && (why || now >= s->due ||
-                                              (!s->lobby_type && !s->notice && !s->up_used && s->plain < 0)))
+                                              (!s->lobby_type && !s->notice && !s->up_frame.used && s->plain < 0)))
                     end_slot(&p, s, why || now >= s->due ? "dropped before its last frame was sent" : "dropped", !why, now);
                 else if (why) end_slot(&p, s, why, !strcmp(why, "peer-closed"), now);
             }

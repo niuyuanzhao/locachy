@@ -17,8 +17,6 @@ int ime_width_match(uint32_t unshifted_sym, int mods);
 /* Force a reparse after reloading the key table. */
 void ime_width_reload(void);
 
-#ifdef CONFIG_IME
-
 /* Initialize Rime with shared_dir and user_dir. Returns 0 on success. In a
  * window on the shared display (LOCACHY_BACKEND=wayland) no Rime is started:
  * the display's bar is the input method there, and the program stays in
@@ -91,31 +89,6 @@ void ime_set_caps(int locked);
 /* Returns committed text (if any) and clears it. Valid until next call. */
 const char *ime_get_commit(void);
 
-#else /* !CONFIG_IME */
-
-static inline int ime_init(const char *s, const char *u) { (void)s; (void)u; return 0; }
-static inline void ime_done(void) {}
-static inline int ime_reload(void) { return 0; }
-static inline void ime_set_focus(int f) { (void)f; }
-static inline int ime_cycle_mode(void) { return 0; }
-static inline int ime_mode(void) { return 0; }
-static inline const char *ime_mode_label(void) { return "RAW"; }
-static inline const char *ime_mode_desc(void) { return " [RAW] Direct input "; }
-static inline const char *ime_toggle_width(void) { return NULL; }
-static inline int ime_width_key(int k, int m) { (void)k; (void)m; return 0; }
-static inline int ime_process_key(int k) { (void)k; return 0; }
-static inline int ime_key_event(unsigned int s, unsigned int m) { (void)s; (void)m; return 0; }
-static inline void ime_set_caps(int l) { (void)l; }
-static inline const char *ime_get_commit(void) { return NULL; }
-static inline int ime_action(int key, const char **notice)
-{
-    int ours = key == K_CTRL_SPACE || key == K_ACT_IME_CN || key == K_ACT_IME_RAW || key == K_ACT_IME_WIDTH;
-    *notice = ours && key != K_ACT_IME_WIDTH ? ime_mode_desc() : NULL; /* direct input, as ime.c's says */
-    return ours;
-}
-
-#endif /* CONFIG_IME */
-
 #include "ime-menu.h"
 
 /* 1 while composing (*m filled), 0 when idle or built without an input method. */
@@ -130,5 +103,26 @@ int ime_select(int idx);
 /* The menu as the text programs' two overlay lines (row1: 1..0, row2: ^1..^0
  * when more than 10 candidates). Returns 1 if composing, 0 if idle. */
 int ime_get_overlay(char *row1, char *row2, size_t size);
+
+struct ui_input;
+struct ui_ime_line_state { int passthrough; };
+struct ui_ime_overlay {
+    int col, row, width; /* row is the bottom row; width is the background span */
+    int fill, fixed_rows; /* reserve two rows even without candidates if fixed_rows */
+    uint32_t preedit_fg, candidates_fg, bg;
+};
+#ifdef CONFIG_IME
+int ui_ime_line_callback(const struct ui_input *in, const char **commit, const char **notice, void *arg);
+int ui_ime_draw_overlay(const struct ui_ime_overlay *overlay);
+#else
+static inline int ui_ime_line_callback(const struct ui_input *in, const char **commit, const char **notice, void *arg)
+{
+    (void)in; (void)arg;
+    if (commit) *commit = NULL;
+    if (notice) *notice = NULL;
+    return 0;
+}
+static inline int ui_ime_draw_overlay(const struct ui_ime_overlay *overlay) { (void)overlay; return 0; }
+#endif
 
 #endif /* BASE_IME_H */
