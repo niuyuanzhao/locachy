@@ -31,6 +31,7 @@ if __name__ == "__main__":  # Direct invocation under -I.
 
 RC_CONF = "/etc/locachy/rc.conf"
 AUR_PROVIDERS = "/etc/locachy/aur-providers.conf"
+APP_CONFIGS = "/etc/locachy/containers"
 MACHINES_DIR = "/usr/local/share/locachy/machines"
 PACKAGE_MANIFEST = "/etc/locachy/packages"
 ANY = object()

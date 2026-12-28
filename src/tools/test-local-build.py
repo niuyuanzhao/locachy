@@ -1455,6 +1455,22 @@ class AurProvidesResolution(unittest.TestCase):
                                                    providers={"virt": chosen}, get=get)
             self.assertEqual(res["virt>=2.0"]["Name"], chosen)
 
+    def test_a_package_an_app_configuration_names_is_chosen_already(self):
+        """An app built again alone finds the providers its configuration names; two apps that name two still ask."""
+        conf = self.root / "containers"
+        conf.mkdir()
+        get = self.make_get({"rt": self.pkg("rt", "2.0-1"),
+                             "rt-fast": self.pkg("rt-fast", "2.0-1", provides=["rt=2.0"], votes=90)})
+        pick = lambda choices={}: locachy_aur.resolve_aur_packages(["rt>=2.0"], strict=True, providers=choices, get=get)["rt>=2.0"]["Name"]
+        with mock.patch.object(locachy_aur.locachy_config, "APP_CONFIGS", str(conf)):
+            self.assertRaises(locachy_aur.AmbiguousProviderError, pick)
+            (conf / "one.conf").write_text('package="app"\nextras="other rt-fast"\noptional="rt"\n')
+            self.assertEqual(pick(), "rt-fast")
+            self.assertEqual(locachy_aur.chosen_provider("rt", {"rt": 1, "rt-fast": 2}, {}), "rt-fast")
+            self.assertEqual(pick({"rt": "rt"}), "rt")  # a recorded choice comes first
+            (conf / "two.conf").write_text('package="rt"\n')
+            self.assertRaises(locachy_aur.AmbiguousProviderError, pick)
+
     def test_stale_recorded_choice_reprompts_with_one_or_many_candidates(self):
         # Recorded choice no longer satisfies version constraint; 2 remaining candidates.
         multi = {

@@ -70,6 +70,22 @@ def set_provider(capability, package, path=None):
     locachy_config.update(path or locachy_config.AUR_PROVIDERS, {capability: package}, plain=True)
 
 
+def configured_packages():
+    """The packages the app configurations name: a person or a preset has chosen them."""
+    import locachy_apps
+    return {name for path in Path(locachy_config.APP_CONFIGS).glob("*.conf")
+            for name in locachy_apps.packages(locachy_config.read_conf_file(path)).split()}
+
+
+def chosen_provider(capability, names, choices):
+    """Which of names provides capability: the recorded choice, the only one, or the
+    only one an app's configuration names. None where a person has to choose."""
+    if picked := choices.get(capability):
+        return picked if picked in names else None
+    left = list(names) if len(names) == 1 else configured_packages().intersection(names)
+    return next(iter(left)) if len(left) == 1 else None
+
+
 def format_provider_choices(ambiguous):
     """AmbiguousProviderError.ambiguous as the choice and option lines clients read."""
     lines = []
@@ -183,13 +199,11 @@ def resolve_aur_packages(specs, *, exact_roots=(), strict=False, providers=None,
         if not matches:
             missing.append(spec)
             continue
-        picked = choices.get(bare, "")
-        selected = (next((p for p in matches if p["Name"] == picked), None) if picked
-                    else matches[0] if len(matches) == 1 else None)
-        if selected is not None:
-            resolved[spec] = selected
+        by_name = {p["Name"]: p for p in matches}
+        if chosen := chosen_provider(bare, by_name, choices):
+            resolved[spec] = by_name[chosen]
         else:
-            ambiguous.setdefault(bare, (bare, spec, matches, picked))
+            ambiguous.setdefault(bare, (bare, spec, matches, choices.get(bare, "")))
     if ambiguous:
         raise AmbiguousProviderError(ambiguous.values())
     if strict and missing:

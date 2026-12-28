@@ -1544,16 +1544,13 @@ def _cached_files(cache_dir, root_dir, names, *, providers=None):
                     break
         if not matches:
             raise TransactionError(f"locachy-build: {spec} is not built in {cache_dir}")
-        picked = bare if is_root and bare in matches else choices.get(bare, "")
-        if picked and picked not in matches:
-            raise TransactionError(f"locachy-build: recorded provider '{picked}' for {spec} is not built in {cache_dir} "
-                                   f"(cached: {', '.join(sorted(matches))}); update it with "
-                                   f"locachy-build --set-provider {bare} PACKAGE")
-        if not picked and len(matches) > 1:
-            raise TransactionError(f"locachy-build: multiple cached packages provide {spec}: "
-                                   f"{', '.join(sorted(matches))}; "
-                                   f"record a choice with locachy-build --set-provider {bare} PACKAGE")
-        pkg_name = picked or next(iter(matches))
+        pkg_name = bare if is_root and bare in matches else locachy_aur.chosen_provider(bare, matches, choices)
+        if not pkg_name:
+            picked, cached = choices.get(bare), ", ".join(sorted(matches))
+            raise TransactionError((f"locachy-build: recorded provider '{picked}' for {spec} is not built in {cache_dir} "
+                                    f"(cached: {cached}); update it" if picked else
+                                    f"locachy-build: multiple cached packages provide {spec}: {cached}; record a choice")
+                                   + f" with locachy-build --set-provider {bare} PACKAGE")
         if pkg_name in resolved:
             continue
         resolved[pkg_name], info = matches[pkg_name]

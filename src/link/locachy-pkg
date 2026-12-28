@@ -811,7 +811,7 @@ def cmd_remove(pkgs):
 # Updates of host, LOCachy, app presets and containers: plan (Check) then apply.
 # Machine plan rows: TARGET TAB KIND TAB WHAT TAB OLD TAB NEW.
 
-CONF_DIR = "/etc/locachy/containers"
+CONF_DIR = locachy_config.APP_CONFIGS
 RC_CONF = "/etc/locachy/rc.conf"
 MACHINES_DIR = "/usr/local/share/locachy/machines"
 STATE_DIR = "/var/lib/locachy/containers"

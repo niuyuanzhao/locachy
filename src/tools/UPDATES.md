@@ -62,6 +62,11 @@ constraint) without guessing by package name suffix:
   recorded choice in `/etc/locachy/aur-providers.conf` (`CAPABILITY=PACKAGE`).
   If the recorded package still exists and satisfies the dependency, it is used
   automatically.
+- If no choice is recorded and **exactly one** of them is named in the
+  configuration of an app (`package=` or `extras=` in
+  `/etc/locachy/containers/NAME.conf`, which its preset fills in), that one is
+  used: naming it there was the choice. This also holds when the app is built
+  again alone, as an update of just one of its packages does.
 - If **no** choice is recorded yet — or if a previously recorded package is no
   longer available or no longer satisfies the dependency's version constraint
   (even when only one candidate remains) — the job stops before building or
