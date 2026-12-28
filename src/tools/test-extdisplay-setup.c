@@ -1078,9 +1078,10 @@ static void bad_lan_lines(void)
     CHECK(extdisplay_setup_line(&s, "lan listening lan0", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
 }
 
-/* A host shown over a wireless interface whose wired candidate arrives, as
- * the sender moves it: chosen at once and not demoted. Another host's wired
- * candidate waits; when the person shows it, that is a takeover. */
+/* A host shown over a wireless interface whose wired candidate arrives, then
+ * another on that same link, as the sender moves it: each chosen at once and not
+ * demoted. Another host's wired candidate waits; when the person shows it, that
+ * is a takeover. */
 static void rank_lobby(void)
 {
     int sv[2], stream[2];
@@ -1104,19 +1105,25 @@ static void rank_lobby(void)
     close(stream[0]);
     auto_reply(&a, &s, "candidate 4 lan " HOST_B " Lab Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 2);
     auto_request(&a, &s, sv[1], 2, "");
-    auto_reply(&a, &s, "candidate 5 lan " HOST_A " Office Host", EXTDISPLAY_SETUP_EV_CANDIDATE, 3);
-    auto_request(&a, &s, sv[1], 3, "choose 5");
-    auto_reply(&a, &s, "session-ended 3 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 3);
-    CHECK(s.handoff && !a.n_excluded && s.pending_slot == 5 && s.lobby == LOBBY_WAITING);
-    CHECK(stream_pair(stream) == 0);
-    CHECK(extdisplay_setup_line(&s, "paired", &stream[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == 5);
-    extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_PAIRED, 3);
-    close(s.stream);
-    s.stream = -1;
-    close(stream[0]);
-    auto_request(&a, &s, sv[1], 4, "");
+    for (int slot = 5; slot <= 6; slot++) {
+        char line[64];
+        snprintf(line, sizeof line, "candidate %d lan " HOST_A " Office Host", slot);
+        auto_reply(&a, &s, line, EXTDISPLAY_SETUP_EV_CANDIDATE, 3);
+        snprintf(line, sizeof line, "choose %d", slot);
+        auto_request(&a, &s, sv[1], 3, line);
+        snprintf(line, sizeof line, "session-ended %d replaced", slot == 5 ? 3 : 5);
+        auto_reply(&a, &s, line, EXTDISPLAY_SETUP_EV_SESSION_ENDED, 3);
+        CHECK(s.handoff && !a.n_excluded && s.pending_slot == slot && s.lobby == LOBBY_WAITING);
+        CHECK(stream_pair(stream) == 0);
+        CHECK(extdisplay_setup_line(&s, "paired", &stream[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED && s.active_slot == slot);
+        extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_PAIRED, 3);
+        close(s.stream);
+        s.stream = -1;
+        close(stream[0]);
+        auto_request(&a, &s, sv[1], 4, "");
+    }
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CHOOSE, 4) == 0 && !strcmp(request(sv[1]), "choose 4"));
-    auto_reply(&a, &s, "session-ended 5 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 5);
+    auto_reply(&a, &s, "session-ended 6 replaced", EXTDISPLAY_SETUP_EV_SESSION_ENDED, 5);
     CHECK(!s.handoff && a.n_excluded == 1 && !strcmp(a.excluded[0], HOST_A));
     close(sv[0]);
     close(sv[1]);
@@ -1253,9 +1260,9 @@ static void rank_policy(void)
     a.countdown_stopped = 1;
     CHOICE(0, 4, NOW, 2); /* the shown host's own wired link: at once, through grace and a stopped countdown */
     c[0].link = EXTDISPLAY_LINK_LAN;
-    CHOICE(0, 4, NONE, -1); /* the same link is no move */
+    CHOICE(0, 4, NOW, 2); /* connecting again on the same link: the host left a worse one of its own */
     c[2].link = EXTDISPLAY_LINK_WLAN;
-    CHOICE(0, 4, NONE, -1); /* nor is a worse one */
+    CHOICE(0, 4, NONE, -1); /* a worse link is no move */
     c[2].link = EXTDISPLAY_LINK_CABLE;
     CHOICE(0, 4, NOW, 2); /* from wired to its own cable */
     c[0].link = EXTDISPLAY_LINK_WLAN;
@@ -1265,8 +1272,8 @@ static void rank_policy(void)
     a.default_host[0] = '\0';
     CHOICE(0, 5, NOW, 1); /* the better link first: a later cable host before the shown host's wired link */
     c[0].link = EXTDISPLAY_LINK_CABLE;
-    c[2].link = EXTDISPLAY_LINK_CABLE;
-    CHOICE(0, 5, NONE, -1); /* beside a cable session, nothing moves on its own */
+    c[2].link = EXTDISPLAY_LINK_NONE;
+    CHOICE(0, 5, NONE, -1); /* beside a cable session, no other host moves on its own */
     c[0].link = EXTDISPLAY_LINK_WLAN;
     c[1].link = EXTDISPLAY_LINK_NONE;
     c[2].link = EXTDISPLAY_LINK_LAN;

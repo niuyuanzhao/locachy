@@ -743,12 +743,13 @@ static int exclude_peer(struct extdisplay_auto *a, const char *peer, int on)
     return 0;
 }
 
-/* 1 when to is from's own paired host on a better link, or as a viewer with a new
- * window on the same one: a move, not a takeover. Session-code guests are on the
- * cable only, where nothing is better, and never viewers. */
-static int own_move(const struct extdisplay_auto *a, const struct extdisplay_candidate *from, const struct extdisplay_candidate *to)
+/* 1 when to is from's own paired host connecting again on as good a link or a
+ * better one: a move, not a takeover. On the same link of this computer the host
+ * has a better one of its own (its Ethernet after its Wi-Fi), or a new window.
+ * All session-code guests share one ID, so those never count. */
+static int own_move(const struct extdisplay_candidate *from, const struct extdisplay_candidate *to)
 {
-    return to->link && (to->link < from->link || (a->paired_only && to->link == from->link)) && !strcmp(to->peer_id, from->peer_id);
+    return to->link && to->link <= from->link && strcmp(to->peer_id, EXTDISPLAY_SETUP_SESSION) && !strcmp(to->peer_id, from->peer_id);
 }
 
 struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
@@ -762,12 +763,12 @@ struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
         const int paired = strcmp(c->peer_id, EXTDISPLAY_SETUP_SESSION) != 0;
         if (i == active_slot || !c->link || (a->paired_only && !paired)) continue;
         if (paired && c->requested && (request < 0 || c->seen_at < candidates[request].seen_at)) request = i;
-        const int own = active ? own_move(a, active, c) : a->last[0] && !strcmp(c->peer_id, a->last);
+        const int own = active ? own_move(active, c) : a->last[0] && !strcmp(c->peer_id, a->last);
         if ((active || !a->paired_only) && excluded_index(a, c->peer_id) < a->n_excluded) continue;
         int is_default = !strcmp(c->peer_id, a->default_host);
         if (is_default && (def < 0 || c->seen_at < candidates[def].seen_at)) def = i;
         /* The picture moves at once to the cable from nothing or from a network
-         * session (paired hosts only), or to the shown host's own better link;
+         * session (paired hosts only), or to the shown host's own new connection;
          * never between two hosts on the network, and an unpaired session-code
          * guest never silently hijacks an active session. Of these the better
          * link comes first, then the default, then paired hosts, then unpaired
@@ -853,9 +854,9 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
         a->countdown_stopped = 0;
         const int cut_off = a->paired_only && (!strcmp(s->session_reason, "peer-closed") || !strcmp(s->session_reason, "error"));
         snprintf(a->last, sizeof a->last, "%s", cut_off ? s->ended_host.peer_id : "");
-        /* The same paired host moving to a better link is not demoted. */
+        /* The same paired host moving to its new connection is not demoted. */
         int replaced = !strcmp(s->session_reason, "replaced");
-        s->handoff = replaced && s->pending_slot >= 0 && own_move(a, &s->ended_host, &s->candidates[s->pending_slot]);
+        s->handoff = replaced && s->pending_slot >= 0 && own_move(&s->ended_host, &s->candidates[s->pending_slot]);
         if ((!strcmp(s->session_reason, "released") || (replaced && !s->handoff)) &&
             exclude_peer(a, s->ended_host.peer_id, 1) < 0) {
             say("extdisplay: cannot remember an excluded host (%s)", strerror(errno));

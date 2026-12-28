@@ -1897,6 +1897,13 @@ def scenario_lan_wireless():
             held = candidate_slot(b.expect("< candidate "), "wlan", record)
             check("a paired host reaches the receiver at the wireless interface's address, announced as wlan",
                   expect_frame(wireless, "held") == {"type": "held", "showing": ""})
+            again = peers.enter_context(connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer"))
+            lines = b.collect("< candidate ")
+            check("the same host connecting again on the same interface takes its held slot's place",
+                  [x for x in lines if x.startswith("< candidate")] == [f"< candidate-gone {held}", lines[-1]] and
+                  tls_closed(wireless), str(lines))
+            wireless, held = again, candidate_slot(lines[-1], "wlan", record)
+            assert expect_frame(wireless, "held")["showing"] == ""
             wired = peers.enter_context(connect_peer(record, LAN_ADDR, PORT, iface="lanpeer"))
             lines = b.collect("< candidate ")
             better = candidate_slot(lines[-1], "lan", record)
@@ -1911,9 +1918,17 @@ def scenario_lan_wireless():
             wired.close()
             assert b.expect("< candidate-gone ") == f"< candidate-gone {better}"
         with contextlib.ExitStack() as peers:
+            before = peers.enter_context(connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer"))
+            shown = candidate_slot(b.expect("< candidate "), "wlan", record)
+            b.choose(shown)
             wireless = peers.enter_context(connect_peer(record, LAN_WIRELESS_ADDR, PORT, iface="lanpeer"))
             active = candidate_slot(b.expect("< candidate "), "wlan", record)
-            b.choose(active)
+            lines = b.choose(active)
+            check("a shown host connecting again on the same interface keeps its session until its new slot is chosen",
+                  [x for x in lines if x.startswith(("< session-ended ", "< paired"))] ==
+                  [f"< session-ended {shown} replaced", "< paired +fd"] and
+                  expect_frame(before, "held")["showing"] == "" and
+                  expect_frame(before, "replaced") == {"type": "replaced", "by": record[2]} and tls_closed(before), str(lines))
             wired = peers.enter_context(connect_peer(record, LAN_ADDR, PORT, iface="lanpeer"))
             better = candidate_slot(b.expect("< candidate "), "lan", record)
             check("a host shown over the wireless interface keeps its session while its wired candidate is announced",

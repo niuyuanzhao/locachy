@@ -240,9 +240,9 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
  * must answer first. Only a final local refusal can resume on cable change. */
 void extdisplay_auto_wait(struct extdisplay_auto *a, struct extdisplay_setup *s, enum extdisplay_wait_action action);
 /* Pure lobby policy over held slots: a request, then a move to a better link
- * (the cable from nothing or from a network session, or the shown host's own
- * better link; for a view also its host's newer window, or its host when it was
- * cut off, which the cable of another waits for until grace_until), then the
+ * (the cable from nothing or from a network session, or the shown host's own new
+ * connection on as good a link or a better one; for a view also its host when it
+ * was cut off, which the cable of another waits for until grace_until), then the
  * default or sole host. An unpaired cable guest on an idle screen counts down so
  * it can be remembered. Pass -1 for no active slot; now is monotonic seconds. */
 struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,

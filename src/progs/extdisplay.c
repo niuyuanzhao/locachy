@@ -730,7 +730,7 @@ static int drain_broker(struct pollfd q, int streaming)
                 int cable = ev == EXTDISPLAY_SETUP_EV_ENDED;
                 const char *reason = cable ? setup.reason : setup.session_reason;
                 if (!strcmp(setup.session_reason, "peer-closed")) result |= BROKER_PEER_CLOSED;
-                if (setup.handoff) say("extdisplay: the host moved to a better link");
+                if (setup.handoff) say("extdisplay: the host moved to its new connection");
                 else disconnected(extdisplay_setup_reason_text(reason, !cable), "extdisplay: broker ended (%s)", reason);
             }
         } else if (ev != EXTDISPLAY_SETUP_EV_NONE) {

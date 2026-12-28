@@ -912,10 +912,11 @@ static int choose_slot(int slot, int automatic)
 }
 
 /* A new slot, HELD or WAITING, waits for the frontend's choice. The same paired
- * host asking for the same on several links is one host, on its best link: a new
- * slot on a worse link than one it has is dropped; on a better link, its held
- * slots on worse links go first. One that is open or opening stays: the
- * frontend's choice moves the session. */
+ * host asking for the same several times is one host, on its best link: a new
+ * slot on a worse link than one it has is dropped; else its held slots go first,
+ * also those on the same link, which the host has left for a better one of its
+ * own. One that is open or opening stays: the frontend's choice moves the
+ * session. */
 static int hold_slot(int i)
 {
     const struct lobby_slot *slot = &P.slots[i];
@@ -927,7 +928,7 @@ static int hold_slot(int i)
         if (i == other || old->peer != slot->peer || old->state < phases->held || old->state > phases->live) continue;
         enum link_rank held = listener_rank(old->listener);
         if (rank > held) return drop_slot(i, DROP_RELEASE, NULL);
-        if (rank < held && old->state == slot->state && drop_slot(other, DROP_RELEASE, NULL) < 0) return -1;
+        if (old->state == slot->state && drop_slot(other, DROP_RELEASE, NULL) < 0) return -1;
     }
     lobby_idle_update();
     if (send_holds(i, kind) < 0) return -1;
