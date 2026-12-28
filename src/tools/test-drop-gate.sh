@@ -23,6 +23,8 @@ cc=(gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/ba
 # labwc-control as make.sh links it.
 # shellcheck disable=SC2086
 "${cc[@]}" $BASE_CFLAGS "$src/progs/labwc-control.c" $BASE_TEST_LINK -o "$out/control"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/wayland-check.c" $BASE_TEST_LINK -o "$out/wayland-check"
 # These two clients define _GNU_SOURCE themselves.
 # shellcheck disable=SC2086
 "${cc[@]}" -U_GNU_SOURCE "$src/tools/test-drop-client.c" $BASE_TEST_LINK -o "$out/client"
@@ -43,21 +45,26 @@ text = text.replace('</openbox_config>', '''<windowRules>
 </windowRules></openbox_config>''')
 Path(sys.argv[2]).write_text(text)
 PY
-group=$(mktemp -d /sys/fs/cgroup/locachy-drop-test.XXXXXX)
-# A container (app_demo) and two native windows (app_window-*: root host
-# programs as process 1 runs files and view).
-groups="app_demo app_window-files-1 app_window-view-1"
+# Use real top-level LOCachy cgroups; only clean up groups we made.
+demo=locachy-owner-a-$$
+other=locachy-owner-b-$$
+source_window=window-files-$$
+target_window=window-view-$$
+groups=()
 cleanup() {
-    for g in $groups; do
-        [ -d "$group/$g" ] || continue
-        printf '1\n' >"$group/$g/cgroup.kill"
-        for _ in $(seq 1 50); do rmdir "$group/$g" 2>/dev/null && break; sleep 0.1; done
+    for g in "${groups[@]}"; do
+        printf '1\n' >"$g/cgroup.kill"
+        for _ in $(seq 1 50); do rmdir "$g" 2>/dev/null && break; sleep 0.1; done
     done
-    rmdir "$group" 2>/dev/null || true
 }
 trap cleanup EXIT
-for g in $groups; do mkdir "$group/$g"; done
-export src out group labwc
+for name in "$demo" "$other" "$source_window" "$target_window"; do
+    g=/sys/fs/cgroup/app_$name
+    mkdir "$g"
+    groups+=("$g")
+done
+printf 'command="/usr/bin/%s"\n' "$demo" >"$out/etc/containers/$demo.conf"
+export src out labwc demo other source_window target_window
 unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
     mkdir -p /run/user /run/locachy /etc/locachy
     mount -t tmpfs -o mode=0755 tmpfs /run/user
@@ -65,5 +72,5 @@ unshare --mount --propagation private --pid --fork --kill-child --mount-proc bas
     mkdir -m 0700 /run/user/0
     mount --bind "$out/etc" /etc/locachy
     export XDG_RUNTIME_DIR=/run/user/0
-    python3 -B "$src/tools/test-drop-gate.py" "$out" "$group" "$labwc"
+    python3 -B "$src/tools/test-drop-gate.py" "$out" "$labwc"
 '

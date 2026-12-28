@@ -29,23 +29,23 @@
 #endif
 
 static const struct base_native_program native_programs[] = {
-    { "view", N_("View"), APP_NATIVE_DIR "/view", NULL, 0, BASE_NATIVE_FILE, 0, BASE_NATIVE_ALLOW_DIR, NULL },
-    { "edit", N_("Edit"), APP_NATIVE_DIR "/edit", NULL, 0, BASE_NATIVE_FILE, 0, BASE_NATIVE_ALLOW_NEW, NULL },
-    { "archive", N_("Archive"), APP_NATIVE_DIR "/archive", NULL, 0, BASE_NATIVE_FILE, 0, 0, NULL },
-    { "files", N_("Files"), APP_NATIVE_DIR "/files", NULL, 0, BASE_NATIVE_FOLDER, 0, 0, NULL },
-    { "settings", N_("Settings"), APP_NATIVE_DIR "/settings", NULL, 1, BASE_NATIVE_PAGE, 0, 0, NULL },
-    { "packages", N_("Packages"), APP_NATIVE_DIR "/packages", NULL, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "firmware", N_("Firmware"), APP_NATIVE_DIR "/firmware", NULL, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "mixer", N_("Mixer"), APP_NATIVE_DIR "/mixer", NULL, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "bluetooth", N_("Bluetooth"), APP_NATIVE_DIR "/term", APP_BLUETOOTH_COMMAND, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "network", N_("Network"), APP_NATIVE_DIR "/term", APP_NETWORK_COMMAND, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "monitor", N_("System Monitor"), APP_NATIVE_DIR "/term", APP_MONITOR_COMMAND, 1, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "term", N_("Terminal"), APP_NATIVE_DIR "/term", APP_TERM_COMMAND, 0, BASE_NATIVE_NONE, 0, 0, NULL },
-    { "search", N_("Search"), APP_NATIVE_DIR "/search", NULL, 1, BASE_NATIVE_NONE, 1, 0, NULL },
+    { "view", N_("View"), APP_NATIVE_DIR "/view", NULL, 0, BASE_NATIVE_FILE, 0, BASE_NATIVE_ALLOW_DIR },
+    { "edit", N_("Edit"), APP_NATIVE_DIR "/edit", NULL, 0, BASE_NATIVE_FILE, 0, BASE_NATIVE_ALLOW_NEW },
+    { "archive", N_("Archive"), APP_NATIVE_DIR "/archive", NULL, 0, BASE_NATIVE_FILE, 0, 0 },
+    { "files", N_("Files"), APP_NATIVE_DIR "/files", NULL, 0, BASE_NATIVE_FOLDER, 0, 0 },
+    { "settings", N_("Settings"), APP_NATIVE_DIR "/settings", NULL, 1, BASE_NATIVE_PAGE, 0, 0 },
+    { "packages", N_("Packages"), APP_NATIVE_DIR "/packages", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "firmware", N_("Firmware"), APP_NATIVE_DIR "/firmware", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "mixer", N_("Mixer"), APP_NATIVE_DIR "/mixer", NULL, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "bluetooth", N_("Bluetooth"), APP_NATIVE_DIR "/term", APP_BLUETOOTH_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "network", N_("Network"), APP_NATIVE_DIR "/term", APP_NETWORK_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "monitor", N_("System Monitor"), APP_NATIVE_DIR "/term", APP_MONITOR_COMMAND, 1, BASE_NATIVE_NONE, 0, 0 },
+    { "term", N_("Terminal"), APP_NATIVE_DIR "/term", APP_TERM_COMMAND, 0, BASE_NATIVE_NONE, 0, 0 },
+    { "search", N_("Search"), APP_NATIVE_DIR "/search", NULL, 1, BASE_NATIVE_NONE, 1, 0 },
     { "extdisplay", N_("Extended display"), APP_NATIVE_DIR "/extdisplay", NULL, 1, BASE_NATIVE_NONE, 0,
-      BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_HOLD_LINK, NULL },
+      BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_HOLD_LINK },
     { "gaming-session", N_("Gaming"), "/usr/local/lib/locachy/gaming-session", "--window", 1, BASE_NATIVE_NONE, 0,
-      BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT, "gamescope" },
+      BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT },
 };
 
 const struct base_native_program *base_native_find(const char *program)

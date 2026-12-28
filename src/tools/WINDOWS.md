@@ -137,6 +137,30 @@ freezes none either: those run in cgroups of their own under locachy-jobs.
 files is the exception that cleans up:
 on SIGTERM during a copy it removes the unfinished copy first (below).
 
+## Window ownership
+
+The shared compositor attributes a window to the managed `app_NAME` cgroup
+of its client, not to its `app_id`, title, parent, command or `.desktop`
+file. For native Wayland clients, labwc pins the connecting process using the
+socket's pidfd and records its cgroup at connection. A child inheriting that
+connection keeps its attribution even after the connector exits. All windows
+from an application's processes in the same cgroup share that owner, including
+dialogs drawn by a portal running there. A portal running outside that group
+does not confer ownership on its windows.
+
+For an X11 window, wlroots gets the client PID from Xwayland's XRes extension,
+not `_NET_WM_PID`. Labwc pins that PID and reads its cgroup on the first map.
+XRes has no process generation, so a dead connector with a surviving inherited
+X11 connection is not guaranteed to be attributed correctly if its PID has
+already been reused. The shared X server is not an isolation boundary;
+private-file drags to X11 remain refused.
+
+Only trusted root clients on the host display receive the owner, associated
+with the exact window handle. `show`, `raise`, `close` and `focused` use this
+owner; a window with none remains visible and usable under its own name.
+`app_id` and `.desktop` metadata still serve presentation and file opening,
+not ownership.
+
 ## Opening files from a window
 
 A window has no process 1 to ask, so files opens what it is asked to

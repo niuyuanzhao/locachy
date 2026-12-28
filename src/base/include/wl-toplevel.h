@@ -17,6 +17,7 @@ struct wl_registry;
 struct wl_seat;
 struct zwlr_foreign_toplevel_handle_v1;
 struct zwlr_foreign_toplevel_manager_v1;
+struct locachy_window_owner_v1;
 
 struct wl_listed;
 struct wl_toplevel_list;
@@ -26,9 +27,8 @@ struct wl_toplevel_list;
 #define WL_TOPLEVEL_OUTPUTS 4
 struct wl_toplevel {
     struct zwlr_foreign_toplevel_handle_v1 *handle;
-    struct zwlr_foreign_toplevel_handle_v1 *parent; /* the window it is a dialog of */
     char title[256], app_id[128];
-    char container[OPEN_NAME];                      /* whose app id it is; "" if none */
+    char owned_by[OPEN_NAME];                       /* the managed app the compositor named; "" if none */
     int activated, minimized;
     struct wl_output *outputs[WL_TOPLEVEL_OUTPUTS]; /* the screens it is on, in the order it entered them */
     int noutputs;
@@ -40,18 +40,16 @@ struct wl_toplevel {
 /* What a program adds to the shared wlr-foreign-toplevel listeners: its
  * window's size (struct wl_toplevel first), where a new window goes, and the
  * hooks it needs, each run after the shared handling (NULL: none). A closed
- * window is unlinked, its dialogs' parent cleared, on_closed run, and then
- * its handle destroyed and it freed; keep_closed: closed windows stay as
+ * window is unlinked, on_closed run, and then its handle destroyed and it
+ * freed; keep_closed: closed windows stay as
  * they are (a picture taken of them all once). A finished manager is
  * destroyed and l->mgr cleared. */
 struct wl_toplevel_ops {
     size_t elem_size;
     int prepend;     /* 1: new windows first; 0: in the order they came */
     int keep_closed;
-    int resolve_owner; /* cache the direct owner before app_id and QEMU title hooks */
+    int resolve_owner; /* opt in to the private compositor owner interface */
     void (*on_new)(struct wl_toplevel *t);
-    void (*on_title)(struct wl_toplevel *t, int qemu); /* qemu: title-dependent owner, e.g. a QEMU window */
-    void (*on_app_id)(struct wl_toplevel *t);
     void (*on_output_enter)(struct wl_toplevel *t, struct wl_output *o);
     void (*on_state)(struct wl_toplevel *t, int was_activated);
     void (*on_done)(struct wl_toplevel *t);
@@ -62,12 +60,13 @@ struct wl_toplevel_ops {
  * before the manager is bound). */
 struct wl_toplevel_list {
     struct zwlr_foreign_toplevel_manager_v1 *mgr;
+    struct locachy_window_owner_v1 *ownership;
     struct wl_toplevel *first;
     const struct wl_toplevel_ops *ops;
 };
 
-/* 1 when iface is zwlr_foreign_toplevel_manager_v1 (bound into l, at most
- * version 3, with the shared listeners, unless l has a manager), else 0. */
+/* Bind a foreign toplevel manager (at most v3) or its private ownership
+ * companion if requested. Return 1 for either recognized interface. */
 int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uint32_t name, const char *iface,
                           uint32_t version);
 /* With a live handle and seat, restore a minimized window before activating it. */
@@ -76,9 +75,7 @@ void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat);
 /* Remove the screen from every window in the list. */
 void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o);
 
-/* The container of t: the one its app id names (t->container), else its
- * parent window's (a dialog another program draws for it, as a portal's
- * file chooser), up to 8 deep; "" if none. */
-const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_toplevel *first);
+/* The container t belongs to; "" for a native program's window (base_native_window_name) and one of no app. */
+const char *wl_toplevel_container(const struct wl_toplevel *t);
 
 #endif

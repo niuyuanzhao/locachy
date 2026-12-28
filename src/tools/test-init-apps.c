@@ -35,7 +35,7 @@ const struct base_native_program *test_base_native_find(const char *program)
 {
     static const struct base_native_program session = {
         .program = "session", .title = "Session", .binary = FX "/bin/session", .argument = "--window", .single = 1,
-        .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT, .window_id = "fixture.app",
+        .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT,
     };
     return program && !strcmp(program, session.program) ? &session : NULL;
 }
@@ -224,7 +224,7 @@ int main(void)
         r = apps_window_open("session", "", why, sizeof why);
         int asked = control >= 0 ? accept(control, NULL, NULL) : -1;
         char request[64] = "";
-        check(r == 0 && asked >= 0 && recv(asked, request, sizeof request - 1, 0) > 0 && !strcmp(request, "raise fixture.app"),
+        check(r == 0 && asked >= 0 && recv(asked, request, sizeof request - 1, 0) > 0 && !strcmp(request, "raise window-session-1"),
               "opened again it is raised by its window's own app id");
         base_close(asked);
         base_close(control);

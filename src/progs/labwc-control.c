@@ -15,7 +15,7 @@
  *                    its program again ("ok shown 0, ..."), or "error ..."
  *   raise NAME       the same, without locachy-bar: for a window that is
  *                    still coming (a file just handed to the program). NAME
- *                    may also be the app id of a host program's window
+ *                    is the exact managed app or native window name
  *   close NAME       ask the windows of container NAME to close cleanly:
  *                    "ok closed N" (0 when none is open)
  *   reload-monitors  apply MONITORS_CONF: "ok monitors" or "error ..."
@@ -29,12 +29,9 @@
  *                    when no container's window has the focus
  *   home, lock,      (labwc-control --action WHAT, from the touchpad's swipes)
  *   next, prev       asked of process 1 through locachy-seat: "ok WHAT"
- * A window belongs to container NAME when its app_id names a .desktop file
- * that NAME installed (or that file's StartupWMClass), the way desktop shells
- * match windows to applications, or its command (a toolkit's app id when a
- * program sets none); a window whose app_id no container has is its parent
- * window's (wlr-foreign-toplevel's parent: a dialog another program draws
- * for it, as a portal's file chooser).
+ * The compositor reports the managed cgroup owner of each window on a
+ * private interface. App ids, titles and transient parents never identify
+ * owners; an unattributed window remains visible but is not a named app.
  *
  * Screens: the exact connected physical display set selects a saved profile;
  * MONITORS_CONF remains the unchanged legacy fallback. Selection runs at
@@ -84,7 +81,6 @@
 #include "wl-toplevel.h"
 #include "../pkgbuilds/labwc-locachy/locachy-vout.h"
 
-#define MAX_IDS 16
 #define BAR_SOCKET "locachy-bar.sock"
 
 static struct wl_display *display;
@@ -134,19 +130,13 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
 {
     if (!base_valid_app_name(name, 1)) { snprintf(reply, size, "error invalid container name"); return; }
     int close = action == WINDOW_CLOSE;
-    if (!windows.mgr || (!seat && !close)) {
-        snprintf(reply, size, "%s", close ? "ok closed 0" : "error the compositor offers no window control");
+    if (!windows.mgr || !windows.ownership || (!seat && !close)) {
+        snprintf(reply, size, "error the compositor offers no managed window control");
         return;
     }
-    int native = !close && base_native_window_name(name);
-    char ids[MAX_IDS][OPEN_WINDOW_ID];
-    int nids = native || open_vm(name) || open_window_ids(name, ids, MAX_IDS);
-    int by_app_id = native || (action == WINDOW_RAISE && !nids);
     int count = 0;
     for (struct window *w = (struct window *)windows.first; w; w = (struct window *)w->tl.next) {
-        if ((!by_app_id || strcmp(w->tl.app_id, name)) &&
-            (native || (strcmp(wl_toplevel_container(&w->tl, windows.first), name) &&
-                        !open_window_matches(name, w->tl.app_id, w->tl.title)))) continue;
+        if (strcmp(w->tl.owned_by, name)) continue;
         if (close) zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
         else wl_toplevel_activate(&w->tl, seat);
         count++;
@@ -165,8 +155,7 @@ static void change_windows(const char *name, char *reply, size_t size, enum wind
             return;
         }
     }
-    snprintf(reply, size, nids || by_app_id ? "error no window of %.63s is open" :
-             "error %.63s has no .desktop file to match its windows", name);
+    snprintf(reply, size, "error no window of %.63s is open", name);
 }
 
 /* Screens */
@@ -815,7 +804,7 @@ static void serve(int listener)
             wl_display_roundtrip(display);
             const struct window *w = (struct window *)windows.first;
             while (w && !w->tl.activated) w = (struct window *)w->tl.next;
-            const char *owner = wl_toplevel_container(w ? &w->tl : NULL, windows.first);
+            const char *owner = wl_toplevel_container(w ? &w->tl : NULL);
             snprintf(reply, sizeof reply, owner[0] ? "ok %.63s" : "ok", owner);
             break;
         }

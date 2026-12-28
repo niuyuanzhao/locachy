@@ -26,7 +26,8 @@ prepare() {
     _locachy_call_upstream prepare || return
     _locachy_apply_patches "$srcdir/labwc" clipboard-guard.patch inner-edge-hold.patch \
         corner-edge-hold.patch drop-gate.patch touch-interactive.patch keyboard-locks.patch \
-        floating-usable-area.patch backend-lifetime.patch virtual-output-ipc.patch || return
+        floating-usable-area.patch backend-lifetime.patch virtual-output-ipc.patch window-owner.patch || return
+    cp -- "$srcdir/locachy-window-owner-v1.xml" "$srcdir/labwc/protocols/" || return
     cp -- "$srcdir/locachy-clipboard.c" "$srcdir/labwc/src/locachy-clipboard.c" || return
     cp -- "$srcdir/locachy-clipboard.h" "$srcdir/labwc/include/locachy-clipboard.h" || return
     cp -- "$srcdir/locachy-drop.c" "$srcdir/labwc/src/locachy-drop.c" || return

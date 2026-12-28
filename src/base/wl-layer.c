@@ -507,6 +507,8 @@ done:
         }
         if (g->windows->mgr) zwlr_foreign_toplevel_manager_v1_destroy(g->windows->mgr);
         g->windows->mgr = NULL;
+        if (g->windows->ownership) wl_proxy_destroy((struct wl_proxy *)g->windows->ownership);
+        g->windows->ownership = NULL;
     }
     while (g->listed.first) {
         struct wl_listed *e = g->listed.first;

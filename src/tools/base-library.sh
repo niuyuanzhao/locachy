@@ -278,7 +278,7 @@ base_build() { # OUT CC...
     pool_open "$_out/pool" || return 1
     if [ -n "$BASE_WAYLAND" ]; then
         # A protocol's code needs no header: it compiles while the next is made.
-        for _xml in "$src"/base/protocols/*.xml; do
+        for _xml in "$src"/base/protocols/*.xml "$src/pkgbuilds/labwc-locachy/locachy-window-owner-v1.xml"; do
             _p=$(basename "$_xml" .xml)
             wayland-scanner client-header "$_xml" "$_out/proto/$_p-client-protocol.h"
             wayland-scanner private-code "$_xml" "$_out/proto/$_p-protocol.c"

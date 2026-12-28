@@ -1,0 +1,51 @@
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -15,5 +15,6 @@
+
+ server_protocols = [
++	'locachy-window-owner-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]
+ 
+--- a/src/server.c
++++ b/src/server.c
+@@ -317,6 +317,9 @@
+ 	const struct wl_interface *iface = wl_global_get_interface(global);
+ 	/* Silence unused var compiler warnings */
+ 	(void)iface;
++	if (!locachy_owner_visible(client, iface->name)) {
++		return false;
++	}
+ 
+ #if HAVE_XWAYLAND
+ 	struct wl_client *xwayland_client = (server.xwayland && server.xwayland->server)
+--- a/include/foreign-toplevel/wlr-foreign.h
++++ b/include/foreign-toplevel/wlr-foreign.h
+@@ -7,6 +7,7 @@
+ struct wlr_foreign_toplevel {
+ 	struct view *view;
+ 	struct wlr_foreign_toplevel_handle_v1 *handle;
++	char app[64];
+
+ 	/* Client side events */
+ 	struct {
+--- a/src/foreign-toplevel/wlr-foreign.c
++++ b/src/foreign-toplevel/wlr-foreign.c
+@@ -4,6 +4,7 @@
+ #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+ #include "common/macros.h"
+ #include "labwc.h"
++#include "locachy-clipboard.h"
+ #include "output.h"
+ #include "view.h"
+
+@@ -195,6 +196,8 @@
+ 		return;
+ 	}
+
++	locachy_view_app(view, wlr_toplevel->app);
++	wlr_toplevel->handle->data = wlr_toplevel->app;
+ 	/* These states may be set before the initial map */
+ 	handle_new_app_id(&wlr_toplevel->on_view.new_app_id, NULL);
+ 	handle_new_title(&wlr_toplevel->on_view.new_title, NULL);

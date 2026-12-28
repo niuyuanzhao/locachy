@@ -190,6 +190,11 @@ int main(int argc, char **argv)
     uint32_t hints[9] = { 1, 1 };
     xcb_change_property(c, XCB_PROP_MODE_REPLACE, window, XCB_ATOM_WM_HINTS, XCB_ATOM_WM_HINTS,
         32, 9, hints);
+    if (argc > 1 && strcmp(argv[1], "--hold") == 0) {
+        uint32_t false_pid = 1;
+        xcb_change_property(c, XCB_PROP_MODE_REPLACE, window, atom("_NET_WM_PID"), XCB_ATOM_CARDINAL,
+            32, 1, &false_pid);
+    }
     xcb_map_window(c, window);
     xcb_flush(c);
     printf("connected %s uid=%u window=%u\n", getenv("DISPLAY"), (unsigned)getuid(), window);

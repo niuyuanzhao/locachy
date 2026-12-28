@@ -2,7 +2,7 @@
 """Real drags through labwc's drop gate.
 
 Run by test-drop-gate.sh inside its private mount and PID namespaces:
-  test-drop-gate.py OUT CGROUP LABWC
+  test-drop-gate.py OUT LABWC
 The compositor, the containers' security-context listener (labwc-control),
 the clients' data devices and the virtual pointer are real. The document
 service is a stand-in on its control socket: it records each request with
@@ -11,6 +11,7 @@ its peer credentials and answers as the case says.
 from pathlib import Path
 import os
 import socket
+import select
 import struct
 import subprocess
 import sys
@@ -18,8 +19,10 @@ import threading
 import time
 
 OUT = Path(sys.argv[1])
-GROUP = Path(sys.argv[2])
-LABWC = sys.argv[3]
+GROUP = Path("/sys/fs/cgroup")
+LABWC = sys.argv[2]
+APP_A, APP_B = os.environ["demo"], os.environ["other"]
+SOURCE_WINDOW, TARGET_WINDOW = os.environ["source_window"], os.environ["target_window"]
 CONTROL = "/run/locachy/docs/control"
 PORTAL = "application/vnd.portal.filetransfer"
 URI_LIST = "text/uri-list"
@@ -152,13 +155,13 @@ def stop(process):
             process.wait(timeout=3)
 
 
-def client(name, mode, app_id, *mimes, container=False, window=None):
-    """A container's client: locachy-0, in app_demo. A native window's
+def client(name, mode, app_id, *mimes, container=False, window=None, owner=APP_A):
+    """A container's client: locachy-0, in its app cgroup. A native window's
     (window: its name, window-PROGRAM-N): the host's own socket, wayland-0,
     in app_WINDOW, as process 1 runs files and view."""
     env = dict(os.environ, WAYLAND_DISPLAY="locachy-0" if container else "wayland-0")
-    group = "app_demo" if container else f"app_{window}" if window else None
-    procs = GROUP / group / "cgroup.procs" if group else None
+    group = owner if container else window
+    procs = GROUP / f"app_{group}" / "cgroup.procs" if group else None
     log = (OUT / f"{name}.log").open("w")
     process = subprocess.Popen([str(OUT / "client"), mode, app_id, *mimes], stdout=log,
                                stderr=subprocess.STDOUT, env=env,
@@ -262,11 +265,77 @@ def setup():
     return labwc, control
 
 
+def window_request(text):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        peer.settimeout(3)
+        peer.connect("/run/user/0/locachy-control.sock")
+        peer.sendall(text.encode())
+        return peer.recv(256).decode()
+
+
+def freeze_app(path, frozen):
+    with path.with_name("cgroup.events").open("rb", buffering=0) as state:
+        poll = select.poll()
+        poll.register(state, select.POLLPRI | select.POLLERR)
+        path.write_text(str(frozen))
+        end = time.monotonic() + 5
+        while True:
+            state.seek(0)
+            if f"frozen {frozen}".encode() in state.read().splitlines():
+                return
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not poll.poll(int(remaining * 1000)):
+                raise RuntimeError("cgroup did not report the requested freezer state")
+
+
+def ownership():
+    host = native = impostor = sibling = observer = None
+    freeze = GROUP / f"app_{APP_B}" / "cgroup.freeze"
+    try:
+        host = client("unknown-owner", "target", APP_A)
+        native = client("native-owner", "target", "native-label", window=TARGET_WINDOW)
+        owner_log = OUT / "owners.log"
+        observer = start(OUT / "wayland-check", "--owners", name="owners")
+        check("first done reports the owner of a window mapped before the observer bound",
+              wait_for(lambda: "ready" in owner_log.read_text().splitlines()) and
+              f"owner native-label {TARGET_WINDOW}" in owner_log.read_text().splitlines())
+        check("done for a window without an owner still exposes the window",
+              f"owner {APP_A} " in owner_log.read_text().splitlines())
+        impostor = client("impostor", "target", APP_A, container=True, owner=APP_B)
+        sibling = client("impostor-sibling", "target", "different-label", container=True, owner=APP_B)
+        check("first done reports the owner of a window opened after the observer bound",
+              wait_for(lambda: f"owner {APP_A} {APP_B}" in owner_log.read_text().splitlines()))
+        scoped = subprocess.run([str(OUT / "wayland-check")], capture_output=True, text=True, timeout=3,
+                                env=dict(os.environ, WAYLAND_DISPLAY="locachy-0"), check=True)
+        check("sandboxed clients cannot see the private owner interface",
+              "locachy_window_owner_v1" not in scoped.stdout)
+        managed = subprocess.run([str(OUT / "wayland-check")], capture_output=True, text=True, timeout=3,
+                                 preexec_fn=lambda: freeze.with_name("cgroup.procs").write_text("0"), check=True)
+        check("even a root client in an app cgroup cannot see the private owner interface",
+              "locachy_window_owner_v1" not in managed.stdout)
+        check("an app id does not let an unowned or unrelated window claim app A",
+              window_request(f"close {APP_A}") == "ok closed 0")
+        check("a native window uses its managed cgroup, not app_id",
+              window_request(f"close {TARGET_WINDOW}") == "ok closed 1")
+        freeze_app(freeze, 1)
+        check("a frozen app B owns both windows even though one uses app A's app_id",
+              window_request(f"close {APP_B}") == "ok closed 2")
+        freeze_app(freeze, 0)
+        check("show and focused report app B, not the self-declared app A",
+              window_request(f"show {APP_B}") == "ok shown 2" and
+              window_request("focused") == "ok " + APP_B)
+    finally:
+        freeze.write_text("0")
+        for process in [observer, sibling, impostor, native, host]:
+            stop(process)
+
+
 labwc = control = None
 docs = Docs()
 try:
     labwc, control = setup()
     lp = labwc.pid
+    ownership()
 
     r = drag("host-ok")
     good, detail = asked(r, f"drop {r['pid']} host", lp)
@@ -277,8 +346,8 @@ try:
           f"answered {answered}, drop {drop}")
 
     r = drag("container-ok", target_container=True)
-    good, detail = asked(r, f"drop {r['pid']} container demo", lp)
-    check("container target (locachy-0, app_demo): drop SOURCE_PID container demo", good, detail)
+    good, detail = asked(r, f"drop {r['pid']} container {APP_A}", lp)
+    check("container target (locachy-0, managed cgroup): drop SOURCE_PID container NAME", good, detail)
     answered = r["requests"][0].get("answered") if r["requests"] else None
     drop = first(r["target"], "drop")
     check("container target: the drop comes only after ok", delivered(r) and answered and drop > answered,
@@ -294,7 +363,7 @@ try:
           delivered(r) and first(r["target"], "drop") > q.get("answered", float("inf")))
 
     r = drag("container-refuse", target_container=True, mode="refuse")
-    good, detail = asked(r, f"drop {r['pid']} container demo", lp)
+    good, detail = asked(r, f"drop {r['pid']} container {APP_A}", lp)
     q = r["requests"][0] if r["requests"] else {}
     gone = first(r["source"], "cancelled")
     check("refuse: the source is cancelled and the target gets no drop",
@@ -341,23 +410,23 @@ try:
     check("a container source with the portal type: no request, the drop as before",
           not r["requests"] and delivered(r))
 
-    # files as process 1 runs it: a native window, app_window-files-1, root,
+    # files as process 1 runs it: a native window, app_window-files-N, root,
     # on wayland-0. A host source: the gate applies.
-    r = drag("window-source", source_window="window-files-1", target_container=True)
-    good, detail = asked(r, f"drop {r['pid']} container demo", lp)
+    r = drag("window-source", source_window=SOURCE_WINDOW, target_container=True)
+    good, detail = asked(r, f"drop {r['pid']} container {APP_A}", lp)
     answered = r["requests"][0].get("answered") if r["requests"] else None
     drop = first(r["target"], "drop")
-    check("a native-window source (app_window-files-1) to a container: drop SOURCE_PID container demo",
+    check("a native-window source (app_window-files-N) to a container: drop SOURCE_PID container NAME",
           good, detail)
     check("a native-window source: the drop comes only after ok", delivered(r) and answered and drop > answered,
           f"answered {answered}, drop {drop}")
 
-    r = drag("window-target", source_window="window-files-1", target_window="window-view-1")
+    r = drag("window-target", source_window=SOURCE_WINDOW, target_window=TARGET_WINDOW)
     good, detail = asked(r, f"drop {r['pid']} host", lp)
-    check("a native-window target (app_window-view-1) is a host client: drop SOURCE_PID host", good, detail)
+    check("a native-window target (app_window-view-N) is a host client: drop SOURCE_PID host", good, detail)
     check("a native-window target: ok delivers the drop", delivered(r))
 
-    r = drag("window-refused", source_window="window-files-1", target_container=True, mode="refuse")
+    r = drag("window-refused", source_window=SOURCE_WINDOW, target_container=True, mode="refuse")
     check("a native-window source refused: cancelled, no drop", len(r["requests"]) == 1 and cancelled(r))
 
     r = drag("desktop", to=DESKTOP_AT)

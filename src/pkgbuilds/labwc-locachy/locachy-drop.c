@@ -51,54 +51,14 @@ static struct {
     struct wl_listener drag_destroy, target_destroy;
 } held = { .fd = -1 };
 
-static bool name_char(char c, bool first)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-        (!first && (c == '_' || c == '.' || c == '-'));
-}
-
-/* The outermost app_NAME group of a client's cgroup. A container may nest
- * groups below the one its launcher made, never rename that one. A native
- * window's group, app_window-PROGRAM-N, names no container: process 1 runs
- * such a program (files, view, settings) as root on the host's own socket,
- * a host client as a source and as a target. */
-static bool container_name(int cgroup, char *name, size_t size)
-{
-    static const char top[] = "/sys/fs/cgroup/";
-    char link[64], path[4096];
-    if (cgroup < 0) return false;
-    snprintf(link, sizeof link, "/proc/self/fd/%d", cgroup);
-    ssize_t n = readlink(link, path, sizeof path - 1);
-    if (n <= 0) return false;
-    path[n] = 0;
-    if (strncmp(path, top, sizeof top - 1) != 0) return false;
-    for (char *part = path + sizeof top - 1; part; ) {
-        char *next = strchr(part, '/');
-        if (next) *next++ = 0;
-        if (strncmp(part, "app_", 4) == 0) {
-            const char *s = part + 4;
-            if (strncmp(s, "window-", 7) == 0) return false;
-            size_t length = strlen(s);
-            if (length == 0 || length > 64 || length >= size) return false;
-            for (size_t i = 0; i < length; i++) {
-                if (!name_char(s[i], i == 0)) return false;
-            }
-            memcpy(name, s, length + 1);
-            return true;
-        }
-        part = next;
-    }
-    return false;
-}
-
-static enum client_kind client_kind(struct wl_client *client, char *name, size_t size)
+static enum client_kind client_kind(struct wl_client *client, char name[64])
 {
 #if HAVE_XWAYLAND
     if (server.xwayland && server.xwayland->server && client == server.xwayland->server->client) {
         return KIND_XWAYLAND;
     }
 #endif
-    if (container_name(locachy_client_cgroup(client), name, size)) return KIND_CONTAINER;
+    if (locachy_client_app(client, name) && strncmp(name, "window-", 7)) return KIND_CONTAINER;
     /* A security context outside every container group cannot be named. */
     return wlr_security_context_manager_v1_lookup_client(server.security_context_manager_v1, client)
         ? KIND_UNKNOWN : KIND_HOST;
@@ -212,12 +172,12 @@ static bool hold(struct wlr_seat *seat)
             !drag->seat_client || !offers_portal_files(source)) {
         return false;
     }
-    char name[65], request[128];
-    if (client_kind(drag->seat_client->client, name, sizeof name) != KIND_HOST) return false;
+    char name[64], request[128];
+    if (client_kind(drag->seat_client->client, name) != KIND_HOST) return false;
     pid_t pid = 0;
     wl_client_get_credentials(drag->seat_client->client, &pid, NULL, NULL);
     struct wl_client *target = drag->focus_client->client;
-    switch (client_kind(target, name, sizeof name)) {
+    switch (client_kind(target, name)) {
     case KIND_CONTAINER:
         snprintf(request, sizeof request, "drop %ld container %s", (long)pid, name);
         break;

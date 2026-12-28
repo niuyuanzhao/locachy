@@ -12,22 +12,11 @@
 #include <string.h>
 #include <wayland-client.h>
 
-#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "session.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "locachy-window-owner-v1-client-protocol.h"
 #include "wl-toplevel.h"
 #include "wl-client.h"
-
-static void wl_toplevel_resolve_owner(struct wl_toplevel *t)
-{
-#ifdef CONFIG_GIO
-    if (t->owner->ops->resolve_owner) {
-        const struct base_window_ref ref = { .app_id = t->app_id, .title = t->title };
-        base_window_owner(&ref, t->container, sizeof t->container);
-    }
-#else
-    (void)t;
-#endif
-}
 
 void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o)
 {
@@ -46,16 +35,9 @@ void wl_toplevel_activate(struct wl_toplevel *t, struct wl_seat *seat)
     zwlr_foreign_toplevel_handle_v1_activate(t->handle, seat);
 }
 
-const char *wl_toplevel_container(const struct wl_toplevel *t, const struct wl_toplevel *first)
+const char *wl_toplevel_container(const struct wl_toplevel *t)
 {
-    for (int depth = 0; t && depth < 8; depth++) {
-        if (t->container[0]) return t->container;
-        if (!t->parent) break;
-        const struct wl_toplevel *o = first;
-        while (o && o->handle != t->parent) o = o->next;
-        t = o;
-    }
-    return "";
+    return t && !base_native_window_name(t->owned_by) ? t->owned_by : "";
 }
 
 /* zwlr_foreign_toplevel_handle_v1 events, in wire order: the window's state
@@ -68,18 +50,8 @@ static int handle_event(const void *impl, void *target, uint32_t opcode, const s
     struct wl_output *o = opcode == 2 || opcode == 3 ? (struct wl_output *)a[0].o : NULL;
     (void)impl; (void)msg;
     switch (opcode) {
-    case 0: { /* title */
-        snprintf(t->title, sizeof t->title, "%s", a[0].s ? a[0].s : "");
-        int qemu = open_window_qemu(t->app_id);
-        if (qemu) wl_toplevel_resolve_owner(t);
-        if (ops->on_title) ops->on_title(t, qemu);
-        break;
-    }
-    case 1: /* app_id */
-        snprintf(t->app_id, sizeof t->app_id, "%s", a[0].s ? a[0].s : "");
-        wl_toplevel_resolve_owner(t);
-        if (ops->on_app_id) ops->on_app_id(t);
-        break;
+    case 0: snprintf(t->title, sizeof t->title, "%s", a[0].s); break;
+    case 1: snprintf(t->app_id, sizeof t->app_id, "%s", a[0].s); break;
     case 2: { /* output_enter */
         int seen = 0;
         for (int i = 0; i < t->noutputs && !seen; i++) seen = t->outputs[i] == o;
@@ -109,14 +81,11 @@ static int handle_event(const void *impl, void *target, uint32_t opcode, const s
         struct wl_toplevel **p = &t->owner->first;
         while (*p && *p != t) p = &(*p)->next;
         if (*p) *p = t->next;
-        for (struct wl_toplevel *o = t->owner->first; o; o = o->next)
-            if (o->parent == target) o->parent = NULL;
         if (ops->on_closed) ops->on_closed(t);
         zwlr_foreign_toplevel_handle_v1_destroy(target);
         free(t);
         break;
     }
-    case 7: t->parent = (struct zwlr_foreign_toplevel_handle_v1 *)a[0].o; break;
     }
     return 0;
 }
@@ -149,9 +118,22 @@ static const struct zwlr_foreign_toplevel_manager_v1_listener manager_listener =
     .finished = manager_finished,
 };
 
+static void window_owner(void *data, struct locachy_window_owner_v1 *ownership, void *handle, const char *name)
+{
+    (void)ownership;
+    if (!handle || strcmp(wl_proxy_get_class(handle), zwlr_foreign_toplevel_handle_v1_interface.name)) return;
+    struct wl_toplevel *t = wl_proxy_get_user_data(handle);
+    if (t && t->owner == data && !t->owned_by[0] && base_valid_app_name(name, 1))
+        base_copy_z(t->owned_by, sizeof t->owned_by, name);
+}
+
+static const struct locachy_window_owner_v1_listener owner_listener = { .owner = window_owner };
+
 int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uint32_t name, const char *iface,
                           uint32_t version)
 {
+    if (l->ops->resolve_owner && wl_bind_once(r, name, iface, version, &locachy_window_owner_v1_interface, 1,
+                                              &l->ownership, &owner_listener, l)) return 1;
     return wl_bind_once(r, name, iface, version, &zwlr_foreign_toplevel_manager_v1_interface, 3,
                         &l->mgr, &manager_listener, l);
 }

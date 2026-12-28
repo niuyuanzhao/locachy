@@ -41,6 +41,7 @@ cd "$out"
 base_for_tests "$out/base-lib" || exit 1
 cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
 $cc -Werror -o client "$src/tools/test-xwayland-client.c" $BASE_TEST_LINK -lxcb || exit 1
+$cc -Werror -o wayland-check "$src/tools/wayland-check.c" $BASE_TEST_LINK || exit 1
 # locachy-seat and clipboard as make.sh builds them.
 $cc -o locachy-seat "$src/progs/seat.c" $BASE_TEST_LINK || exit 1
 $cc -Werror -o clipboard "$src/progs/clipboard.c" $BASE_TEST_LINK || exit 1
@@ -193,10 +194,16 @@ check "killed: labwc started Xwayland again ($second), on $display, the user adm
     "[ -n \"$second\" ] && [ \"$second\" != \"$first\" ] && [ \"\$(cat /run/user/0/locachy-x11-display)\" = \"$display\" ] && as_user xhost >/dev/null 2>&1"
 
 echo "== 3. containers"
+WAYLAND_DISPLAY=wayland-0 "$out/wayland-check" --owners >"$out/owners.log" 2>&1 &
+observer=$!
 app start x11test $out/client --hold >$out/app.log 2>&1 &
 launcher=$!
 wait_for "grep -q \"connected $display uid=1000\" $out/app.log" 120
 check "a container XCB window as uid 1000 on $display" "grep -q \"connected $display uid=1000\" $out/app.log"
+wait_for "grep -qx \"owner locachy-x11-test x11test\" $out/owners.log" 120
+check "XRes identifies the app despite a false _NET_WM_PID" "grep -qx \"owner locachy-x11-test x11test\" $out/owners.log"
+kill "$observer" 2>/dev/null
+wait "$observer" 2>/dev/null
 pid=$(cut -d" " -f1 /run/locachy/apps/x11test/reaper.pid 2>/dev/null)
 tr "\0" "\n" </proc/$(pgrep -f "^$out/client --hold" | head -n 1)/environ >$out/environ 2>/dev/null
 check "its DISPLAY is the shared one, no XAUTHORITY" "grep -qx DISPLAY=$display $out/environ && ! grep -q ^XAUTHORITY= $out/environ"

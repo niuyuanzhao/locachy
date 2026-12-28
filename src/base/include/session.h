@@ -94,7 +94,7 @@ enum base_native_target { BASE_NATIVE_NONE, BASE_NATIVE_FILE, BASE_NATIVE_FOLDER
 /* SEAT: a session with a compositor of its own, which has the whole seat as an
  * exclusive one (locachy-seat BINARY). Where that cannot be, in a view, process
  * 1 alone opens it as one window of the shared display (its argument says so):
- * it reports no first window, and is raised by window_id. */
+ * it reports no first window. */
 enum base_native_flags { BASE_NATIVE_ALLOW_DIR = 1, BASE_NATIVE_ALLOW_NEW = 2,
                          BASE_NATIVE_DIRECT_ONLY = 4, BASE_NATIVE_HOLD_LINK = 8, BASE_NATIVE_SEAT = 16 };
 #define BASE_NATIVE_TARGET_MAX 1024
@@ -104,7 +104,6 @@ struct base_native_program {
     enum base_native_target target;
     int floating;
     unsigned flags;
-    const char *window_id; /* its window's app id; NULL: the one process 1 gives it */
 };
 const struct base_native_program *base_native_find(const char *program);
 /* check_fs is false for client-side lexical validation, true at launch. */
@@ -118,13 +117,6 @@ enum base_cgroup_peer_kind base_cgroup_peer_kind(const char *cgroup);
 #define OPEN_NAME 64 /* container names, with the NUL */
 
 #ifdef CONFIG_GIO
-struct base_window_ref {
-    const char *app_id, *title;
-    const struct base_window_ref *parent;
-};
-int base_window_owner(const struct base_window_ref *window, char *out, size_t size);
-void base_window_owner_invalidate(void);
-
 struct base_open_candidate { char name[OPEN_NAME], label[256]; };
 struct base_open_choice {
     struct base_open_candidate *items;

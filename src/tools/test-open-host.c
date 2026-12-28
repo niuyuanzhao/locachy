@@ -73,13 +73,6 @@ int main(void)
     assert(open_normalize("file:///a%20b", norm, sizeof norm) == 0 && !strcmp(norm, "/a b"));
     assert(open_normalize("file:///a%00b", norm, sizeof norm) < 0);
     assert(open_normalize("https://example.org/a\nb", norm, sizeof norm) < 0);
-    char ids[8][OPEN_WINDOW_ID];
-    int n = open_window_ids("editor", ids, 8);
-    assert(n == 3 && !strcmp(ids[0], "ed") && !strcmp(ids[1], "ed-wm") && !strcmp(ids[2], "ed-url"));
-    n = open_window_ids("box", ids, 8);
-    assert(n == 2 && !strcmp(ids[0], "box") && !strcmp(ids[1], "boxer"));
-    puts("PASS a host program's windows: the .desktop files it names, not every program's");
-    puts("PASS a container's windows: its command's name too (a toolkit's app id), once");
 
     char names[8][OPEN_NAME], label[128];
     n = open_candidates("text/plain", names, 8);

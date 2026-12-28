@@ -84,8 +84,12 @@ cat >"$out/steam" <<'EOF'
 EOF
 chmod 0755 "$out/steam-launcher" "$out/steam"
 
-export src out
-exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
+owner=window-gaming-session-$$
+group=/sys/fs/cgroup/app_$owner
+mkdir "$group" || exit 1
+trap 'rmdir "$group"' EXIT
+export src out owner group
+unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
 set -u
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
@@ -122,7 +126,7 @@ mkfifo "$out/size"
 exec 8<>"$out/size"
 view EXTD-test only 1000 600 90000
 check "a view is open" "prints \"mode ok\""
-env -u WAYLAND_DISPLAY "$src/link/gaming-session" --window 1000 600 >"$out/session.log" 2>&1 &
+(printf "0\n" >"$group/cgroup.procs"; exec env -u WAYLAND_DISPLAY "$src/link/gaming-session" --window 1000 600) >"$out/session.log" 2>&1 &
 session=$!
 if ! until_ said "^started"; then
     if grep -qE "failed to find physical device|Missing required extension|vkCreateDevice failed" $log; then
@@ -141,8 +145,8 @@ s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.connect(\"/run/user/0/locachy-control.sock\")
 s.send(sys.argv[1].encode())
 print(s.recv(256).decode())" "$1"; }
-reply=$(request "raise gamescope")
-check "it is found by its app id ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
+reply=$(request "raise $owner")
+check "it is found by its managed cgroup ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
 echo "1400 900 60000" >&8
 check "the view changes its size and rate: so does the window" "until_ steam_mode 1400x900@60"
 kill -KILL $view

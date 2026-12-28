@@ -305,7 +305,7 @@ static int desktop_files(const char *name, char paths[][512], int max)
     return n;
 }
 
-struct base_desktop_entry { char *name, *startup_wm_class; char **mime_types; };
+struct base_desktop_entry { char *name; char **mime_types; };
 
 /* A bounded cache keyed by the opened file, shared by MIME and window lookups.
  * Read from that same descriptor: a concurrent rename cannot associate metadata
@@ -316,7 +316,6 @@ static size_t desktop_next;
 static void base_desktop_clear(struct base_desktop_entry *e)
 {
     g_free(e->name);
-    g_free(e->startup_wm_class);
     g_strfreev(e->mime_types);
     *e = (struct base_desktop_entry){ 0 };
 }
@@ -349,7 +348,6 @@ static int base_desktop_load(const char *path, struct base_desktop_entry *out)
         g_key_file_has_group(key, group)) {
         out->name = g_key_file_get_string(key, group, G_KEY_FILE_DESKTOP_KEY_NAME, NULL);
         out->mime_types = g_key_file_get_string_list(key, group, G_KEY_FILE_DESKTOP_KEY_MIME_TYPE, NULL, NULL);
-        out->startup_wm_class = g_key_file_get_string(key, group, G_KEY_FILE_DESKTOP_KEY_STARTUP_WM_CLASS, NULL);
     } else error = EINVAL;
     g_key_file_unref(key);
     free(text);
@@ -363,7 +361,7 @@ static int base_desktop_load(const char *path, struct base_desktop_entry *out)
     }
 copy_cached:
     if (cached) *out = (struct base_desktop_entry){
-        g_strdup(cached->name), g_strdup(cached->startup_wm_class), g_strdupv(cached->mime_types),
+        g_strdup(cached->name), g_strdupv(cached->mime_types),
     };
 fail:
     close(fd);
@@ -374,20 +372,9 @@ fail:
 static struct {
     double valid_since;
     int ncontainers, containers_valid;
-    struct stat stamps[3];
+    struct stat stamp;
     char (*containers)[OPEN_NAME];
 } open_cache = { .valid_since = -1 };
-
-void base_window_owner_invalidate(void)
-{
-    for (size_t i = 0; i < sizeof desktops / sizeof desktops[0]; i++) {
-        base_desktop_clear(&desktops[i].entry);
-        desktops[i].stamp.st_mode = 0;
-    }
-    desktop_next = 0;
-    open_cache.valid_since = -1;
-    open_cache.containers_valid = 0;
-}
 
 static int cache_container(const char *name, const char *path, void *arg)
 {
@@ -399,28 +386,22 @@ static int cache_container(const char *name, const char *path, void *arg)
 
 static void refresh_container_list(void)
 {
-    static const char *const watched[3] = { CONTAINERS_CONF, "/usr/share/applications", OPEN_PROGRAM_DESKTOP };
     double now = base_monotonic();
-    int changed = open_cache.valid_since < 0 || now - open_cache.valid_since >= 5.0, racy = 0;
-    for (int i = 0; i < 3; i++) {
-        struct stat st = { 0 }, *old = &open_cache.stamps[i];
-        if (stat(watched[i], &st) < 0) st.st_mode = 0;
-        if (!st.st_mode ? old->st_mode != 0 :
-            !old->st_mode || !base_stat_matches(&st, old, BASE_STAT_MTIME | BASE_STAT_CTIME)) changed = 1;
-        racy |= stamp_racy(&st);
-        *old = st;
-    }
-    if (changed) {
+    struct stat st = { 0 }, *old = &open_cache.stamp;
+    if (stat(CONTAINERS_CONF, &st) < 0) st.st_mode = 0;
+    if (open_cache.valid_since < 0 || now - open_cache.valid_since >= 5.0 ||
+        !st.st_mode || !old->st_mode || !base_stat_matches(&st, old, BASE_STAT_MTIME | BASE_STAT_CTIME)) {
         open_cache.containers_valid = 0;
-        open_cache.valid_since = racy ? -1 : now;
+        open_cache.valid_since = stamp_racy(&st) ? -1 : now;
     }
+    *old = st;
     if (open_cache.containers_valid) return;
     free(open_cache.containers);
     open_cache.containers = NULL;
     open_cache.ncontainers = 0;
     int cap = 0, rc = base_presets_each(CONTAINERS_CONF, cache_container, &cap);
     if (rc < 0) say("%s: cannot list presets: %s", CONTAINERS_CONF, strerror(errno));
-    open_cache.containers_valid = rc == 0 && !stamp_racy(&open_cache.stamps[0]);
+    open_cache.containers_valid = rc == 0 && !stamp_racy(&st);
 }
 
 /* Name of the first desktop entry matching type (or any if type is NULL). */
@@ -482,110 +463,6 @@ int open_candidates(const char *type, char names[][OPEN_NAME], int max)
 int open_containers(char names[][OPEN_NAME], int max)
 {
     return each_container(NULL, names, max);
-}
-
-int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
-{
-    char paths[32][512];
-    if (!base_valid_app_name(name, 0)) return 0;
-    int files = desktop_files(name, paths, 32), n = 0;
-    for (int i = 0; i < files && n < max; i++) {
-        struct base_desktop_entry e;
-        if (base_desktop_load(paths[i], &e) < 0) continue;
-        const char *base = base_path_name(paths[i]);
-        snprintf(ids[n++], OPEN_WINDOW_ID, "%.*s", (int)(strlen(base) - 8), base);
-        if (n < max && e.startup_wm_class && *e.startup_wm_class)
-            snprintf(ids[n++], OPEN_WINDOW_ID, "%.127s", e.startup_wm_class);
-        base_desktop_clear(&e);
-    }
-    /* Its command's name: the app id GTK and Qt give a window when the
-     * program sets none (g_get_prgname, QCoreApplication::applicationName:
-     * argv[0]'s base name), as its dialogs have. */
-    struct base_container_conf c;
-    if (n < max) {
-        program_conf(name, &c);
-        const char *slash = strrchr(c.command, '/');
-        if (slash && slash[1]) {
-            int seen = 0;
-            for (int i = 0; i < n && !seen; i++) seen = !strcmp(ids[i], slash + 1);
-            if (!seen) snprintf(ids[n++], OPEN_WINDOW_ID, "%.127s", slash + 1);
-        }
-    }
-    return n;
-}
-
-/* A QEMU window's app id starts with "qemu": GTK's is "qemu"; SDL's falls back
- * to the executable's name (qemu-system-x86_64) when no hint or variable sets
- * one, and QEMU's SDL code sets none (qemu/ui/sdl2.c). Only the prefix counts. */
-int open_window_qemu(const char *app_id)
-{
-    return app_id && !strncmp(app_id, "qemu", 4);
-}
-
-/* The prefixes of the -name each managed VM launcher gives QEMU, as they follow
- * "QEMU (" in the window title: locachy-app's custom VMs "locachy-vm[NAME]",
- * locachy-compute's "locachy-compute[VMNAME]", locachy-winmaint's "locachy-winmaint". */
-static const char *const vm_tag_prefixes[] = { "locachy-vm[", "locachy-compute[", "locachy-winmaint" };
-
-int open_window_matches(const char *name, const char *app_id, const char *title)
-{
-    struct base_container_conf c;
-    if (!program_conf(name, &c)) return 0;
-    int vm_tagged = 0;
-    if (open_window_qemu(app_id) && title && !strncmp(title, "QEMU (", 6)) {
-        for (size_t i = 0; !vm_tagged && i < sizeof vm_tag_prefixes / sizeof *vm_tag_prefixes; i++)
-            vm_tagged = !strncmp(title + 6, vm_tag_prefixes[i], strlen(vm_tag_prefixes[i]));
-    }
-    if (vm_tagged) {
-        /* A managed VM's window: that VM's alone, never an app id's.
-         * Match GTK's "QEMU (TAG)" or SDL's "QEMU (TAG-N)" (closing bracket
-         * ends a name, so debian never matches debian-12). */
-        if (!c.vm) return 0;
-        char tag[OPEN_NAME + 32];
-        int ok;
-        if (!strcmp(c.vm_kind, "winmaint")) ok = snprintf(tag, sizeof tag, "locachy-winmaint") < (int)sizeof tag;
-        else if (strcmp(c.vm_kind, "compute")) ok = snprintf(tag, sizeof tag, "locachy-vm[%s]", name) < (int)sizeof tag;
-        else {
-            const char *vname = c.vm_name[0] ? c.vm_name : name;
-            ok = 1;
-            for (const char *p = vname; *p && ok; p++)
-                if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') ok = 0;
-            ok = ok && snprintf(tag, sizeof tag, "locachy-compute[%s]", vname) < (int)sizeof tag;
-        }
-        size_t tlen = ok ? strlen(tag) : 0;
-        if (!ok || strncmp(title + 6, tag, tlen)) return 0;
-        const char *rest = title + 6 + tlen;
-        if (*rest == '-') {
-            if (!isdigit((unsigned char)*++rest)) return 0;
-            while (isdigit((unsigned char)*rest)) rest++;
-        }
-        return *rest == ')';
-    }
-    /* A VM without a command has no app id of its own (QEMU's is every
-     * VM's); a command= VM is matched by its command's, as containers are. */
-    if ((c.vm && !c.command[0]) || !app_id || !app_id[0]) return 0;
-    char ids[16][OPEN_WINDOW_ID];
-    int n = open_window_ids(name, ids, 16);
-    for (int i = 0; i < n; i++)
-        if (!strcasecmp(app_id, ids[i])) return 1;
-    return 0;
-}
-
-int base_window_owner(const struct base_window_ref *window, char *out, size_t size)
-{
-    if (!out || !size) { errno = EINVAL; return -1; }
-    out[0] = '\0';
-    refresh_container_list();
-    for (int depth = 0; window && depth < 8; window = window->parent, depth++) {
-        for (int i = 0; i < open_cache.ncontainers; i++) {
-            const char *name = open_cache.containers[i];
-            if (!open_window_matches(name, window->app_id, window->title)) continue;
-            if (strlen(name) >= size) { errno = ENAMETOOLONG; return -1; }
-            strcpy(out, name);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 void open_label(const char *name, const char *type, char *label, size_t size)
@@ -724,7 +601,6 @@ static void collect_rule(const char *key, const char *value, void *arg)
 
 int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max)
 {
-    base_window_owner_invalidate();
     struct rule_list r = { types, values, 0, max };
     conf_kv_read(OPEN_RULES, collect_rule, &r);
     return r.count;

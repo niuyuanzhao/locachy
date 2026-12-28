@@ -205,7 +205,7 @@ static struct window *latest_container_window(const char *name)
     struct window *best = NULL;
     for (struct window *w = FIRST_WIN; w; w = (struct window *)w->tl.next)
         if ((!best || w->focused_at > best->focused_at) &&
-            !strcmp(wl_toplevel_container(&w->tl, win_list.first), name)) best = w;
+            !strcmp(wl_toplevel_container(&w->tl), name)) best = w;
     return best;
 }
 
@@ -269,7 +269,7 @@ struct tray_item {
 enum bus_export { EXPORT_NOTES, EXPORT_WATCHER, BUS_EXPORT_COUNT };
 struct tray {
     char name[OPEN_NAME];
-    int has_window_ids, seen, frozen;
+    int seen, frozen;
     double retry_at;
     uint64_t generation; /* active connection attempt or connection */
     GDBusConnection *conn;
@@ -667,8 +667,6 @@ static void tray_scan(void)
         struct tray *t = tray_find(e->d_name, NULL);
         if (!t && (t = calloc(1, sizeof *t)) != NULL) {
             snprintf(t->name, sizeof t->name, "%.63s", e->d_name);
-            char id[1][OPEN_WINDOW_ID];
-            t->has_window_ids = open_window_ids(t->name, id, 1) > 0;
             t->next = trays;
             trays = t;
         }
@@ -723,7 +721,7 @@ static int tray_activation_step(const char *name)
         if (again.watch[0] && uptime() >= activation.due) {
             struct tray *t = tray_find(again.watch, NULL);
             again.watch[0] = '\0';
-            if (t && t->generation == activation.generation && t->has_window_ids && !latest_container_window(t->name))
+            if (t && t->generation == activation.generation && !latest_container_window(t->name))
                 modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = -1,
                     .name = t->name, .why = N_("Its tray item did not show a window.") });
         }
@@ -781,16 +779,17 @@ static void taskbar_collect(const struct bar *b, struct taskbar_frame *list)
         if (!on) continue;
         struct entry *x = &list->entries[list->count++];
         *x = (struct entry){ .win = w, .top = w->tl.title[0] ? w->tl.title : _("(untitled)") };
-        const char *container = wl_toplevel_container(&w->tl, win_list.first), *owner = container[0] ? container : w->tl.app_id;
+        const char *container = wl_toplevel_container(&w->tl);
+        const char *label = container[0] ? container : w->tl.app_id;
         /* TRANSLATORS: %s is the container name or app id; keep short: bar button. */
-        snprintf(x->second, sizeof x->second, w->tl.minimized ? _("%s, minimized") : "%s", owner);
+        snprintf(x->second, sizeof x->second, w->tl.minimized ? _("%s, minimized") : "%s", label);
         struct tray *t = container[0] ? tray_find(container, NULL) : NULL;
         x->style = w->tl.activated && !w->tl.minimized ? ENTRY_FOCUSED : t && t->notified ? ENTRY_ATTENTION : ENTRY_NORMAL;
         if (x->style == ENTRY_FOCUSED) list->focused = list->count - 1;
         list->attention |= x->style == ENTRY_ATTENTION;
     }
     for (struct tray *t = trays; t && list->count < MAX_ENTRIES; t = t->next) {
-        if (!t->items || !t->has_window_ids || latest_container_window(t->name)) continue;
+        if (!t->items || latest_container_window(t->name)) continue;
         int attention = t->notified;
         for (struct tray_item *it = t->items; it; it = it->next) attention |= it->attention;
         struct entry *x = &list->entries[list->count++];
@@ -914,7 +913,7 @@ static void render_bars(void)
     for (struct window *w = FIRST_WIN; w; w = (struct window *)w->tl.next) {
         if (w->tl.activated && !w->tl.minimized) {
             focused = w;
-            const char *owner = wl_toplevel_container(&w->tl, win_list.first);
+            const char *owner = wl_toplevel_container(&w->tl);
             if (owner[0]) focus = owner;
         }
     }
@@ -2671,7 +2670,6 @@ static void keyboard_signal(int sig)
     if (resumed) active = 1;
     if (hup) {
         (void)exec_ready(); /* bar_exec, once nothing is shown */
-        base_window_owner_invalidate();
         osk_config_reload();
         if (visible_modal == MODAL_QUICK) status_changed();
         if (visible_modal == MODAL_NOTES) notes_center_ovl.dirty = 1;
@@ -4624,12 +4622,10 @@ static void socket_request(int client, int tray_request, const struct base_unix_
     if (memchr(request, '\0', (size_t)n)) { answer(client, "error unknown request%s", ""); return; }
     request[n] = '\0';
     if (tray_request) {
-        char ids[1][OPEN_WINDOW_ID];
         const char *name = request + 5;
         if (strncmp(request, "show ", 5) != 0 || !opens_type(name, NULL)) answer(client, "error no container %s", name);
         else if (tray_activation_step(name) == 0) answer(client, "ok from the tray of %s", name);
         else if (open_vm(name)) answer(client, "error no window of %s is open", name);
-        else if (open_window_ids(name, ids, 1) == 0) answer(client, "error %s has no .desktop file to match its windows", name);
         else {
             modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = -1,
                 .name = name, .why = N_("Nothing of it is in the tray to show one."), .replace = 1 });

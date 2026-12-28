@@ -214,7 +214,7 @@ static void ensure_layout(struct output *o)
     int n = 0;
     for (struct window *w = (struct window *)windows.first; w && n < MAX_SHOWN; w = (struct window *)w->ow.tl.next) {
         if (!window_on(w, o)) continue;
-        const char *cont = wl_toplevel_container(&w->ow.tl, windows.first);
+        const char *cont = wl_toplevel_container(&w->ow.tl);
         if (!search[0] || strcasestr(w->ow.tl.title, search) ||
             strcasestr(w->ow.tl.app_id, search) || strcasestr(cont, search))
             o->shown[n++] = w;
@@ -395,7 +395,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
                 wl_draw_round_rect(px, W, H, w->x - 2 * line, w->y - 2 * line, w->w + 4 * line, w->h + 4 * line, row / 3,
                            line, HIGHLIGHT);
             }
-            const char *cont = wl_toplevel_container(&w->ow.tl, windows.first);
+            const char *cont = wl_toplevel_container(&w->ow.tl);
             const char *name = cont[0] ? cont : w->ow.tl.app_id[0] ? w->ow.tl.app_id : "?";
             int ly = w->y + w->h - ch / 2;
             int center = w->x + w->w / 2, lw = w->w + row;

@@ -892,7 +892,7 @@ static int show_window(struct app *app, int running, char *why, size_t size)
     int fd = base_unix_connect(APP_WINDOW_CONTROL, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL);
     app->show_fd = fd;
     const char *verb = app->native ? "raise" : "show";
-    const char *name = app->native && app->native->window_id ? app->native->window_id : app->name;
+    const char *name = app->name;
     char message[128];
     int n = snprintf(message, sizeof message, "%s %s", verb, name);
     if (fd >= 0 && send(fd, message, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n) {

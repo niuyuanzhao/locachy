@@ -48,6 +48,7 @@ static int fixture_access(const char *path, int mode);
  * their own in this file, so that the base library, linked whole, never clashes with them. */
 #define say test_say
 #define rc_read test_rc_read
+#define osk_load_rc test_osk_load_rc
 #define base_programs_each test_base_programs_each
 #define rc_has test_rc_has
 #define uptime test_uptime
@@ -65,9 +66,6 @@ static int fixture_access(const char *path, int mode);
 #define panel_containers test_panel_containers
 #define panel_containers_invalidate test_panel_containers_invalidate
 #define open_containers test_open_containers
-#define open_window_ids test_open_window_ids
-#define base_window_owner test_window_owner
-#define base_window_owner_invalidate test_window_owner_invalidate
 #define open_vm test_open_vm
 #define open_candidates test_open_candidates
 #define base_open_choose test_open_choose
@@ -152,6 +150,12 @@ static int fixture_access(const char *path, int mode)
 #endif
 
 static int own_us, own_jis, reload_count, hup_count, grabs[2], release_during_grab;
+int test_osk_load_rc(struct osk *state, enum osk_policy *policy)
+{
+    extern int real_osk_load_rc(struct osk *, enum osk_policy *) __asm__("osk_load_rc");
+    hup_count++;
+    return real_osk_load_rc(state, policy);
+}
 static int keyboard_index(int fd);
 static char system_table[PATH_MAX];
 void keys_reload(void);
@@ -308,11 +312,6 @@ int open_containers(char names[][OPEN_NAME], int max)
     }
     return n;
 }
-int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
-{ (void)name; (void)ids; (void)max; return 0; }
-int test_window_owner(const struct base_window_ref *ref, char *out, size_t size)
-{ (void)ref; if (size) out[0] = '\0'; return 0; }
-void test_window_owner_invalidate(void) { hup_count++; }
 int open_vm(const char *name) { (void)name; return 0; }
 int open_candidates(const char *type, char names[][OPEN_NAME], int max)
 {

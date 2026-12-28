@@ -27,8 +27,9 @@ from locachy_upstream import tree_digest  # noqa: E402
 MEDIUM = Path("/usr/local/lib/locachy/live")  # what --mode medium built (make-installer.sh's hook)
 # What make-live.sh reads, beside the baseline architecture and the packages (build()).
 LIVE_INPUTS = ("base", "po", "installer/make-live.sh", "installer/live-update.py", "tools/base-library.sh",
-               "progs/installer.c", "progs/installer-session.inc", "progs/term.c", "progs/rescue.c",
-               "progs/keytable.c", "progs/clipboard.c", "link/64-locachy-cjk-prefer.conf")
+               "pkgbuilds/labwc-locachy/locachy-window-owner-v1.xml", "progs/installer.c",
+               "progs/installer-session.inc", "progs/term.c", "progs/rescue.c", "progs/keytable.c",
+               "progs/clipboard.c", "link/64-locachy-cjk-prefer.conf")
 
 
 def complete(stage):

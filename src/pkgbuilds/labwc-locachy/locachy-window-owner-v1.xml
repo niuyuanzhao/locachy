@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="locachy_window_owner_v1">
+  <interface name="locachy_window_owner_v1" version="1">
+    <description summary="managed app identity of a foreign toplevel">
+      A LOCachy host-only companion to zwlr_foreign_toplevel_management_v1.
+      Bind before the foreign toplevel manager. Ownership is immutable for the
+      lifetime of a handle; app_id and title remain presentation metadata.
+    </description>
+    <event name="owner">
+      <description summary="owner of a foreign toplevel handle">
+        Sent before a done event on the associated handle. No owner event is
+        sent for a window that cannot be attributed to a managed app.
+      </description>
+      <arg name="handle" type="object" summary="zwlr_foreign_toplevel_handle_v1"/>
+      <arg name="name" type="string" summary="managed cgroup name without app_"/>
+    </event>
+  </interface>
+</protocol>

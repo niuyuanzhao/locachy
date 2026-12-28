@@ -1072,23 +1072,6 @@ int open_vm(const char *name);                                   /* 1: a managed
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize);
 int open_candidates(const char *type, char names[][OPEN_NAME], int max);
 int open_containers(char names[][OPEN_NAME], int max);
-/* The app ids of container name's windows: its .desktop files' names and
- * StartupWMClass values, as desktop shells match windows to programs, and
- * its command's base name (a toolkit's app id when the program sets none).
- * A window none of these names (a dialog of another program, as a portal's
- * file chooser) is its parent window's (wlr-foreign-toplevel's parent). */
-#define OPEN_WINDOW_ID 128
-int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max);
-/* Does window (app_id, title) belong to container or VM app name? Every
- * QEMU window has a "qemu" app id (open_window_qemu), so a vm="1" app's is
- * named by the -name its launcher gives QEMU, in the title: "QEMU (TAG)"
- * (GTK, anything after it) or "QEMU (TAG-N)" (SDL), TAG "locachy-vm[NAME]",
- * "locachy-compute[VMNAME]" or "locachy-winmaint". A QEMU window with such a
- * title is that VM's alone: no app id claims it.
- * Other windows are matched by app id (open_window_ids), a VM's only if it
- * has a command. */
-int open_window_matches(const char *name, const char *app_id, const char *title);
-int open_window_qemu(const char *app_id);                          /* 1: QEMU's app id */
 void open_label(const char *name, const char *type, char *label, size_t size);
 int open_rule(const char *type, char *name, size_t size);       /* OPEN_NO_RULE...; name if CONTAINER */
 int open_set_rule(const char *type, const char *value);         /* a container, "ask", or NULL */

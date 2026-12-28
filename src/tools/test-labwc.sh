@@ -474,8 +474,12 @@ png("wall-b.png", (0x20, 0x40, 0xc0))
 EOF
 modprobe uinput 2>/dev/null || true
 
-export out src
-exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
+demo=locachy-window-demo-$$
+group=/sys/fs/cgroup/app_$demo
+mkdir "$group" || exit 1
+trap 'rmdir "$group"' EXIT
+export out src demo group
+unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
 set -u
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
@@ -484,7 +488,7 @@ mkdir -m 0700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0
 mount -t tmpfs tmpfs /var/lib/locachy/containers
 mkdir -p /var/lib/locachy/containers/demo/upper/usr/share/applications
-printf "[Desktop Entry]\nName=Demo\nStartupWMClass=locachy-test-window\n" \
+printf "[Desktop Entry]\nName=Demo\n" \
     >/var/lib/locachy/containers/demo/upper/usr/share/applications/demo.desktop
 mkdir -p $out/etc $out/rime-upper $out/rime-work
 cp -a /etc/locachy/. $out/etc/
@@ -518,7 +522,7 @@ WAYLAND_DISPLAY=wayland-0 $out/wayland-check >$out/host.globals
 WAYLAND_DISPLAY=locachy-0 $out/wayland-check >$out/container.globals
 for g in zwlr_screencopy_manager_v1 zwp_virtual_keyboard_manager_v1 zwlr_foreign_toplevel_manager_v1 \
          zwlr_output_manager_v1 zwlr_layer_shell_v1 zwp_input_method_manager_v2 zwlr_data_control_manager_v1 \
-         wp_security_context_manager_v1; do
+         wp_security_context_manager_v1 locachy_window_owner_v1; do
     check "$g: host yes, container no" "grep -q \"^$g \" $out/host.globals && ! grep -q \"^$g \" $out/container.globals"
 done
 check "containers keep xdg_wm_base and fractional scale" \
@@ -532,20 +536,20 @@ s.send(sys.argv[1].encode())
 print(s.recv(256).decode())" "$1"; }
 
 echo "== 2. show"
-WAYLAND_DISPLAY=locachy-0 $out/test-window --minimize >$out/window.out 2>&1 &
+(printf "0\n" >"$group/cgroup.procs"; WAYLAND_DISPLAY=locachy-0 exec "$out/test-window" --minimize) >$out/window.out 2>&1 &
 window=$!
 sleep 0.5
 : >$out/window.out
-reply=$(request "show demo")
+reply=$(request "show $demo")
 sleep 0.3
-check "show demo -> ok shown 1 ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
+check "show by managed cgroup -> ok shown 1 ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
 check "the minimized window was activated" "grep -q activated $out/window.out"
 reply=$(request "show other")
-check "a container without .desktop files is an error ($reply)" "[ \"\${reply%% *}\" = error ]"
+check "a name with no owned windows is an error ($reply)" "[ \"\${reply%% *}\" = error ]"
 reply=$(request "raise locachy-test-window")
-check "raise finds a window by its app id too ($reply)" "[ \"$reply\" = \"ok shown 1\" ]"
+check "raise never finds a window by its app id ($reply)" "[ \"$reply\" = \"error no window of locachy-test-window is open\" ]"
 reply=$(request focused)
-check "focused -> ok demo ($reply)" "[ \"$reply\" = \"ok demo\" ]"
+check "focused reports its managed cgroup ($reply)" "[ \"$reply\" = \"ok $demo\" ]"
 kill $window
 sleep 0.3
 reply=$(request focused)
