@@ -28,13 +28,13 @@ tools/check.py  用某个系统自己的辅助模块检查本仓库：
 其中的文件都是数据：只解析、校验，从不 source 或执行。第一个无效文件会使整个目录被拒绝，
 已安装的目录保持不变：
 
-- `FORMAT` 必须是本系统能读的格式（`1`、`2`、`3` 或 `4`），否则报 `not compatible: format N`。
-  格式 2 增加 `host` 和 `wrapper`，格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`，格式 4 增加 `optional`（旧格式仍不允许之后新增的键）。先更新系统再更新应用目录：旧系统会明确拒绝新格式，保留之前的目录。
+- `FORMAT` 必须是本系统能读的格式（`1`、`2`、`3`、`4` 或 `5`），否则报 `not compatible: format N`。
+  格式 2 增加 `host` 和 `wrapper`，格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`，格式 4 增加 `optional`，格式 5 增加 `microphone`（旧格式仍不允许之后新增的键）。先更新系统再更新应用目录：旧系统会明确拒绝新格式，保留之前的目录。
 - `NAME` 为 `[a-z0-9][a-z0-9._-]{0,62}`（且不以 `window-` 开头）。每个预设是普通文件（不是链接），至多 16 KiB，UTF-8。
   `apps/` 中不能有其他东西，且至少有一个预设。
 - 每行是空行、`#` 注释或 `KEY="VALUE"`。键为 `package`、`extras`、`command`、`arguments`、
   `network`、`camera`、`screencast`、`directories`、`desktop`、`x11`，格式 2 增加 `host` 和 `wrapper`，
-  格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`，格式 4 增加 `optional`。
+  格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`，格式 4 增加 `optional`，格式 5 增加 `microphone`。
   未知键、重复键或其他任何行都会拒绝整个目录。
 - 值中不能有 `"`、`\`、`$`、反引号或控制字符。`package` 是一个 pacman 包名；`extras` 与 `optional` 是空格分隔的包名（`optional` 会在软件包界面新建或编辑容器时显示为可开关项，勾选或取消会同步增删 `extras`）；
   `command` 是不含 `..` 和空格的绝对路径；`network`、`tor`、`camera`、`screencast`、`x11`、`host` 为 `0` 或 `1`；
@@ -43,6 +43,12 @@ tools/check.py  用某个系统自己的辅助模块检查本仓库：
   并带上命令的参数（没装时照常运行命令，`locachy-app` 会说明）。`own_tor` 为 `0` 或 `1`，为 `1` 时必须有 `tor="1"`。
   `own_tor_port` 为空，或是 1-65535 之间、不以 0 开头且不是 `9050` 的 TCP 端口（为空即 `9150`）。
   `package` 和 `command` 必须有。
+- **软件包 → 容器 → 麦克风**（`microphone="0"` 或 `"1"`）：关闭后仍可播放，但不能录音，也不能录下其他程序播放的声音。
+  空白的新建表单默认关闭，保存时会写入这个值。未写此键的旧配置仍可录音；更新预设不会放宽现有权限。
+  下次启动应用时生效；不适用于宿主程序或虚拟机。
+- **屏幕共享**（`screencast="0"` 或 `"1"`）决定隔离应用能否请求共享屏幕，下次启动应用时生效。
+  每次都要亲自选一块屏幕，不能单选窗口。宿主程序不受该开关限制，也可以提出请求。
+  桌面门户仍在应用自己的 D-Bus 会话中运行；文件选择和设置仍由原来的组件提供。只有屏幕共享使用该应用专用的 PipeWire 连接；若该连接不可用，不会改用宿主的捕获或管理入口。
 - 同时设置 `tor="1"` 与 `network="1"` 时：
   - 全局 Tor（`service_tor`）开启且 `tor-enforce` 已加载时，`locachy-app` 导出
     `TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050`，并加载独立

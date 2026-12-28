@@ -16,7 +16,7 @@ as the dedicated system user `pipewire` (supplementary group `audio`,
 clean environment):
 
 - **PipeWire** (`/usr/bin/pipewire`, `PIPEWIRE_RUNTIME_DIR=/run/pipewire`):
-  creates four native sockets defined in
+  creates the native sockets defined in
   `/etc/pipewire/pipewire.conf.d/50-locachy-sockets.conf`:
   - `/run/pipewire/pipewire-0` (`0660`, `"default"` access) — host programs
     connect through the symlink `/run/user/0/pipewire-0 → /run/pipewire/pipewire-0`,
@@ -27,7 +27,9 @@ clean environment):
   - `/run/pipewire/host/pipewire-0` (`0660`, `"default"` access) — host-tier
     socket directory.
   - `/run/pipewire/restricted/pipewire-0` (`0666`, `"restricted"` access) —
-    bind-mounted into application containers by `locachy-app`.
+    the compatibility endpoint for managed real-system apps and VM audio.
+  - `/run/pipewire/isolated/pipewire-0` and `/run/pipewire/playback/pipewire-0`
+    (both `0666`) — isolated apps with recording or with playback only.
 - **WirePlumber** (`/usr/bin/wireplumber -p main-systemwide`, state in
   `/var/lib/locachy/audio/wireplumber`): waits for `udevd` sound-card
   enumeration, manages device profiles and default nodes, and enforces
@@ -35,7 +37,8 @@ clean environment):
 - **pipewire-pulse** (`/usr/bin/pipewire-pulse`,
   `PULSE_RUNTIME_PATH=/run/pulse`, configured by
   `/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf`): exposes
-  `/run/pulse/host/native` and `/run/pulse/restricted/native`
+  `/run/pulse/host/native` and separate `native` sockets in `restricted/`,
+  `isolated/` and `playback/`
   (`client.access = "restricted"`, `pulse.allow-module-loading = false`).
   Root's PulseAudio clients (libcanberra, which plays the volume change sound)
   connect through the symlink `/run/user/0/pulse/native → /run/pulse/host/native`,
@@ -70,18 +73,36 @@ owned by `pipewire:pipewire`, so only the audio daemons and root can traverse
 them; the first also lets in a root program that gave up its capabilities, as
 the one that sends this computer's screen and sound does. Application containers never
 see the raw ALSA devices or the host/manager sockets: `locachy-app` bind-mounts
-only the `restricted/` socket directories into each container (binding the
+only the two socket directories for the chosen tier (binding the
 directory rather than the socket file ensures restarted audio daemons remain
 reachable to running containers).
 
-Under `50-locachy-access.conf`, every `"restricted"` PipeWire or PulseAudio
-client receives `default_permissions = "rx"` (read and execute only): a
-container can see nodes, play audio and record audio, but cannot change
+Under `50-locachy-access.conf`, restricted clients get `rx` (read and execute
+only). Apps with recording allowed can play and record, but cannot change
 hardware profiles, alter default devices, modify another client's stream, write
 metadata or load/unload PulseAudio modules. Host programs — including
 `/usr/local/bin/mixer` — connect with `"default"` access through
 `/run/user/0/pipewire-0` and can manage devices, streams, defaults and card
 profiles.
+
+**Microphone** in Packages → Containers writes `microphone="0"` (playback
+only) or `"1"`. Existing apps without the key retain recording. With it off,
+WirePlumber denies direct graph links and its own capture links; PipeWire's
+Pulse listener additionally refuses record streams. The launcher never binds
+a capture-capable socket as a fallback. If its audio service is unavailable
+or older than PipeWire 1.6.12 or WirePlumber 0.5.21, no app of its own gets sound,
+and its log and the system log say so. Camera access comes from the device
+nodes controlled by **Camera**. Host programs and VM audio do not use this switch.
+
+**Screen sharing** uses a separate native PipeWire connection. The desktop
+portal receives a snapshot of video nodes published by its own trusted backend
+only after a person picks a screen. Ordinary sound connections do not see
+those nodes. The granted snapshot cannot grow after the portal hands the
+connection to the app. WirePlumber lets the trusted producer see only the
+matching reader's node when linking them, without granting either client
+access to arbitrary links. Closing the session removes the capture node. If
+PipeWire restarts, the launcher republishes the listener, and the next
+sharing request asks the person to choose again.
 
 ## Shared PipeWire base engine and Control Center audio
 

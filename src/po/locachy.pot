@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-27 16:37+0000\n"
+"POT-Creation-Date: 2026-12-28 17:59+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -10258,6 +10258,18 @@ msgid "%s follows its new preset: %s"
 msgstr ""
 
 #: progs/packages.c
+msgid "Camera"
+msgstr ""
+
+#: progs/packages.c
+msgid "Microphone"
+msgstr ""
+
+#: progs/packages.c
+msgid "Screen sharing"
+msgstr ""
+
+#: progs/packages.c
 msgid "extras"
 msgstr ""
 
@@ -10287,16 +10299,11 @@ msgid "Access"
 msgstr ""
 
 #: progs/packages.c
-msgctxt "detail"
-msgid "camera"
+msgid "allowed"
 msgstr ""
 
 #: progs/packages.c
 msgid "real system and full home"
-msgstr ""
-
-#: progs/packages.c
-msgid "yes (the cameras, as they come and go)"
 msgstr ""
 
 #: progs/packages.c
@@ -10687,13 +10694,15 @@ msgid "Tor port"
 msgstr ""
 
 #: progs/packages.c
-msgid "Camera"
+msgid "Enter: switch; allow cameras for video calls"
 msgstr ""
 
 #: progs/packages.c
-msgid ""
-"Enter: switch; the cameras (video calls), as they come and go; sound it has "
-"always"
+msgid "Enter: switch; allow microphone and playback capture"
+msgstr ""
+
+#: progs/packages.c
+msgid "Enter: switch; the person chooses a screen each time"
 msgstr ""
 
 #: progs/packages.c

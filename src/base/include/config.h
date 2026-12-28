@@ -66,9 +66,10 @@ int conf_read_fields_text(const char *text, size_t length, struct conf_field *fi
 struct base_container_conf {
     char package[128], extras[481], optional[481], command[256], arguments[CONTAINER_ARGUMENTS], directories[481];
     char desktop[256], vm_kind[32], vm_name[64], tor_port[8], preset[400];
-    int network, camera, host, x11, vm, tor, own_tor, directories_found;
+    int network, camera, microphone, screencast, host, x11, vm, tor, own_tor, directories_found;
 };
 /* Overlay present keys onto initialized out; directories_found is per-read.
+ * A missing microphone key means enabled (compatibility with old configs).
  * command and own_tor_port are not used when they do not fit their buffers.
  * Returns 0 on success, -1 on read failure. */
 int base_container_conf_read(const char *path, struct base_container_conf *out);

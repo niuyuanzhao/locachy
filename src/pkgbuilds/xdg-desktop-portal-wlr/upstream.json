@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "name": "xdg-desktop-portal-wlr",
+  "package": "xdg-desktop-portal-wlr",
+  "provider": "arch-gitlab",
+  "repository": "https://gitlab.archlinux.org/archlinux/packaging/packages/xdg-desktop-portal-wlr.git",
+  "api": "https://gitlab.archlinux.org/api/v4/projects/archlinux%2Fpackaging%2Fpackages%2Fxdg-desktop-portal-wlr",
+  "patch_revision": 1,
+  "adapter": "adapter.sh",
+  "inputs": ["no-restore.patch"],
+  "source_directory": "xdg-desktop-portal-wlr",
+  "gate": "xdg-desktop-portal-wlr-consent-v1",
+  "jobserver": "ninja"
+}

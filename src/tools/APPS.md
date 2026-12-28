@@ -24,7 +24,7 @@ One helper reads and installs the catalog: `src/link/locachy_apps.py`
 updater loads it; `make.sh`, the live entry and `make-installer.sh` run it as
 `python3 -I locachy_apps.py validate|catalog|bootstrap ...`.
 
-## The repository (format 4)
+## The repository (formats 1–5)
 
 ```
 FORMAT          one line: 4
@@ -38,9 +38,9 @@ Its files are data. They are parsed and validated, never sourced or run.
 The first invalid file rejects the whole catalog, and the installed catalog
 stays as it is:
 
-- `FORMAT` must be a format this system reads (`1`, `2`, `3` or `4`); otherwise
+- `FORMAT` must be a format this system reads (`1`, `2`, `3`, `4` or `5`); otherwise
   `not compatible: format N`. Format 2 adds `host` and `wrapper`; format 3
-  adds `tor`, `own_tor` and `own_tor_port`; format 4 adds `optional` (earlier
+  adds `tor`, `own_tor` and `own_tor_port`; format 4 adds `optional`, and format 5 adds `microphone` (earlier
   formats still refuse keys added after them). Update the system
   before its catalog: older systems reject a newer format visibly and keep
   their previous catalog.
@@ -50,7 +50,7 @@ stays as it is:
 - A line is empty, a `#` comment or `KEY="VALUE"`. Keys are `package`,
   `extras`, `command`, `arguments`, `network`, `camera`, `screencast`, `directories`,
   `desktop`, `x11`, in format 2 `host` and `wrapper`, in format 3 `tor`,
-  `own_tor` and `own_tor_port`, and in format 4 `optional`. An unknown key, a key given twice or any other
+  `own_tor` and `own_tor_port`, in format 4 `optional`, and in format 5 `microphone`. An unknown key, a key given twice or any other
   line rejects the catalog.
 - A value has no `"`, `\`, `$`, backquote or control character. `package` is
   one pacman package name; `extras` and `optional` are package names separated by spaces
@@ -65,6 +65,19 @@ stays as it is:
   `own_tor` is `0` or `1`, and `1` needs `tor="1"`. `own_tor_port` is empty
   or a TCP port, 1-65535 without a leading zero and never `9050` (empty:
   `9150`). `package` and `command` are required.
+- **Packages → Containers → Microphone** (`microphone="0"` or `"1"`): off
+  still allows playback, but denies audio capture, including other playback.
+  New blank forms start off and save the value. An older file without the key
+  retains recording, and a preset update cannot widen an existing app's access.
+  The setting applies at the next app start. It is not a host-program or VM setting.
+- **Screen sharing** (`screencast="0"` or `"1"`) controls whether an isolated
+  app may ask to share a screen. It applies the next time the app starts.
+  The chooser requires a screen selection each time (not an individual
+  window). A real-system app can make the same request without this switch.
+  The packaged desktop portal stays on the app's private D-Bus session:
+  File Chooser and Settings still use their existing backends. Only screen
+  sharing uses the app-scoped PipeWire connection; without it, there is no
+  fallback to the host's capture or manager socket.
 - When `tor="1"` is set with `network="1"`:
   - While full-system Tor (`service_tor`) is on and `tor-enforce` is loaded,
     `locachy-app` exports `TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050`

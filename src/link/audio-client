@@ -30,7 +30,20 @@ fi
 install -d -o "$user" -g root -m 2710 "$pw_runtime"
 install -d -o "$user" -g "$user" -m 0700 "$pulse_runtime"
 install -d -o "$user" -g "$user" -m 0750 "$pw_runtime/host" "$pulse_runtime/host"
+# The containers' directories, for each class of client (50-locachy-access.conf).
+# What keeps an app without the microphone from recording needs WirePlumber's
+# permissions for single objects as 0.5.21 has them, and the filter of a Pulse
+# client's own properties of pipewire-pulse 1.6.12. On an older one the
+# directories stay closed to the containers: no sound, not a switch without effect.
+mode=0755
+for need in pipewire:1.6.12 wireplumber:0.5.21; do
+    have=$("${need%:*}" --version | grep -om1 '[0-9][0-9.]*$') || have=
+    printf '%s\n' "${need#*:}" "$have" | sort -VC && continue
+    mode=0700
+    locachy_kmsg audio-client 4 "containers have no sound: ${need/:/ } or newer is needed, ${have:-none} is installed"
+done
 install -d -o "$user" -g "$user" -m 0755 "$pw_runtime/restricted" "$pulse_runtime/restricted"
+install -d -o "$user" -g "$user" -m "$mode" {"$pw_runtime","$pulse_runtime"}/{isolated,playback}
 # Migrate old root-owned state once; do not traverse a user-owned state tree.
 install -d -m 0755 "$state"
 if [ -d "$state/wireplumber" ] && [ "$(stat -c %u "$state/wireplumber")" = 0 ]; then
@@ -113,7 +126,7 @@ rmdir "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
 
 "${server[@]}" /usr/bin/pipewire >/dev/null 2>&3 3>&- &
 children+=("$!")
-wait_audio_sockets "${children[0]}" pipewire "$pw_runtime" pipewire-0 pipewire-0-manager host/pipewire-0 restricted/pipewire-0
+wait_audio_sockets "${children[0]}" pipewire "$pw_runtime" pipewire-0 pipewire-0-manager host/pipewire-0 {restricted,isolated,playback}/pipewire-0
 # Publish sound readiness to the bar via the root client socket link.
 ln -sfn "$pw_runtime/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0"
 
@@ -123,7 +136,7 @@ children+=("$!")
 
 "${server[@]}" PULSE_RUNTIME_PATH="$pulse_runtime" /usr/bin/pipewire-pulse >/dev/null 2>&3 3>&- &
 children+=("$!")
-wait_audio_sockets "${children[2]}" pipewire-pulse "$pulse_runtime" host/native restricted/native
+wait_audio_sockets "${children[2]}" pipewire-pulse "$pulse_runtime" host/native {restricted,isolated,playback}/native
 # Root's libpulse clients use the host-permission socket.
 install -d -m 0700 "$XDG_RUNTIME_DIR/pulse"
 ln -sfn "$pulse_runtime/host/native" "$XDG_RUNTIME_DIR/pulse/native"

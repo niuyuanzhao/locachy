@@ -1,0 +1,8 @@
+#!/bin/sh
+# The packaged frontend stays in the application's namespace and on its bus.
+# Only it defaults to the screen-only PipeWire connection. Direct access to
+# this endpoint conveys no rights beyond the same app's approved streams.
+if [ -n "${LOCACHY_SCREENCAST_REMOTE:-}" ]; then
+    export PIPEWIRE_REMOTE="$LOCACHY_SCREENCAST_REMOTE"
+fi
+exec /usr/lib/xdg-desktop-portal "$@"

@@ -317,8 +317,12 @@ fi
 
 # Native PipeWire audio mixer (tools/AUDIO.md).
 case " $BASE_HAVE " in
-*" CONFIG_PIPEWIRE "*) build $CC -o "$bin/mixer" "$src/progs/mixer.c" $WIN $HOOK_BASE $HOOK_BAR $LIB ;;
-*) opt_drop "$bin/mixer" "mixer not built: libpipewire-0.3 is not installed" ;;
+*" CONFIG_PIPEWIRE "*)
+    build $CC -o "$bin/mixer" "$src/progs/mixer.c" $WIN $HOOK_BASE $HOOK_BAR $LIB
+    build $CC $(pkg-config --cflags libpipewire-0.3) -o "$lib/screencast-session" \
+        "$src/progs/screencast-session.c" $LIB $(pkg-config --libs libpipewire-0.3)
+    ;;
+*) opt_drop "$bin/mixer $lib/screencast-session" "mixer and screen sharing not built: libpipewire-0.3 is not installed" ;;
 esac
 
 # Extended display receiver and broker (tools/EXTDISPLAY.md); the receiver's decoder
@@ -614,6 +618,10 @@ for spec in \
     "644:labwc-xinitrc:/etc/locachy/labwc/xinitrc" \
     "644:50-locachy-bluetooth.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-bluetooth.conf" \
     "644:50-locachy-access.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-access.conf" \
+    "644:playback-only.lua:/usr/share/wireplumber/scripts/playback-only.lua" \
+    "644:screencast-access.lua:/usr/share/wireplumber/scripts/screencast-access.lua" \
+    "755:xdg-desktop-portal-client:$lib/xdg-desktop-portal-client" \
+    "644:org.freedesktop.portal.Desktop.container.service:/usr/local/share/locachy/container-data/dbus-1/services/org.freedesktop.portal.Desktop.service" \
     "644:50-locachy-cameras.conf:/etc/wireplumber/wireplumber.conf.d/50-locachy-cameras.conf" \
     "644:50-locachy-sockets.conf:/etc/pipewire/pipewire.conf.d/50-locachy-sockets.conf" \
     "644:50-locachy-pulse.conf:/etc/pipewire/pipewire-pulse.conf.d/50-locachy-pulse.conf" \
@@ -629,6 +637,7 @@ for spec in \
     "644:91-locachy-cameras.rules:/usr/local/lib/udev/rules.d/91-locachy-cameras.rules" \
     "644:93-locachy-gamepads.rules:/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules" \
     "644:94-locachy-backlight.rules:/usr/local/lib/udev/rules.d/94-locachy-backlight.rules" \
+    "644:screencast.conf:/usr/local/share/locachy/screencast.conf" \
     "644:portals.conf:/usr/local/share/locachy/container-config/xdg-desktop-portal/portals.conf" \
     "644:locachy.portal:/usr/local/share/locachy/container-data/xdg-desktop-portal/portals/locachy.portal" \
     "644:org.freedesktop.impl.portal.desktop.locachy.service:/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.locachy.service" \

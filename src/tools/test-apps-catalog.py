@@ -116,7 +116,7 @@ class Validation(Base):
         p = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "validate", str(self.tree({"edge.conf": EDGE}))],
                            capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout), (0, "OK 1 app presets, format 1\n"))
-        self.refused("not compatible: format 5", fmt="5\n")
+        self.refused("not compatible: format 6", fmt="6\n")
         self.refused("not compatible: format 1", fmt=" 1\n")
         self.refused("no FORMAT", fmt=None)
         tree = self.tree({})
@@ -232,10 +232,10 @@ class Validation(Base):
         self.assertEqual(sorted(apps.read_catalog(str(dest))), ["edge"])
         p = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)  # never over an existing one
-        bad = self.tree({"edge.conf": EDGE}, fmt="5\n")
+        bad = self.tree({"edge.conf": EDGE}, fmt="6\n")
         p = subprocess.run(command[:5] + [str(bad), str(self.root / "other")] + command[7:], capture_output=True,
                            text=True)
-        self.assertEqual((p.returncode, p.stderr), (1, "not compatible: format 5\n"))
+        self.assertEqual((p.returncode, p.stderr), (1, "not compatible: format 6\n"))
         self.assertFalse((self.root / "other").exists())
         p = subprocess.run(command[:7] + ["somewhere"] + command[8:], capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)
@@ -258,10 +258,10 @@ class Catalog(Base):
     def test_incompatible_format_keeps_the_old_catalog(self):
         self.install()
         before = {p.name: p.read_bytes() for p in self.catalog().iterdir()}
-        c2 = self.commit({"FORMAT": "5\n", "apps/edge.conf": EDGE.replace("wayland", "x11")}, "Format five")
-        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 5"):
+        c2 = self.commit({"FORMAT": "6\n", "apps/edge.conf": EDGE.replace("wayland", "x11")}, "Format six")
+        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 6"):
             apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
-        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 5"):
+        with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 6"):
             apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main")
         self.assertEqual({p.name: p.read_bytes() for p in self.catalog().iterdir()}, before)
 
@@ -383,6 +383,30 @@ class Catalog(Base):
         self.assertEqual(apps.merge_changes({"directories": "/a"}, {"directories": "/a"}, {"directories": "/a:/b"}), {})
         self.assertEqual(apps.merge_changes({"directories": "/a:/b"}, {"directories": "/a:/b"}, {"directories": "/a"}),
                          {"directories": "/a"})
+
+    def test_format_five_microphone_merges_without_widening(self):
+        self.install()
+        (self.conf / "edge.conf").write_text(EDGE)
+        (self.conf / "mpv.conf").write_text(MPV + 'microphone="1"\n')
+        (self.conf / "gimp.conf").write_text(GIMP + 'microphone="0"\n')
+        c2 = self.commit({"FORMAT": "5\n", "apps/edge.conf": EDGE + 'microphone="0"\n',
+                          "apps/mpv.conf": MPV + 'microphone="0"\n',
+                          "apps/gimp.conf": GIMP + 'microphone="1"\nscreencast="1"\n'}, "Microphone presets")
+        with mock.patch.object(apps, "FORMATS", ("1", "2", "3", "4")):
+            with self.assertRaisesRegex(apps.CatalogError, "not compatible: format 5"):
+                apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
+        self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], self.c1)
+        self.assertEqual(apps.apply(str(self.apps_dir), c2, str(self.conf), str(self.signers), self.url, "main"),
+                         [("edge", ["microphone"])])
+        self.assertEqual(apps.read_meta(str(self.catalog()))["format"], "5")
+        self.assertEqual((self.conf / "edge.conf").read_text(), EDGE + 'microphone="0"\n')
+        self.assertEqual((self.conf / "mpv.conf").read_text(), MPV + 'microphone="1"\n')
+        self.assertEqual((self.conf / "gimp.conf").read_text(), GIMP + 'microphone="0"\n')
+        for new in ({}, {"microphone": "1"}):
+            self.assertEqual(apps.merge_changes({"microphone": "0"}, {"microphone": "0"}, new), {})
+        self.assertEqual(apps.merge_changes({}, {}, {"microphone": "1"}), {"microphone": "1"})
+        with self.assertRaisesRegex(apps.CatalogError, "microphone requires format 5"):
+            apps.preset_values("edge", (EDGE + 'microphone="0"\n').encode(), "4")
 
     def test_apply_only_canonicalizes_edited_lines(self):
         self.install()

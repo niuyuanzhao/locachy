@@ -140,6 +140,7 @@ jobs:
           - libmupdf
           - libpaper
           - libva-intel-driver
+          - xdg-desktop-portal-wlr
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -173,7 +174,9 @@ jobs:
             "$ARCH_IMAGE" bash -euc '
               pacman-key --init
               pacman-key --populate archlinux
-              pacman -Syu --noconfirm base-devel git python
+              deps=(base-devel git python)
+              if [ "$TARGET" = xdg-desktop-portal-wlr ]; then deps+=(labwc); fi
+              pacman -Syu --noconfirm "${deps[@]}"
               python3 -B /repo/src/tools/check-upstream-patches.py \
                 --build-package "$TARGET" \
                 --out-dir /out \

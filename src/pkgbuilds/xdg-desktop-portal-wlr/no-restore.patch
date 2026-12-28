@@ -1,0 +1,57 @@
+--- a/include/config.h
++++ b/include/config.h
+@@ -12,6 +12,7 @@
+ 	char *chooser_cmd;
+ 	enum xdpw_chooser_types chooser_type;
+ 	bool force_mod_linear;
++	bool no_restore;
+ };
+ 
+ struct xdpw_config {
+--- a/src/core/main.c
++++ b/src/core/main.c
+@@ -28,6 +28,7 @@
+ 		"                                     QUIET, ERROR, WARN, INFO, DEBUG, TRACE\n"
+ 		"    -c, --config=<config file>	      Select config file.\n"
+ 		"                                     (default is $XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config)\n"
++		"        --no-restore                 Always choose a new screencast target.\n"
+ 		"    -r, --replace                    Replace a running instance.\n"
+ 		"    -h, --help                       Get help (this text).\n"
+ 		"\n";
+@@ -52,6 +53,7 @@
+ 	static const struct option longopts[] = {
+ 		{ "loglevel", required_argument, NULL, 'l' },
+ 		{ "config", required_argument, NULL, 'c' },
++		{ "no-restore", no_argument, NULL, 256 },
+ 		{ "replace", no_argument, NULL, 'r' },
+ 		{ "help", no_argument, NULL, 'h' },
+ 		{ NULL, 0, NULL, 0 }
+@@ -70,6 +72,9 @@
+ 		case 'c':
+ 			configfile = strdup(optarg);
+ 			break;
++		case 256:
++			config.screencast_conf.no_restore = true;
++			break;
+ 		case 'r':
+ 			replace = true;
+ 			break;
+--- a/src/screencast/screencast.c
++++ b/src/screencast/screencast.c
+@@ -159,13 +159,14 @@
+ 		return false;
+ 	}
+ 	target->with_cursor = sess->screencast_data.cursor_mode == EMBEDDED;
+-	if (data) {
++	if (data && !ctx->state->config->screencast_conf.no_restore) {
+ 		target_initialized = xdpw_wlr_target_from_data(ctx, target, data);
+ 	}
+ 	if (!target_initialized) {
+ 		target_initialized = xdpw_wlr_target_chooser(ctx, target, type_mask);
+ 		//TODO: Chooser option to confirm the persist mode
+-		const char *env_persist_str = getenv("XDPW_PERSIST_MODE");
++		const char *env_persist_str = ctx->state->config->screencast_conf.no_restore
++			? NULL : getenv("XDPW_PERSIST_MODE");
+ 		if (env_persist_str) {
+ 			if (strcmp(env_persist_str, "transient") == 0) {
+ 				sess->screencast_data.persist_mode = sess->screencast_data.persist_mode > PERSIST_TRANSIENT

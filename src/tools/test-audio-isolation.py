@@ -78,7 +78,8 @@ class AudioIsolation(unittest.TestCase):
             d.mkdir(mode=0o700)
         for d in (self.pw, self.pulse):  # as audio-client makes them
             (d / "host").mkdir(mode=0o750)
-            (d / "restricted").mkdir(mode=0o755)
+            for tier in ("restricted", "isolated", "playback"):
+                (d / tier).mkdir(mode=0o755)
         self.children = []
         self.addCleanup(self.stop_all)
         tone = self.tmp / "tone.wav"
@@ -105,11 +106,16 @@ class AudioIsolation(unittest.TestCase):
             shutil.copy(SOURCE / "link" / file, dirs[where] / file)
         (dirs["pw"] / "90-test-null.conf").write_text(NULL_NODES)
         (dirs["wp"] / "90-test-devices.conf").write_text(NO_DEVICES)
+        scripts = self.tmp / "share/wireplumber/scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        for script in ("playback-only.lua", "screencast-access.lua"):
+            shutil.copy(SOURCE / "link" / script, scripts)
         return conf
 
     def env(self, conf, **extra):
         env = {"PATH": "/usr/bin", "HOME": str(self.tmp), "XDG_CONFIG_HOME": str(conf),
-               "XDG_STATE_HOME": str(self.tmp / "state"), "PIPEWIRE_RUNTIME_DIR": str(self.pw), "LANG": "C"}
+               "XDG_STATE_HOME": str(self.tmp / "state"), "XDG_DATA_HOME": str(self.tmp / "share"),
+               "PIPEWIRE_RUNTIME_DIR": str(self.pw), "LANG": "C"}
         env.update(extra)
         return env
 
@@ -278,6 +284,90 @@ class AudioIsolation(unittest.TestCase):
         self.wait(lambda: "script:monitors/v4l2" in (self.tmp / "wireplumber.log").read_text(errors="replace"),
                   "control WirePlumber camera monitor")
         print("CONTROL without the fragments: WirePlumber loads monitors/v4l2", flush=True)
+
+    def heard(self, conf, name, *args, seconds="1.5", **env):
+        """The loudest sample a recorder that runs this long gets: raw 16 bit, nothing buffered for later."""
+        args = (*args, "--raw", "--format=s16le", "--latency-msec=20") if args[0] == "parec" else (*args, "--raw", "--latency=20ms", "--format=s16", "-")
+        data = subprocess.run(["timeout", seconds, *args], env=self.env(conf, **env), capture_output=True).stdout
+        return max(map(abs, struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])), default=0)
+
+    def ways_to_record(self, conf, tier):
+        """What a client of this tier's sockets hears while another app plays and the microphone has sound, by each way."""
+        native = {"PIPEWIRE_REMOTE": str(self.pw / tier / "pipewire-0")}
+        pulse = {"PULSE_SERVER": "unix:" + str(self.pulse / tier / "native")}
+        other = self.background(conf, "pw-play", "--target", "test-sink", "-P", "{ node.name = other-app }", str(self.long_tone))
+        feed = self.background(conf, "pw-play", "-P", "{ node.autoconnect = false node.name = voice }", str(self.long_tone))
+        self.wait(lambda: self.run_tool(conf, "pw-link", "voice:output_FL", "test-source:input_FL").returncode == 0,
+                  "the microphone's sound")
+        self.wait(lambda: "other-app:output_FL" in self.run_tool(conf, "pw-link", "-l").stdout, "the other app's stream")
+        index = next(str(i["index"]) for i in json.loads(self.run_tool(conf, "pactl", "-f", "json", "list", "sink-inputs", **self.host).stdout)
+                     if i["properties"].get("node.name") == "other-app")
+        ways = {
+            "the microphone": (("pw-record", "--target", "test-source"), native),
+            "the speakers": (("pw-record", "--target", "test-sink", "-P", "{ stream.capture.sink = true }"), native),
+            "another app": (("pw-record", "--target", "other-app"), native),
+            "the microphone, as a playback stream": (("pw-record", "--target", "test-source", "-P",
+                                                      "{ media.class = Stream/Output/Audio }"), native),
+            "the speakers, as a filter": (("pw-record", "--target", "test-sink", "-P", "{ node.link-group = x stream.capture.sink = true }"), native),
+            "Pulse, the microphone": (("parec", "-d", "test-source"), pulse),
+            "Pulse, the speakers": (("parec", "-d", "test-sink.monitor"), pulse),
+            "Pulse, another app": (("parec", "--monitor-stream=" + index), pulse),
+            "Pulse, the manager's socket": (("parec", "-d", "test-source"), pulse | {"PULSE_PROP": "remote.name=pipewire-0-manager"}),
+        }
+        heard = {way: self.heard(conf, "x", *args, **env) for way, (args, env) in ways.items()}
+        # Links of its own.
+        ear = self.background(conf, "pw-record", "-P", "{ node.autoconnect = false node.name = own-ear }", str(self.tmp / "ear.wav"), **native)
+        self.wait(lambda: "own-ear:input_FL" in self.run_tool(conf, "pw-link", "-i").stdout, "its own input")
+        for port in ("other-app:output_FL", "test-sink:monitor_FL", "test-source:capture_FL"):
+            heard["a link of its own from " + port] = 0 if self.run_tool(conf, "pw-link", port, "own-ear:input_FL", **native).returncode else 32767
+        self.stop(ear), self.stop(other)
+        # A speaker of its own that asks to be everybody's.
+        with (self.tmp / "speaker.raw").open("wb") as out:
+            speaker = subprocess.Popen(["pw-record", "-P", "{ media.class = Audio/Sink node.name = own-speaker priority.session = 99999 "
+                                        "priority.driver = 99999 node.autoconnect = false }", "--raw", "--format=s16", "--latency=20ms", "-"],
+                                       env=self.env(conf, **native), stdout=out, stderr=subprocess.DEVNULL)
+        self.wait(lambda: "own-speaker" in self.run_tool(conf, "pw-link", "-i").stdout, "its own speaker")
+        for name, args, env in (("pw-play", (), {}), ("pw-play", ("--target", "own-speaker"), {}), ("paplay", (), self.host)):
+            subprocess.run(["timeout", "1", name, *args, str(self.tone)], env=self.env(conf, **env), capture_output=True)
+        self.stop(speaker), self.stop(feed)
+        data = (self.tmp / "speaker.raw").read_bytes()
+        heard["a speaker of its own"] = max(map(abs, struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])), default=0)
+        return heard
+
+    def background(self, conf, *args, **env):
+        proc = subprocess.Popen(list(args), env=self.env(conf, **env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is not None or self.stop(proc))
+        return proc
+
+    def test_playback_only(self):
+        """An app without the microphone is heard, and hears nothing by any way of its own, before and after a restart.
+        The same ways are tried by an app with it: what they hear shows that the silence of the other means something."""
+        conf = self.config("conf")
+        self.host = {"PULSE_SERVER": "unix:" + str(self.pulse / "host/native")}
+        self.long_tone = self.tmp / "long.wav"
+        with wave.open(str(self.tone)) as short, wave.open(str(self.long_tone), "wb") as long:
+            long.setparams(short.getparams())
+            long.writeframes(short.readframes(short.getnframes()) * 15)
+        for start in ("first start", "after a restart"):
+            self.start_stack(conf)
+            self.assertEqual(self.run_tool(conf, "pactl", "set-default-sink", "test-sink", **self.host).returncode, 0)
+            for args, env in ((("pw-play", "--target", "test-sink"), {"PIPEWIRE_REMOTE": str(self.pw / "playback/pipewire-0")}),
+                              (("paplay", "-d", "test-sink"), {"PULSE_SERVER": "unix:" + str(self.pulse / "playback/native")})):
+                player = self.background(conf, *args, str(self.tone), **env)
+                self.assertGreater(self.heard(conf, "x", "parec", "-d", "test-sink.monitor", **self.host), 1000, args)
+                self.assertEqual(player.wait(timeout=15), 0, args)
+            print(f"PASS {start}: an app without the microphone is heard, native and through Pulse", flush=True)
+            with_it = self.ways_to_record(conf, "isolated")
+            print("CONTROL an app with the microphone: " + ", ".join(f"{k} {v}" for k, v in with_it.items()), flush=True)
+            for way in ("the microphone", "the speakers", "Pulse, the microphone", "Pulse, the speakers", "Pulse, another app"):
+                self.assertGreater(with_it[way], 1000, way)
+            without = self.ways_to_record(conf, "playback")
+            self.assertEqual({k: v for k, v in without.items() if v}, {})
+            print(f"PASS {start}: without it nothing is heard by {len(without)} ways: " + ", ".join(without), flush=True)
+            for proc, log in reversed(self.children):
+                self.stop(proc)
+            for path in [*self.pw.rglob("pipewire-0*"), *self.pulse.rglob("native")]:
+                path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

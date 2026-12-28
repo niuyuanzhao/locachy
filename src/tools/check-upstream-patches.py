@@ -13,7 +13,7 @@ Two modes:
   --build-package TARGET   Inside an Arch Linux container, lock, build with
                            makepkg, install, and smoke-test one target:
                            libinput-pair, labwc-locachy, libmupdf, libpaper,
-                           or libva-intel-driver.
+                           libva-intel-driver, or xdg-desktop-portal-wlr.
 """
 
 import argparse
@@ -53,6 +53,9 @@ BUILD_TARGETS = {
     ],
     "libpaper": [
         ("libpaper", ["bash", str(SOURCE / "tools/test-libpaper.sh"), "{out}"]),
+    ],
+    "xdg-desktop-portal-wlr": [
+        ("xdg-desktop-portal-wlr", ["bash", str(SOURCE / "tools/test-xdg-desktop-portal-wlr.sh"), "{out}"]),
     ],
     "libva-intel-driver": [
         ("libva-intel-driver", ["bash", str(SOURCE / "tools/test-libva-intel-driver.sh"), "{out}"]),
@@ -138,18 +141,17 @@ printf 'LOCACHY_META_SOURCE0=%s\n' "${source[0]:-}"
 def parse_source_patches_from_adapter(adapter_path):
     """Return ordered list of source-tree patch filenames invoked in prepare()."""
     text = adapter_path.read_text(encoding="utf-8")
-    patches = []
-    for match in re.finditer(r'patch\b[^\n]*?-i\s+"?\$srcdir/([^"\s]+)"?', text):
-        patches.append(match.group(1))
-    return patches
+    return [name for match in re.finditer(r'patch\b[^\n]*?-i\s+"?\$srcdir/([^"\s]+)"?|'
+                                         r'_locachy_apply_patches\s+"\$srcdir/[^"\n]+"([ \t][^\n]+)', text)
+            for name in ((match[1],) if match[1] else match[2].split()) if name.endswith(".patch")]
 
 
 def parse_patch_target_dir(adapter_path, pkgver, default_dir):
     text = adapter_path.read_text(encoding="utf-8")
-    match = re.search(r'patch\b[^\n]*?-d\s+"?\$srcdir/([^"\s]+)"?', text)
-    if not match:
-        return default_dir
-    return match.group(1).replace("$pkgver", pkgver).replace("${pkgver}", pkgver)
+    match = re.search(r'patch\b[^\n]*?-d\s+"?\$srcdir/([^"\s]+)"?|'
+                      r'_locachy_apply_patches\s+"\$srcdir/([^"\s]+)"', text)
+    target = next((part for part in match.groups() if part), default_dir) if match else default_dir
+    return target.replace("$pkgver", pkgver).replace("${pkgver}", pkgver).replace("$pkgname", default_dir)
 
 
 def fetch_upstream_source_tree(source0, dest_root, target_subdir, cache):

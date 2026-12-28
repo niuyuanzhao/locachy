@@ -334,7 +334,10 @@ int base_container_conf_read(const char *path, struct base_container_conf *out)
         { "x11", &out->x11, CONF_FIELD_BOOL, 0 }, { "tor", &out->tor, CONF_FIELD_BOOL, 0 },
         { "own_tor", &out->own_tor, CONF_FIELD_BOOL, 0 },
         { "optional", out->optional, sizeof out->optional, 0 },
+        { "microphone", &out->microphone, CONF_FIELD_BOOL, 0 },
+        { "screencast", &out->screencast, CONF_FIELD_BOOL, 0 },
     };
+    out->microphone = 1;
     int r = conf_read_fields(path, fields, sizeof fields / sizeof *fields);
     if (fields[3].found) base_copy_z(out->command, sizeof out->command,
                                      strlen(command) < sizeof out->command ? command : "");

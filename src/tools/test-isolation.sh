@@ -23,6 +23,18 @@ if [ -n "$cand" ]; then
     install -d "$out/containers/isotest/upper/var/lib/locachy" || exit 1
     install -D -m 0644 "$src/link/container-bus.conf" \
         "$out/containers/isotest/upper/usr/local/share/locachy/container-bus.conf" || exit 1
+    shared=$out/containers/isotest/upper/usr/local/share/locachy
+    install -D -m 0644 "$src/link/org.freedesktop.portal.Desktop.container.service" \
+        "$shared/container-data/dbus-1/services/org.freedesktop.portal.Desktop.service" || exit 1
+    install -D -m 0644 "$src/link/portals.conf" "$shared/container-config/xdg-desktop-portal/portals.conf" || exit 1
+    install -D -m 0644 "$src/link/locachy.portal" "$shared/container-data/xdg-desktop-portal/portals/locachy.portal" || exit 1
+    install -D -m 0755 "$src/link/xdg-desktop-portal-client" \
+        "$out/containers/isotest/upper/usr/local/lib/locachy/xdg-desktop-portal-client" || exit 1
+    if [ -x "$cand/appearance-portal" ]; then
+        install -m 0755 "$cand/appearance-portal" "$out/containers/isotest/upper/usr/local/lib/locachy/appearance-portal" || exit 1
+        install -D -m 0644 "$src/link/org.freedesktop.impl.portal.desktop.locachy.service" \
+            "$out/containers/isotest/upper/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.locachy.service" || exit 1
+    fi
     export LOCACHY_APP_INIT="$cand/app-init" LOCACHY_RC_CONF="$src/rc.conf" LOCACHY_MACHINES_DIR="$src/machines"
 fi
 
@@ -41,6 +53,7 @@ r sound_links "$(readlink /run/user/$(id -u)/pipewire-0) $(readlink /run/user/$(
 r sound_write "$(touch /run/user/$(id -u)/locachy-sound/pipewire/x 2>&1 | grep -c 'Read-only')"
 r bus "${DBUS_SESSION_BUS_ADDRESS:-none}"
 r bus_socket "$([ -S /run/locachy-bus/bus ] && echo yes || echo no)"
+r cast_disabled "$([ ! -e /run/locachy-screencast ] && [ -z "${LOCACHY_SCREENCAST_REMOTE:-}" ] && echo yes || echo no)"
 r host_buses "$(ls /run/dbus /run/user/0/bus 2>&1 | tr '\n' ' ')"
 r snd "$(ls /dev/snd 2>&1 | head -1)"
 r dri "$(ls /dev/dri 2>&1 | tr '\n' ' ')"
@@ -66,8 +79,13 @@ check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 mount -t tmpfs -o mode=0700,uid=$uid,gid=$gid tmpfs "$uhome"
 if [ -n "$cand" ]; then
     mount -t tmpfs -o mode=0755 tmpfs /run
-    mkdir -p /run/user /run/locachy /run/pipewire/restricted /run/pulse/restricted
-    touch /run/pipewire/restricted/pipewire-0 /run/pipewire/restricted/pipewire-0.lock /run/pulse/restricted/native
+    mkdir -p /run/user /run/locachy
+    for tier in restricted isolated playback; do
+        mkdir -p /run/pipewire/$tier /run/pulse/$tier
+        touch /run/pipewire/$tier/pipewire-0 /run/pipewire/$tier/pipewire-0.lock /run/pulse/$tier/native
+        printf "%s\n" "$tier" >/run/pipewire/$tier/pipewire-0
+        printf "%s\n" "$tier" >/run/pulse/$tier/native
+    done
 fi
 mount -t tmpfs -o mode=0755 tmpfs /run/user
 mkdir -m 0700 /run/user/0
@@ -85,7 +103,7 @@ dir=$uhome/locachy-isolation-dir
 mkdir -p $out/conf $dir
 echo host >$dir/from-host
 chown -R $uid $dir
-printf "directories=\"%s\"\n" "$dir" >$out/conf/isotest.conf
+printf "directories=\"%s\"\nscreencast=\"0\"\n" "$dir" >$out/conf/isotest.conf
 touch /var/tmp/.locachy-isolation-host
 app start isotest $out/check.sh >$out/result 2>$out/app.log
 echo "launcher exit $?"
@@ -109,6 +127,7 @@ check "sound: pipewire-0 and pulse/native link into locachy-sound ($(v sound_lin
 check "sound: the socket directories are read-only in it" "[ \"$(v sound_write)\" = 1 ] || [ \"$runtime\" = \"./locachy-0 \" ]"
 check "its own session bus ($(v bus))" "[ \"$(v bus)\" = unix:path=/run/locachy-bus/bus ] && [ \"$(v bus_socket)\" = yes ]"
 check "no bus of the host" "v host_buses | grep -q \"No such file\" && ! v host_buses | grep -q system_bus_socket"
+check "screen sharing off does not expose a capture socket" "[ \"$(v cast_disabled)\" = yes ]"
 check "no sound devices" "v snd | grep -q \"No such file\""
 check "GPU render nodes only ($(v dri))" "! v dri | grep -q card && { v dri | grep -q renderD || ! ls /dev/dri/renderD* >/dev/null 2>&1; }"
 check "user-dirs.dirs names the 5 shared directories" "[ \"$(v user_dirs)\" = 5 ]"
@@ -123,6 +142,42 @@ for refused in /etc $uhome/Downloads; do
     status=$?
     check "$refused is refused ($(cat $out/refused.log))" "[ $status != 0 ] && grep -q \"cannot have $refused\" $out/refused.log"
 done
+if [ -n "$cand" ]; then
+    printf "microphone=\"0\"\nscreencast=\"1\"\n" >$out/conf/isotest.conf
+    app start isotest /bin/sh -c '\''r=/run/user/$(id -u); test "$(cat "$r/pipewire-0")" = playback &&
+        test "$(cat "$r/pulse/native")" = playback && test ! -e /run/pipewire/restricted &&
+        test ! -e /run/pulse/restricted && test ! -e /run/pipewire/isolated && test ! -e /run/pulse/isolated'\'' \
+        >$out/playback.log 2>&1
+    status=$?
+    check "microphone off mounts exactly the playback paths" "[ $status = 0 ]"
+    app start isotest /bin/sh -c '\''test "$LOCACHY_SCREENCAST_REMOTE" = /run/locachy-screencast/remote &&
+        findmnt -n -o VFS-OPTIONS --mountpoint /run/locachy-screencast | grep -Eq "(^|,)ro(,|$)" &&
+        test ! -e /run/locachy/apps/isotest/screencast-provider && test ! -e /run/pipewire/pipewire-0-manager'\''
+    status=$?
+    check "screen sharing exposes only its read-only consumer directory" "[ $status = 0 ]"
+    if [ -x /usr/lib/xdg-desktop-portal ] && [ -x /usr/lib/xdg-desktop-portal-gtk ] && [ -x "$cand/appearance-portal" ]; then
+        for sharing in 0 1; do
+            printf "screencast=\"%s\"\n" "$sharing" >$out/conf/isotest.conf
+            app start isotest /bin/sh -ec '\''
+                portal() { timeout 10 gdbus call --session --dest org.freedesktop.portal.Desktop \
+                    --object-path /org/freedesktop/portal/desktop --method "$@"; }
+                portal org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme | grep -F uint32
+                portal org.freedesktop.DBus.Properties.Get org.freedesktop.portal.FileChooser version | grep -F uint32
+                portal org.freedesktop.portal.FileChooser.OpenFile "" "Attach" "{}" | grep -F /request/
+            '\'' >$out/portal-$sharing.log 2>&1
+            status=$?
+            check "private portal Settings and FileChooser work with screen sharing $sharing" "[ $status = 0 ]"
+        done
+        printf "microphone=\"0\"\nscreencast=\"1\"\n" >$out/conf/isotest.conf
+    else
+        echo "SKIP private portal Settings and FileChooser need both packaged portals and the appearance backend"
+    fi
+    chmod 0700 /run/pipewire/playback /run/pulse/playback # as audio-client leaves them when its servers are too old
+    app start isotest /bin/sh -c '\''r=/run/user/$(id -u); ! cat "$r/pipewire-0" "$r/pulse/native"'\'' >$out/no-policy.log 2>&1
+    status=$?
+    check "the directory closed: the app has no sound, and its log says so" \
+        "[ $status = 0 ] && grep -q \"no sound: the sound service\" /run/locachy/apps/isotest.log"
+fi
 check "CONT_BASE is closed to the host user (0700)" "[ \"$(stat -c %a $out/containers)\" = 700 ]"
 printf "network=\"0\"\n" >$out/conf/isotest.conf
 rm -f $out/containers/isotest/data/.config/user-dirs.dirs

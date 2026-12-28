@@ -823,13 +823,17 @@ static const char *detail_next(int *i, char *line, size_t size, uint32_t *color,
             int row_i = (*i)++;
             char kbuf[48], bytes[32];
             if (row_i < CONT_ITEMS) {
+                char allowed[128] = "";
+                const char *const grants[] = { c->conf.camera ? _("Camera") : "", c->conf.microphone ? _("Microphone") : "",
+                                               c->conf.screencast ? _("Screen sharing") : "" };
+                for (size_t g = 0, used = 0; g < sizeof grants / sizeof *grants; g++)
+                    if (grants[g][0] && used < sizeof allowed) used += (size_t)snprintf(allowed + used, sizeof allowed - used, "%s%s", used ? ", " : "", grants[g]);
                 /* TRANSLATORS: r is the r key; keep it. */
                 const char *items[CONT_ITEMS][2] = {
                     { _("package"), c->conf.package }, { _("extras"), c->conf.extras },
                     { _("command"), c->conf.command }, { _("arguments"), c->conf.arguments },
                     { C_("detail", "network"), c->conf.network ? _("yes (locachy-net)") : _("no") },
-                    { c->conf.host ? _("Access") : C_("detail", "camera"), c->conf.host ? _("real system and full home") :
-                        c->conf.camera ? _("yes (the cameras, as they come and go)") : _("no") },
+                    { c->conf.host ? _("Access") : _("allowed"), c->conf.host ? _("real system and full home") : allowed[0] ? allowed : _("none") },
                     { c->conf.host ? _("devices") : _("directories"), c->conf.host ? _("by your permissions") : c->conf.directories },
                     { _("state"), base_app_state_label(c->state) }, { _("built"), c->built[0] ? c->built : _("never") },
                     { _("previous build"), c->prev ? _("kept (r rolls back to it)") : _("none") },
@@ -1254,7 +1258,7 @@ struct form {
 
 /* Stable ui_field.id encoding: (field_kind << 8) | index (always nonzero). */
 enum field { F_PRESET = 1, F_NAME, F_PACKAGE, F_EXTRAS, F_OPTIONAL, F_COMMAND, F_ARGUMENTS, F_NETWORK, F_TOR, F_TOR_PORT,
-             F_CAMERA, F_DIRS, F_ACCESS, F_ALWAYS, F_SAVE, F_BUILD, F_CANCEL };
+             F_CAMERA, F_MICROPHONE, F_SCREENCAST, F_DIRS, F_ACCESS, F_ALWAYS, F_SAVE, F_BUILD, F_CANCEL };
 static inline int FID(enum field field, int index) { return ((int)field << 8) | (index & 0xFF); }
 
 static int pkg_form_fmt(const struct ui_field *, char *, size_t, void *);
@@ -1284,8 +1288,14 @@ static const struct ui_field_spec form_specs[] = {
     [F_TOR_PORT] = { .kind = UI_FIELD_TEXT, .label = N_("Tor port"), .ops = &form_ops,
                       .offset = offsetof(struct form, config.tor_port), .size = sizeof ((struct form *)0)->config.tor_port },
     [F_CAMERA] = { .kind = UI_FIELD_TOGGLE, .label = N_("Camera"), .ops = &form_ops,
-                    .hint = N_("Enter: switch; the cameras (video calls), as they come and go; sound it has always"),
+                    .hint = N_("Enter: switch; allow cameras for video calls"),
                     .offset = offsetof(struct form, config.camera), .size = sizeof(int) },
+    [F_MICROPHONE] = { .kind = UI_FIELD_TOGGLE, .label = N_("Microphone"), .ops = &form_ops,
+                        .hint = N_("Enter: switch; allow microphone and playback capture"),
+                        .offset = offsetof(struct form, config.microphone), .size = sizeof(int) },
+    [F_SCREENCAST] = { .kind = UI_FIELD_TOGGLE, .label = N_("Screen sharing"), .ops = &form_ops,
+                        .hint = N_("Enter: switch; the person chooses a screen each time"),
+                        .offset = offsetof(struct form, config.screencast), .size = sizeof(int) },
     [F_DIRS] = { .kind = UI_FIELD_ACTION, .label = N_("Directories"), .ops = &form_ops },
     [F_ACCESS] = { .kind = UI_FIELD_TOGGLE, .label = N_("Access"), .ops = &form_ops,
                      .offset = offsetof(struct form, config.host), .size = sizeof(int) },
@@ -1575,7 +1585,7 @@ static int pkg_form_fmt(const struct ui_field *field, char *buf, size_t size, vo
         break;
     }
     case F_ARGUMENTS: break;
-    case F_NETWORK: case F_CAMERA:
+    case F_NETWORK: case F_CAMERA: case F_MICROPHONE: case F_SCREENCAST:
         base_copy_z(value, sizeof value, *field->ival ? (fld == F_NETWORK ? _("yes (locachy-net)") : _("yes")) : _("no"));
         break;
     case F_TOR:
@@ -1646,7 +1656,7 @@ static int pkg_form_rebuild(struct ui_field *out, int max, void *arg)
     for (enum field fld = F_PRESET; fld <= F_CANCEL && n < max; fld++) {
         if ((fld == F_PRESET && !f->is_new) || (fld == F_OPTIONAL && !optional) || (fld == F_TOR && !f->config.network) ||
             (fld == F_TOR_PORT && !(f->config.network && f->config.tor && f->config.own_tor)) ||
-            ((fld == F_CAMERA || fld == F_DIRS) && f->config.host)) continue;
+            ((fld >= F_CAMERA && fld <= F_DIRS) && f->config.host)) continue;
         int count = fld == F_EXTRAS && extras ? extras : fld == F_OPTIONAL ? optional : fld == F_DIRS ? f->ndirs + 1 : 1;
         for (int i = 0; i < count && n < max; i++) {
             specs[n] = form_specs[fld];
@@ -1909,6 +1919,7 @@ static int pkg_form_action(int id, int key, int mods, int dir, void *arg)
                         { "arguments", f->config.arguments }, { "network", f->config.network ? "1" : "0" }, { "camera", f->config.camera ? "1" : "0" },
                         { "directories", dirs_ }, { "host", f->config.host ? "1" : "0" }, { "tor", f->config.tor ? "1" : "0" },
                         { "own_tor", own_tor ? "1" : "0" }, { "own_tor_port", port_ }, { "packages", NULL },
+                        { "microphone", f->config.microphone ? "1" : "0" }, { "screencast", f->config.screencast ? "1" : "0" },
                         { "optional", f->config.optional },
                     };
                     size_t nvalues = sizeof values / sizeof values[0] - (f->config.optional[0] ? 0 : 1);

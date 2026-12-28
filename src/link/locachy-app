@@ -59,8 +59,11 @@
 #   camera        "1": the ordinary cameras (V4L2 capture nodes, /dev/videoN, and
 #                 their media controller nodes, as video calls use them), the
 #                 user's in it, as they come and go; never the face unlock or an
-#                 infrared one (locachy-face-camera ordinary); its sound (and so
-#                 the microphone) it has whatever this says
+#                 infrared one (locachy-face-camera ordinary).
+#   microphone   "0": playback only (no microphone or playback capture).
+#                 "1" or absent: keep the old audio access. Not a host-app setting.
+#   screencast    "1": allow this isolated app to request screen sharing. The
+#                 person picks a screen every time. Host programs can ask too.
 #   gamepad       "1": gamepads (udev ID_INPUT_JOYSTICK=1 event*/js*/hidraw*) via
 #                 the dedicated gamepad group (host="1") or private /dev nodes
 #                 (isolated containers). Only host apps can use /dev/uinput;
@@ -906,19 +909,28 @@ finish_launch() { # PID
     done
     exec 8>&-
     if [ "$ready" = 1 ]; then
-        # Screen sharing for containers that may capture.
-        if [ "$_is_vm" = 0 ] &&
-           { [ "$host" = 1 ] || [ "$(conf_value "$name" screencast)" = 1 ]; } &&
-           [ -x /usr/lib/xdg-desktop-portal-wlr ] && [ -S "$APP_RUNTIME/$name/bus/bus" ] &&
-           [ -S "$RUNTIME_DIR/wayland-0" ] && [ -S "$RUNTIME_DIR/pipewire-0" ]; then
-            (
-                exec {APP_LOCK_FD}>&-
-                export DBUS_SESSION_BUS_ADDRESS="unix:path=$APP_RUNTIME/$name/bus/bus" WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="$RUNTIME_DIR"
-                exec setpriv --no-new-privs -- /usr/lib/xdg-desktop-portal-wlr
-            ) </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 &
+        local cast_pid=
+        if [ "$_is_vm" = 0 ] && [ -n "${cast_instance:-}" ]; then
+            if [ -x /usr/local/lib/locachy/screencast-session ] && [ -x /usr/lib/xdg-desktop-portal-wlr ] &&
+               [ -r /usr/local/share/locachy/screencast.conf ] && [ -S "$RUNTIME_DIR/wayland-0" ] &&
+               [ -S "$APP_RUNTIME/$name/bus/bus" ]; then
+                (
+                    exec {APP_LOCK_FD}>&-
+                    exec env -i PATH=/usr/bin XDG_RUNTIME_DIR="$RUNTIME_DIR" WAYLAND_DISPLAY=wayland-0 \
+                        DBUS_SESSION_BUS_ADDRESS="unix:path=$APP_RUNTIME/$name/bus/bus" \
+                        /usr/local/lib/locachy/screencast-session /run/pipewire /run/pipewire/pipewire-0-manager \
+                        "$APP_RUNTIME/$name/screencast/remote" "$APP_RUNTIME/$name/screencast-provider" \
+                        "$name" "$cast_instance" /usr/lib/xdg-desktop-portal-wlr \
+                        --no-restore --config=/usr/local/share/locachy/screencast.conf
+                ) </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 &
+                cast_pid=$!
+            else
+                printf 'locachy-app: %s: screen sharing unavailable; check the portal, display and audio services\n' "$name" >>"$APP_RUNTIME/$name.log"
+            fi
         fi
         unlock_app
         wait "$launcher" || status=$?
+        [ -z "$cast_pid" ] || layer_stop_child "$cast_pid" || :
         if [ "$_is_vm" = 1 ] && [ "$status" != 0 ]; then
             # Its last line that is not empty.
             err_line=$(sed -n 's/\r$//; /./h; ${x;p;}' "$APP_RUNTIME/$name.log" 2>/dev/null || true)
@@ -1278,6 +1290,18 @@ shared_wayland=${LOCACHY_WAYLAND_DISPLAY:-locachy-0}
 [ "$shared_wayland" != bus ] || die 'Wayland socket name conflicts with the session bus'
 [ -S "$RUNTIME_DIR/$shared_wayland" ] || die "Wayland socket is not available: $RUNTIME_DIR/$shared_wayland"
 
+# An isolated app's sound: with the microphone or for playback only (its key
+# microphone). Bound as a directory, it also has the sockets of servers that
+# start later; closed (audio-client), it has no sound.
+if [ "$_is_vm" = 0 ] && ! app_flag "$name" host; then
+    tier=isolated
+    [ "${APP_CONF[microphone]-1}" = 1 ] || tier=playback
+    PIPEWIRE_SOCKETS=/run/pipewire/$tier PULSE_SOCKETS=/run/pulse/$tier
+    [ "$(stat -c %a "$PIPEWIRE_SOCKETS" 2>/dev/null)" = 755 ] ||
+        printf 'locachy-app: %s: no sound: the sound service is not running or too old for apps of their own (its log says which)\n' \
+            "$name" >>"$APP_RUNTIME/$name.log"
+fi
+
 [ -x "$APP_INIT" ] || die "container reaper is not installed: $APP_INIT"
 for tool in unshare mount mkfifo; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required"; done
 if [ "$_is_vm" = 1 ]; then
@@ -1487,6 +1511,11 @@ fi
 ulimit -Hn 524288 2>/dev/null || true
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true
 docs_select "$name"
+cast_instance=
+if [ "$host" = 1 ] || app_flag "$name" screencast; then
+    IFS= read -r cast_instance </proc/sys/kernel/random/uuid || die "$name: cannot allocate a screen sharing instance"
+    install -d -m 0755 "$APP_RUNTIME/$name/screencast"
+fi
 
 enter_launch_cg
 if [ "$want_tor" = 1 ]; then
@@ -1506,7 +1535,7 @@ fi
     cbase=$1; want_net=$2; display=$3; init=$4; ready_fd=$5; host_runtime=$6; state_dir=$7
     user=$8; uid=$9; gid=${10}; uhome=${11}; USER_DIRS=${12}; directories=${13}; host=${14}; extra_devs=${15}; x11_display=${16}
     pw_sockets=${17}; pulse_sockets=${18}; docs_name=${19}; docs_dir=${20}; helper_fns=${21}; sys_lang=${22}
-    LOCACHY_NETNS_DEFAULT=${23}; extra_gids=${24}; LIB=${25}; shift 25
+    LOCACHY_NETNS_DEFAULT=${23}; extra_gids=${24}; LIB=${25}; cast_instance=${26}; shift 26
     eval "$helper_fns"
     record_reaper_id "$state_dir"
     ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in container namespace\n" >&2
@@ -1525,6 +1554,12 @@ fi
         unset DBUS_SESSION_BUS_ADDRESS
         locachy_bind_sound "$run" "$uid" "$gid" "$pw_sockets" "$pulse_sockets"
         [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+        if [ -n "$cast_instance" ]; then
+            install -d -m 0755 "$pfx/run/locachy-screencast"
+            mount --bind -o ro,nosuid,nodev,noexec "$state_dir/screencast" "$pfx/run/locachy-screencast"
+            mount --make-private "$pfx/run/locachy-screencast"
+            export LOCACHY_SCREENCAST_REMOTE=/run/locachy-screencast/remote
+        fi
         if [ -n "$docs_name" ]; then
             DOCS_DIR=$docs_dir DOCS_VIEWS=$docs_dir/views
             docs_bind "$docs_name" "$run" "$uid" "$gid" || printf "locachy-app: %s: no document view\n" "$docs_name" >&2
@@ -1716,5 +1751,5 @@ fi
     "$extra_devs" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
     "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver locachy_bind_sound \
         locachy_bind_file locachy_bind_devices locachy_mount_api_fs locachy_wait_dbus_name)" \
-    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$LIB" "$@" {APP_LOCK_FD}>&- &
+    "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$LIB" "$cast_instance" "$@" {APP_LOCK_FD}>&- &
 finish_launch "$!"

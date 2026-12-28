@@ -746,6 +746,20 @@ fi
 # locachy-app: a frozen or stopped container's clipboard, and vm="1" applications (fake QEMU and QMP, real qemu-img).
 check clipboard-freeze bash "$src/tools/test-clipboard-freeze.sh"
 check app-vm bash "$src/tools/test-app-vm.sh" "$out/app-vm"
+portal_wlr=${LOCACHY_TEST_PORTAL_WLR:-/usr/lib/xdg-desktop-portal-wlr}
+if [[ -x "$portal_wlr" ]] && "$portal_wlr" --help 2>&1 | grep -q -- --no-restore && command -v labwc pipewire gdbus >/dev/null; then
+    check xdg-desktop-portal-wlr bash "$src/tools/test-xdg-desktop-portal-wlr.sh" "$out/portal-wlr"
+    if [[ "$(id -u)" = 0 && -x /usr/lib/xdg-desktop-portal ]] &&
+        command -v wayland-info pipewire wireplumber pw-dump pw-cli >/dev/null &&
+        pkg-config --exists libpipewire-0.3 && python3 -I -c 'from gi.repository import Gio' 2>/dev/null; then
+        check screencast-session bash "$src/tools/test-screencast-session.sh" "$out/screencast-session"
+    else
+        skip screencast-session 'needs root, both packaged portals, PipeWire tools and headers, WirePlumber, wayland-info and Python Gio'
+    fi
+else
+    skip xdg-desktop-portal-wlr 'needs the patched portal backend (--no-restore), labwc, pipewire and gdbus'
+    skip screencast-session 'needs the patched portal backend (--no-restore), labwc, pipewire and gdbus'
+fi
 # Windows' download page and ISO from a local HTTPS server; the installer VM's own helpers.
 check winiso python3 -B "$src/tools/test-winiso.py"
 check installer-vm-unit python3 -B "$src/tools/test-installer-vm-unit.py" "$out"

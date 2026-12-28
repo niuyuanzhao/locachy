@@ -278,6 +278,19 @@ class StableUpstream(unittest.TestCase):
         with self.assertRaisesRegex(u.UpstreamError, "changed"):
             u.validate_candidate(lock, "labwc-locachy", self.baseline, self.state)
 
+    def test_daily_audit_finds_patches_invoked_through_the_common_adapter(self):
+        spec = importlib.util.spec_from_file_location("audit", SOURCE / "tools/check-upstream-patches.py")
+        audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit)
+        for root in ("xdg-desktop-portal-wlr", "libpaper"):
+            package = SOURCE / "pkgbuilds" / root
+            meta = json.loads((package / "upstream.json").read_text())
+            adapter = package / meta["adapter"]
+            self.assertEqual(audit.parse_source_patches_from_adapter(adapter),
+                             [name for name in meta["inputs"] if name.endswith(".patch")])
+            self.assertEqual(audit.parse_patch_target_dir(adapter, "0.8.4", meta["source_directory"]),
+                             meta["source_directory"] + "-0.8.4")
+
     def test_adapter_preserves_upstream_metadata_and_functions(self):
         self.remote["PKGBUILD"] = b"""pkgname=labwc
 pkgver=0.21.0

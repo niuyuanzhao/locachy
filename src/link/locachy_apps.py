@@ -46,8 +46,8 @@ _ = gettext.gettext
 
 APPS_DIR = "/var/lib/locachy/apps"
 SOURCE_COMMIT_FILE = "/usr/local/lib/locachy/source-commit"
-FORMATS = ("1", "2", "3", "4")
-KEY_FORMATS = {"host": "2", "wrapper": "2", "tor": "3", "own_tor": "3", "own_tor_port": "3", "optional": "4"} # else 1
+FORMATS = ("1", "2", "3", "4", "5")
+KEY_FORMATS = {"host": "2", "wrapper": "2", "tor": "3", "own_tor": "3", "own_tor_port": "3", "optional": "4", "microphone": "5"} # else 1
 MAX_BYTES = 16 * 1024
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -69,7 +69,7 @@ class CatalogError(ValueError):
 # after the user confirms it. Catalog updates never change a granted mode,
 # nor silently escalate container privileges (0 -> 1 or new directories).
 GRANT_KEYS = ("host", "tor", "own_tor")
-ESCALATION_BOOL_KEYS = frozenset(("network", "x11", "camera", "screencast", "gamepad"))
+ESCALATION_BOOL_KEYS = frozenset(("network", "x11", "camera", "screencast", "gamepad", "microphone"))
 _BOOL = (lambda v: v in ("0", "1"), "0 or 1")
 # Accept slash-led paths with at least one other character and no parent segment.
 _PATH = re.compile(r"/(?!$)(?!(?:[^/]*/)*\.\.(?:/|$))[^\n]+")
@@ -91,7 +91,7 @@ CHECKS = {
 REQUIRED = ("package", "command")
 
 
-def preset_values(name, data, fmt="4"):
+def preset_values(name, data, fmt=FORMATS[-1]):
     """KEY -> VALUE of preset NAME (its bytes), validated: UTF-8, each line
     empty, a comment or KEY="VALUE", each key known and once, each value of
     its kind; package and command there."""
@@ -145,7 +145,7 @@ def _read(path):
         return f.read(MAX_BYTES + 1)
 
 
-def _presets(directory, extra=(), fmt="4"):
+def _presets(directory, extra=(), fmt=FORMATS[-1]):
     """NAME -> (bytes, values) of the presets in directory, where every entry but extra
     is a valid NAME.conf: the first that is not rejects them all."""
     found = {}
@@ -336,7 +336,8 @@ def packages(values):
 def _is_privilege_escalation(key, current_val, new_val):
     """Return True if changing key from current_val to new_val widens access."""
     if key in ESCALATION_BOOL_KEYS:
-        return new_val == "1" and current_val != "1"
+        enabled = ("1", None) if key == "microphone" else ("1",)
+        return new_val in enabled and current_val not in enabled
     if key == "directories":
         old_dirs = {d for d in (current_val or "").split(":") if d}
         new_dirs = {d for d in (new_val or "").split(":") if d}

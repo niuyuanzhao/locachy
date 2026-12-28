@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-27 16:37+0000\n"
+"POT-Creation-Date: 2026-12-28 17:59+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -10316,6 +10316,18 @@ msgid "%s follows its new preset: %s"
 msgstr "%s 跟随新的预设模板：%s"
 
 #: progs/packages.c
+msgid "Camera"
+msgstr "摄像头"
+
+#: progs/packages.c
+msgid "Microphone"
+msgstr "麦克风"
+
+#: progs/packages.c
+msgid "Screen sharing"
+msgstr "屏幕共享"
+
+#: progs/packages.c
 msgid "extras"
 msgstr "附加包"
 
@@ -10345,17 +10357,12 @@ msgid "Access"
 msgstr "访问权限"
 
 #: progs/packages.c
-msgctxt "detail"
-msgid "camera"
-msgstr "摄像头"
+msgid "allowed"
+msgstr "允许"
 
 #: progs/packages.c
 msgid "real system and full home"
 msgstr "真实系统和完整主目录"
-
-#: progs/packages.c
-msgid "yes (the cameras, as they come and go)"
-msgstr "是（摄像头随插随拔）"
 
 #: progs/packages.c
 msgid "by your permissions"
@@ -10744,14 +10751,16 @@ msgid "Tor port"
 msgstr "Tor 端口"
 
 #: progs/packages.c
-msgid "Camera"
-msgstr "摄像头"
+msgid "Enter: switch; allow cameras for video calls"
+msgstr "Enter：切换；允许视频通话时使用摄像头"
 
 #: progs/packages.c
-msgid ""
-"Enter: switch; the cameras (video calls), as they come and go; sound it has "
-"always"
-msgstr "Enter：切换；摄像头（视频通话）随插随拔；声音它一直都有"
+msgid "Enter: switch; allow microphone and playback capture"
+msgstr "Enter：切换；允许使用麦克风和录制播放中的声音"
+
+#: progs/packages.c
+msgid "Enter: switch; the person chooses a screen each time"
+msgstr "Enter：切换；每次共享都由你选择一块屏幕"
 
 #: progs/packages.c
 msgid "Directories"
@@ -22133,6 +22142,18 @@ msgstr "已导出至 %.200s。"
 #, c-format
 msgid "Cannot write %.200s: %s."
 msgstr "无法写入 %.200s：%s。"
+
+#~ msgctxt "detail"
+#~ msgid "camera"
+#~ msgstr "摄像头"
+
+#~ msgid "yes (the cameras, as they come and go)"
+#~ msgstr "是（摄像头随插随拔）"
+
+#~ msgid ""
+#~ "Enter: switch; the cameras (video calls), as they come and go; sound it "
+#~ "has always"
+#~ msgstr "Enter：切换；摄像头（视频通话）随插随拔；声音它一直都有"
 
 #~ msgid "The keyboard and mouse work on the desktop."
 #~ msgstr "键盘和鼠标现在用于桌面。"

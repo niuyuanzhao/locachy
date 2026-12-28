@@ -62,6 +62,10 @@ class AudioClient(unittest.TestCase):
 from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if name in ("pipewire", "pipewire-pulse", "wireplumber") and args == ["--version"]:
+    print("Linked with libwireplumber " + os.environ.get("TEST_WP_VERSION", "0.5.21") if name == "wireplumber"
+          else "Linked with libpipewire " + os.environ.get("TEST_PW_VERSION", "1.6.12"))
+    sys.exit(0)
 def record():
     with open(os.environ["TEST_CALLS"], "a") as out:
         out.write(name + " " + str(os.getpid()) + " " + json.dumps(args) + "\\n")
@@ -122,9 +126,9 @@ if name == "pipewire":
     time.sleep(float(os.environ.get("TEST_PIPEWIRE_DELAY", "0")))
 endpoints = []
 if name == "pipewire" and not os.environ.get("TEST_PIPEWIRE_NO_SOCKET"):
-    endpoints = [Path(os.environ["PIPEWIRE_RUNTIME_DIR"]) / s for s in ("pipewire-0", "pipewire-0-manager", "host/pipewire-0", "restricted/pipewire-0")]
+    endpoints = [Path(os.environ["PIPEWIRE_RUNTIME_DIR"]) / s for s in ("pipewire-0", "pipewire-0-manager", "host/pipewire-0", "restricted/pipewire-0", "isolated/pipewire-0", "playback/pipewire-0")]
 if name == "pipewire-pulse":
-    endpoints = [Path(os.environ["PULSE_RUNTIME_PATH"]) / s for s in ("host/native", "restricted/native")]
+    endpoints = [Path(os.environ["PULSE_RUNTIME_PATH"]) / s for s in ("host/native", "restricted/native", "isolated/native", "playback/native")]
 try:
     for path in endpoints:
         endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -216,6 +220,14 @@ finally: # as the servers do
         self.error.flush()
         self.assertNotIn(text, self.error_path.read_text())
 
+    def test_servers_too_old_for_the_apps_rules_leave_the_apps_directories_closed(self):
+        self.start(TEST_WP_VERSION="0.5.19")
+        self.wait_ready()
+        for directory in (root / tier for tier in ("isolated", "playback")
+                          for root in (self.pw_runtime, self.pulse_runtime)):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
+        self.assert_logged("wireplumber 0.5.21 or newer is needed, 0.5.19 is installed")
+
     def test_servers_run_as_the_system_user_as_upstream_system_units_do(self):
         self.start()
         self.wait_ready()
@@ -248,13 +260,16 @@ finally: # as the servers do
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
         for directory in (self.pw_runtime / "host", self.pulse_runtime / "host"):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o750, directory)
-        for directory in (self.pw_runtime / "restricted", self.pulse_runtime / "restricted"):
+        for directory in (root / tier for tier in ("restricted", "isolated", "playback")
+                          for root in (self.pw_runtime, self.pulse_runtime)):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
         owner = ["-d", "-o", "pipewire", "-g", "pipewire", "-m"]
         self.assertEqual([c[2] for c in self.calls("install") if str(self.pw_runtime) in " ".join(c[2])],
                          [["-d", "-o", "pipewire", "-g", "root", "-m", "2710", str(self.pw_runtime)],
                           owner + ["0750", str(self.pw_runtime / "host"), str(self.pulse_runtime / "host")],
-                          owner + ["0755", str(self.pw_runtime / "restricted"), str(self.pulse_runtime / "restricted")]])
+                          owner + ["0755", str(self.pw_runtime / "restricted"), str(self.pulse_runtime / "restricted")],
+                          owner + ["0755", *(str(d / tier) for d in (self.pw_runtime, self.pulse_runtime)
+                                             for tier in ("isolated", "playback"))]])
         self.assertNotIn("chmod", self.text)
         self.assertEqual(os.readlink(self.root_runtime / "pipewire-0"), str(self.pw_runtime / "pipewire-0"))
         # Root's PulseAudio clients (libcanberra) find the host socket where

@@ -435,9 +435,9 @@ static void clipboard_service_start(void)
  * is shown (none: a motion); DRAG(i) is drags[i], so and offset cells into
  * it, the left button pressed, held (a motion) or released; KEY(k, m) is key
  * k with modifiers m, as the key layer gives it (Ctrl+Q: 17 with KEYS_CTRL);
- * AHEAD types the keys after it up to the next other step at once, as a
- * person types ahead (for the library's own screens, such as F1's ui_help,
- * which read the terminal themselves); at its end, Ctrl+Q. */
+ * DOWN(n) sends n Down keys; AHEAD types the keys after it up to the next
+ * other step at once (for screens such as F1's ui_help, which read the
+ * terminal themselves); at its end, Ctrl+Q. */
 #define END 0
 #define WAIT (-1)
 #define SNAP (-2)
@@ -446,9 +446,17 @@ static void clipboard_service_start(void)
 #define FREE_QUEUE (-5) /* the job before it has ended: DIR/queue-busy goes */
 #define TOUCH (-6) /* another writer changes conf/racer.conf here, as the form is open */
 #define AHEAD (-7)
+#define DOWN(n) (-300 - (n)) /* positive count, fewer than 100 */
 #define CLICK(i) (-100 - (i))
 #define DRAG(i) (-200 - (i))
 #define KEY(k, m) (-1000000 - ((m) << 16) - (k))
+/* Ctrl+S saves from any field; End selects Cancel, just below Save and build. */
+#define FORM_SAVE KEY('s' & 0x1F, KEYS_CTRL)
+#define FORM_BUILD K_EOL, K_UP, '\n'
+/* Offsets from Name in the single-extra fixtures. Optional occupies the
+ * row before Command; Tor only appears with networking on. */
+enum { EDIT_OPTIONAL = 3, EDIT_COMMAND = 3, EDIT_NETWORK = 5, EDIT_TOR = 6,
+       EDIT_TOR_PORT = 7, EDIT_CAMERA_OFFLINE = 6, EDIT_DIRECTORIES_OFFLINE = 9 };
 static const int *script;
 static int step;
 static char snaps[8][ROWS][COLS + 1];
@@ -592,6 +600,10 @@ static int typed_key_poll_timeout(int fd, int timeout_ms)
         type(bytes, n);
     } else if (is_key(s)) {
         type(bytes, step_bytes(s, bytes));
+    } else if (s < DOWN(0)) {
+        assert(s > DOWN(100));
+        for (int i = DOWN(0) - s; i > 0; i--) n += key_bytes(K_DOWN, 0, bytes + n);
+        type(bytes, n);
     } else if (s <= DRAG(0)) {
         drag(&drags[DRAG(0) - s]);
     } else if (s <= CLICK(0)) {
@@ -880,7 +892,9 @@ int main(int argc, char **argv)
                        "arguments=\"\"\nnetwork=\"1\"\ndirectories=\"\"\n";
     const char *firefox = "# Mozilla Firefox\npackage=\"firefox\"\nextras=\"libnotify\"\n"
                           "command=\"/usr/bin/firefox\"\narguments=\"\"\nnetwork=\"1\"\ndirectories=\"\"\n";
-    put("catalog/edge.conf", edge); /* app presets; the system's (host programs) come later */
+    /* Only the installed copy predates the microphone key; the preset opts out. */
+    snprintf(script_text, sizeof script_text, "%smicrophone=\"0\"\n", edge);
+    put("catalog/edge.conf", script_text); /* app presets; the system's (host programs) come later */
     put("catalog/firefox.conf", firefox);
     put("conf/edge.conf", edge);
     mkdir(D("state/edge"), 0755);
@@ -1314,12 +1328,19 @@ int main(int argc, char **argv)
     assert(snap_has(0, "Quit without saving changes?") && snap_has(1, "microsoft-edge-stable-binx"));
     assert(!has("conf/edge.conf", "microsoft-edge-stable-binx"));
     unlink(D("calls"));
-    run("containers: edge, its form (looked up), back: the list",
+    run("containers: edge, its form (looked up), microphone on when its configuration has no key",
         (const int[]){ '\t', '\n', SNAP, 27, END });
     assert(snapped("Container edge") && snapped("microsoft-edge-stable-bin") && snapped("AUR 155.0.4283.62-1"));
     assert(snapped("yes (locachy-net)") && snapped("fixed once made"));
+    int mic_row = snap_row(0, "Microphone    yes ");
+    int cast_row = snap_row(0, "Screen sharing no ");
+    assert(mic_row >= 0 && strstr(snaps[0][mic_row], "Enter: switch; allow microphone and playback capture"));
+    assert(cast_row == mic_row + 1 && strstr(snaps[0][cast_row], "Enter: switch; the person chooses a screen each time"));
+    assert(!has("conf/edge.conf", "microphone="));
     assert(has("calls", "pkg info microsoft-edge-stable-bin\n"));
     assert(on_screen("edge") && on_screen("network") && on_screen("built 2026-10-20 10:02:06 (previous kept)"));
+    assert(on_screen("allowed         Microphone "));
+    puts("PASS an existing app without a microphone key shows microphone on; both capture settings have hints");
 
     /* What edge's build installed over the host's: its upper's pacman
      * database, with its version file and the whiteout of a host package
@@ -1366,19 +1387,18 @@ int main(int argc, char **argv)
     unlink(D("conf/plain.conf"));
 
     run("new: from the edge preset, saved as it is: there is an edge already",
-        (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 27, END });
+        (const int[]){ '\t', 'n', '\n', '\n', FORM_SAVE, SNAP, 27, END });
     assert(snapped("There is a container edge already") && has("conf/edge.conf", "network=\"1\""));
 
     unlink(D("calls"));
     run("new: from the edge preset, named edge2, sl as an extra, saved and built",
-        (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, '\n', '2', '\n', K_DOWN, K_DOWN, '\n', 's', 'l', '\n',
-                       SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', WAIT, WAIT,
-                       END });
+        (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, '\n', '2', '\n', DOWN(2), '\n', 's', 'l', '\n',
+                       SNAP, FORM_BUILD, WAIT, WAIT, END });
     assert(snapped("A new container: edge2") && snapped("extra-x86-64-v2 5.05-6.1"));
     assert(has("calls", "pkg info microsoft-edge-stable-bin sl\n") && has("calls", "app build edge2\n"));
     assert(has("conf/edge2.conf", "package=\"microsoft-edge-stable-bin\"") && has("conf/edge2.conf", "extras=\"sl\""));
     assert(has("conf/edge2.conf", "command=\"/usr/bin/microsoft-edge-stable\"") && has("conf/edge2.conf", "network=\"1\""));
+    assert(has("conf/edge2.conf", "\nmicrophone=\"0\"\n") && has("conf/edge2.conf", "\nscreencast=\"0\"\n"));
 
     /* edge2 built: its command chosen from what its packages run. */
     mkdir(D("state/edge2"), 0755);
@@ -1393,21 +1413,28 @@ int main(int argc, char **argv)
     snprintf(downloads, sizeof downloads, "%s", D("home/Downloads"));
     picks[0] = projects;
     picks[1] = downloads;
-    run("edge2: its command chosen (with its arguments), more arguments, no network, the cameras, a directory; "
-        "Downloads refused",
-        (const int[]){ '\t', K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, '\n', '\n', K_DOWN, '\n', ' ', '-', 'x', '\n',
-                       K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    run("edge2: its command and arguments, no network, all three capture grants, a directory; Downloads refused",
+        (const int[]){ '\t', K_DOWN, '\n', DOWN(EDIT_COMMAND), '\n', '\n', K_DOWN, '\n', ' ', '-', 'x', '\n',
+                       K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n',
+                       SNAP, FORM_SAVE, END });
     assert(has("calls", "pkg commands edge2\n"));
     assert(snapped("which every container has already") && snapped("in its build"));
     assert(has("conf/edge2.conf", "command=\"/usr/bin/microsoft-edge-stable\""));
     assert(has("conf/edge2.conf", "arguments=\"--new-window -x\"") && has("conf/edge2.conf", "network=\"0\""));
     assert(has("conf/edge2.conf", "camera=\"1\""));
+    assert(has("conf/edge2.conf", "\nmicrophone=\"1\"\n") && has("conf/edge2.conf", "\nscreencast=\"1\"\n"));
+    assert(on_screen("allowed         Camera, Microphone, Screen sharing "));
     snprintf(script_text, sizeof script_text, "directories=\"%s\"", projects);
     assert(has("conf/edge2.conf", script_text));
 
-    run("edge2: its directory removed", (const int[]){ '\t', K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                                                       K_DOWN, K_DOWN, K_DEL, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    run("edge2: its directory removed and all three capture grants turned off",
+        (const int[]){ '\t', K_DOWN, '\n', DOWN(EDIT_DIRECTORIES_OFFLINE), K_DEL,
+                       K_BOL, DOWN(EDIT_CAMERA_OFFLINE), '\n', K_DOWN, '\n', K_DOWN, '\n', FORM_SAVE, END });
     assert(has("conf/edge2.conf", "directories=\"\""));
+    assert(has("conf/edge2.conf", "\ncamera=\"0\"\n") && has("conf/edge2.conf", "\nmicrophone=\"0\"\n") &&
+           has("conf/edge2.conf", "\nscreencast=\"0\"\n"));
+    assert(on_screen("allowed         none "));
+    puts("PASS toggling capture writes both values for Microphone and Screen sharing; details show all grants or none");
     /* Built, with nothing in its upper's pacman database. */
     assert(on_screen("Details: edge2") && on_screen("Its build installed nothing: all its packages are the host's"));
     assert(on_screen("0 packages, 0 B"));
@@ -1567,13 +1594,11 @@ int main(int argc, char **argv)
     put("catalog/optdemo.conf", "package=\"sl\"\nextras=\"\"\noptional=\"sl\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n");
     put("conf/optdemo.conf", "package=\"sl\"\nextras=\"\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n");
     run("edit: optional package inherited from catalog toggles into extras on Enter",
-        (const int[]){ '\t', K_DOWN, K_DOWN, K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, SNAP, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+        (const int[]){ '\t', DOWN(3), '\n', DOWN(EDIT_OPTIONAL), SNAP, '\n', SNAP, FORM_SAVE, END });
     assert(snapped("[ ] sl") && snapped("[x] sl"));
     assert(has("conf/optdemo.conf", "extras=\"sl\"") && has("conf/optdemo.conf", "optional=\"sl\""));
     run("edit: toggling an enabled optional package off removes it from extras",
-        (const int[]){ '\t', K_DOWN, K_DOWN, K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+        (const int[]){ '\t', DOWN(3), '\n', DOWN(EDIT_OPTIONAL), '\n', SNAP, FORM_SAVE, END });
     assert(snapped("[ ] sl") && has("conf/optdemo.conf", "extras=\"\""));
     unlink(D("conf/optdemo.conf"));
     unlink(D("catalog/optdemo.conf"));
@@ -1689,7 +1714,8 @@ int main(int argc, char **argv)
     assert(strstr(snaps[0][3], script_text) && strstr(snaps[0][4], "chatgpt") && strstr(snaps[0][5], "edge"));
     assert(strstr(snaps[0][6], "firefox") && strstr(snaps[0][7], "(blank)") && !snapped("foot-app"));
     assert(snapped("Access") && snapped("real system and full home") && snapped("Save and install"));
-    assert(!snap_has(1, "Camera") && !snap_has(1, "Directories"));
+    assert(!snap_has(1, "Camera") && !snap_has(1, "Microphone") && !snap_has(1, "Screen sharing") &&
+           !snap_has(1, "Directories"));
     assert(snapped("Packages will be installed on the real system.") && snapped("system files as you."));
     assert(snapped("sudo still requires authentication.") && snapped("whole process tree."));
     assert(snapped("nothing saved or installed") && !has("conf/foot.conf", "host="));
@@ -1704,6 +1730,8 @@ int main(int argc, char **argv)
         (const int[]){ '\t', 'n', '\n', CLICK(1), CLICK(5), CLICK(6), SNAP, 27, END });
     assert(snap_has(0, "isolated filesystem") && !snap_has(0, "real system and full home"));
     assert(snapped("Camera") && snapped("Directories"));
+    assert(snap_has(0, "Microphone    no ") && snap_has(0, "Screen sharing no "));
+    puts("PASS a new blank app starts with microphone off; host apps omit both capture settings");
 
     put("search.txt", "chatgpt\trecipe\tchatgpt-desktop\t\t/usr/bin/chatgpt\t\t1\tChatGPT recipe\n");
     unlink(D("calls"));
@@ -1816,36 +1844,31 @@ int main(int argc, char **argv)
     /* Its own Tor's port (own_tor_port, base's own_tor_port): a row of its
      * own while its own Tor is granted; 9050 refused, another saved. */
     run("the Tor port row: 9050 refused, 9152 saved",
-        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
+        (const int[]){ '\t', CLICK(0), DOWN(EDIT_TOR_PORT), '\n',
                        KEY('a' & 0x1F, KEYS_CTRL), '9', '0', '5', '0', '\n', SNAP, '\n', KEY('a' & 0x1F, KEYS_CTRL),
-                       '9', '1', '5', '2', '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+                       '9', '1', '5', '2', '\n', SNAP, FORM_SAVE, END });
     assert(snap_has(0, "9050 is not a port for its own Tor: 1-65535, never full-system Tor's 9050."));
     assert(snap_has(1, "9152") && !snapped("Allow onion") && has("conf/onion.conf", "\nown_tor_port=\"9152\"\n"));
     assert(own_tor_supported(D("conf/onion.conf")));
     puts("PASS the Tor port row edits own_tor_port through base's own_tor_port check: 9050 refused, 9152 saved");
     /* The Tor row: no, full-system Tor only, its own Tor too (never own_tor
      * without tor). Taking a grant back or Tor alone asks nothing; its own
-     * Tor again asks, and refused keeps what was saved. Its form lines: Name,
-     * Package, Extras, Command, Arguments, Network, Tor, (Tor port, with its
-     * own Tor), Camera, Directories, Access, Always, Save, Save and build, Cancel. */
+     * Tor again asks, and refused keeps what was saved. */
     run("the Tor row: its own Tor taken back saves without asking",
-        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+        (const int[]){ '\t', CLICK(0), DOWN(EDIT_TOR), '\n', SNAP, FORM_SAVE, END });
     assert(snap_has(0, "Enter: switch; with Tor, it reaches the network only through Tor") && !snapped("Allow onion"));
     assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     assert(!own_tor_supported(D("conf/onion.conf")));
     run("the Tor row: its own Tor asked for again, refused: what was saved stays",
-        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 'n', 27, END });
+        (const int[]){ '\t', CLICK(0), DOWN(EDIT_TOR), '\n', '\n', SNAP, FORM_SAVE, SNAP, 'n', 27, END });
     assert(snap_has(0, "full-system Tor, or its own Tor") && snap_has(1, "Allow onion to run its own Tor?"));
     assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     run("the Tor row: full-system Tor only saves without asking",
-        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+        (const int[]){ '\t', CLICK(0), DOWN(EDIT_TOR), '\n', SNAP, FORM_SAVE, END });
     assert(snap_has(0, "Enter: switch; it does not start while full-system Tor is off") && !snapped("Allow onion"));
     assert(has("conf/onion.conf", "\ntor=\"1\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     run("the Tor row is offered only with the network",
-        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, SNAP, '\n', SNAP, 27, END });
+        (const int[]){ '\t', CLICK(0), DOWN(EDIT_NETWORK), SNAP, '\n', SNAP, 27, END });
     assert(snap_has(0, "full-system Tor only") && !snap_has(1, "full-system Tor only") && snap_has(1, "Camera"));
     puts("PASS the Tor row offers no / full-system Tor / its own Tor, only with the network; only its own Tor asks");
     unlink(D("conf/onion.conf"));
@@ -1858,8 +1881,7 @@ int main(int argc, char **argv)
     put("conf/racer.conf", racer);
     mkdir(D("run"), 0700);
     mkdir(D("run/racer"), 0700);
-    script = (const int[]){ TOUCH, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            '\n', K_DOWN, K_DOWN, '\n', KEY('q' & 0x1F, KEYS_CTRL), 'y', END };
+    script = (const int[]){ TOUCH, FORM_SAVE, 27, END };
     step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "changed since this form was opened") &&
@@ -1869,16 +1891,14 @@ int main(int argc, char **argv)
     put("conf/racer.conf", racer);
     int busy = open(D("run/racer/control.lock"), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     assert(busy >= 0 && flock(busy, LOCK_EX) == 0);
-    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            '\n', K_DOWN, K_DOWN, '\n', KEY('q' & 0x1F, KEYS_CTRL), 'y', END };
+    script = (const int[]){ FORM_SAVE, 27, END };
     step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role == THEME_ERROR && strstr(pkg_notice.text, "is being started or built") && has("conf/racer.conf", racer));
     assert(flock(busy, LOCK_UN) == 0 && close(busy) == 0);
     puts("PASS a Save while the container's control.lock is held: told so, nothing written");
 
-    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            '\n', END };
+    script = (const int[]){ FORM_SAVE, END };
     step = quit_asked = 0;
     edit_container_with("racer", NULL);
     assert(pkg_notice.role != THEME_ERROR && strstr(pkg_notice.text, "racer saved") && has("conf/racer.conf", "package=\"sl\""));
