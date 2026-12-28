@@ -652,7 +652,8 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     const char *name = selection_mime(offer, want);
     if (!name) return CLIPBOARD_NO_TEXT;
     int p[2];
-    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0) return CLIPBOARD_FAILED;
+    /* The source gets the write end unchanged and may rely on blocking writes. */
+    if (pipe2(p, O_CLOEXEC) < 0) return CLIPBOARD_FAILED;
     selection_receive(which, offer, name, p[1]);
     close(p[1]);
     wl_display_flush(ds.display);

@@ -2557,16 +2557,26 @@ static const char *settings_net_status(enum net_service service, int fetch)
                 else base_copy_z(c->line, sizeof c->line, !strcmp(state, "NeedsLogin") ? _("logged out  (Enter: log in with a QR code)") :
                                  !strcmp(state, "Stopped") ? _("stopped  (Enter: connect)") : state[0] ? state : _("starting (tailscaled is not answering yet)"));
             } else if (service == NET_CLASH) {
-                char version[64] = "", secret[64], buf[512];
+                char version[64], secret[64], buf[512];
                 static char *const argv[] = { "/usr/bin/curl", "--silent", "--max-time", "1", "--unix-socket",
                                               CLASH_STATE "/controller.sock", "http://localhost/version", NULL };
+                static const char *const panel_paths[] = { "ui", "ui/zashboard" };
                 settings_capture(buf, sizeof buf, argv);
                 struct json_object *root = jobj_parse_object(buf);
                 base_copy_z(version, sizeof version, jobj_str(root, "version", NULL));
                 if (root) json_object_put(root);
-                base_read_line(CLASH_STATE "/secret", secret, sizeof secret);
-                if (version[0]) snprintf(c->line, sizeof c->line, _("running %s; panel http://127.0.0.1:9090/ui (Edge), secret %s"), version, secret);
-                else snprintf(c->line, sizeof c->line, _("starting (or refused: %s/test.log)"), CLASH_STATE);
+                if (version[0]) {
+                    snprintf(c->line, sizeof c->line, _("running %s; dashboard files unavailable"), version);
+                    for (size_t i = 0; i < sizeof panel_paths / sizeof *panel_paths; i++) {
+                        struct stat index;
+                        snprintf(buf, sizeof buf, CLASH_STATE "/runtime/%s/index.html", panel_paths[i]);
+                        if (lstat(buf, &index) < 0 || !S_ISREG(index.st_mode) || !index.st_size) continue;
+                        base_read_line(CLASH_STATE "/secret", secret, sizeof secret);
+                        snprintf(c->line, sizeof c->line, _("running %s; panel http://127.0.0.1:9090/%s/, secret %s"),
+                                 version, panel_paths[i], secret);
+                        break;
+                    }
+                } else snprintf(c->line, sizeof c->line, _("starting (or refused: %s/test.log)"), CLASH_STATE);
             } else {
                 static char *const argv[] = { TOR_SERVICE, "--status", NULL };
                 settings_capture(c->line, sizeof c->line, argv);
@@ -5304,7 +5314,7 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_CL, .section = SS_CL, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "clash" },
     { .id = SR_CL_MODE, .section = SS_CL, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Clash proxy"), .flags = SF_IND },
     { .id = SR_CL_URL, .section = SS_CL, .kind = SK_FORM_OPEN, .label = N_("Clash subscription"), .flags = SF_IND, .hint = N_("Enter: type the subscription's URL"), .text = clash_host_text, .text_default = N_("not set (Enter)") },
-    { .id = SR_CL_STATUS, .text_arg = settings_net_status, .arg = NET_CLASH, .section = SS_CL, .kind = SK_READONLY_INFO, .label = N_("Clash status"), .flags = SF_IND, .hint = N_("The panel: open its address in Edge (on the network), with the secret shown.") },
+    { .id = SR_CL_STATUS, .text_arg = settings_net_status, .arg = NET_CLASH, .section = SS_CL, .kind = SK_READONLY_INFO, .label = N_("Clash status"), .flags = SF_IND, .hint = N_("If a panel address is shown, open it in a browser on this network and use the secret shown.") },
     { .id = SR_TR, .section = SS_TR, .kind = SK_SERVICE_COMPONENT, .view = SV_SWITCH, .module_id = "tor" },
     { .id = SR_TR_MODE, .section = SS_TR, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Tor for the whole system"), .flags = SF_IND },
     { .id = SR_TR_BRIDGES, .section = SS_TR, .kind = SK_FORM_OPEN, .label = N_("Tor bridges"), .enter = tor_add_bridge, .flags = SF_IND, .remove = tor_remove_bridges, .hint = N_("Enter: add a bridge line (bridges.torproject.org)   Delete: remove them all") },

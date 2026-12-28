@@ -347,6 +347,23 @@ def entry(fd, name):
     except FileNotFoundError:
         return None
 
+# Pin each inode before opening it for chmod/chown; the old tree was writable.
+def grant_access(parent, name):
+    with owned_fd(os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)) as pathfd:
+        info = os.fstat(pathfd)
+        directory = stat.S_ISDIR(info.st_mode)
+        if not (directory or stat.S_ISREG(info.st_mode)):
+            return  # Never change a symlink or special file.
+        if not directory and info.st_nlink != 1:
+            print(f"clash-client: leaving permissions unchanged on multiply linked state entry: {name}", file=sys.stderr)
+            return
+        with owned_fd(os.open(f"/proc/self/fd/{pathfd}", os.O_RDONLY | os.O_CLOEXEC)) as fd:
+            if directory:
+                for child in os.listdir(fd):
+                    grant_access(fd, child)
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, (stat.S_IMODE(info.st_mode) & 0o777) | (0o070 if directory else 0o060))
+
 try:
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with owned_fd(open_dir_nofollow(state)) as root:
@@ -376,8 +393,14 @@ try:
             for name in ("cache.db", "ui", "providers", "Country.mmdb", "GeoSite.dat", "GeoIP.dat", "ASN.mmdb"):
                 info = entry(root, name)
                 expected = stat.S_ISDIR if name in ("ui", "providers") else stat.S_ISREG
-                if info and expected(info.st_mode) and entry(runtime, name) is None:
-                    os.rename(name, name, src_dir_fd=root, dst_dir_fd=runtime)
+                if (current := entry(runtime, name)) is None:
+                    if info and expected(info.st_mode):
+                        grant_access(root, name)
+                        os.rename(name, name, src_dir_fd=root, dst_dir_fd=runtime)
+                elif current.st_uid == 0 and expected(current.st_mode):
+                    needed = 0o070 if stat.S_ISDIR(current.st_mode) else 0o060
+                    if current.st_gid != gid or current.st_mode & needed != needed:
+                        grant_access(runtime, name) # A previous version may already have moved it.
         # Settings still looks here; mihomo binds and unlinks only runtime/controller.sock.
         if entry(root, "controller.sock") is not None:
             os.unlink("controller.sock", dir_fd=root)

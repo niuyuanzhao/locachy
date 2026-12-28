@@ -293,22 +293,23 @@ int duress_matches(const char *secret)
 
 /* ---- LUKS2 partitions and their destruction ---- */
 
-int luks2_label(const char *dev, char *label, size_t size)
+int luks2_identity(const char *dev, char label[49], char uuid[41])
 {
-    uint8_t hdr[72]; /* bounded to the end of the label */
-    if (!label || size < 49) { errno = EINVAL; return -1; }
+    uint8_t hdr[208]; /* through the UUID in cryptsetup lib/luks2/luks2.h */
+    size_t bytes = uuid ? sizeof hdr : 72;
     int fd = open(dev, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n;
-    do n = pread(fd, hdr, sizeof hdr, 0); while (n < 0 && errno == EINTR);
+    do n = pread(fd, hdr, bytes, 0); while (n < 0 && errno == EINTR);
     base_close(fd);
     if (n < 0) return -1;
-    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) || hdr[6] != 0 || hdr[7] != 2) {
+    if (n != (ssize_t)bytes || memcmp(hdr, "LUKS\xba\xbe", 6) || hdr[6] != 0 || hdr[7] != 2) {
         errno = EINVAL;
         return -1;
     }
     memcpy(label, hdr + 24, 48);
     label[48] = '\0';
+    if (uuid) { memcpy(uuid, hdr + 168, 40); uuid[40] = '\0'; }
     return 0;
 }
 
@@ -397,7 +398,7 @@ static int each_luks(char paths[][160], int max, int destroy)
         if (e->d_name[0] == '.') continue;
         char dev[160], label[49];
         snprintf(dev, sizeof dev, "%s/%.64s", DURESS_DEV_DIR, e->d_name);
-        if (luks2_label(dev, label, sizeof label) < 0 ||
+        if (luks2_identity(dev, label, NULL) < 0 ||
             (strcmp(label, "locachy-crypt") && strcmp(label, "locachy-swap-crypt"))) continue;
         /* Count the match even if wiping failed: continue wiping other devices
          * and the boot keys. destroy_header reports the failed device. */

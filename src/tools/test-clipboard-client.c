@@ -1,6 +1,6 @@
 /* A deterministic data-control source/receiver for the isolated clipboard
  * tests. No real seat input or user clipboard is accessed.
- * test-clipboard-client source [--primary] [--slow|--hang] [--offer MIME]... LABEL
+ * test-clipboard-client source [--primary] [--slow|--hang|--large] [--offer MIME]... LABEL
  * test-clipboard-client read MIME [--primary]
  * --offer: offer only these types (up to 8) and answer only a request that
  * names one exactly, as a source comparing names case-sensitively does.
@@ -25,7 +25,7 @@ static struct wl_seat *seat;
 static struct ext_data_control_manager_v1 *manager;
 static struct ext_data_control_device_v1 *device;
 static struct ext_data_control_offer_v1 *selection[2];
-static int primary, slow, hang, cancelled;
+static int primary, slow, hang, large, cancelled;
 static const char *label;
 static int wait_pipe = -1;
 static const char *offers[8];
@@ -39,9 +39,12 @@ static void send_data(void *data, struct ext_data_control_source_v1 *s, const ch
     if (!offered) { fprintf(stderr, "refused %s\n", mime); close(fd); return; }
     if (hang) { wait_pipe = fd; return; }
     if (slow) usleep(400000);
-    char out[1024];
+    static char out[1024 * 1024];
     size_t n;
-    if (strcmp(mime, "image/png") == 0) {
+    if (large) {
+        n = sizeof out;
+        memset(out, 'x', n);
+    } else if (strcmp(mime, "image/png") == 0) {
         static const unsigned char png[] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 255 };
         memcpy(out, png, sizeof png); n = sizeof png;
     } else if (strcmp(mime, "text/html") == 0) {
@@ -97,6 +100,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--primary") == 0) primary = 1;
         else if (strcmp(argv[i], "--slow") == 0) slow = 1;
         else if (strcmp(argv[i], "--hang") == 0) hang = 1;
+        else if (strcmp(argv[i], "--large") == 0) large = 1;
         else if (strcmp(argv[i], "--offer") == 0 && i + 1 < argc) {
             if (noffers == (int)(sizeof offers / sizeof offers[0])) return 2;
             offers[noffers++] = argv[++i];

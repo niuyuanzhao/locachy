@@ -15907,8 +15907,13 @@ msgstr "已停止  (Enter: 连接)"
 
 #: progs/settings.c
 #, c-format
-msgid "running %s; panel http://127.0.0.1:9090/ui (Edge), secret %s"
-msgstr "正在运行 %s；面板 http://127.0.0.1:9090/ui (Edge)，密钥 %s"
+msgid "running %s; dashboard files unavailable"
+msgstr "正在运行 %s；未找到控制面板文件"
+
+#: progs/settings.c
+#, c-format
+msgid "running %s; panel http://127.0.0.1:9090/%s/, secret %s"
+msgstr "正在运行 %s；面板 http://127.0.0.1:9090/%s/，密钥 %s"
 
 #: progs/settings.c
 #, c-format
@@ -18130,8 +18135,9 @@ msgstr "Clash 状态"
 
 #: progs/settings.c
 msgid ""
-"The panel: open its address in Edge (on the network), with the secret shown."
-msgstr "管理面板：在（已联网的）Edge 中打开其地址，并输入所示密钥。"
+"If a panel address is shown, open it in a browser on this network and use "
+"the secret shown."
+msgstr "如果显示了面板地址，请在此网络的浏览器中打开它，并输入显示的密钥。"
 
 #: progs/settings.c
 msgid "Tor for the whole system"

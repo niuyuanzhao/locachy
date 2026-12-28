@@ -54,10 +54,9 @@ int base_sha256_stream(int in_fd, int out_fd, long long limit, long long *bytes,
 int duress_configured(void);            /* 1: a valid verifier is there */
 int duress_has_luks(void);              /* 1: a locachy-crypt or locachy-swap-crypt LUKS2 partition */
 int duress_luks_paths(char paths[][160], int max); /* their device paths; their count */
-/* The label of the LUKS2 header on dev (its magic, version 2 and the 48-byte
- * label at offset 24, read at once) into label (at least 49 bytes): 0, or -1
- * when dev has no LUKS2 header. Process 1 finds its partitions with it. */
-int luks2_label(const char *dev, char *label, size_t size);
+/* Read the label and optional UUID from one LUKS2 primary header; return -1
+ * for invalid or unreadable headers. Both outputs are NUL terminated. */
+int luks2_identity(const char *dev, char label[49], char uuid[41]);
 int duress_set(const char *secret);     /* 0, or -1 (too short, cannot write) */
 int duress_clear(void);                 /* 0, or -1 */
 int duress_matches(const char *secret); /* 1: it is the duress password */

@@ -644,7 +644,7 @@ static int check_boot_dev(const char *dev)
 {
     char label[49];
     if ((block_matches(dev, 1080, "\x53\xEF", 0) && block_matches(dev, 1144, "locachy-root", 1)) ||
-        (luks2_label(dev, label, sizeof label) == 0 && strcmp(label, "locachy-crypt") == 0)) {
+        (luks2_identity(dev, label, NULL) == 0 && strcmp(label, "locachy-crypt") == 0)) {
         boot_dev_ready = 1;
         return 1;
     }
@@ -718,29 +718,15 @@ static int boot_policy_get(const char *key, char *out, size_t size)
     return found;
 }
 
-static int luks2_uuid_matches(const char *dev, const char *want)
-{
-    if (!want[0]) return 1;
-    uint8_t hdr[208];
-    int fd = open(dev, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = pread(fd, hdr, sizeof hdr, 0);
-    close(fd);
-    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) != 0 || hdr[6] != 0 || hdr[7] != 2) return 0;
-    char uuid[41];
-    memcpy(uuid, hdr + 168, 40); /* LUKS2 binary header UUID at offset 168 (40 bytes, NUL-padded) */
-    uuid[40] = '\0';
-    return strcasecmp(uuid, want) == 0;
-}
-
 static int check_luks_dev(const char *dev)
 {
-    char label[49];
-    if (luks2_label(dev, label, sizeof label) != 0) return 0;
+    char label[49], uuid[41];
+    if (luks2_identity(dev, label, uuid) != 0) return 0;
     int root = !strcmp(label, "locachy-crypt");
     char *path = root ? luks_root_dev : luks_swap_dev;
     if ((!root && strcmp(label, "locachy-swap-crypt")) || path[0]) return 0;
-    if (luks2_uuid_matches(dev, root ? policy_root_luks_uuid : policy_swap_luks_uuid))
+    const char *want = root ? policy_root_luks_uuid : policy_swap_luks_uuid;
+    if (!want[0] || strcasecmp(uuid, want) == 0)
         snprintf(path, sizeof luks_root_dev, "%s", dev);
     else say("init: ignoring %s (%s): LUKS2 UUID does not match boot-policy", dev, label);
     return 0;

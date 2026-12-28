@@ -140,6 +140,22 @@ int main(int argc, char **argv)
     assert(argc == 2);
     known_answers();
     scratch = argv[1];
+    unsigned char identity[208] = "LUKS\xba\xbe\x00\x02";
+    memcpy(identity + 24, "boot", 4);
+    static const char expected_uuid[] = "01234567-89ab-cdef-0123-456789abcdef";
+    memcpy(identity + 168, expected_uuid, sizeof expected_uuid);
+    char header[512], label[49], uuid[41];
+    snprintf(header, sizeof header, "%s/identity", scratch);
+    put("identity", identity, sizeof identity);
+    assert(luks2_identity(header, label, uuid) == 0 && !strcmp(label, "boot") && !strcmp(uuid, expected_uuid));
+    put("identity", identity, sizeof identity - 1);
+    assert(luks2_identity(header, label, NULL) == 0 && !strcmp(label, "boot"));
+    assert(luks2_identity(header, label, uuid) == -1 && errno == EINVAL);
+    identity[7] = 1;
+    put("identity", identity, sizeof identity);
+    assert(luks2_identity(header, label, NULL) == -1 && errno == EINVAL);
+    puts("PASS LUKS2 label and UUID share validation; short and wrong-version headers are refused");
+
     /* No verifier: nothing matches, nothing is configured. */
     assert(!duress_configured() && !duress_matches("anything at all"));
     /* Too short: refused, nothing written. */

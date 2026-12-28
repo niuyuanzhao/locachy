@@ -131,6 +131,10 @@ export src out labwc
 
     r=$(ask key)
     check "[[ \$r == \"key ok=1 focused=1 serial=\"* ]]" "a key press gives the focused window a real keyboard serial" "$r"
+    start_source regular "$out/src-large.log" --large large
+    r=$(ask get)
+    check "[[ \$r == \"get status=0 size=1048576 \"*\" sealed=1 exact=1\" ]]" \
+        "a blocking source transfers the entire 1 MiB selection" "${r:0:100}"
     start_source regular "$out/src1.log" foreign
     want=$(hex "foreign 中文 🌍
 next line

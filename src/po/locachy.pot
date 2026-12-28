@@ -15817,7 +15817,12 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "running %s; panel http://127.0.0.1:9090/ui (Edge), secret %s"
+msgid "running %s; dashboard files unavailable"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "running %s; panel http://127.0.0.1:9090/%s/, secret %s"
 msgstr ""
 
 #: progs/settings.c
@@ -18025,7 +18030,8 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"The panel: open its address in Edge (on the network), with the secret shown."
+"If a panel address is shown, open it in a browser on this network and use "
+"the secret shown."
 msgstr ""
 
 #: progs/settings.c

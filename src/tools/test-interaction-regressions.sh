@@ -374,6 +374,7 @@ run tor-browser "$out/tor-browser"
 # The duress password's user side (locachy-duress) and the TPM 1.2 token of cryptsetup.
 build duress-user "$src/tools/test-duress-user.c"
 run duress-user "$out/duress-user"
+check duress sh "$src/tools/test-duress.sh" "$out/duress"
 if pkg-config --exists libcryptsetup json-c openssl; then
     mapfile -t token_cflags < <(pkg --cflags libcryptsetup json-c openssl)
     mapfile -t token_libs < <(pkg --libs libcryptsetup json-c openssl)

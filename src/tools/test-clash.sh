@@ -96,7 +96,8 @@ check "the first rules before theirs, at their indentation" \
 check "tun: auto-route, Tailscale's addresses left out" \
     "grep -q 'auto-route: true' $out/tun.yaml && grep -q '100.64.0.0/10' $out/tun.yaml"
 check "proxy mode: no tun" "[ \$(top tun $out/proxy.yaml) = 0 ] && grep -q '^mixed-port: 7890' $out/proxy.yaml"
-check "no floating external-ui-url auto-download" "! grep -q 'external-ui-url' $out/tun.yaml"
+# Mihomo itself tries its default download when external-ui is set and the UI is absent.
+check "the subscription cannot override the daemon's dashboard source" "! grep -q 'external-ui-url' $out/tun.yaml"
 check "tor=mihomo disables tun and mixed-port" \
     "cc --config $out/clash.yaml tun 0123secret mihomo >$out/front.yaml && [ \$(top tun $out/front.yaml) = 0 ] && [ \$(top mixed-port $out/front.yaml) = 0 ] && grep -q 'port: 7891' $out/front.yaml"
 
@@ -194,8 +195,15 @@ echo "file://$out/clash.yaml" >"$out/state/subscription"
 chmod 0770 "$out/state"
 ln -s "$out/protected" "$out/state/test.log"
 printf '%s\n' untouched >"$out/protected"
-mkdir -p "$out/state/ui"
+mkdir -p "$out/state/ui" "$out/state/providers" "$out/state/runtime"
+install -m 0600 /dev/null "$out/state/runtime/cache.db" # Already moved by an older release.
 printf '%s\n' dashboard >"$out/state/ui/index.html"
+printf '%s\n' legacy >"$out/state/providers/legacy.yaml"
+chmod 0700 "$out/state/providers"
+chmod 0600 "$out/state/providers/legacy.yaml"
+ln -s "$out/protected" "$out/state/providers/link"
+ln "$out/protected" "$out/state/providers/hardlink"
+chmod 0600 "$out/protected"
 rules() { ip -n "$ns" rule show | grep -c -E '^9[0-9]{3}:'; }
 up() { ip -n "$ns" link show mihomo >/dev/null 2>&1; }
 before=$(ip -n "$ns" rule show | wc -l)
@@ -205,6 +213,11 @@ for i in $(seq 60); do up && [ "$(rules)" -gt 0 ] && break; sleep 0.5; done
 check "running: its interface and rules ($(rules) rules)" "up && [ \$(rules) -gt 0 ]"
 check "legacy state sealed before root opens files; controller and dashboard stay reachable" \
     "[ \$(stat -c %a $out/state) = 750 ] && [ \$(stat -c %a $out/state/runtime) = 770 ] && [ \$(stat -c %a $out/state/config.yaml) = 640 ] && [ -S $out/state/controller.sock ] && grep -qx dashboard $out/state/runtime/ui/index.html && grep -qx untouched $out/protected && [ ! -L $out/state/test.log ]"
+check "the daemon can use a previously moved cache and migrate root-only providers without changing linked files" \
+    "setpriv --reuid=nobody --regid=2022 --clear-groups -- test -w $out/state/runtime/cache.db && \
+     setpriv --reuid=nobody --regid=2022 --clear-groups -- test -w $out/state/runtime/providers/legacy.yaml && \
+     setpriv --reuid=nobody --regid=2022 --clear-groups -- grep -qx legacy $out/state/runtime/providers/legacy.yaml && \
+     [ \$(stat -c %a $out/protected) = 600 ]"
 kill -TERM $svc
 wait $svc
 check "ended: interface and rules gone" "! up && [ \$(rules) = 0 ] && [ \$(ip -n $ns rule show | wc -l) = $before ]"

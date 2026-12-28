@@ -255,8 +255,21 @@ static void print_get(int primary, const char *mime)
     if (status == CLIPBOARD_OK) {
         int seals = fcntl(fd, F_GET_SEALS);
         unsigned char c;
-        printf(" sealed=%d data=", (seals & F_SEAL_WRITE) != 0);
-        while (read(fd, &c, 1) == 1) printf("%02x", c);
+        printf(" sealed=%d", (seals & F_SEAL_WRITE) != 0);
+        if (size < 65536) {
+            printf(" data=");
+            while (read(fd, &c, 1) == 1) printf("%02x", c);
+        } else {
+            char chunk[65536];
+            ssize_t n;
+            size_t bytes = 0;
+            int exact = 1;
+            while ((n = read(fd, chunk, sizeof chunk)) > 0) {
+                for (ssize_t i = 0; i < n; i++) exact &= chunk[i] == 'x';
+                bytes += (size_t)n;
+            }
+            printf(" exact=%d", exact && n == 0 && bytes == size);
+        }
         close(fd);
     }
     printf("\n");

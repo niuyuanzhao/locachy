@@ -320,7 +320,10 @@ static void fake_stdout(char *const argv[], char *buf, size_t size)
         snprintf(buf, size, "%s", fake_kernel_list);
         return;
     }
-    if (strcmp(argv[0], FACE_CAMERA_TOOL) == 0) {
+    if (!strcmp(argv[0], "/usr/bin/curl")) {
+        assert(!strcmp(argv[5], CLASH_STATE "/controller.sock") && !strcmp(argv[6], "http://localhost/version"));
+        snprintf(buf, size, "{\"version\":\"test-version\"}");
+    } else if (strcmp(argv[0], FACE_CAMERA_TOOL) == 0) {
         assert(argv[1] && !strcmp(argv[1], "list") && argv[2] == NULL);
         camera_commands++;
         snprintf(buf, size, "%s", camera_listing);
@@ -501,8 +504,8 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/%s", root, path + strlen(KEYMAP_TABLES) + 1);
     else if (strncmp(path, "/etc/vconsole.conf", 18) == 0)
         snprintf(out, size, "%s/vconsole.conf%s", root, path + 18);
-    else if (strcmp(path, CLASH_STATE "/subscription") == 0)
-        snprintf(out, size, "%s/subscription", root);
+    else if (strncmp(path, CLASH_STATE "/", sizeof CLASH_STATE) == 0)
+        snprintf(out, size, "%s%s", root, path + strlen(CLASH_STATE));
     else if (strcmp(path, LOCALE_DIR) == 0) /* the Language row: no catalog here, English only */
         snprintf(out, size, "%s/locale", root);
     else if (strcmp(path, RC_CONF) == 0)
@@ -5529,6 +5532,18 @@ int main(int argc, char **argv)
     rc_log[0] = '\0';
     fixture_commit(+1);
     assert(clash_on && !clash_proxy && !strcmp(net_last, "tor=- clash=tun") && !rc_log[0]);
+    snprintf(clash_host_text, sizeof clash_host_text, "test subscription");
+    const char *clash_status = settings_net_status(NET_CLASH, 1);
+    assert(strstr(clash_status, "test-version") && strstr(clash_status, "dashboard files unavailable") && !strstr(clash_status, "http://"));
+    char dashboard[1200];
+    snprintf(dashboard, sizeof dashboard, "%s/runtime/ui/zashboard", root);
+    assert(base_mkdir_p(dashboard, 0700) == 0);
+    file_text("runtime/ui/zashboard/index.html", "<!doctype html><title>Dashboard</title>\n");
+    net_cache[NET_CLASH].line[0] = '\0';
+    assert(strstr(settings_net_status(NET_CLASH, 1), "http://127.0.0.1:9090/ui/zashboard/"));
+    puts("PASS Clash status hides absent dashboard files and shows the installed dashboard address");
+    clash_host_text[0] = '\0';
+    net_cache[NET_CLASH].line[0] = '\0';
     fixture_commit(-1);
     assert(!clash_on && !strcmp(net_last, "tor=- clash=off") && !rc_log[0] && strstr(notice, "direct"));
     fixture_commit(+1);
