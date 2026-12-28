@@ -1191,14 +1191,15 @@ static void engine_stats(struct extdisplay_engine *e, const struct extdisplay_vi
 
 static void engine_says(struct extdisplay_views *v, struct extdisplay_engine *e, double now)
 {
-    char line[160];
+    char line[192];
     ssize_t n;
     while ((n = base_packet_recv(e->control, line, sizeof line - 1, NULL, 0, NULL, MSG_DONTWAIT)) > 0) {
         struct extdisplay_view_stats st = { .known = 1 };
         int end = 0;
         line[n] = '\0';
-        if (sscanf(line, "stats %u %u %u %u %15s %15s %llu %llu %d %d%n", &st.width, &st.height, &st.scale_milli, &st.fps,
-                   st.codec, st.backend, &st.pictures, &st.kbytes, &st.delay_ms, &st.on_gpu, &end) == 10 && !line[end])
+        if (sscanf(line, "stats %u %u %u %u %15s %15s %llu %llu %d %d%n %u %u%n", &st.width, &st.height, &st.scale_milli, &st.fps,
+                   st.codec, st.backend, &st.pictures, &st.kbytes, &st.delay_ms, &st.on_gpu, &end, &st.asked_width,
+                   &st.asked_height, &end) >= 10 && !line[end])
             engine_stats(e, &st, now);
         else if (!strcmp(line, "state locked") || !strcmp(line, "state shown")) e->locked = !strcmp(line, "state locked");
         else if (!strcmp(line, "state gaming")) v->why = N_("An exclusive gaming session has this computer.");

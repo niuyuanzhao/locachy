@@ -548,6 +548,52 @@ static void blockers_test(void)
     verdict(before, "blockers: jobs, the person's programs, SSH sessions and compute environments for a restart; only steps in flight for a re-exec");
 }
 
+/* Home on replaced files: nobody closes it, so process 1 starts it again, but not under a person's eyes here. */
+static void home_test(void)
+{
+    int before = failed;
+    frames_setup();
+    const struct frame was = home;
+    memset(&upd, 0, sizeof upd);
+    upd.jobs_running = upd.watch = -1;
+    rooted = 1;
+    mkdir(CGROUP, 0755);
+    mkdir(CGROUP "/p0", 0755);
+    put(CGROUP "/p0/cgroup.events", "populated 1\nfrozen 0\n");
+    const struct { uint32_t screens; double release; const char *apply; int stopped; } cases[] = {
+        { 1, 0, "all", 0 },            /* on this computer's screen */
+        { 0, 1, "all", 0 },            /* it is letting go of one */
+        { 0, 0, "off", 0 },            /* updates do not take effect by themselves */
+        { 0, 0, "all", 1 },            /* behind another program */
+        { VIEW_BIT, 0, "services", 1 }, /* on a view's screen alone */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int status = 0;
+        home = was;
+        if ((home.pid = fork()) == 0) for (;;) pause();
+        home.screens = cases[i].screens;
+        home.release_deadline = cases[i].release;
+        snprintf(update_apply, sizeof update_apply, "%s", cases[i].apply);
+        upd.state = UPDATE_SERVICES;
+        upd.nprograms = 1;
+        snprintf(upd.programs[0].name, sizeof upd.programs[0].name, "home");
+        snprintf(upd.programs[0].cgroup, sizeof upd.programs[0].cgroup, "%s", home.cgroup);
+        upd.dirty = 1;
+        update_tick(base_monotonic_ms());
+        CHECK((home.stop_deadline > 0) == cases[i].stopped);
+        CHECK(upd.nprograms == 1);
+        if (home.stop_deadline <= 0) kill(home.pid, SIGKILL);
+        CHECK(waitpid(home.pid, &status, 0) == home.pid && WIFSIGNALED(status) &&
+              WTERMSIG(status) == (cases[i].stopped ? SIGTERM : SIGKILL));
+    }
+    put(CGROUP "/p0/cgroup.events", "populated 0\nfrozen 0\n"); /* the old one has gone */
+    upd.dirty = 1;
+    update_tick(base_monotonic_ms());
+    CHECK(!upd.nprograms && upd.state == UPDATE_IDLE);
+    snprintf(update_apply, sizeof update_apply, "all");
+    verdict(before, "a home on replaced files starts again by itself once no screen here shows it");
+}
+
 static void scan_test(void)
 {
     int before = failed;
@@ -741,6 +787,7 @@ int main(int argc, char **argv)
     check_test();
     state_file_test();
     blockers_test();
+    home_test();
     scan_test();
     method_test();
     previous_test();

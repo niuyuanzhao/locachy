@@ -1028,6 +1028,9 @@ static int view_draw(int row, int cols)
         const struct extdisplay_view_stats *v = &e->stats;
         /* TRANSLATORS: the picture's pixels, wide and high, and its scale in per cent. */
         snprintf(text[SIZE], sizeof text[SIZE], _("%u x %u at %u%%"), v->width, v->height, (v->scale_milli + 5) / 10);
+        /* TRANSLATORS: the window's pixels on the other computer; the picture is smaller. */
+        if (v->asked_width) snprintf(text[SIZE] + strlen(text[SIZE]), sizeof text[SIZE] - strlen(text[SIZE]),
+                                     _(" (%u x %u is more than this computer encodes)"), v->asked_width, v->asked_height);
         /* TRANSLATORS: pictures sent a second, and how many both computers agreed on at most. */
         if (e->pictures_s >= 0) snprintf(text[PICTURES], sizeof text[PICTURES], _("%.0f a second (at most %u)"), e->pictures_s, v->fps);
         else snprintf(text[PICTURES], sizeof text[PICTURES], _("not known yet (at most %u a second)"), v->fps);

@@ -5164,6 +5164,12 @@ msgstr "还不知道"
 msgid "%u x %u at %u%%"
 msgstr "%u x %u，缩放 %u%%"
 
+#. TRANSLATORS: the window's pixels on the other computer; the picture is smaller.
+#: progs/extdisplay.c
+#, c-format
+msgid " (%u x %u is more than this computer encodes)"
+msgstr "（窗口有 %u x %u，超过本机能编码的大小）"
+
 #. TRANSLATORS: pictures sent a second, and how many both computers agreed on at most.
 #: progs/extdisplay.c
 #, c-format

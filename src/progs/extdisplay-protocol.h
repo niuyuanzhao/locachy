@@ -74,6 +74,12 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
                               EXTDISPLAY_INPUT_SCREEN_STATE)
 
+/* Sizes, to a viewer only: a hello with "displayConfig":true is answered with it in
+ * welcome, and there with "maxEncodeWide" and "maxEncodeHigh" (EXTDISPLAY_DIM_MIN to
+ * _MAX), known because the encoder is open by then: every window within them gets a
+ * picture pixel for pixel. A larger one gets a smaller picture of its shape, the
+ * nearest size and then the next even one below, and the scale that goes with it. */
+
 /* Sound, to a viewer only: hello lists its formats in "audio", welcome names the
  * one taken. A message begins with these four bytes, then the position of its
  * first sample (uint32 big-endian, frames, wraps), then the samples. It is

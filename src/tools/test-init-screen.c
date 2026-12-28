@@ -314,6 +314,7 @@ int apps_request(const char *action, const char *name, const char *target, char 
     snprintf(why, size, "%s", app_action_result == 0 ? "accepted" : "none");
     return app_action_result;
 }
+static int app_display, app_watch_changes, app_watch_opens, app_watch_fail;
 static int seat_window_runs, seat_window_opens, seat_window_refused; /* a gaming session's window on the shared display */
 int apps_window_runs(unsigned flags) { assert(flags == BASE_NATIVE_SEAT); return seat_window_runs; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
@@ -323,9 +324,9 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
     assert(!*target);
     seat_window_opens++;
     seat_window_runs = 1;
+    app_display = APPS_DISPLAY_ACTIVE;
     return 0;
 }
-static int app_display, app_watch_changes, app_watch_opens, app_watch_fail;
 void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_display_watch_open(void)
@@ -413,6 +414,7 @@ static void reset(int screens, int keyboards, int devices)
         power_fds[i] = -1;
     }
     power_subscribed = display_holds = holds_ready = view_active = 0;
+    view_last.task = NULL;
     base_close(view.memfd);
     base_close(view.event);
     view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
@@ -2593,8 +2595,28 @@ static void view_moves_test(void)
     says(holder, 0, "view-screen off");
     if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     assert(places[0].task == &tasks[0] && panel->nkbd == 1 && term->frozen && place_find(PLACE_TASK, &tasks[2]) < 0 && strstr(said, "term waits"));
-    leaves(holder, 0);
     puts("PASS the panel keeps its screen when the view ends; what was open there waits, as home shows it");
+
+    /* The other computer is back: so is what was open there, the desktop as well; not what has ended or is open here. */
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(term->screens == VIEW_BIT && !term->frozen && focused() == term && places[0].task == &tasks[0] && panel->screens == 1);
+    app_display = APPS_DISPLAY_ACTIVE;
+    assert(do_open(-1, desktop_argv) == 0 && display_front == &tasks[1]);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    assert(!display_front && panel->nkbd == 1);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(display_front == &tasks[1] && sh->screens == VIEW_BIT && panel->screens == 1);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    view_last.pid++; /* another program has its place */
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    assert(!display_front && home.screens == VIEW_BIT);
+    says(holder, 0, "view-screen off");
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    app_display = APPS_DISPLAY_STOPPED;
+    leaves(holder, 0);
+    puts("PASS the next view begins with what the last one had in front");
 
     /* Two screens here: a program that was not in use stays on its own, and home is in the view alone. */
     holder = sending(2, &panel, &sh, &term);
@@ -2641,6 +2663,20 @@ static void view_desktop_test(void)
     hears(holder, "front host");
     holding = NULL;
     puts("PASS the desktop is in front in the view by its input devices alone, beside another computer's picture here");
+
+    /* Opened for a program, it goes home with the last one, and when they wait frozen; its session goes on for the view. */
+    for (int i = 0; i < 2; i++) {
+        assert(do_open(-1, desktop_argv) == 0);
+        hears(holder, "front desktop");
+        app_display = APPS_DISPLAY_ACTIVE;
+        assert(sync_display(1) == 0 && display_front == &tasks[1] && sh->screens == VIEW_BIT);
+        app_display = i ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
+        assert(sync_display(1) == 1 && !display_front && in_view(&home, panel, lessee));
+        assert(sync_display(0) == 0 && tasks[1].depth == 1 && !sh->frozen && sh->stop_deadline <= 0);
+        hears(holder, "front host");
+    }
+    app_display = APPS_DISPLAY_STOPPED;
+    puts("PASS with nothing open any more the view goes home, as a screen here does");
 
     assert(do_open(-1, desktop_argv) == 0);
     hears(holder, "front desktop");
@@ -2823,22 +2859,28 @@ static void view_gaming_test(void)
     lock_after = blank_after = 2;
     active_at = blank_active_at = base_monotonic_ms() - 2500;
     assert(view_in_use() && idle_lock_at() < 0 && idle_blank_at() < 0);
-    seat_window_runs = 0; /* it has ended */
-    assert(!view_in_use() && idle_lock_at() >= 0 && sync_display(0) == 0);
+    assert(sync_display(1) == 0 && display_front == &tasks[1]);
+    tell(sh, (const char *const[]){ "home", NULL });
+    hears(holder, "front host");
+    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 2); /* raised */
+    hears(holder, "front gaming");
+    seat_window_runs = 0; /* it has ended, with nothing else open */
+    app_display = APPS_DISPLAY_STOPPED;
+    assert(!view_in_use() && idle_lock_at() >= 0 && sync_display(1) == 1 && !display_front && home.screens == VIEW_BIT);
     lock_after = 600;
     blank_after = 0;
     hears(holder, "front desktop");
-    puts("PASS a gaming session opened in a view is a window of the shared display, once what it excludes has ended; the view stays");
+    hears(holder, "front host");
+    puts("PASS a gaming session opened in a view is a window of the shared display, once what it excludes has ended; home follows it");
 
     seat_window_runs = 1;
-    tell(sh, (const char *const[]){ "home", NULL });
-    hears(holder, "front host");
+    app_display = APPS_DISPLAY_ACTIVE;
     says(holder, 0, "view-screen off");
     if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     leaves(holder, 0);
     go_home(0);
     log_[0] = 0;
-    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 2 && display_front == &tasks[1] && sh->screens == 1);
+    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 3 && display_front == &tasks[1] && sh->screens == 1);
     puts("PASS its window outlives the view: opened again it is raised, on this computer's screens");
 
     holder = sending(1, &panel, &sh, &term);

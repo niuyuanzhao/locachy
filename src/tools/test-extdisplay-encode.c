@@ -2,13 +2,15 @@
  * The extended display's encoder (progs/extdisplay-encode.c, included here for
  * its OpenGL ES): each picture is given, taken, decoded with the receiver's
  * decoder and looked at. In software everywhere; on every GPU of this machine
- * from dma-bufs, by its own encoder and read back by the CPU. Lines with SKIP say
- * what this machine does not have.
+ * from dma-bufs, by its own encoder and read back by the CPU, and from memory by
+ * its encoder, which has to convert it. Lines with SKIP say what this machine does
+ * not have.
  *
  *   test-extdisplay-encode            all of it. EXTDISPLAY_ZERO_COPY=1: a GPU whose
  *                                     encoder does not take its dma-bufs is a failure
  *   test-extdisplay-encode --time W H FPS
- *                                     how long a HEVC picture takes, on each GPU
+ *                                     how long a HEVC picture takes, on each GPU, and
+ *                                     what it costs the processor
  */
 #include "../progs/extdisplay-encode.c"
 #include "extdisplay-decode.h"
@@ -21,7 +23,7 @@
 
 enum { WIDTH = 320, HEIGHT = 240, STRIDE = WIDTH + 16, FPS = 30, FRAMES = 5, FORCED = 3 };
 static const struct extdisplay_encode_cfg fixture = {
-    .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = FPS, .software_only = 1,
+    .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = FPS, .software = 1,
 };
 static const char *const codec_names[] = { [EXTDISPLAY_CODEC_H264] = "H.264", [EXTDISPLAY_CODEC_HEVC] = "HEVC" };
 
@@ -163,37 +165,43 @@ done:
     return 0;
 }
 
+static int refused(struct extdisplay_encode_cfg cfg, struct extdisplay_encoder **enc, char *err, size_t size)
+{
+    return extdisplay_encode_open(&cfg, enc, err, size) == -1 && !*enc && err[0];
+}
+
 static int input_guards(void)
 {
     static const struct extdisplay_encode_cfg invalid[] = {
-        { .codec = EXTDISPLAY_CODEC_H264, .width = 0, .height = HEIGHT, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = 0, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = EXTDISPLAY_DIM_MAX + 2, .height = HEIGHT, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = 63, .height = HEIGHT, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = 65, .height = HEIGHT, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = 0, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = EXTDISPLAY_FPS_MAX + 1, .software_only = 1 },
-        { .codec = (enum extdisplay_codec)999, .width = WIDTH, .height = HEIGHT, .fps = FPS, .software_only = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = 0, .height = HEIGHT, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = 0, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = EXTDISPLAY_DIM_MAX + 2, .height = HEIGHT, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = 63, .height = HEIGHT, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = 65, .height = HEIGHT, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = 0, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = WIDTH, .height = HEIGHT, .fps = EXTDISPLAY_FPS_MAX + 1, .software = 1 },
+        { .codec = (enum extdisplay_codec)999, .width = WIDTH, .height = HEIGHT, .fps = FPS, .software = 1 },
         /* Above level 5.2: a picture of too many blocks, and too many blocks a second. */
-        { .codec = EXTDISPLAY_CODEC_H264, .width = 5120, .height = 2880, .fps = FPS, .software_only = 1 },
-        { .codec = EXTDISPLAY_CODEC_H264, .width = 3840, .height = 2160, .fps = 120, .software_only = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = 5120, .height = 2880, .fps = FPS, .software = 1 },
+        { .codec = EXTDISPLAY_CODEC_H264, .width = 3840, .height = 2160, .fps = 120, .software = 1 },
     };
     char err[256];
     struct extdisplay_encoder *enc = NULL;
+    struct extdisplay_encode_cfg cfg = fixture;
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
-        if (extdisplay_encode_open(&invalid[i], &enc, err, sizeof err) != -1 || enc || !err[0]) {
+        if (!refused(invalid[i], &enc, err, sizeof err)) {
             fprintf(stderr, "FAIL invalid input guards: configuration %zu was not rejected with a reason\n", i);
             extdisplay_encode_close(enc);
             return 1;
         }
     }
     if (extdisplay_encode_open(NULL, &enc, err, sizeof err) != -1 || enc || !err[0] ||
-        extdisplay_encode_open(&fixture, NULL, err, sizeof err) != -1 || !err[0]) {
+        extdisplay_encode_open(&cfg, NULL, err, sizeof err) != -1 || !err[0]) {
         fprintf(stderr, "FAIL invalid input guards: missing configuration or output was accepted\n");
         extdisplay_encode_close(enc);
         return 1;
     }
-    if (extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) {
+    if (extdisplay_encode_open(&cfg, &enc, err, sizeof err) < 0) {
         fprintf(stderr, "FAIL invalid input guards: cannot open encoder: %s\n", err);
         return 1;
     }
@@ -232,11 +240,12 @@ static int endings(void)
     static const uint32_t px[HEIGHT * STRIDE + 4];
     const struct extdisplay_picture picture = { .w = WIDTH, .h = HEIGHT, .px = px, .stride_px = STRIDE };
     struct extdisplay_encoder *enc = NULL;
+    struct extdisplay_encode_cfg cfg = fixture;
     struct extdisplay_packet packet;
     const char *why = NULL;
     char err[256];
     for (int waits = 0; waits < 2 && !why; waits++) {
-        if (extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) why = err;
+        if (extdisplay_encode_open(&cfg, &enc, err, sizeof err) < 0) why = err;
         else if (extdisplay_encode_submit(enc, &picture, 0, 1) != 1 || (waits && !readable(enc, 20000)))
             why = "no picture was under way";
         extdisplay_encode_close(enc);
@@ -246,7 +255,7 @@ static int endings(void)
     int file = memfd_create("not-a-dma-buf", MFD_CLOEXEC);
     const struct wl_dmabuf nowhere = { .w = WIDTH, .h = HEIGHT, .format = DRM_FORMAT_XRGB8888, .planes = 1, .fd = { file },
                                        .pitch = { WIDTH * 4 }, .serial = 1 };
-    if (!why && extdisplay_encode_open(&fixture, &enc, err, sizeof err) < 0) why = err;
+    if (!why && extdisplay_encode_open(&cfg, &enc, err, sizeof err) < 0) why = err;
     if (!why) {
         if (extdisplay_encode_submit(enc, &(struct extdisplay_picture){ .w = WIDTH, .h = HEIGHT, .dma = &nowhere }, 0, 1) != 1 ||
             !readable(enc, 20000)) why = "a failure does not make the descriptor readable";
@@ -261,6 +270,34 @@ static int endings(void)
     }
     puts("PASS a picture that cannot be read: the encoder says so, until it is closed");
     return 0;
+}
+
+/* A picture that a program draws on: left, with an empty packet, while it does, and in the stream
+ * once it is whole. The keyframe is the first that is. */
+static int drawn_on(void)
+{
+    static const uint32_t px[HEIGHT * STRIDE + 4];
+    static struct view_screen_header screen;
+    const struct extdisplay_picture picture = { .w = WIDTH, .h = HEIGHT, .px = px, .stride_px = STRIDE, .screen = &screen };
+    struct extdisplay_encoder *enc = NULL;
+    struct extdisplay_encode_cfg cfg = fixture;
+    struct extdisplay_packet packet;
+    const char *why = NULL;
+    char err[256];
+    if (extdisplay_encode_open(&cfg, &enc, err, sizeof err) < 0) why = err;
+    for (int n = 0; n < 4 && !why; n++) {
+        const int drawing = n % 2 == 0;
+        if (drawing) view_screen_begin(&screen);
+        else view_screen_end(&screen);
+        if (extdisplay_encode_submit(enc, &picture, 0, (uint64_t)n) != 1 || !readable(enc, 20000) ||
+            extdisplay_encode_take(enc, &packet) != 1 || packet.tag != (uint64_t)n) why = "no packet of the picture came";
+        else if (drawing != !packet.len) why = drawing ? "a picture that was being drawn is in the stream" : "a whole picture is not in the stream";
+        else if (!drawing && packet.key != (n == 1)) why = "the first whole picture, and it alone, is no keyframe";
+    }
+    extdisplay_encode_close(enc);
+    if (why) fprintf(stderr, "FAIL a picture that is drawn on: %s\n", why);
+    else puts("PASS a picture that is drawn on is left, and the next whole one begins the stream");
+    return why != NULL;
 }
 
 /* An encoder and the receiver's decoder, for pictures that must show the patches
@@ -278,11 +315,11 @@ static int run_open(struct run *run, const struct extdisplay_encode_cfg *cfg, in
 {
     *run = (struct run){ .cfg = *cfg };
     av_log_set_level(AV_LOG_WARNING); /* why something is not used */
-    int backend = extdisplay_encode_open(cfg, &run->enc, err, size);
+    int backend = extdisplay_encode_open(&run->cfg, &run->enc, err, size);
     if (backend < 0 || !decode) return backend;
-    run->dec = extdisplay_decoder_open(cfg->codec, cfg->width, cfg->height);
+    run->dec = extdisplay_decoder_open(run->cfg.codec, run->cfg.width, run->cfg.height);
     av_log_set_level(AV_LOG_WARNING); /* the decoder turned it off */
-    run->decoded = malloc((size_t)cfg->width * cfg->height * 4);
+    run->decoded = malloc((size_t)run->cfg.width * run->cfg.height * 4);
     if (run->dec && run->decoded) return backend;
     snprintf(err, size, "no decoder");
     return -1;
@@ -444,13 +481,19 @@ static int gpu_case(struct gpu *gpu, enum extdisplay_codec codec, int software, 
     struct extdisplay_encode_cfg cfg = fixture;
     cfg.codec = codec;
     cfg.device = gpu->device;
-    cfg.software_only = software;
+    cfg.software = software;
     struct run run;
     char err[256], what[128];
     snprintf(what, sizeof what, "%s, %s of a %dx%d dma-buf arranged as 0x%llx", gpu->node, codec_names[codec], w, h,
              (unsigned long long)gpu->buffers[0].modifier);
     const char *why = NULL;
     int backend = run_open(&run, &cfg, 1, err, sizeof err), direct = 0;
+    const char *must = getenv("EXTDISPLAY_ZERO_COPY");
+    if (backend < 0 && !software && !(must && *must == '1')) {
+        printf("SKIP %s: %s\n", what, err);
+        run_close(&run);
+        return 0;
+    }
     if (backend < 0) why = err;
     for (int n = 0; n < 6 && !why; n++) {
         const struct wl_dmabuf *d = &gpu->buffers[n % DMA_BUFFERS];
@@ -460,13 +503,83 @@ static int gpu_case(struct gpu *gpu, enum extdisplay_codec codec, int software, 
         direct += extdisplay_encode_zero_copy(run.enc);
     }
     run_close(&run);
-    const char *must = getenv("EXTDISPLAY_ZERO_COPY");
     if (!why && !software && must && *must == '1' && gpu->taken && direct != 6) why = "the CPU touched pictures";
     if (!why && !gpu->taken && direct) why = "its encoder read what it says it does not take";
     if (why) fprintf(stderr, "FAIL %s: %s\n", what, why);
     else printf("PASS %s by %s: every patch has its colour; %s\n", what, extdisplay_enc_names[backend],
                 direct == 6 ? "the CPU touched no picture" : "the CPU read the pictures back");
     return why != NULL;
+}
+
+/* Pictures in memory by a GPU's encoder: it converts them, with the software encoder's colours, and one larger
+ * than it encodes becomes as large as it does, not the CPU's work. The memory: a program's own, a screen's that is
+ * shared (view-screen.h), or one that the GPU may not map. */
+enum memory_kind { MEMORY_OWN, MEMORY_SHARED, MEMORY_READ_ONLY };
+static int gpu_memory(struct gpu *gpu, enum extdisplay_codec codec, int w, int h, enum memory_kind kind)
+{
+    static const char *const kinds[] = { "its own memory", "shared memory", "read-only memory" };
+    struct extdisplay_encode_cfg cfg = { .codec = codec, .width = (uint32_t)w, .height = (uint32_t)h, .fps = FPS, .device = gpu->device };
+    struct run run;
+    char err[256], what[128];
+    snprintf(what, sizeof what, "%s, %s of %dx%d in %s", gpu->node, codec_names[codec], w, h, kinds[kind]);
+    const char *why = NULL, *must = getenv("EXTDISPLAY_ZERO_COPY");
+    const int backend = run_open(&run, &cfg, 1, err, sizeof err);
+    if (backend < 0 && !(must && *must == '1')) {
+        printf("SKIP %s: %s\n", what, err);
+        run_close(&run);
+        return 0;
+    }
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), size = ((size_t)w * (size_t)h * 4 + 16 + page - 1) / page * page;
+    const int file = memfd_create("picture", MFD_CLOEXEC);
+    uint32_t most_w = 0, most_h = 0, *to = file < 0 || ftruncate(file, (off_t)size) < 0 ? MAP_FAILED :
+        mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    uint32_t *px = to == MAP_FAILED ? NULL : kind == MEMORY_OWN ? malloc(size) : kind == MEMORY_SHARED ? to :
+        mmap(NULL, size, PROT_READ, MAP_SHARED, file, 0);
+    if (backend < 0) why = err;
+    else if (!px || px == MAP_FAILED) why = "no memory";
+    else {
+        extdisplay_encode_most(&run.cfg, &most_w, &most_h);
+        const double skew = (double)run.cfg.width / w - (double)run.cfg.height / h;
+        const int fits = (uint32_t)w <= most_w && (uint32_t)h <= most_h;
+        if (backend == EXTDISPLAY_ENC_SW) why = "the CPU encodes";
+        else if (!run.cfg.max_width || !run.cfg.max_height) why = "the GPU's limits are not known";
+        else if (fits ? run.cfg.width != (uint32_t)w || run.cfg.height != (uint32_t)h :
+                 run.cfg.width > run.cfg.max_width || run.cfg.height > run.cfg.max_height || skew > 0.002 || skew < -0.002)
+            why = "it is not made to the size that there is room for";
+    }
+    int file2 = -1;
+    for (int n = 0; n < 3 && !why; n++) {
+        run.patches.turn[n]++;
+        /* The last from other memory at the same place, as after a new screen of the same size. */
+        if (n == 2 && kind == MEMORY_SHARED && ((file2 = memfd_create("picture", MFD_CLOEXEC)) < 0 || ftruncate(file2, (off_t)size) < 0 ||
+                                                mmap(to, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file2, 0) != to)) why = "no memory";
+        if (why) break;
+        patches_paint(&run.patches, kind == MEMORY_OWN ? px : to, w, h, w);
+        why = run_picture(&run, &(struct extdisplay_picture){ .w = w, .h = h, .px = px, .stride_px = w }, n, what);
+        if (!why && !run.enc->gpu[IN_MEMORY]) why = "the CPU converts";
+        /* Not from malloc's memory, which begins anywhere; NVENC gets a copy. */
+        if (!why && kind == MEMORY_SHARED && backend == EXTDISPLAY_ENC_VAAPI && !extdisplay_encode_zero_copy(run.enc))
+            why = "the GPU does not read the memory itself";
+    }
+    if (why) fprintf(stderr, "FAIL %s: %s\n", what, why);
+    else printf("PASS %s by %s: %ux%u (it takes %ux%u at most), converted by the GPU, every patch has its colour\n", what,
+                extdisplay_enc_names[backend], run.cfg.width, run.cfg.height, run.cfg.max_width, run.cfg.max_height);
+    run_close(&run);
+    if (px && px != MAP_FAILED && px != to) {
+        if (kind == MEMORY_OWN) free(px);
+        else munmap(px, size);
+    }
+    if (to != MAP_FAILED) munmap(to, size);
+    base_close(file);
+    base_close(file2);
+    return why != NULL;
+}
+
+static double processor_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 
 static int by_time(const void *a, const void *b)
@@ -491,22 +604,26 @@ static int gpu_time(struct gpu *gpu, const struct extdisplay_encode_cfg *asked)
         int backend = run_open(&run, &cfg, 0, err, sizeof err);
         if (backend < 0) why = err;
         run.us = us;
+        double spent = 0;
         for (int n = 0; n < PICTURES && !why; n++) {
             const struct wl_dmabuf *d = &gpu->buffers[n % DMA_BUFFERS];
             run.patches.turn[n % PATCHES]++;
             if (memory) patches_paint(&run.patches, px, w, h, w);
             else gpu_paint(gpu, d, &run.patches);
+            spent -= processor_ms();
             why = run_picture(&run, &(struct extdisplay_picture){ .w = w, .h = h, .px = memory ? px : NULL, .stride_px = w,
                                                                  .dma = memory ? NULL : d }, n, gpu->node);
+            spent += processor_ms();
         }
         const int direct = extdisplay_encode_zero_copy(run.enc);
         run_close(&run);
         qsort(us, PICTURES, sizeof us[0], by_time);
         if (why) fprintf(stderr, "FAIL %s: %s\n", gpu->node, why);
-        else printf("TIME %s, %dx%d at %u a second, from %s, by %s%s: median %.1f ms, 95 of 100 within %.1f ms, worst %.1f ms\n",
+        else printf("TIME %s, %dx%d at %u a second, from %s, by %s%s: median %.1f ms, 95 of 100 within %.1f ms, worst %.1f ms; "
+                    "%.1f ms of the processor's a picture\n",
                     gpu->node, w, h, cfg.fps, memory ? "memory" : "a dma-buf", extdisplay_enc_names[backend],
                     memory ? "" : direct ? " without the CPU" : " through the CPU", (double)us[PICTURES / 2] / 1000,
-                    (double)us[PICTURES * 95 / 100] / 1000, (double)us[PICTURES - 1] / 1000);
+                    (double)us[PICTURES * 95 / 100] / 1000, (double)us[PICTURES - 1] / 1000, spent / PICTURES);
         failed |= why != NULL;
     }
     free(px);
@@ -545,6 +662,13 @@ static int gpus(const struct extdisplay_encode_cfg *timed)
             made += !none && (!timed || gpu.taken);
             gpu_buffers_close(&gpu);
         }
+        if (!timed) {
+            failed |= gpu_memory(&gpu, EXTDISPLAY_CODEC_H264, WIDTH, HEIGHT, MEMORY_OWN);
+            failed |= gpu_memory(&gpu, EXTDISPLAY_CODEC_H264, 1284, 722, MEMORY_SHARED);
+            failed |= gpu_memory(&gpu, EXTDISPLAY_CODEC_HEVC, 1000, 700, MEMORY_SHARED);
+            failed |= gpu_memory(&gpu, EXTDISPLAY_CODEC_HEVC, 1282, 720, MEMORY_READ_ONLY);
+            failed |= gpu_memory(&gpu, EXTDISPLAY_CODEC_HEVC, 6016, 3268, MEMORY_SHARED);
+        }
         if (!made) printf("SKIP %s: no dma-buf to encode: %s\n", gpu.node, why ? why : "its encoder takes none");
         if (gpu.gl.context) {
             eglMakeCurrent(gpu.gl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -581,6 +705,32 @@ static int limits(void)
         fprintf(stderr, "FAIL codec limits: case %zu became %ux%u at %u, %u kb/s\n", i, cfg.width, cfg.height, cfg.fps, kbps);
         failed = 1;
     }
+    /* A GPU's own limits, as a viewer applies them that was told; and the largest window for each. */
+    static const struct { enum extdisplay_codec codec; uint32_t max[2], ask[2], fit[2], most[2]; } hardware[] = {
+        { EXTDISPLAY_CODEC_HEVC, { 4096, 4096 }, { 6016, 3268 }, { 4096, 2224 }, { 4096, 4096 } },
+        { EXTDISPLAY_CODEC_HEVC, { 4096, 4096 }, { 2560, 1600 }, { 2560, 1600 }, { 4096, 4096 } },
+        { EXTDISPLAY_CODEC_HEVC, { 4096, 2304 }, { 2160, 3840 }, { 1296, 2304 }, { 4096, 2304 } },
+        { EXTDISPLAY_CODEC_H264, { 4096, 4096 }, { 2304, 4096 }, { 2304, 4096 }, { 4096, 2304 } },
+        { EXTDISPLAY_CODEC_H264, { 1920, 1088 }, { 2560, 1440 }, { 1920, 1080 }, { 1920, 1088 } },
+        { EXTDISPLAY_CODEC_HEVC, { INT_MAX, INT_MAX }, { 7680, 4320 }, { 7680, 4320 }, { 8192, 4352 } },
+        { EXTDISPLAY_CODEC_HEVC, { 0, 0 }, { 7680, 4320 }, { 7680, 4320 }, { 8192, 4352 } },
+        { EXTDISPLAY_CODEC_H264, { 0, 0 }, { 1920, 1080 }, { 1920, 1080 }, { 4096, 2304 } },
+    };
+    for (size_t i = 0; i < sizeof hardware / sizeof hardware[0]; i++) {
+        struct extdisplay_encode_cfg cfg = { .codec = hardware[i].codec, .width = hardware[i].ask[0], .height = hardware[i].ask[1],
+                                             .fps = 30, .max_width = hardware[i].max[0], .max_height = hardware[i].max[1] }, whole = cfg;
+        uint32_t w, h;
+        extdisplay_encode_fit(&cfg);
+        extdisplay_encode_most(&cfg, &w, &h);
+        whole.width = w;
+        whole.height = h;
+        extdisplay_encode_fit(&whole);
+        if (cfg.width == hardware[i].fit[0] && cfg.height == hardware[i].fit[1] && w == hardware[i].most[0] && h == hardware[i].most[1] &&
+            whole.width == w && whole.height == h) continue;
+        fprintf(stderr, "FAIL codec limits: a GPU of %ux%u makes %ux%u of %ux%u, and takes %ux%u at most\n", hardware[i].max[0],
+                hardware[i].max[1], cfg.width, cfg.height, hardware[i].ask[0], hardware[i].ask[1], w, h);
+        failed = 1;
+    }
     /* What does not fit is made smaller in its own proportions, and by no more than it has to. */
     static const uint32_t large[][2] = { { 5120, 2880 }, { 8192, 8192 }, { 3000, 8192 }, { UINT32_MAX, UINT32_MAX } };
     for (size_t i = 0; i < sizeof large / sizeof large[0]; i++) {
@@ -595,7 +745,7 @@ static int limits(void)
         fprintf(stderr, "FAIL codec limits: %ux%u became %ux%u\n", large[i][0], large[i][1], cfg.width, cfg.height);
         failed = 1;
     }
-    if (!failed) puts("PASS codec limits: size, then rate, by each codec's level; the bit rate by size, rate and codec");
+    if (!failed) puts("PASS codec limits: size, then rate, by each codec's level and the GPU's sides; the bit rate by size, rate and codec");
     return failed;
 }
 
@@ -611,6 +761,7 @@ int main(int argc, char **argv)
     failed |= round_trip(EXTDISPLAY_CODEC_HEVC);
     failed |= input_guards();
     failed |= endings();
+    failed |= drawn_on();
     failed |= memory_formats();
     failed |= limits();
     failed |= gpus(NULL);

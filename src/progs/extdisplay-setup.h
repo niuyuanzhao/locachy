@@ -300,6 +300,7 @@ struct extdisplay_views {
             unsigned long long pictures, kbytes;
             int delay_ms; /* from taking the last picture to its frameShown; -1: none shown yet */
             int on_gpu;   /* the CPU did not touch the last picture */
+            unsigned asked_width, asked_height; /* the window's, larger than the encoder takes; else 0 */
         } stats;
         double pictures_s, kbytes_s;
         int asked;   /* "stats" is not answered yet */

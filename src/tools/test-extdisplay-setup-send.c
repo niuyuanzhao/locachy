@@ -126,7 +126,7 @@ static int engine(char **argv)
     if (!strcmp(argv[4], "Brief")) return base_packet_send(4, "state stopped", 13, NULL, 0, 0) < 0 ? 4 : 3;
     if (!strcmp(argv[4], "Broken")) return 1;
     if (quiet) close(4);
-    static const char *const first[] = { "stats 2560 1440 2000 60 hevc VA-API 0 0 -1 0", "state shown" };
+    static const char *const first[] = { "stats 2560 1440 2000 60 hevc VA-API 0 0 -1 0 5120 2880", "state shown" };
     for (int i = 0; i < 2 && !strcmp(argv[4], "Office"); i++)
         if (base_packet_send(4, first[i], strlen(first[i]), NULL, 0, 0) < 0) return 4;
     struct pollfd p[] = { { 3, POLLIN, 0 }, { quiet ? -1 : 4, POLLIN, 0 } };
@@ -436,9 +436,9 @@ static void panel(void)
     screen_height = 40;
     screen_width = 120;
     CHECK(quit_action(ACT_NONE, 'Y', 1) == ACT_QUIT && !quit_viewer);
-    CHECK(drawn("2560 x 1440 at 200%") && also("HEVC, VA-API") && also("not known yet (at most 60 a second)") &&
+    CHECK(drawn("2560 x 1440 at 200% (5120 x 2880 is more than this computer encodes)") && also("HEVC, VA-API") && also("not known yet (at most 60 a second)") &&
           !also("Mb/s") && !also(" ms"));
-    CHECK(answered(101) && drawn("not known yet (at most 60 a second)") && !also("Mb/s") && !also(" ms"));
+    CHECK(answered(101) && drawn("not known yet (at most 60 a second)") && !also("Mb/s") && !also(" ms") && !also("5120"));
     CHECK(answered(102) && drawn("60 a second (at most 60)") && also("20.0 Mb/s") && also("23 ms"));
     CHECK(answered(103) && drawn("0 a second (at most 60)") && also("0.0 Mb/s") && also("no change on the screen") && !also("23 ms"));
     CHECK(answered(200) && drawn("not known yet (at most 60 a second)")); /* nobody looked for a while */

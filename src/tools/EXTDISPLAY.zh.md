@@ -188,7 +188,7 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 ### 两种用法的共同点
 
 - **谁可以看。** 只有为扩展屏配对过的电脑可以（见[配对新主机](#配对新主机)），线缆连接码不行。取消它的配对，正在进行的显示也随之结束。
-- **尺寸与帧率。** 画面的像素与显示它的窗口一一对应，不做任何缩放。拖动窗口边缘时，这边显示的内容会改成对应的大小，首页和其中的程序、共享桌面、游戏会话都是如此；全屏时则采用那块屏幕的像素尺寸。画面单边最多 8192 像素，总共不超过 8192 × 4608；窗口再大，画面也不会超过这个尺寸。每秒画面数不超过显示它的那块屏幕的刷新率，最高 240。
+- **尺寸与帧率。** 画面的像素与显示它的窗口一一对应，不做任何缩放。拖动窗口边缘时，这边显示的内容会改成对应的大小，首页和其中的程序、共享桌面、游戏会话都是如此；全屏时则采用那块屏幕的像素尺寸。画面最大能有多大，取决于这台电脑的硬件编码器，但单边不超过 8192 像素，总共不超过 8192 × 4608。对方会得知这个上限，并把窗口限制在其中；如果窗口仍然更大（例如全屏），画面会按窗口的形状等比缩小，文字和控件看起来仍是原来的大小。每秒画面数不超过显示它的那块屏幕的刷新率，最高 240。
 - **输入。** 键盘、指针、滚动和触摸来自对方电脑；这台电脑自己的键盘、鼠标和手柄照常可用，操作的也是那边显示的内容。切换控制台的按键（`Ctrl+Alt+F1` 至 `F12`）和 SysRq 不接受来自对方的。
 - **声音。** 对方要求时，会播放这台电脑发出的声音。装有配套程序的 Mac 就会这样做；它的 **Sound** 开关起初是打开的，每台电脑各记一个，关掉只让 Mac 静音。这台电脑需要安装 `audio` 模块。
   - `extdisplay_send_screens="only"` 时，这台电脑自己的扬声器在此期间不出声，即使 Mac 上的开关关着也一样。这时系统的声音输出名为 **正在观看的电脑**，音量键、控制中心、混音器和 Steam 的音量滑块调节的都是对方那边的音量，每次都从 100% 开始。这台电脑自己的音量和选定的输出设备保持不变，无论显示因何结束都会恢复。
@@ -209,9 +209,9 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 | 项目 | 含义 |
 |---|---|
 | **连接** | 雷电／USB4 线缆、有线网络或无线网络 |
-| **大小** | 画面的像素尺寸和缩放比例 |
+| **大小** | 画面的像素尺寸和缩放比例；窗口超过这台电脑能编码的尺寸时，还会显示窗口的像素尺寸 |
 | **画面** | 每秒发送多少幅，以及双方约定最多多少幅 |
-| **视频** | 编码格式，以及用什么编码。标有 **（经 CPU 复制）**时，表示硬件编码器拿到的上一幅画面经过了内存；显示首页和从首页打开的程序时总是这样。 |
+| **视频** | 编码格式，以及用什么编码。标有 **（经 CPU 复制）**时，表示上一幅画面由 CPU 复制后才交给硬件编码器；显示首页和从首页打开的程序时，有些驱动需要这样做。如果显示 **由 CPU 编码**，说明这台电脑没有能编码视频的显卡。 |
 | **数据量** | 每秒多少兆比特 |
 | **延迟** | 从在这里取得上一幅画面，到它出现在对方屏幕上的时间；没有新画面时显示 **屏幕没有变化** |
 
@@ -223,8 +223,8 @@ locachy-extdisplay-send: N pictures in S s (R a second), ENCODER CODEC, on the G
 
 - **N pictures in S s (R a second)**：S 秒内发送了 N 幅画面，平均每秒 R 幅。
 - **on the GPU alone** 或 **through the CPU**：最后一幅画面是全程在 GPU 上处理，还是经过了 CPU。
-- **copying**、**encoding**：每幅画面复制和编码所用的平均时间；**from capture to shown** 是从取得画面到它显示出来的时间，先是中位数，后面是最长的一次。
-- **dropped** 是丢弃的数量。第一项是还没发出就被更新的画面取代的，屏幕变化比发送快时属于正常现象；第二项是首页的画面在复制途中又有改动而作废的；第三项是来不及发送而丢弃的声音消息。
+- **copying**、**encoding**：每幅画面的平均用时，前者是把画面按编码器需要的尺寸和格式交给它，后者是编码；**from capture to shown** 是从取得画面到它显示出来的时间，先是中位数，后面是最长的一次。
+- **dropped** 是丢弃的数量。第一项是还没发出就被更新的画面取代的，屏幕变化比发送快时属于正常现象；第二项是首页的画面在读取途中又有改动而作废的；第三项是来不及发送而丢弃的声音消息。
 
 装有配套程序的 Mac 会另记一行自己的日志，记录从收到画面到显示出来的情况，说明见配套程序的 README。
 
@@ -233,7 +233,7 @@ locachy-extdisplay-send: N pictures in S s (R a second), ENCODER CODEC, on the G
 TLS、封包格式、`frameAck` 与 `frameShown` 以及 `ping`/`pong` 都与扩展屏相同，但同时在途的画面不固定为两幅：发送进程测量每幅画面从发出到收到 `frameShown` 的时间，按需要让 2 至 16 幅画面同时在途（`EXTDISPLAY_VIEW_WINDOW_MAX`）；如果画面只是在排队，就再减少。对方的窗口看不见时会暂缓回复 `frameShown`，这边也就不再编码和发送，直到窗口重新可见。仍由主机发起连接，只是 TLS 身份以 `v` 开头，接收端在握手时就知道对方是来看这台电脑的。这样的连接不参与扩展屏的主机选择；以 `p` 开头的连接不能中途改为看这台电脑。两个方向各用一条连接，互不等待。
 
 1. 扩展屏打开期间，握手完成后接收端发送 `{"type":"viewing"}`；不能显示时发送 `{"type":"refused","reason":"off"|"busy"}` 并关闭连接。使用“发送屏幕”时，接收端先让对方等候，和等候使用扩展屏的主机一样：发送 `{"type":"held"}`，如果另一台电脑正在显示画面，则带上 `"showing":NAME`，情况有变化时再发一次；在这里选中它之后才发送 `viewing`。收到 `viewing` 之前，对方不发送任何内容。
-2. 此后对方充当显示器：发送 `hello`，写明窗口的尺寸和缩放、`"displayMaxFrameRate"`（窗口所在屏幕的刷新率，1 至 240）、`"frameAck":true` 和 `"displayConfig":true`，还可以在 `input` 中列出 `"motion"`，需要声音时再加上 `"audio":["pcm-s16le-48000-2"]`。这台电脑回复 `welcome`，其中带上双方都支持的 `displayConfig`、可选输入和声音格式（`"audio":"pcm-s16le-48000-2"`），然后发送 `streamConfig` 和视频。这边最前面的内容换了，视频流照常继续，不另发 `streamConfig`。
+2. 此后对方充当显示器：发送 `hello`，写明窗口的尺寸和缩放、`"displayMaxFrameRate"`（窗口所在屏幕的刷新率，1 至 240）、`"frameAck":true` 和 `"displayConfig":true`，还可以在 `input` 中列出 `"motion"`，需要声音时再加上 `"audio":["pcm-s16le-48000-2"]`。这台电脑先打开编码器，再回复 `welcome`，其中带上双方都支持的 `displayConfig`、可选输入和声音格式（`"audio":"pcm-s16le-48000-2"`），然后发送 `streamConfig` 和视频。有 `displayConfig` 时，`welcome` 还带有 `"maxEncodeWide"` 和 `"maxEncodeHigh"`（64 至 8192）：窗口只要不超过这两个数，画面就与窗口像素一一对应。不认识这两项的对方可能要求更大的尺寸，这时画面会等比缩小（先取最接近的尺寸，再向下取偶数），缩放系数也随之减小。这边最前面的内容换了，视频流照常继续，不另发 `streamConfig`。
 3. `welcome` 之后，对方随时可以发送 `{"type":"displayConfig","pixelsWide":W,"pixelsHigh":H,"scale":S,"displayMaxFrameRate":R}`（`scale` 的含义与 `hello` 中相同），要求换一个尺寸或帧率。每条都按顺序得到且只得到一条 `streamConfig`，即使什么都没有变；之后的第一条视频消息是新尺寸的关键帧。对方收到答复后才发下一条，因此拖动窗口期间只有最新的尺寸在等候。这期间 `frameShown` 照常逐条回复。
 4. `streamConfig` 中的尺寸是偶数，不会超过对方要求的尺寸；`framesPerSecond` 取对方的 `displayMaxFrameRate` 与这台电脑在该尺寸下的输出、编码能力中较低的一个。
 5. `{"type":"motion","dx":DX,"dy":DY}` 让指针移动相应数量的画面像素，供已锁定自身指针的一方使用（例如玩游戏时）；`pointer` 仍是绝对位置。`button` 使用 evdev 代码 272 至 279。
@@ -244,7 +244,7 @@ TLS、封包格式、`frameAck` 与 `frameShown` 以及 `ping`/`pong` 都与扩�
 
 两个方向的端口、线缆和发现信息都归 `extdisplay-broker` 管。收到 `send on` 之后，它用 `viewer SLOT LINK PEERID NAME` 把每个连接连同解密后的数据流交给 `extdisplay`，结束时报告一次 `viewer-ended SLOT REASON`（原因为 `peer-closed`、`released`、`replaced`、`off`、`unpaired` 或 `error`）。使用“发送屏幕”时，前端先发送 `send now`，再发送 `lan start wired`：此后来看这台电脑的主机像使用扩展屏的主机一样，以 `candidate` 报告给前端；`choose SLOT` 选中其中一台，随后照上面的方式报告 `viewer` 和 `viewer-ended`。同一时间只运行一个 broker；后启动的那一个先报告 `waiting`，等前一个结束后再继续。
 
-`extdisplay` 为每个连接启动一个发送进程：`locachy-extdisplay-send --stream 3 --viewer NAME --control 4`。发送进程在 `--control` 指定的描述符上收到 `stats` 后，用一行说明约定的参数和已发送的数量（`stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY`；每次发送 `streamConfig` 后也会主动报告一次；`ZERO_COPY` 为 `1` 表示上一幅画面没有经过 CPU），并用 `state locked` 或 `state shown` 说明此刻能否显示画面；如果因为没有内容可以显示而结束，会先说明 `state stopped`（或如上所述的 `state gaming`）；它从不等待面板。只有发送进程才会请进程 1 保持共享桌面运行，并创建虚拟屏幕、采集画面、编码和录制声音；数据流结束，它也随之退出。
+`extdisplay` 为每个连接启动一个发送进程：`locachy-extdisplay-send --stream 3 --viewer NAME --control 4`。发送进程在 `--control` 指定的描述符上收到 `stats` 后，用一行说明约定的参数和已发送的数量（`stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY`；每次发送 `streamConfig` 后也会主动报告一次；`ZERO_COPY` 为 `1` 表示上一幅画面没有经过 CPU；窗口超过编码器能接收的尺寸时，后面再加上窗口的宽和高），并用 `state locked` 或 `state shown` 说明此刻能否显示画面；如果因为没有内容可以显示而结束，会先说明 `state stopped`（或如上所述的 `state gaming`）；它从不等待面板。只有发送进程才会请进程 1 保持共享桌面运行，并创建虚拟屏幕、采集画面、编码和录制声音；数据流结束，它也随之退出。
 
 在与进程 1 的同一条连接（`/run/locachy/power.sock` 上的 `display-hold`）上，发送进程用 `view-screen W H SCALE_MILLI`（`extdisplay_send_screens="extend"` 时末尾再加 ` extend`）把对方那块屏幕交给进程 1，同时附上共享内存和一个 eventfd；每次尺寸变化都重新交一次。进程 1 把首页或从首页打开的程序放到这块内存上，并随时说明最前面是什么：`front host` 表示画面在这块内存里，输入来自发送进程自己创建的键盘和指针设备；`front desktop` 或 `front gaming` 表示画面来自虚拟屏幕，输入则通过合成器的协议送达。
 
@@ -253,7 +253,7 @@ TLS、封包格式、`frameAck` 与 `frameShown` 以及 `ping`/`pong` 都与扩�
 任意一台运行桌面会话的 LOCachy 主机也可以作为**发送端**，把一块虚拟副屏送到另一台 LOCachy 接收端（例如掌机或副屏笔记本），仍使用上述 TLS v2 规则。Linux 命令需要明确指定接收端地址。等候期间会显示接收端的状态；加 `--request` 可要求切换到本机画面。接收端切换到另一台主机时，发送端会说明切换结果并正常退出。按 `Ctrl+C`（或发送 `SIGTERM`）会先停止共享，再退出。
 
 - **虚拟副屏生命周期**：`labwc-locachy`（`locachy-vout`）提供仅限 root 访问的 `$XDG_RUNTIME_DIR/locachy-vout.sock`，经 `labwc-control`（`virtual-add EXTD-...` / `virtual-remove EXTD-...`）按会话创建和销毁临时虚拟输出，并在重排物理显示器时保留该输出、绝不覆盖已保存的物理屏配置；也可通过 `--output NAME` 指定既有输出。
-- **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，合成器支持时画面直接留在 GPU 内存（dma-buf）里；再由 `progs/extdisplay-encode.c` 在画面所在的 GPU 上用 VA-API 或 NVENC 编码，驱动允许时全程不经过 CPU，否则改用另一块 GPU 或软件 `libx264`/`libx265`（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。画面缓冲区的排列方式（DRM format modifier）从合成器提供的里面挑，要 VA-API 驱动也能读：有些 GPU 绘制时用的压缩排列，它自己的编码器读不了。VA-API 使用驱动最快的一档。
+- **实时采集与低延迟编码**：复用 `base/wl-capture.c`（`ext-image-copy-capture-v1`）抓取虚拟输出，合成器支持时画面直接留在 GPU 内存（dma-buf）里；再由 `progs/extdisplay-encode.c` 在画面所在的 GPU 上用 VA-API 或 NVENC 编码，驱动允许时全程不经过 CPU，否则改用另一块 GPU；只有任何 GPU 都不能编码这两种格式时，才用 CPU 上的 `libx264` 或 `libx265`（零 B 帧、每次 IDR 内联参数集、严格规范为 4 字节 Annex-B 起始码）。首页和直连程序的画面在内存里：VA-API 的视频处理器直接读取，或者原样复制到 GPU，颜色都由 GPU 转换。画面缓冲区的排列方式（DRM format modifier）从合成器提供的里面挑，要 VA-API 驱动也能读：有些 GPU 绘制时用的压缩排列，它自己的编码器读不了。VA-API 使用驱动最快的一档。
 - **锁定在虚拟屏内的远端输入**：`zwlr_virtual_pointer_manager_v1`（由 `labwc-locachy` 的 `virtual-output-ipc.patch` 持久记录目标输出名，重排不漂移）接收指针、滚轮与单指触控，坐标严格钳制在虚拟副屏内；`zwp_virtual_keyboard_manager_v1` 跟踪已按下的键，在收到 `cancel` 或断连时释放全部按键。
 - **副屏 + 原生手柄联动模式**：配合 `--peer <peer_id>` 传入 `--gamepad <hid-id>` 时，会话启动自动调用 `locachy-periph`（见 `tools/PERIPHERALS.zh.md`）挂载对端手柄，退出自动卸载，使已配对掌机同时充当主机的触控副屏与手柄（按键、摇杆、体感和震动由掌机自己的驱动提供；触控板不共享）。
 

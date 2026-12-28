@@ -70,6 +70,7 @@
 /* So much more than agreed may go: else each picture of a source that is a little
  * fast (a timer of whole milliseconds: 62.5 for 60) waits longer than the one before. */
 #define RATE_SLACK 1.05
+#define SCALE_MIN 0.5
 
 enum { HELLO_MS = 5000, PING_MS = 2000, IDLE_MS = 8000, QUEUE_MAX = 32, POINTER_EXTENT = 65535,
        WHEEL_STEP = 15, /* pixels (base.h, scroll_dx) */
@@ -154,6 +155,8 @@ struct desktop {
     uint32_t layout_serial, stale_serial;
 };
 
+enum { OVERREAD = 65536 }; /* more than the 16 bytes that swscale takes past a picture, and whole pages */
+
 /* What a hello or a displayConfig asks for. */
 struct picture { uint32_t width, height, fps; double scale; };
 
@@ -161,9 +164,9 @@ struct picture { uint32_t width, height, fps; double scale; };
  * on. drawn: a picture has been on it. */
 struct screen {
     struct picture is; /* as process 1 was given it */
-    int memfd, event, drawn, torn; /* torn: the last copy was left, for it was drawn on meanwhile */
-    const struct view_screen_header *map;
-    size_t size;
+    int memfd, event, drawn, torn; /* torn: drawn on whenever it is read, so that a picture need not be whole */
+    const struct view_screen_header *map; /* the encoder reads it while a picture of it is with it */
+    size_t size;                          /* and with it bytes that swscale may read past the last row */
 };
 
 /* This computer's own keyboard and pointer for the viewer, for home and the
@@ -182,7 +185,10 @@ struct hands {
 /* The one picture that is with the encoder. */
 struct encoding {
     int busy, stale; /* stale: it does not go out (a new size, the lock) */
-    const struct wl_dmabuf *picture; /* the capture's, held; NULL: the sender's copy */
+    int key;         /* a keyframe was asked for */
+    int whole;       /* the memory screen was not being drawn on when it was given (seq) */
+    uint32_t seq;
+    const struct wl_dmabuf *picture; /* the capture's, held; NULL: the memory screen's, or a test picture */
 };
 
 /* How many pictures may be under way (sent, not shown yet): what the path needs,
@@ -215,7 +221,8 @@ struct sender {
     struct base_tls_io net;
     int sig, hold, stop;
     int panel; /* --control: the panel that shows this view; -1 without one */
-    char agreed[80]; /* the last streamConfig, as the panel's stats line begins */
+    char agreed[80]; /* the last streamConfig, as the panel's stats line begins, */
+    char window[24]; /* and how it ends when the viewer's window is larger */
     struct extdisplay_parser parser;
     struct base_tx_queue tx;
     int video_pending;
@@ -413,6 +420,12 @@ __attribute__((format(printf, 2, 3))) static int queue_json(struct sender *s, co
     return n < 0 || (size_t)n >= sizeof text ? -1 : queue_frame(s, text, 0, CONTROL_FRAME);
 }
 
+/* Whether c is smaller than what was asked for, by more than the pixel that makes a side even. */
+static int reduced(const struct sender *s, const struct extdisplay_encode_cfg *c)
+{
+    return c->width + 1 < s->want.width || c->height + 1 < s->want.height;
+}
+
 /* A line for the panel, which is never waited for: one that has gone or does not read is told no more. */
 static void tell_panel(struct sender *s, const char *line)
 {
@@ -421,13 +434,22 @@ static void tell_panel(struct sender *s, const char *line)
     s->panel = -1;
 }
 
-/* stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY (1: the CPU did not touch the last picture) */
+/* stats W H SCALE_MILLI FPS CODEC BACKEND PICTURES KBYTES DELAY_MS ZERO_COPY (1: the CPU did not touch the last picture),
+ * and ASKED_W ASKED_H when the viewer's window has more pixels than the encoder has room for */
 static void tell_stats(struct sender *s)
 {
-    char line[160];
-    snprintf(line, sizeof line, "stats %s %s %u %" PRIu64 " %" PRId64 " %d", s->agreed, extdisplay_enc_names[s->backend],
-             s->frames, s->bytes / 1000, s->delay_ms, extdisplay_encode_zero_copy(s->encoder));
+    char line[192];
+    snprintf(line, sizeof line, "stats %s %s %u %" PRIu64 " %" PRId64 " %d%s", s->agreed, extdisplay_enc_names[s->backend],
+             s->frames, s->bytes / 1000, s->delay_ms, extdisplay_encode_zero_copy(s->encoder), s->window);
     tell_panel(s, line);
+}
+
+/* The scale of the stream c for want: in a picture that had to be made smaller, what is on
+ * it keeps the size it has in the viewer's window. */
+static double stream_scale(const struct sender *s, const struct extdisplay_encode_cfg *c)
+{
+    const double scale = s->want.scale * c->width / s->want.width;
+    return !reduced(s, c) ? s->want.scale : scale < SCALE_MIN ? SCALE_MIN : scale;
 }
 
 static int queue_config(struct sender *s, const struct extdisplay_encode_cfg *c)
@@ -435,8 +457,10 @@ static int queue_config(struct sender *s, const struct extdisplay_encode_cfg *c)
     const char *codec = c->codec == EXTDISPLAY_CODEC_HEVC ? "hevc" : "h264";
     if (queue_json(s, "{\"type\":\"streamConfig\",\"codec\":\"%s\",\"width\":%u,\"height\":%u,\"framesPerSecond\":%u}",
                    codec, c->width, c->height, c->fps) < 0) return -1;
-    snprintf(s->agreed, sizeof s->agreed, "%u %u %u %u %s", c->width, c->height, (unsigned)(s->want.scale * 1000 + 0.5),
-             c->fps, codec);
+    snprintf(s->agreed, sizeof s->agreed, "%u %u %u %u %s", c->width, c->height,
+             (unsigned)(stream_scale(s, c) * 1000 + 0.5), c->fps, codec);
+    s->window[0] = '\0';
+    if (reduced(s, c)) snprintf(s->window, sizeof s->window, " %u %u", s->want.width, s->want.height);
     tell_stats(s);
     return 0;
 }
@@ -857,7 +881,7 @@ static int ask_layout(struct sender *s)
             else zwlr_output_configuration_head_v1_set_custom_mode(ch, width, height, refresh);
             zwlr_output_configuration_head_v1_set_position(ch, x, y);
             zwlr_output_configuration_head_v1_set_transform(ch, WL_OUTPUT_TRANSFORM_NORMAL);
-            zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(s->want.scale));
+            zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(stream_scale(s, &s->config)));
         }
         zwlr_output_configuration_head_v1_destroy(ch);
     }
@@ -874,43 +898,55 @@ static void close_encoder(struct sender *s)
     s->encoding = (struct encoding){0};
 }
 
-/* What the sender can do of what was asked for: no more pictures than the
- * output makes (a virtual one takes any rate), then the codec's limits. */
+/* What the sender can do of what was asked for: no more pictures than the output makes
+ * (a virtual one takes any rate), then the codec's limits, and its encoder's once that is known. */
 static struct extdisplay_encode_cfg fitted(const struct sender *s, enum extdisplay_codec codec)
 {
     const struct wl_head *head = s->wl.fixed ? captured_head(&s->wl) : NULL;
     uint32_t rate = head && head->current ? (uint32_t)(head->current->refresh + 500) / 1000 : s->options.rate;
     struct extdisplay_encode_cfg cfg = {
         .codec = codec, .width = s->want.width, .height = s->want.height, .fps = rate && rate < s->want.fps ? rate : s->want.fps,
-        .software_only = s->options.sw, .device = s->wl.device,
+        .device = s->wl.device,
     };
+    if (s->encoder && s->config.codec == codec && s->config.device == cfg.device) {
+        cfg.max_width = s->config.max_width;
+        cfg.max_height = s->config.max_height;
+    }
     extdisplay_encode_fit(&cfg);
     return cfg;
 }
 
-/* The stream's configuration for want, and an encoder for it on the pictures'
- * GPU: HEVC when the receiver takes it, which also carries what is above H.264's
- * level. The codec that opened stays the stream's. 1: another encoder, 0: the same goes on. */
+/* The stream's configuration for want, and an encoder for it: on a GPU, the pictures' own first, in HEVC when
+ * the receiver takes it, which also carries what is above H.264's level; on the CPU only where no GPU encodes,
+ * and then in H.264, which costs it a fraction. The codec that opened stays the stream's. A size the encoder has
+ * no room for is made smaller. 1: another encoder, 0: the same goes on. */
 static int negotiate(struct sender *s)
 {
-    static const struct { enum extdisplay_codec codec; uint32_t bit; const char *name; } order[] = {
-        { EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC, "HEVC" }, { EXTDISPLAY_CODEC_H264, EXTDISPLAY_VCAP_H264, "H.264" },
+    static const struct { enum extdisplay_codec codec; uint32_t bit; const char *name; int software; } order[] = {
+        { EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC, "HEVC", 0 }, { EXTDISPLAY_CODEC_H264, EXTDISPLAY_VCAP_H264, "H.264", 0 },
+        { EXTDISPLAY_CODEC_H264, EXTDISPLAY_VCAP_H264, "H.264", 1 }, { EXTDISPLAY_CODEC_HEVC, EXTDISPLAY_VCAP_HEVC, "HEVC", 1 },
     };
     for (size_t i = 0; i < COUNT(order); i++) {
-        if (!(s->codecs & order[i].bit) || (s->options.codec && s->options.codec != order[i].codec)) continue;
-        const struct extdisplay_encode_cfg cfg = fitted(s, order[i].codec), *old = &s->config;
-        if (s->encoder && cfg.width == old->width && cfg.height == old->height && cfg.fps == old->fps && cfg.device == old->device)
-            return 0;
+        if (!(s->codecs & order[i].bit) || (s->options.codec && s->options.codec != order[i].codec) ||
+            (s->options.sw && !order[i].software)) continue;
+        struct extdisplay_encode_cfg cfg = fitted(s, order[i].codec);
+        const struct extdisplay_encode_cfg *old = &s->config;
+        if (s->encoder && cfg.codec == old->codec && cfg.width == old->width && cfg.height == old->height && cfg.fps == old->fps &&
+            cfg.device == old->device) return 0;
         char why[256] = "encoder unavailable";
         close_encoder(s);
+        cfg.software = order[i].software;
         const int backend = extdisplay_encode_open(&cfg, &s->encoder, why, sizeof why);
         if (backend < 0) {
-            fprintf(stderr, TAG ": %s encoder: %s\n", order[i].name, why);
+            fprintf(stderr, TAG ": %s\n", why);
             continue;
         }
-        if (cfg.width + 1 < s->want.width || cfg.height + 1 < s->want.height)
-            fprintf(stderr, TAG ": %ux%u is more than %s carries: %ux%u at %u a second\n", s->want.width, s->want.height,
-                    order[i].name, cfg.width, cfg.height, cfg.fps);
+        if (reduced(s, &cfg)) {
+            uint32_t w, h;
+            extdisplay_encode_most(&cfg, &w, &h);
+            fprintf(stderr, TAG ": %ux%u is more than %s carries by %s here (%ux%u): %ux%u at %u a second\n", s->want.width,
+                    s->want.height, order[i].name, extdisplay_enc_names[backend], w, h, cfg.width, cfg.height, cfg.fps);
+        }
         s->backend = backend;
         s->codecs = order[i].bit;
         s->config = cfg;
@@ -1179,7 +1215,7 @@ static int screen_drawn(struct screen *v)
 
 static void screen_close(struct screen *v)
 {
-    if (v->map) munmap((void *)v->map, v->size);
+    if (v->map) munmap((void *)v->map, v->size + OVERREAD);
     base_close(v->memfd);
     base_close(v->event);
     *v = (struct screen){ .memfd = -1, .event = -1 };
@@ -1189,7 +1225,7 @@ static void screen_close(struct screen *v)
  * gives it to the program that is to be on it and says what is in front. */
 static int offer_screen(struct sender *s)
 {
-    struct screen *v = &s->screen, next = { .is = { s->config.width, s->config.height, 0, s->want.scale } };
+    struct screen *v = &s->screen, next = { .is = { s->config.width, s->config.height, 0, stream_scale(s, &s->config) } };
     if (!s->options.viewer || s->options.output || s->hold < 0) return 0;
     const int first = v->memfd < 0;
     if (!first && v->is.width == next.is.width && v->is.height == next.is.height && v->is.scale == next.is.scale) return 0;
@@ -1199,8 +1235,13 @@ static int offer_screen(struct sender *s)
     next.memfd = base_memfd_sealed(TAG "-screen", next.size, NULL);
     next.event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     void *map = next.memfd < 0 || next.event < 0 || pwrite(next.memfd, &head, sizeof head, 0) != (ssize_t)sizeof head ?
-        MAP_FAILED : mmap(NULL, next.size, PROT_READ, MAP_SHARED, next.memfd, 0);
+        MAP_FAILED : mmap(NULL, next.size + OVERREAD, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     next.map = map == MAP_FAILED ? NULL : map;
+    /* Writable, though nothing here writes: a GPU's driver maps no other memory for the GPU to read. */
+    if (next.map && mmap(map, next.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, next.memfd, 0) == MAP_FAILED) {
+        munmap(map, next.size + OVERREAD);
+        next.map = NULL;
+    }
     char line[64];
     const int n = snprintf(line, sizeof line, "view-screen %u %u %u%s", next.is.width, next.is.height,
                            (unsigned)(next.is.scale * 1000 + 0.5), s->extend ? " extend" : "");
@@ -1215,26 +1256,6 @@ static int offer_screen(struct sender *s)
         s->front = FRONT_UNKNOWN;
         hands_open(&s->hands);
     }
-    return 0;
-}
-
-/* The memory screen's picture into s->copy. One that was drawn on meanwhile is left once: the
- * writer's event brings it again. Not twice, for a pointer that moves draws all the time. */
-static int copy_screen(struct sender *s)
-{
-    struct screen *v = &s->screen;
-    const double began = base_monotonic();
-    uint32_t seq;
-    int good = view_screen_copy_begin(v->map, &seq);
-    if (good || v->torn) {
-        memcpy(s->copy.px, (const char *)v->map + VIEW_SCREEN_PIXELS, v->size - VIEW_SCREEN_PIXELS);
-        good = v->torn || view_screen_copy_end(v->map, seq);
-        s->tally.copying += base_monotonic() - began;
-    }
-    v->torn = !good;
-    if (good) return 1;
-    s->newest = 0;
-    s->tally.torn++;
     return 0;
 }
 
@@ -1286,15 +1307,20 @@ static int send_newest(struct sender *s)
             s->owed = OWE_KEYFRAME;
         }
         picture = (struct extdisplay_picture){ .w = w->newest->w, .h = w->newest->h, .dma = w->newest };
+    } else if (s->source == SHOW_SCREEN) {
+        /* One that is drawn on meanwhile is left once: the writer's event brings it again. Not
+         * twice, and none after it until one was not, for a pointer that moves draws all the time. */
+        picture.px = (const uint32_t *)((const char *)s->screen.map + VIEW_SCREEN_PIXELS);
+        picture.screen = s->screen.torn ? NULL : s->screen.map;
     } else {
         if (copy_ready(s) < 0) return -1;
-        if (s->source == SHOW_TEST) draw_picture(s);
-        else if (!copy_screen(s)) return 0;
+        draw_picture(s);
         picture.px = s->copy.px;
     }
     if (extdisplay_encode_submit(s->encoder, &picture, s->owed == OWE_KEYFRAME, (uint64_t)s->newest) <= 0)
         return error("The video encoder takes no picture");
-    s->encoding = (struct encoding){ .busy = 1, .picture = picture.dma };
+    s->encoding = (struct encoding){ .busy = 1, .key = s->owed == OWE_KEYFRAME, .picture = picture.dma };
+    s->encoding.whole = s->source == SHOW_SCREEN && view_screen_copy_begin(s->screen.map, &s->encoding.seq);
     if (picture.dma) wl_capture_hold(picture.dma);
     s->last_picture = s->pictures;
     s->owed = OWE_NONE;
@@ -1325,13 +1351,22 @@ static int encoded(struct sender *s)
     s->encoding = (struct encoding){0};
     if (was.picture) wl_capture_release(&w->capture, was.picture);
     if (was.stale) return 0;
-    if (queue_frame(s, packet.data, packet.len, PICTURE_FRAME) < 0) return -1;
     struct tally *t = &s->tally;
+    if (s->screen.torn && was.whole) s->screen.torn = !view_screen_copy_end(s->screen.map, was.seq);
+    if (!packet.len) {
+        s->screen.torn = 1;
+        t->torn++;
+        if (s->owed == OWE_NONE) s->newest = 0; /* else the event has come already */
+        if (was.key || s->owed == OWE_NONE) s->owed = was.key ? OWE_KEYFRAME : OWE_LATEST;
+        return 0;
+    }
+    if (queue_frame(s, packet.data, packet.len, PICTURE_FRAME) < 0) return -1;
     const int64_t now = base_monotonic_ms();
     if (now - t->first >= REPORT_MS && t->pictures >= REPORT_PICTURES) report(s);
     if (!t->pictures++) t->first = now;
     t->last = now;
-    t->encoding += (double)packet.encode_us / 1e6;
+    t->copying += (double)packet.load_us / 1e6;
+    t->encoding += (double)(packet.encode_us - packet.load_us) / 1e6;
     s->way[s->frames++ % COUNT(s->way)] = (struct way){ (int64_t)packet.tag, base_monotonic() };
     if (s->frame_ack) s->unacked++;
     s->bytes += packet.len;
@@ -1392,9 +1427,13 @@ static int answer(struct sender *s)
     const struct wl_head *head = s->wl.fixed ? captured_head(&s->wl) : NULL;
     const struct wl_head_mode *mode = head ? head->current : NULL;
     const int first = s->phase == STARTING;
+    uint32_t w, h;
+    char resizable[96] = "";
+    extdisplay_encode_most(&s->config, &w, &h); /* the largest window that a picture fills pixel for pixel */
+    if (s->resizable) snprintf(resizable, sizeof resizable, ",\"displayConfig\":true,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u", w, h);
     if (first && (queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s%s,"
                              "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"%s%s%s%s]}", EXTDISPLAY_SENDER_VERSION,
-                             s->resizable ? ",\"displayConfig\":true" : "",
+                             resizable,
                              s->sound ? ",\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_TOUCH ? ",\"" EXTDISPLAY_CAP_TOUCH_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_CAPS_LOCK ? ",\"" EXTDISPLAY_CAP_CAPS_LOCK_NAME "\"" : "",
@@ -1403,7 +1442,7 @@ static int answer(struct sender *s)
                   queue_caps_lock(s) < 0)) return -1; /* a receiver takes no streamConfig before it knows Caps Lock */
     if (queue_config(s, &s->config) < 0) return -1;
     s->asked = 0;
-    s->motion_scale = 1 / s->want.scale;
+    s->motion_scale = 1 / stream_scale(s, &s->config);
     if (mode) {
         int width, height;
         monitor_logical_size(mode->width, mode->height, head->scale, head->transform & 3, &width, &height);
@@ -1470,6 +1509,7 @@ static int advance(struct sender *s)
     case PICTURE_READY:
         if (!s->asked || (w->display && !w->fixed && (w->heads.changed || w->heads.serial == w->stale_serial))) return 0;
         if ((r = negotiate(s)) < 0) return -1;
+        if (!r && s->encoding.busy && !s->encoding.picture) return 0; /* it reads the memory screen, which may go now */
         if (r && !w->fixed) stop_capture(w); /* its pictures were of another size */
         if (offer_screen(s) < 0) return -1;
         s->current = 1;
@@ -1544,7 +1584,7 @@ static int read_picture(struct json_object *j, struct picture *out)
     int64_t width, height, fps;
     double scale;
     if (jobj_int_range(j, "pixelsWide", 1, UINT32_MAX, &width) || jobj_int_range(j, "pixelsHigh", 1, UINT32_MAX, &height) ||
-        jobj_int_range(j, "displayMaxFrameRate", 1, UINT32_MAX, &fps) || number(j, "scale", 0.5, 4, &scale)) return -1;
+        jobj_int_range(j, "displayMaxFrameRate", 1, UINT32_MAX, &fps) || number(j, "scale", SCALE_MIN, 4, &scale)) return -1;
     *out = (struct picture){ (uint32_t)width, (uint32_t)height, (uint32_t)fps, scale };
     return 0;
 }

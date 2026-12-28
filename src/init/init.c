@@ -268,6 +268,7 @@ static struct view_screen {
     int renewed;            /* other memory than the program there has */
     int front;              /* enum view_front: what the client was told last */
 } view = { .client = -1, .memfd = -1, .event = -1 };
+static struct { struct task *task; pid_t pid; } view_last; /* in the last view when it ended, and waiting since */
 static struct task *search_prev; /* task replaced by global search on focus_place */
 static int desktop_watch = -1; /* app cgroup changes, only while explicitly retained */
 static int display_sync_due;    /* reap or lost retention can require a display handoff */
@@ -3620,7 +3621,13 @@ static int sync_display(int apps_changed)
         desktop_refresh(f, state, apps_changed);
         if (f->display_retained) return 0;
     }
-    if (held) return 0; /* also with nothing open: the screens stay whose they are */
+    if (held) {
+        /* It runs on for the view, but with nothing open no screen stays on it, as without one. A
+         * hold that has no screen here (view-screen) sees the shared display alone, whatever is here. */
+        if (view.client < 0 || !front || state == APPS_DISPLAY_ACTIVE) return 0;
+        go_home(-1);
+        return 1;
+    }
     if (state == APPS_DISPLAY_ACTIVE) {
         if (exclusive) return 0;
         if (!f) {
@@ -5270,7 +5277,8 @@ enum { VIEW_SIDE_MIN = 64, VIEW_SIDE_MAX = 8192, VIEW_PIXELS_MAX = 8192 * 4608, 
 
 /* The view's screen goes, as an unplugged one does. The shared display, if it
  * was there alone, is on this computer's again unless the link program has one
- * of them, then behind it. */
+ * of them, then behind it. What waits then is there again in the next view: a
+ * connection is lost more easily than a screen. */
 static void view_end(void)
 {
     struct task *t = places[VIEW_PLACE].task, *link = link_task();
@@ -5280,7 +5288,10 @@ static void view_end(void)
     view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
     places[VIEW_PLACE].task = NULL;
     if (front && link && place_find(PLACE_TASK, link) >= 0) unplace(front);
+    else front = NULL;
     int to = t ? place_left(t, VIEW_NAME) : -1;
+    view_last.task = front ? front : to < 0 ? t : NULL;
+    view_last.pid = view_last.task ? view_last.task->f[0].pid : 0;
     if (focus_place == VIEW_PLACE) focus_place = to >= 0 ? to : hover_place;
     arrange_pending |= HANDOFF_ARRANGE;
     display_sync_due = 1;
@@ -5300,8 +5311,13 @@ static void view_begin(int i, const uint32_t numbers[3], int extend, const int f
 {
     struct task *t = places[VIEW_PLACE].task;
     if (view.client < 0) {
-        t = !display_front && place_on(focus_place) && places[focus_place].task != link_task() ? places[focus_place].task : NULL;
-        if (t) places[focus_place].task = NULL;
+        struct task *link = link_task(), *here = place_on(focus_place) ? places[focus_place].task : NULL, *was = view_last.task;
+        if (display_front) t = NULL;
+        else if (here != link) { if ((t = here)) places[focus_place].task = NULL; }
+        else if (link && was && was->depth > 0 && was->f[0].pid == view_last.pid && place_find(PLACE_TASK, was) < 0) {
+            if (was->f[0].shared_display) display_front = was;
+            else t = was;
+        }
         focus_place = VIEW_PLACE;
     }
     base_close(view.memfd);
@@ -6282,11 +6298,11 @@ static void swaps_read(char *disk, size_t size)
  * this one, and writes what it found on a pipe. Process 1 sorts the processes
  * by the cgroups it names: a service whose files changed restarts at once
  * (the retire and start path: SIGTERM to its session, as when rc.conf changes
- * it); the person's programs are only listed; a changed process 1 replaces
- * itself in place (execve) once no transient step is in flight; a changed
- * kernel, or a changed service declared live_restart_NAME="0", waits until
- * nothing of the person's is open, then the machine restarts by kexec or the
- * firmware. Nothing is killed for it. The state, what it waits for and why
+ * it), home once no screen here shows it; the person's programs are only
+ * listed; a changed process 1 replaces itself in place (execve) once no
+ * transient step is in flight; a changed kernel, or a changed service declared
+ * live_restart_NAME="0", waits until nothing of the person's is open, then the
+ * machine restarts by kexec or the firmware. Nothing is killed for it. The state, what it waits for and why
  * are in UPDATE_STATE_FILE. Blockers are looked at again after the events of
  * process 1's loop (a child, a control message, a job's or a cgroup's
  * change), never by asking a client.
@@ -6839,8 +6855,10 @@ static int update_tick(double now)
     for (int i = 0; i < upd.nprograms;) {
         char events[sizeof upd.programs[0].cgroup + 16];
         snprintf(events, sizeof events, "%s/cgroup.events", upd.programs[i].cgroup);
-        if (cgroup_populated(events)) i++;
-        else upd.programs[i] = upd.programs[--upd.nprograms];
+        if (!cgroup_populated(events)) { upd.programs[i] = upd.programs[--upd.nprograms]; continue; }
+        /* Nobody closes home, so it would stay the old one for good: it starts again once no screen here shows it. */
+        if (!strcmp(upd.programs[i++].cgroup, home.cgroup) && !(home.screens & ~VIEW_BIT) && home.release_deadline <= 0 &&
+            strcmp(update_apply, "off")) frame_stop(&home, "update");
     }
     if (upd.state == UPDATE_SERVICES && !upd.nprograms) upd.state = UPDATE_IDLE;
     if (listed && !upd.nprograms && upd.state != UPDATE_WAITING_RESTART) update_watch_sync();

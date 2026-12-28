@@ -998,7 +998,8 @@ static int take_step(int ctl, int cfd, pid_t bar_pid, int shown)
     if (is_labwc && !input) seat_notify(window_requests, "seat-take");
     if (bar_pid > 0) kill(bar_pid, SIGUSR1);
     seat_set_phase(ctl, input ? SEAT_INPUT : SEAT_ACTIVE);
-    if (is_labwc && !input) { wallpaper(); gestures(shown); }
+    if (is_labwc && !input) wallpaper();
+    if (is_labwc) gestures(shown);
     return 0;
 }
 
@@ -1173,7 +1174,7 @@ int main(int argc, char **argv)
                 startup = DISPLAY_READY;
                 control_send(ctl, "display-ready", 13, NULL, 0);
                 wallpaper(); /* swaybg needs wayland-0: it does not wait for it */
-                gestures(seat_phase == SEAT_ACTIVE);
+                gestures(in_front());
             } else if (elapsed > COMPOSITOR_WAIT) {
                 say("seat: labwc startup timed out");
                 break; /* process 1 has not started a stop deadline */

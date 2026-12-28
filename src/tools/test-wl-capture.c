@@ -256,9 +256,13 @@ static int kept(const char *name, int gpu)
     snprintf(what, sizeof what, "%s, %s", name, !device ? "in memory" : "dma-bufs");
     if (!why) {
         struct extdisplay_encode_cfg cfg = { .codec = EXTDISPLAY_CODEC_HEVC, .width = (uint32_t)app.w, .height = (uint32_t)app.h,
-                                             .fps = 60, .software_only = !gpu, .device = device };
+                                             .fps = 60, .software = !gpu, .device = device };
         av_log_set_level(AV_LOG_WARNING);
         backend = extdisplay_encode_open(&cfg, &enc, err, sizeof err);
+        if (backend < 0 && gpu && !(must && *must == '1')) { /* a GPU that draws, but does not encode */
+            cfg.software = 1;
+            backend = extdisplay_encode_open(&cfg, &enc, err, sizeof err);
+        }
         dec = extdisplay_decoder_open(cfg.codec, cfg.width, cfg.height);
         av_log_set_level(AV_LOG_WARNING);
         if (backend < 0) why = err;

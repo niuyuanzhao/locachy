@@ -20,6 +20,7 @@
 #include "extdisplay-audio.h"
 #include "extdisplay-encode.h"
 #include "file-io.h"
+#include "view-screen.h"
 
 const char *const extdisplay_enc_names[] = { "VA-API", "NVENC", "software" };
 
@@ -27,6 +28,8 @@ struct extdisplay_encoder {
     struct extdisplay_encode_cfg cfg;
     struct extdisplay_picture picture;
     int timer, busy, begun, key;
+    int shared, empty; /* the picture is a memory screen's; it was being drawn on */
+    uint32_t first, last;
     uint64_t tag, sum;
     unsigned char packet[256];
 };
@@ -41,17 +44,31 @@ static int timer_make(long first_ms, long each_ms)
 
 void extdisplay_encode_fit(struct extdisplay_encode_cfg *cfg)
 {
+    const double wide = (double)cfg->max_width / cfg->width, high = (double)cfg->max_height / cfg->height, part = wide < high ? wide : high;
+    if (cfg->max_width && part < 1) {
+        cfg->width = (uint32_t)(cfg->width * part + 0.5);
+        cfg->height = (uint32_t)(cfg->height * part + 0.5);
+    }
     cfg->width &= ~1u;
     cfg->height &= ~1u;
     if (cfg->fps > EXTDISPLAY_FPS_MAX) cfg->fps = EXTDISPLAY_FPS_MAX;
 }
 
+void extdisplay_encode_most(const struct extdisplay_encode_cfg *cfg, uint32_t *w, uint32_t *h)
+{
+    *w = cfg->max_width ? cfg->max_width : 4096;
+    *h = cfg->max_height ? cfg->max_height : 2304;
+}
+
 int extdisplay_encode_takes(dev_t device, const struct wl_dmabuf *d) { (void)device; (void)d; return 1; }
 
-int extdisplay_encode_open(const struct extdisplay_encode_cfg *cfg, struct extdisplay_encoder **out, char *err, size_t err_size)
+/* TEST_MOST: the sides this one takes, which nobody knows before it is open. */
+int extdisplay_encode_open(struct extdisplay_encode_cfg *cfg, struct extdisplay_encoder **out, char *err, size_t err_size)
 {
     struct extdisplay_encoder *e = calloc(1, sizeof *e);
+    const char *most = getenv("TEST_MOST");
     if (!e) { snprintf(err, err_size, "no memory"); return -1; }
+    if (most && sscanf(most, "%u %u", &cfg->max_width, &cfg->max_height) == 2) extdisplay_encode_fit(cfg);
     e->cfg = *cfg;
     e->timer = timer_make(0, 0);
     *out = e;
@@ -69,12 +86,20 @@ int extdisplay_encode_submit(struct extdisplay_encoder *e, const struct extdispl
 {
     if (e->busy) return 0;
     if (!p->px || p->w != (int)e->cfg.width || p->h != (int)e->cfg.height) return -1;
+    static const uint32_t *screen;
+    uint32_t seq;
+    if (p->screen) screen = p->px;
+    e->shared = p->px == screen;
+    e->empty = p->screen && !view_screen_copy_begin(p->screen, &seq);
+    e->first = p->px[0];
+    e->last = p->px[(size_t)(p->h - 1) * (size_t)p->stride_px + (size_t)p->w - 1];
     long ms = strtol(getenv("TEST_ENCODE_MS"), NULL, 10);
     const struct itimerspec when = { .it_value = { ms / 1000, ms % 1000 * 1000000 } };
     e->picture = *p;
-    e->sum = picture_sum(p);
+    e->sum = e->shared ? 0 : picture_sum(p);
     e->key = force_idr || !e->begun;
-    e->busy = e->begun = 1;
+    e->busy = 1;
+    if (!e->empty) e->begun = 1;
     e->tag = tag;
     return timerfd_settime(e->timer, 0, &when, NULL) < 0 ? -1 : 1;
 }
@@ -103,8 +128,12 @@ int extdisplay_encode_take(struct extdisplay_encoder *e, struct extdisplay_packe
 {
     uint64_t times;
     if (read(e->timer, &times, sizeof times) != (ssize_t)sizeof times) return 0;
-    const struct extdisplay_picture *p = &e->picture;
-    if (picture_sum(p) != e->sum) { fputs("test double: a picture changed while it was with the encoder\n", stderr); exit(71); }
+    if (e->empty) {
+        e->busy = 0;
+        *packet = (struct extdisplay_packet){ .tag = e->tag };
+        return 1;
+    }
+    if (!e->shared && picture_sum(&e->picture) != e->sum) { fputs("test double: a picture changed while it was with the encoder\n", stderr); exit(71); }
     size_t n = 0;
     if (e->key) {
         const unsigned blocks_w = (e->cfg.width + 15) / 16, blocks_h = (e->cfg.height + 15) / 16;
@@ -128,7 +157,7 @@ int extdisplay_encode_take(struct extdisplay_encoder *e, struct extdisplay_packe
         n += 8;
     }
     n += (size_t)snprintf((char *)e->packet + n, sizeof e->packet - n, "%c%c%c%c%cfirst %08x last %08x", 0, 0, 0, 1, e->key ? 0x65 : 0x41,
-                          p->px[0], p->px[(size_t)(p->h - 1) * (size_t)p->stride_px + (size_t)p->w - 1]);
+                          e->first, e->last);
     e->busy = 0;
     *packet = (struct extdisplay_packet){ .data = e->packet, .len = n, .tag = e->tag, .key = e->key, .encode_us = 1000 };
     return 1;
@@ -975,11 +1004,12 @@ static int pairing_cases(char *binary)
 enum { OUTPUT_RATE = 120 };
 /* DOUBLES: the second sender. SLOW: its encoder takes ENCODE_MS. SOUND: it has sound, and
  * the first time it ends after SOUND_ENDS messages. HANDS: a socket is its uinput. */
-enum { HOLD = 1, PANEL = 2, NO_WAYLAND = 4, DOUBLES = 8, SLOW = 16, SOUND = 32, HANDS = 64 };
+enum { HOLD = 1, PANEL = 2, NO_WAYLAND = 4, DOUBLES = 8, SLOW = 16, SOUND = 32, HANDS = 64, LIMITED = 128 };
 enum { ENCODE_MS = 400, SOUND_ENDS = 800, SOUND_FRAMES = 128 };
 enum hand { KEYBOARD, POINTER, MOUSE, HAND_COUNT };
 struct viewer {
     int fd, hold, panel, log_fd, acks; /* hold, panel: -1 without; acks: every frame is acknowledged at once */
+    int limited;                       /* the encoder takes 640x480 at most */
     pid_t engine;
     struct base_deadline deadline;
     const char *failure;
@@ -1191,12 +1221,18 @@ static int view_caps(struct viewer *v, int on, const char *failure)
 /* What answers a hello before the streamConfig: the welcome, then Caps Lock. */
 static int view_answered(struct viewer *v, int resizable, int sound)
 {
+    static const char most[] = "\"displayConfig\":true,\"maxEncodeWide\":%s,\"maxEncodeHigh\":%s";
+    char expected[sizeof most + 8];
+    snprintf(expected, sizeof expected, most, v->limited ? "640" : "4096", v->limited ? "480" : "2304");
     if (view_expect(v, EXTDISPLAY_MSG_WELCOME, "the hello is not answered by a welcome first") < 0) return -1;
     if (v->c.input_caps != (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_CAPS_LOCK | EXTDISPLAY_INPUT_SCREEN_STATE |
                             EXTDISPLAY_INPUT_MOTION))
         return view_fail(v, "the welcome does not echo touch, capsLock, screenState and motion");
-    if ((memmem(v->data, v->size, "\"displayConfig\":true", 20) != NULL) != resizable)
+    if ((memmem(v->data, v->size, "\"displayConfig\":true", 20) != NULL) != resizable ||
+        (memmem(v->data, v->size, "\"maxEncode", 10) != NULL) != resizable)
         return view_fail(v, "the welcome's displayConfig is not what the hello asked for");
+    if (resizable && !memmem(v->data, v->size, expected, strlen(expected)))
+        return view_fail(v, "the welcome does not say the largest window that the encoder has room for");
     static const char audio[] = "\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"";
     if ((memmem(v->data, v->size, audio, sizeof audio - 1) != NULL) != sound)
         return view_fail(v, "the welcome's audio is not what the hello asked for");
@@ -1526,6 +1562,24 @@ static int panel_case(struct viewer *v)
     return view_close(v);
 }
 
+/* An encoder that takes 640x480 at most: a larger window's picture keeps its proportions, what is on it its size,
+ * and the panel is told; one that fits is as it was asked for again. */
+static int limited_case(struct viewer *v)
+{
+    static const uint32_t RED = 0xffc00001;
+    v->acks = 1;
+    if (view_start_held(v) < 0 || panel_stats(v, "320 240 1000 60 h264 software", -1, "the first streamConfig is not told to the panel") < 0 ||
+        panel_line(v, "state shown", NULL, "the panel is not told that it is shown") < 0 || hold_say(v, "front host") < 0 ||
+        view_say(v, DISPLAY_CONFIG(1504, 817, 2.0, 60)) < 0 ||
+        view_config(v, 640, 348, 60, "a window larger than the encoder takes does not get a smaller picture of its shape") < 0 ||
+        screen_take(v, 640, 348, 851) < 0 || hold_say(v, "front host") < 0 || screen_draw(v, RED) < 0 ||
+        view_color(v, RED, "no picture of the smaller size") < 0) return -1;
+    if (panel_line(v, "stats 640 348 851 60 h264 software 0 0 -1 0 1504 817", NULL,
+                   "the panel is not told of the window that is larger than the encoder takes") < 0) return -1;
+    return view_say(v, DISPLAY_CONFIG(320, 240, 1.0, 60)) < 0 ||
+           view_config(v, 320, 240, 60, "a window that fits again is not answered") < 0 || screen_take(v, 320, 240, 1000) < 0 ? -1 : view_close(v);
+}
+
 /* A panel that asks and never reads is dropped once its end is full. */
 static int deaf_case(struct viewer *v)
 {
@@ -1817,6 +1871,10 @@ static const struct {
     { "--control: the panel is told the counters after every streamConfig and when it asks, and each change of the lock; it "
       "wakes nothing by itself, also while the viewer's window is hidden and changes its size; the view outlives it",
       NULL, panel_case, HOLD | PANEL, 0, NULL },
+    { "--stream: an encoder that takes less than the window has: the welcome says how much, and the picture is smaller in the "
+      "window's shape, with what is on it in its size; the log and the panel say so",
+      "1504x817 is more than H.264 carries by software here (640x480): 640x348 at 60 a second\n", limited_case,
+      HOLD | PANEL | DOUBLES | LIMITED, 0, NULL },
     { "--control: a panel that does not read is dropped, and the view goes on", NULL, deaf_case, PANEL, 0, NULL },
     { "--stream: the end of the stream ends the engine",
       "Test Mac sees this computer: 320x240 at 60 a second\n", gone_case, 0, 0, NULL },
@@ -1837,7 +1895,7 @@ static int view_case(char *const binaries[2], size_t kind)
     char rate[16], log[8192] = "", path[PATH_MAX + 32];
     int status = -1, raw;
     int flags = view_cases[kind].flags;
-    struct viewer v = { .hold = -1, .panel = -1, .screen_event = -1, .hands = -1, .hand = { -1, -1, -1 },
+    struct viewer v = { .limited = flags & LIMITED, .hold = -1, .panel = -1, .screen_event = -1, .hands = -1, .hand = { -1, -1, -1 },
                         .log_fd = memfd_create("extdisplay-sender-test-log", MFD_CLOEXEC) };
     const char *tmpdir = getenv("TMPDIR");
     snprintf(v.runtime, sizeof v.runtime, "%s/extdisplay-view.XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
@@ -1853,6 +1911,8 @@ static int view_case(char *const binaries[2], size_t kind)
     (void)setenv("TEST_ENCODE_MS", number[0], 1);
     if (flags & SOUND) (void)setenv("TEST_SOUND", number[1], 1);
     else (void)unsetenv("TEST_SOUND");
+    if (flags & LIMITED) (void)setenv("TEST_MOST", "640 480", 1);
+    else (void)unsetenv("TEST_MOST");
     struct { char *option; int wanted, type, *mine, theirs; char fd[16]; } ends[] = {
         { "--stream", 1, SOCK_STREAM, &v.fd, -1, "" },
         { "--hold", flags & HOLD, SOCK_SEQPACKET, &v.hold, -1, "" },

@@ -5093,6 +5093,12 @@ msgstr ""
 msgid "%u x %u at %u%%"
 msgstr ""
 
+#. TRANSLATORS: the window's pixels on the other computer; the picture is smaller.
+#: progs/extdisplay.c
+#, c-format
+msgid " (%u x %u is more than this computer encodes)"
+msgstr ""
+
 #. TRANSLATORS: pictures sent a second, and how many both computers agreed on at most.
 #: progs/extdisplay.c
 #, c-format
