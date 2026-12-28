@@ -94,15 +94,17 @@ declare -A existed=()         # "STEP/PATH": an argument under OUT that was ther
 now() { printf -v "$1" '%s' "${EPOCHREALTIME//[!0-9]/}"; }
 seconds() { printf -v "$1" '%d.%d s' $(($2 / 1000000)) $(($2 / 100000 % 10)); } # VAR MICROSECONDS
 # start STEP [alone]: STEP in the background, with its own TMPDIR and log and no
-# standard input.
+# standard input. One that hangs ends after step_limit seconds (exit 124), several
+# times what the longest step takes.
+step_limit=1800
 start() {
     local i=$1 tag=${2:+-$2} log tmp p
     local -a words
     printf -v log '%s/step-logs/%03d-%s%s.log' "$out" "$i" "${labels[i]//[^A-Za-z0-9._-]/-}" "$tag"
     tmp=${tmpbase[i]:-$tmp_root}/$i$tag
     mkdir "$tmp" || { printf 'FAIL runner: no TMPDIR for %s\n' "${labels[i]}"; exit 2; }
+    eval "words=(${cmds[i]})"
     if [[ -z $tag ]]; then
-        eval "words=(${cmds[i]})"
         for p in "${words[@]}"; do
             [[ $p != "$out"/* || ! -e $p ]] || existed[$i/$p]=1
         done
@@ -112,7 +114,9 @@ start() {
     (
         exec {serial_fd}<&- # the serial lock stays the runner's
         export TMPDIR=$tmp
-        eval "${cmds[i]}"
+        # A step that is a function here only compiles: timeout(1) runs programs.
+        [[ $(type -t -- "${words[0]}") = function ]] || words=(timeout -k 30 "$step_limit" "${words[@]}")
+        "${words[@]}"
     ) </dev/null >"$log" 2>&1 &
     running[$!]=$i
 }

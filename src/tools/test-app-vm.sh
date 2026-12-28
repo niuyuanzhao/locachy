@@ -1142,6 +1142,8 @@ stop_vm winsdl
 # A helper that fails to start (virtiofsd here) stops the helpers already
 # running (swtpm), and nothing is left in app_NAME, no ready marker. swtpm's
 # socket is made for it, so nobody else waits for it to run: this helper does.
+# QEMU answers no QMP before its vhost-user device has heard from virtiofsd; its
+# stand-in connects to neither, so here it never answers.
 cat >"$run_root/tools/fail-helper" <<'SH'
 #!/bin/sh
 until grep -q '^started .*swtpm.sock$' "$TEST_HELPER_LOG"; do sleep 0.02; done
@@ -1163,7 +1165,7 @@ EOF
 setup_cg helperfail
 mkdir -m 0700 "$run_root/vmstate/helperfail"
 : >"$run_root/helper.log"
-if TEST_HELPER_LOG="$run_root/helper.log" LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
+if TEST_VM_MODE=hang-before-qmp TEST_HELPER_LOG="$run_root/helper.log" LOCACHY_QEMU_BIN="$out/qemu-system-x86_64" LOCACHY_SWTPM="$out/fake-helper.py" \
     LOCACHY_VIRTIOFSD="$run_root/tools/fail-helper" app start helperfail >"$run_root/helperfail.out" 2>&1; then
     fail "a VM whose virtiofsd does not start must not start"
 else
