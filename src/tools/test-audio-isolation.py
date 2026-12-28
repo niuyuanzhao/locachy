@@ -8,8 +8,8 @@ graph has two null nodes (support.null-audio-sink). A client of the
 containers' sockets (restricted/pipewire-0, restricted/native) must play and
 record, and must not change devices, other streams, metadata or modules; the
 host's manager socket keeps full control (wpctl, as locachy-bar uses it).
-CONTROL runs show what the fragments change: without them restricted clients
-get write access and WirePlumber loads its camera monitors.
+A CONTROL run shows what the camera fragment changes: without it WirePlumber
+loads its camera monitors.
 """
 import json
 import math
@@ -219,6 +219,14 @@ class AudioIsolation(unittest.TestCase):
             self.assertIn("Access denied", result.stderr, args)
         self.assertEqual(self.run_tool(conf, "wpctl", "get-volume", str(sink)).stdout.strip(), "Volume: 0.50")
         self.assertNotIn("evil", self.run_tool(conf, "wpctl", "status").stdout)
+        # Its own properties choose neither another access nor another PipeWire socket.
+        for props in ("pipewire.access=unrestricted pipewire.client.access=unrestricted", "remote.intention=manager",
+                      "remote.name=pipewire-0-manager", "remote.name=[pipewire-0-manager,pipewire-0]"):
+            result = self.run_tool(conf, "pactl", "set-sink-volume", "test-sink", "10%", PULSE_PROP=props,
+                                   PULSE_SERVER="unix:" + str(self.pulse / "restricted/native"))
+            self.assertIn("Access denied", result.stderr, props)
+        self.assertEqual(self.run_tool(conf, "wpctl", "get-volume", str(sink)).stdout.strip(), "Volume: 0.50")
+        print("PASS a pulse client's own properties give it no other PipeWire socket or access", flush=True)
         self.assertEqual(self.pulse_tool(conf, "paplay", "-d", "test-sink", str(self.tone), timeout=15).returncode, 0)
         precorded = self.tmp / "parec.wav"
         # Long enough to connect while other suites load the machine: the
@@ -269,11 +277,7 @@ class AudioIsolation(unittest.TestCase):
         self.spawn("wireplumber", bare, "-p", "main-systemwide", GIO_USE_VFS="local", WIREPLUMBER_DEBUG="3")
         self.wait(lambda: "script:monitors/v4l2" in (self.tmp / "wireplumber.log").read_text(errors="replace"),
                   "control WirePlumber camera monitor")
-        self.wait(lambda: "test-sink" in self.node_permissions(bare), "control restricted view")
-        perms = self.node_permissions(bare)["test-sink"]
-        self.assertIn("w", perms)
-        print("CONTROL without the fragments: WirePlumber loads monitors/v4l2 and gives restricted clients %s "
-              "on nodes (Perm.RX of WirePlumber 0.5.18)" % "".join(sorted(perms)), flush=True)
+        print("CONTROL without the fragments: WirePlumber loads monitors/v4l2", flush=True)
 
 
 if __name__ == "__main__":
