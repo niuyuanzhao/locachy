@@ -73,6 +73,7 @@ static char user[64];
 static int setting;          /* no usable password: setting one first */
 static int duress_on;        /* rc.conf duress_enabled="1": check duress after PAM rejection */
 static char osk_setting[32] = "tablet"; /* rc.conf osk="off|manual|tablet|on" */
+static int in_view; /* --view: on a view's screen, with the viewer's keyboard and pointer alone */
 static char typed[256];      /* the password as typed */
 static char pending_pw[256]; /* the password currently being checked by PAM */
 static const struct ui_edit_spec password_spec = { .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY };
@@ -127,6 +128,7 @@ static void centered(int row, const char *text, uint32_t fg)
 static int rotation(int *on, int toggle)
 {
     int tablet = 0;
+    if (in_view) return 0;
     (void)base_tablet_state(TABLET_STATE, NULL, &tablet);
     return cc_rotation(tablet, on, toggle);
 }
@@ -189,6 +191,7 @@ static void draw_output(int output, int is_input, void *arg)
     memset(stars, '*', n);
     stars[n] = '\0';
     snprintf(line, sizeof line, "%s %s_", ask, stars);
+    if (setting && in_view) line[0] = '\0';
     centered(r++, line, FG);
     for (int i = 1; i < NWAYS; i++) { /* stopped: GNOME's lock screen hint */
         if (ways[i].on) {
@@ -214,12 +217,14 @@ static void draw_output(int output, int is_input, void *arg)
         ui_hit(col, r, button_w, button_rows, buttons[i].id);
     }
     /* TRANSLATORS: Enter and Esc are key names; keep them. */
-    centered(footer, setting ? _("There is no password yet: type one, then again.   Esc: clear") :
+    centered(footer, setting && in_view ? _("Set the first password on this computer, not in the view.") :
+             setting ? _("There is no password yet: type one, then again.   Esc: clear") :
              _("Enter: unlock   Esc: clear"), FG);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    in_view = argc > 1 && strcmp(argv[1], "--view") == 0;
     /* Protect typed passwords from dumps; do not leave the screen unlocked on error. */
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         say("lock: cannot disable process dumps: %s", strerror(errno));
@@ -246,9 +251,10 @@ int main(void)
             fields[i + 2] = (struct conf_field){ ways[i].rc, &ways[i].on, CONF_FIELD_BOOL, 0 };
         if (rc_read_fields(fields, sizeof fields / sizeof *fields) < 0)
             say("lock: cannot read authentication settings: %s", strerror(errno));
-        if (setting || strcmp(mode, "high") == 0)
+        if (setting || in_view || strcmp(mode, "high") == 0)
             for (int i = 1; i < NWAYS; i++) ways[i].on = 0;
     }
+    ways[0].on = !(setting && in_view); /* only the local lock can enroll a first password */
     screen_direct_only();
     screen_set_locked(1);
     if (!screen_open(BASE_FONT)) {
@@ -261,7 +267,7 @@ int main(void)
     int tab = 0;
     if (strcmp(osk_setting, "off") != 0 &&
         (strcmp(osk_setting, "on") == 0 ||
-         (strcmp(osk_setting, "manual") != 0 && base_tablet_state(TABLET_STATE, NULL, &tab) == 0 && tab))) {
+         (!in_view && strcmp(osk_setting, "manual") != 0 && base_tablet_state(TABLET_STATE, NULL, &tab) == 0 && tab))) {
         screen_osk_set(OSK_FULL);
     }
     if (!user[0]) base_copy_z(status_line, sizeof status_line, _("There is no user (uid 1000) to unlock for."));
@@ -269,7 +275,7 @@ int main(void)
     int64_t active_at = base_monotonic_ms();
     for (int i = 0; i < NWAYS && user[0]; i++)
         if (ways[i].on) start_way(&ways[i]);
-    int sensors = open_uevent_socket(); /* at boot the accelerometer may come after the lock */
+    int sensors = in_view ? -1 : open_uevent_socket(); /* at boot the accelerometer may come after the lock */
     screen_draw_outputs(screen_output_current(), draw_output, NULL);
     int ctl = control_fd();
     if (ctl >= 0) control_send(ctl, "locked", 6, NULL, 0); /* process 1 may let the machine sleep */
@@ -372,7 +378,7 @@ int main(void)
         int ready = submitted && ways[0].a.asking;
         int input_keys[] = { ready ? '\n' : 0, has_input && key != K_POINTER ? key : 0 };
         if (ready) submitted = 0;
-        for (size_t i = 0; i < sizeof input_keys / sizeof *input_keys; i++) {
+        for (size_t i = 0; ways[0].on && i < sizeof input_keys / sizeof *input_keys; i++) {
             int k = input_keys[i];
             if (!k) continue;
             dirty = 1;

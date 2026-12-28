@@ -26,7 +26,10 @@
  * while another program has this computer's screens. The seat is enabled, the
  * cards have no DRM master (labwc then shows nothing on their screens:
  * locachy_vout_master), and touch screens and their pens stay with the program
- * one touches there. It ends with a "release" too.
+ * one touches there. Told "input-viewer" (SEAT_VIEWER), it gets the keyboard of
+ * the person at that other computer (BASE_VIEW_INPUT_ID) and none of this one's
+ * devices, which are elsewhere. Both end with a "release" too, also from one to
+ * the other: what is held then is let go, and is pressed anew.
  */
 #include <drm/drm.h>
 #include <errno.h>
@@ -81,7 +84,7 @@ struct seat_dev {
 
 static struct seat_dev devs[64];
 static int ndevs, next_dev_id = 1;
-static enum seat_phase { SEAT_RELEASED, SEAT_STARTING, SEAT_TAKING, SEAT_ACTIVE, SEAT_INPUT } seat_phase;
+static enum seat_phase { SEAT_RELEASED, SEAT_STARTING, SEAT_TAKING, SEAT_ACTIVE, SEAT_INPUT, SEAT_VIEWER } seat_phase;
 /* A disable sent to libseat, until it answers. libseat runs its queue newest first. */
 static int disabling;
 static int is_labwc;
@@ -168,8 +171,8 @@ static int send_fd(int sock, uint16_t opcode, const void *data, size_t len, int 
 static void seat_set_phase(int ctl, enum seat_phase phase);
 static void seat_control_message(int ctl, char *msg, int len, int *fds, int n);
 
-enum seat_ctl_event { CTL_END, CTL_OTHER, CTL_MASTERED, CTL_TAKE, CTL_INPUT, CTL_RELEASE, CTL_WAKE_SCREEN, CTL_BACKGROUND };
-static enum seat_ctl_event take_waiting = CTL_OTHER; /* CTL_TAKE or CTL_INPUT: to be done; else nothing is */
+enum seat_ctl_event { CTL_END, CTL_OTHER, CTL_MASTERED, CTL_TAKE, CTL_INPUT, CTL_VIEWER, CTL_RELEASE, CTL_WAKE_SCREEN, CTL_BACKGROUND };
+static enum seat_ctl_event take_waiting = CTL_OTHER; /* CTL_TAKE, CTL_INPUT or CTL_VIEWER: to be done; else nothing is */
 
 /* The bridge owns the descriptors of any received message. */
 static enum seat_ctl_event seat_ctl_recv(int ctl, int ending)
@@ -186,6 +189,7 @@ static enum seat_ctl_event seat_ctl_recv(int ctl, int ending)
     static const struct { const char *text; enum seat_ctl_event event; int exact, no_fds; } routes[] = {
         { "mastered", CTL_MASTERED, 1, 0 }, { "take", CTL_TAKE, 0, 0 }, { "release", CTL_RELEASE, 0, 0 },
         { "wake-screen", CTL_WAKE_SCREEN, 1, 1 }, { "background", CTL_BACKGROUND, 1, 1 }, { "input", CTL_INPUT, 1, 1 },
+        { "input-viewer", CTL_VIEWER, 1, 1 },
     };
     for (size_t i = 0; i < sizeof routes / sizeof *routes; i++)
         if ((!routes[i].exact || (size_t)len == strlen(routes[i].text)) && (!routes[i].no_fds || !nfds) &&
@@ -248,21 +252,23 @@ static void disable_seat(int cfd)
 }
 
 /* The compositor is in front: on the screens, or in a view. */
-static int in_front(void)
-{
-    return seat_phase == SEAT_ACTIVE || seat_phase == SEAT_INPUT;
-}
+static int in_front(void) { return seat_phase >= SEAT_ACTIVE; }
 
-/* An input device that no compositor gets: errno's reason, or 0. One for the
- * person at another computer is for the direct program in the view; that person
- * comes to a compositor by its own protocols (base.h, BASE_VIEW_INPUT_ID). A
- * touch screen is touched where it shows another program, during SEAT_INPUT. */
+/* An input device that the compositor does not get now: errno's reason, or 0.
+ * Of those for the person at another computer (base.h, BASE_VIEW_INPUT_ID) the
+ * shared display gets the keyboard, which alone repeats; what points there comes
+ * by its own protocols, to the view's output. An exclusive session is in no view.
+ * A touch screen is touched where it shows another program, during SEAT_INPUT. */
 static int device_refused(int fd)
 {
     static const struct input_id viewer = BASE_VIEW_INPUT_ID;
     struct input_id id;
     if (ioctl(fd, EVIOCGID, &id) == 0 && id.bustype == viewer.bustype && id.vendor == viewer.vendor &&
-        id.product == viewer.product) return EACCES;
+        id.product == viewer.product) {
+        unsigned long types = 0;
+        return is_labwc && ioctl(fd, EVIOCGBIT(0, sizeof types), &types) >= 0 && base_input_bit(&types, EV_REP) ? 0 : EACCES;
+    }
+    if (seat_phase == SEAT_VIEWER) return EACCES;
     unsigned long props[INPUT_PROP_CNT / (8 * sizeof(long)) + 1] = { 0 };
     return seat_phase == SEAT_INPUT && ioctl(fd, EVIOCGPROP(sizeof props), props) >= 0 &&
            base_input_bit(props, INPUT_PROP_DIRECT) ? EACCES : 0;
@@ -479,7 +485,7 @@ static void bar_reports(int ctl)
         int n = control_fields(msg, len, fields, 3);
         if (n == 1 && strcmp(fields[0], "activity") == 0) {
             if (is_labwc && seat_phase == SEAT_ACTIVE) seat_notify(window_requests, "bar-activity");
-            else if (ctl >= 0 && seat_phase == SEAT_INPUT) control_send(ctl, "input-activity", 14, NULL, 0);
+            else if (ctl >= 0 && in_front()) control_send(ctl, "input-activity", 14, NULL, 0);
             continue;
         }
         if (n == 1 && strcmp(fields[0], "released") == 0) {
@@ -954,9 +960,9 @@ static int release_devices(int ctl, int cfd, enum seat_phase had)
             return -1;
         }
     }
-    if (cfd >= 0 && (had == SEAT_ACTIVE || had == SEAT_INPUT)) disable_seat(cfd);
+    if (cfd >= 0 && had >= SEAT_ACTIVE) disable_seat(cfd);
     /* Input alone has no DRM master to wait for. The next take waits for the answer. */
-    if (had != SEAT_INPUT) {
+    if (had < SEAT_INPUT) {
         if (had == SEAT_ACTIVE && cfd >= 0) {
             double deadline = uptime() + (is_labwc ? 0.25 : 0.35);
             while (disabling) {
@@ -981,13 +987,14 @@ static int release_devices(int ctl, int cfd, enum seat_phase had)
     return 0;
 }
 
-/* The "take" or "input" that waits, once the compositor has answered what it was
+/* The "take", "input" or "input-viewer" that waits, once the compositor has answered what it was
  * told last. shown: its clients are there (gestures). -1: it cannot have the screens. */
 static int take_step(int ctl, int cfd, pid_t bar_pid, int shown)
 {
     if (take_waiting == CTL_OTHER || disabling) return 0;
     int enabled = seat_phase == SEAT_STARTING; /* since it opened the seat, or is when it does */
-    int input = take_waiting == CTL_INPUT;
+    enum seat_phase phase = take_waiting == CTL_TAKE ? SEAT_ACTIVE : take_waiting == CTL_INPUT ? SEAT_INPUT : SEAT_VIEWER;
+    int input = phase != SEAT_ACTIVE;
     take_waiting = CTL_OTHER;
     if (!input && (request_master(ctl) < 0 || drm_masters(1) < 0)) {
         say("seat: refusing to enable a compositor without DRM master");
@@ -997,9 +1004,9 @@ static int take_step(int ctl, int cfd, pid_t bar_pid, int shown)
     /* Without the screens labwc-control has none to time, and process 1 times them itself. */
     if (is_labwc && !input) seat_notify(window_requests, "seat-take");
     if (bar_pid > 0) kill(bar_pid, SIGUSR1);
-    seat_set_phase(ctl, input ? SEAT_INPUT : SEAT_ACTIVE);
+    seat_set_phase(ctl, phase);
     if (is_labwc && !input) wallpaper();
-    if (is_labwc) gestures(shown);
+    if (is_labwc) gestures(shown && phase != SEAT_VIEWER);
     return 0;
 }
 
@@ -1174,7 +1181,7 @@ int main(int argc, char **argv)
                 startup = DISPLAY_READY;
                 control_send(ctl, "display-ready", 13, NULL, 0);
                 wallpaper(); /* swaybg needs wayland-0: it does not wait for it */
-                gestures(in_front());
+                gestures(in_front() && seat_phase != SEAT_VIEWER);
             } else if (elapsed > COMPOSITOR_WAIT) {
                 say("seat: labwc startup timed out");
                 break; /* process 1 has not started a stop deadline */
@@ -1199,7 +1206,7 @@ int main(int argc, char **argv)
             }
             if (p[P_REQ].revents && (window_forward(window_requests, ctl) < 0 || !(p[P_REQ].revents & POLLIN)))
                 window_link_drop(ctl);
-            if (event == CTL_TAKE || event == CTL_INPUT) take_waiting = event;
+            if (event >= CTL_TAKE && event <= CTL_VIEWER) take_waiting = event;
             else if (event == CTL_RELEASE) {
                 double release_started = uptime();
                 enum seat_phase had = seat_phase;

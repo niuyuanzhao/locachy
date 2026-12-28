@@ -59,7 +59,6 @@
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
-#include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "../pkgbuilds/labwc-locachy/locachy-vout.h"
@@ -81,15 +80,12 @@ enum phase { WAIT_HELLO, HELD, STARTING, STREAMING };
 /* What the pictures wait for: every step is taken when its event is there. */
 enum stage {
     NO_PICTURE,     /* no hello yet */
-    WAIT_DISPLAY,   /* process 1: the shared display runs, and whether it is locked */
-    WAIT_OUTPUT,    /* the compositor: its globals, the output and that output's head */
-    WAIT_DEVICE,    /* the compositor: the GPU its pictures are on */
-    WAIT_LAYOUT,    /* the compositor: its answer to the output's new size */
+    WAIT_DISPLAY,   /* process 1: the lock state (and the shared display when not a view) */
     PICTURE_READY,  /* nothing; a size asked for (asked) is set up at once */
 };
 /* What this computer has in front (process 1; not said yet: nothing). */
-enum front { FRONT_UNKNOWN, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING };
-static const char *const fronts[] = { "", "front host", "front desktop", "front gaming" };
+enum front { FRONT_UNKNOWN, FRONT_NONE, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING, FRONT_LOCK };
+static const char *const fronts[] = { "", "front none", "front host", "front desktop", "front gaming", "front lock" };
 /* Where the pictures come from now: nowhere (locked, or a size is being set up), the
  * memory screen, the shared display's output, or --synthetic's in its place. */
 enum source { SHOW_NOTHING, SHOW_SCREEN, SHOW_DESKTOP, SHOW_TEST };
@@ -134,11 +130,7 @@ struct desktop {
     struct ext_output_image_capture_source_manager_v1 *sources;
     struct ext_image_copy_capture_manager_v1 *copier;
     struct zwlr_virtual_pointer_manager_v1 *pointer_manager;
-    struct zwp_virtual_keyboard_manager_v1 *keyboard_manager;
     struct zwlr_virtual_pointer_v1 *pointer;
-    struct zwp_virtual_keyboard_v1 *keyboard;
-    struct xkb_state *keysym_state;
-    xkb_mod_mask_t mod_masks[5], caps_mask, held; /* held: the modifiers down now */
     struct wl_heads heads;
     struct output *outputs, *target;
     struct wl_capture capture;
@@ -151,7 +143,8 @@ struct desktop {
     int created;      /* and labwc-control has made it */
     int fixed;        /* the output keeps its own mode: its pictures are scaled to the stream's size */
     int syncs, capturing, failed;
-    enum { LAYOUT_ASKED, LAYOUT_APPLIED, LAYOUT_REFUSED, LAYOUT_STALE } layout; /* after ASKED in the events' order */
+    enum { WL_DOWN, WL_OUTPUT, WL_DEVICE, WL_LAYOUT, WL_READY } stage;
+    enum { LAYOUT_NONE, LAYOUT_ASKED, LAYOUT_APPLIED, LAYOUT_REFUSED, LAYOUT_STALE } layout; /* after ASKED in the events' order */
     uint32_t layout_serial, stale_serial;
 };
 
@@ -243,7 +236,11 @@ struct sender {
     double next_picture, next_frame;
     /* From process 1 (base_display_hold): the display runs; it is locked (-1: not said yet). */
     int running, locked;
-    int extend; /* extdisplay_send_screens: the view is one more screen and loudspeaker, not the only one */
+    int extend;       /* extdisplay_send_screens: the view is one more screen and loudspeaker, not the only one */
+    int screen_ready; /* process 1 takes a memory screen before the compositor is ready */
+    int no_screen;    /* process 1 takes no memory screen: only the shared display is shown */
+    int screen_state; /* last screenState sent to the receiver: -1 none, 0 off, 1 on */
+    int hands_tried;
     /* The receiver's hello had "frameAck":true: no more than the pace's window go out
      * without its frameShown (unacked). When they were taken and sent, by the frame's
      * number, and how long the last one shown took (-1: none yet). */
@@ -262,6 +259,8 @@ struct sender {
     struct desktop wl;
     struct screen screen;
     struct hands hands;
+    struct xkb_state *keysym_state;
+    xkb_mod_mask_t mod_masks[5];
     struct { uint32_t device, code, injected; } keys[32];
     size_t nkeys;
     uint32_t mods; /* KEYS_* of the last key message */
@@ -472,12 +471,20 @@ static int queue_caps_lock(struct sender *s)
         queue_json(s, "{\"type\":\"capsLockState\",\"caps\":%s}", s->caps_lock ? "true" : "false") : 0;
 }
 
-/* ... and a locked computer shows nothing, and says so. */
+static int is_view(const struct sender *s) { return s->options.viewer && !s->options.output; }
+/* Clear the last displayed frame during the lock handoff, even before the
+ * separate "locked" notification; a new picture can appear only at front lock. */
+static int screen_off(const struct sender *s) { return s->front == FRONT_NONE || (s->locked && s->front != FRONT_LOCK); }
+static int on_screen(const struct sender *s) { return s->front == FRONT_HOST || s->front == FRONT_LOCK; }
+
+/* ... and a locked computer without a lock on the view shows nothing, and says so. */
 static int queue_screen_state(struct sender *s)
 {
-    tell_panel(s, s->locked ? "state locked" : "state shown");
+    const int on = !screen_off(s);
+    if (s->screen_state == on) return 0;
+    s->screen_state = on;
     return s->caps & EXTDISPLAY_INPUT_SCREEN_STATE ?
-        queue_json(s, "{\"type\":\"screenState\",\"on\":%s}", s->locked ? "false" : "true") : 0;
+        queue_json(s, "{\"type\":\"screenState\",\"on\":%s}", on ? "true" : "false") : 0;
 }
 
 static void frame_written(const struct base_tx_node *frame, void *arg)
@@ -485,6 +492,34 @@ static void frame_written(const struct base_tx_node *frame, void *arg)
     struct sender *s = arg;
     if (frame->tag == PICTURE_FRAME) s->video_pending = 0;
     if (frame->tag == SOUND_FRAME) s->sounds_pending--;
+}
+
+/* Keep the stream framing (including a partial write), but never start
+ * sending queued media from before a lock handoff. There is at most one
+ * picture in the queue, and it occupies the newest frame-accounting slot. */
+static void discard_unsent_media(struct sender *s)
+{
+    struct base_tx_queue *q = &s->tx;
+    struct base_tx_node **next = &q->head;
+    q->tail = NULL;
+    while (*next) {
+        struct base_tx_node *n = *next;
+        if (n->tag == CONTROL_FRAME || n->off || (next == &q->head && s->net.ssl && s->net.write_wait)) {
+            q->tail = n;
+            next = &n->next;
+            continue;
+        }
+        if (n->tag == PICTURE_FRAME) {
+            if (s->frame_ack) s->unacked--;
+            s->frames--;
+            s->bytes -= n->len - sizeof(uint32_t);
+        } else s->tally.sounds++;
+        frame_written(n, s);
+        *next = n->next;
+        q->bytes -= n->len;
+        q->count--;
+        free(n);
+    }
 }
 
 static int write_stream(struct sender *s)
@@ -648,7 +683,6 @@ static void global_add(void *data, struct wl_registry *r, uint32_t id, const cha
         { &ext_output_image_capture_source_manager_v1_interface, &w->sources, 1, 1 },
         { &ext_image_copy_capture_manager_v1_interface, &w->copier, 1, 1 },
         { &zwlr_virtual_pointer_manager_v1_interface, &w->pointer_manager, 2, 2 },
-        { &zwp_virtual_keyboard_manager_v1_interface, &w->keyboard_manager, 1, 1 },
     };
     for (size_t i = 0; i < COUNT(globals); i++)
         if (version >= globals[i].min && wl_bind_once(r, id, iface, version, globals[i].interface,
@@ -788,9 +822,8 @@ static int control_event(struct desktop *w)
 static int find_output(struct desktop *w)
 {
     if (w->syncs < 2) return 0;
-    if (!w->shm || !w->seat || !w->sources || !w->copier ||
-        !w->pointer_manager || !w->keyboard_manager || !w->heads.manager)
-        return error("Host Wayland display lacks output management, output capture, or pinned virtual input");
+    if (!w->shm || !w->seat || !w->sources || !w->copier || !w->pointer_manager || !w->heads.manager)
+        return error("Host Wayland display lacks output management, output capture, or pinned virtual pointer");
     struct output *out = w->outputs;
     while (out && (!out->watch.snapshot.valid || strcmp(out->watch.snapshot.name, w->name))) out = out->next;
     if ((!out || !captured_head(w)) && w->fixed) return error("There is no enabled output %s", w->name);
@@ -803,8 +836,13 @@ static int open_input(struct desktop *w)
 {
     w->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(w->pointer_manager, w->seat,
                                                                                    w->target->watch.snapshot.output);
-    if (!w->pointer) return error("Cannot create an output-pinned virtual pointer");
-    /* This computer's layout, as its own keyboards have it (seat.c, keys.c). */
+    return w->pointer ? 0 : error("Cannot create an output-pinned virtual pointer");
+}
+
+/* This computer's layout, as its own keyboards have it (seat.c, keys.c), to map
+ * keysyms from a receiver whose layout differs. Independent of the compositor. */
+static void open_keymap(struct sender *s)
+{
     const struct xkb_rule_names names = { .layout = keys_layout_name("layout"), .model = keys_layout_name("model"),
                                           .variant = keys_layout_name("variant"), .options = keys_layout_name("options") };
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -814,27 +852,16 @@ static int open_input(struct desktop *w)
         map = xkb_keymap_new_from_names(ctx, &us, XKB_KEYMAP_COMPILE_NO_FLAGS);
         if (map) fprintf(stderr, TAG ": the keyboard layout is not to be had; using the US one\n");
     }
-    char *text = map ? xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
-    size_t size = text ? strlen(text) + 1 : 0;
-    int fd = size && size <= UINT32_MAX ? base_memfd_sealed(TAG "-keymap", size, text) : -1;
     static const char *const mod_names[] = { XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO, "Mod5" };
-    if (fd >= 0) {
-        w->keysym_state = xkb_state_new(map);
+    if (map) {
+        s->keysym_state = xkb_state_new(map);
         for (size_t i = 0; i < COUNT(mod_names); i++) {
             xkb_mod_index_t mod = xkb_keymap_mod_get_index(map, mod_names[i]);
-            if (mod < 8 * sizeof(xkb_mod_mask_t)) w->mod_masks[i] = (xkb_mod_mask_t)1 << mod;
+            if (mod < 8 * sizeof(xkb_mod_mask_t)) s->mod_masks[i] = (xkb_mod_mask_t)1 << mod;
         }
-        xkb_mod_index_t caps = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_CAPS);
-        if (caps < 8 * sizeof(xkb_mod_mask_t)) w->caps_mask = (xkb_mod_mask_t)1 << caps;
-        if (w->keysym_state) w->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(w->keyboard_manager, w->seat);
-        if (w->keyboard) zwp_virtual_keyboard_v1_keymap(w->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)size);
-        close(fd);
     }
-    free(text);
     xkb_keymap_unref(map);
     xkb_context_unref(ctx);
-    if (!w->keyboard) return error("Cannot set up virtual keyboard and XKB keymap");
-    return 0;
 }
 
 static int layout_event(const void *implementation, void *target, uint32_t opcode, const struct wl_message *message,
@@ -886,7 +913,7 @@ static int ask_layout(struct sender *s)
         zwlr_output_configuration_head_v1_destroy(ch);
     }
     zwlr_output_configuration_v1_apply(cfg);
-    s->stage = WAIT_LAYOUT;
+    w->stage = WL_LAYOUT;
     return 1;
 }
 
@@ -1033,17 +1060,17 @@ static int whole(double *rest, double value)
     return units;
 }
 
-/* The viewer's input goes to what is in front: to home and the direct programs
- * by devices of this computer, to the shared display by its virtual ones. */
-static int at_home(const struct sender *s) { return s->front == FRONT_HOST; }
-
+/* The viewer's pointer goes to what is in front: to home, direct programs and
+ * the lock by devices of this computer, to the shared display by its pinned
+ * virtual pointer. Keys always go through the viewer's keyboard device so
+ * seat, bar, IME and shortcuts see one keyboard everywhere. */
 static void move_to(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
 {
     s->pointer_x = x;
     s->pointer_y = y;
     s->positioned = 1;
     s->relative = 0;
-    if (at_home(s)) {
+    if (on_screen(s)) {
         hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_X, (int)x);
         hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_Y, (int)y);
     } else if (s->wl.pointer) zwlr_virtual_pointer_v1_motion_absolute(s->wl.pointer, t, x, y, POINTER_EXTENT, POINTER_EXTENT);
@@ -1053,7 +1080,7 @@ static void move_to(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
 static void move_by(struct sender *s, uint32_t t, double dx, double dy)
 {
     s->relative = 1;
-    if (at_home(s)) {
+    if (on_screen(s)) {
         const int x = whole(&s->hands.moved[0], dx), y = whole(&s->hands.moved[1], dy);
         if (x) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_X, x);
         if (y) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_Y, y);
@@ -1071,42 +1098,32 @@ static void apply_buttons(struct sender *s, uint32_t t, unsigned buttons, int to
     s->touch = touch;
     for (unsigned i = 0; i <= BTN_TASK - BTN_LEFT; i++) {
         if (!((before ^ after) & (1u << i))) continue;
-        if (at_home(s)) hand_does(&s->hands, POINTER_HAND, EV_KEY, BTN_LEFT + i, (int)((after >> i) & 1u));
+        if (on_screen(s)) hand_does(&s->hands, POINTER_HAND, EV_KEY, BTN_LEFT + i, (int)((after >> i) & 1u));
         else if (s->wl.pointer) zwlr_virtual_pointer_v1_button(s->wl.pointer, t, BTN_LEFT + i, (after >> i) & 1u);
     }
 }
 
-static void press_key(struct sender *s, uint32_t t, uint32_t code, int down)
+static void press_key(struct sender *s, uint32_t code, int down)
 {
-    if (at_home(s)) {
-        hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, code, down);
-        hand_send(&s->hands, KEYBOARD_HAND);
-    } else if (s->wl.keyboard) zwp_virtual_keyboard_v1_key(s->wl.keyboard, t, code, (uint32_t)down);
+    hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, code, down);
+    hand_send(&s->hands, KEYBOARD_HAND);
 }
 
 /* What the pointer did so far belongs together. */
 static void input_frame(struct sender *s)
 {
-    if (at_home(s)) for (int i = POINTER_HAND; i < HANDS; i++) hand_send(&s->hands, (enum hand)i);
+    if (on_screen(s)) for (int i = POINTER_HAND; i < HANDS; i++) hand_send(&s->hands, (enum hand)i);
     else if (s->wl.pointer) zwlr_virtual_pointer_v1_frame(s->wl.pointer);
 }
 
 static void scroll_stop(struct sender *s, uint32_t t)
 {
-    if (s->wl.pointer && s->scroll_axes && !at_home(s)) {
+    if (s->wl.pointer && s->scroll_axes && !on_screen(s)) {
         zwlr_virtual_pointer_v1_axis_source(s->wl.pointer, s->scroll_source);
         for (unsigned axis = 0; axis < 2; axis++)
             if (s->scroll_axes & (1u << axis)) zwlr_virtual_pointer_v1_axis_stop(s->wl.pointer, t, axis);
     }
     s->scroll_axes = 0;
-}
-
-/* The virtual keyboard's modifiers, whenever any change: labwc gives the seat
- * the locks of a virtual keyboard with them (keyboard-locks.patch). */
-static void send_modifiers(struct sender *s)
-{
-    struct desktop *w = &s->wl;
-    if (w->keyboard && !at_home(s)) zwp_virtual_keyboard_v1_modifiers(w->keyboard, w->held, 0, s->caps_lock ? w->caps_mask : 0, 0);
 }
 
 /* Everything the viewer holds is let go, where it was pressed: before the front changes. */
@@ -1121,36 +1138,23 @@ static void release_input(struct sender *s, uint32_t t)
     for (size_t i = 0; i < s->nkeys; i++) {
         size_t k = 0;
         while (k < i && s->keys[k].injected != s->keys[i].injected) k++;
-        if (k == i) press_key(s, t, s->keys[i].injected, 0);
+        if (k == i) press_key(s, s->keys[i].injected, 0);
     }
     s->mods = 0;
-    s->wl.held = 0;
-    send_modifiers(s);
     s->nkeys = 0;
 }
 
-/* Make the seat's Caps Lock what is said here. How it is cannot be read without
- * a window that has the focus, and only a change reaches it: so the other first. */
-static void assert_caps_lock(struct sender *s)
+static int toggle_caps_lock(struct sender *s)
 {
-    for (int i = 0; i < 2 && (s->caps & EXTDISPLAY_INPUT_CAPS_LOCK); i++) {
-        s->caps_lock = !s->caps_lock;
-        send_modifiers(s);
-    }
-}
-
-static int toggle_caps_lock(struct sender *s, uint32_t t)
-{
-    if (!at_home(s) || s->hands.link[KEYBOARD_HAND].fd >= 0) s->caps_lock = !s->caps_lock;
-    if (at_home(s)) for (int down = 1; down >= 0; down--) press_key(s, t, KEY_CAPSLOCK, down);
-    send_modifiers(s);
+    if (s->hands.link[KEYBOARD_HAND].fd >= 0 || s->options.synthetic) s->caps_lock = !s->caps_lock;
+    for (int down = 1; down >= 0; down--) press_key(s, KEY_CAPSLOCK, down);
     return queue_caps_lock(s);
 }
 
-/* At home this computer's own Caps Lock counts: its programs show it by the light on every keyboard. */
+/* This computer's own Caps Lock counts everywhere: process 1 and the bar show it on every keyboard's LED. */
 static int follow_caps_lock(struct sender *s)
 {
-    if (!at_home(s) || s->hands.link[KEYBOARD_HAND].fd < 0 || s->hands.caps == s->caps_lock) return 0;
+    if (s->hands.link[KEYBOARD_HAND].fd < 0 || s->hands.caps == s->caps_lock) return 0;
     s->caps_lock = s->hands.caps;
     return s->phase == STREAMING ? queue_caps_lock(s) : 0;
 }
@@ -1172,7 +1176,7 @@ static int keyboard_event(struct sender *s)
 static void scroll_by(struct sender *s, uint32_t t, uint32_t source, double left, double up)
 {
     const double delta[] = { [WL_POINTER_AXIS_VERTICAL_SCROLL] = -up, [WL_POINTER_AXIS_HORIZONTAL_SCROLL] = -left };
-    struct zwlr_virtual_pointer_v1 *pointer = at_home(s) ? NULL : s->wl.pointer;
+    struct zwlr_virtual_pointer_v1 *pointer = on_screen(s) ? NULL : s->wl.pointer;
     if (s->scroll_axes && s->scroll_source != source) {
         scroll_stop(s, t);
         input_frame(s);
@@ -1190,7 +1194,7 @@ static void scroll_by(struct sender *s, uint32_t t, uint32_t source, double left
         if (source != WL_POINTER_AXIS_SOURCE_WHEEL) s->scroll_axes |= 1u << axis;
         if (pointer && count) zwlr_virtual_pointer_v1_axis_discrete(pointer, t, axis, wl_fixed_from_double(delta[axis]), count);
         else if (pointer) zwlr_virtual_pointer_v1_axis(pointer, t, axis, wl_fixed_from_double(delta[axis]));
-        if (!at_home(s)) continue;
+        if (!on_screen(s)) continue;
         /* The device's wheel turns up and right (Documentation/input/event-codes.rst): its
          * finer steps, and a whole one each time they add up to it. */
         const int vertical = axis == WL_POINTER_AXIS_VERTICAL_SCROLL;
@@ -1226,7 +1230,7 @@ static void screen_close(struct screen *v)
 static int offer_screen(struct sender *s)
 {
     struct screen *v = &s->screen, next = { .is = { s->config.width, s->config.height, 0, stream_scale(s, &s->config) } };
-    if (!s->options.viewer || s->options.output || s->hold < 0) return 0;
+    if (!is_view(s) || s->no_screen || s->hold < 0) return 0;
     const int first = v->memfd < 0;
     if (!first && v->is.width == next.is.width && v->is.height == next.is.height && v->is.scale == next.is.scale) return 0;
     const struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = next.is.width, .height = next.is.height,
@@ -1252,17 +1256,16 @@ static int offer_screen(struct sender *s)
     }
     screen_close(v);
     *v = next;
-    if (first) {
-        s->front = FRONT_UNKNOWN;
-        hands_open(&s->hands);
-    }
+    if (first) s->front = FRONT_UNKNOWN;
     return 0;
 }
 
 static enum source source_wanted(const struct sender *s)
 {
-    if (s->phase != STREAMING || s->asked || s->locked || s->front == FRONT_UNKNOWN) return SHOW_NOTHING;
-    return at_home(s) ? SHOW_SCREEN : s->options.synthetic ? SHOW_TEST : SHOW_DESKTOP;
+    if (s->phase != STREAMING || s->asked || screen_off(s) || s->front <= FRONT_NONE) return SHOW_NOTHING;
+    if (on_screen(s)) return s->screen.memfd >= 0 ? SHOW_SCREEN : SHOW_NOTHING;
+    if (s->options.synthetic) return SHOW_TEST;
+    return s->wl.stage == WL_READY ? SHOW_DESKTOP : SHOW_NOTHING;
 }
 
 /* What is shown follows what is in front, the lock and the size asked for. A source
@@ -1452,6 +1455,7 @@ static int answer(struct sender *s)
         s->phase = STREAMING;
         s->last_rx = base_monotonic_ms();
         s->next_ping = s->last_rx + PING_MS;
+        tell_panel(s, s->locked ? "state locked" : "state shown");
         if (queue_screen_state(s) < 0) return -1;
         if (s->options.viewer) fprintf(stderr, TAG ": %s sees this computer: %ux%u at %u a second\n", s->options.viewer,
                                        s->config.width, s->config.height, s->config.fps);
@@ -1463,59 +1467,35 @@ static int answer(struct sender *s)
     return 1;
 }
 
-/* One step towards the picture: 1 when it was taken, 0 when its event is still to come. */
-static int advance(struct sender *s)
+static void close_desktop(struct sender *s)
 {
     struct desktop *w = &s->wl;
-    int r;
-    switch (s->stage) {
-    case NO_PICTURE:
-        if (s->phase != STARTING) return 0;
-        if (s->options.synthetic && s->hold < 0) {
-            s->locked = 0;
-            s->stage = PICTURE_READY;
-        } else {
-            if (s->hold < 0 && (s->hold = base_display_hold()) < 0)
-                return error("Cannot have the shared display: %s", strerror(errno));
-            s->stage = WAIT_DISPLAY;
+    if (s->encoding.busy && s->encoding.picture) close_encoder(s);
+    if (w->display) {
+        stop_capture(w);
+        if (w->pointer) zwlr_virtual_pointer_v1_destroy(w->pointer);
+        while (w->outputs) {
+            struct output *out = w->outputs;
+            w->outputs = out->next;
+            wl_output_unwatch(&out->watch);
+            free(out);
         }
-        return 1;
-    case WAIT_DISPLAY:
-        if (!s->running || s->locked < 0) return 0;
-        s->stage = s->options.synthetic ? PICTURE_READY : WAIT_OUTPUT;
-        return s->options.synthetic || open_desktop(s) == 0 ? 1 : -1;
-    case WAIT_OUTPUT:
-        if ((r = find_output(w)) <= 0) return r;
-        if (open_input(w) < 0) return -1;
-        assert_caps_lock(s);
-        start_capture(s);
-        s->stage = WAIT_DEVICE;
-        return 1;
-    case WAIT_DEVICE:
-        if (!w->capture.frame && !w->capture.params && !w->capture.done) return 0;
-        w->device = w->capture.device;
-        s->stage = PICTURE_READY;
-        return 1;
-    case WAIT_LAYOUT:
-        if (w->layout == LAYOUT_ASKED) return 0;
-        s->stage = PICTURE_READY;
-        if (w->layout == LAYOUT_STALE) w->stale_serial = w->layout_serial; /* the heads' next done has another */
-        else if (w->layout == LAYOUT_REFUSED) {
-            (void)error("The compositor refused %ux%u at %u a second; the output's picture is scaled",
-                        s->config.width, s->config.height, s->config.fps);
-            w->fixed = 1;
-        } else if (s->current) return answer(s);
-        return 1;
-    case PICTURE_READY:
-        if (!s->asked || (w->display && !w->fixed && (w->heads.changed || w->heads.serial == w->stale_serial))) return 0;
-        if ((r = negotiate(s)) < 0) return -1;
-        if (!r && s->encoding.busy && !s->encoding.picture) return 0; /* it reads the memory screen, which may go now */
-        if (r && !w->fixed) stop_capture(w); /* its pictures were of another size */
-        if (offer_screen(s) < 0) return -1;
-        s->current = 1;
-        return s->options.synthetic || w->fixed ? answer(s) : ask_layout(s);
+        while (w->heads.first) {
+            struct wl_head *h = w->heads.first;
+            w->heads.first = h->next;
+            while (h->modes) {
+                struct wl_head_mode *m = h->modes;
+                h->modes = m->next;
+                free(m);
+            }
+            free(h);
+        }
+        (void)wl_display_flush(w->display);
+        wl_display_disconnect(w->display);
     }
-    return 0;
+    base_close(w->control);
+    *w = (struct desktop){ .control = -1 };
+    if (s->source == SHOW_DESKTOP) show(s);
 }
 
 /* There is no shared display (any more): stopped or gaming. Who views is told
@@ -1530,6 +1510,111 @@ static int desktop_gone(struct sender *s, const char *why)
     return queue_json(s, "{\"type\":\"unavailable\",\"reason\":\"%s\"}", why);
 }
 
+/* The compositor ended or cannot start: a view with a memory screen keeps showing
+ * home and direct programs; a session without one ends. */
+static int desktop_failed(struct sender *s)
+{
+    close_desktop(s);
+    s->running = 0;
+    return is_view(s) && s->screen_ready && !s->no_screen ? 0 : desktop_gone(s, "stopped");
+}
+
+/* One step of the Wayland desktop connection, independent of the memory screen. */
+static int advance_desktop(struct sender *s)
+{
+    struct desktop *w = &s->wl;
+    int r;
+    if (s->phase < STARTING || !s->running || s->options.synthetic) return 0;
+    switch (w->stage) {
+    case WL_DOWN:
+        if (open_desktop(s) < 0) return -1;
+        w->stage = WL_OUTPUT;
+        return 1;
+    case WL_OUTPUT:
+        if ((r = find_output(w)) <= 0) return r;
+        if (open_input(w) < 0) return -1;
+        start_capture(s);
+        w->stage = WL_DEVICE;
+        return 1;
+    case WL_DEVICE:
+        if (!w->capture.frame && !w->capture.params && !w->capture.done) return 0;
+        w->device = w->capture.device;
+        w->stage = WL_READY;
+        if (s->current && !w->fixed) return ask_layout(s);
+        if (s->phase == STREAMING) show(s);
+        return 1;
+    case WL_LAYOUT:
+        if (w->layout == LAYOUT_ASKED) return 0;
+        w->stage = WL_READY;
+        if (w->layout == LAYOUT_STALE) w->stale_serial = w->layout_serial; /* the heads' next done has another */
+        else if (w->layout == LAYOUT_REFUSED) {
+            (void)error("The compositor refused %ux%u at %u a second; the output's picture is scaled",
+                        s->config.width, s->config.height, s->config.fps);
+            w->fixed = 1;
+        } else if (s->asked && s->current) return answer(s);
+        if (s->phase == STREAMING) show(s);
+        return 1;
+    case WL_READY:
+        if (s->current && !w->fixed && w->layout != LAYOUT_APPLIED && !w->heads.changed && w->heads.serial != w->stale_serial)
+            return ask_layout(s);
+        return 0;
+    }
+    return 0;
+}
+
+/* One step towards the picture: 1 when it was taken, 0 when its event is still to come. */
+static int advance(struct sender *s)
+{
+    struct desktop *w = &s->wl;
+    int r;
+    switch (s->stage) {
+    case NO_PICTURE:
+        if (s->phase != STARTING) return 0;
+        if (s->options.synthetic && s->hold < 0) {
+            s->locked = 0;
+            s->stage = PICTURE_READY;
+        } else {
+            if (s->hold < 0 && (s->hold = base_display_hold(is_view(s) ? &s->screen_ready : NULL)) < 0)
+                return error("Cannot have the shared display: %s", strerror(errno));
+            if (!s->hands_tried) { s->hands_tried = 1; hands_open(&s->hands); }
+            s->stage = WAIT_DISPLAY;
+        }
+        return 1;
+    case WAIT_DISPLAY:
+        if (is_view(s) && !s->no_screen) {
+            if (!s->screen_ready && !s->running) return 0; /* old process 1 requires ready first */
+            if (s->screen.memfd < 0) {
+                if (negotiate(s) < 0 || offer_screen(s) < 0) return -1;
+                s->current = 1;
+                return 1;
+            }
+            if (s->locked < 0) return 0;
+            s->stage = PICTURE_READY;
+            return 1;
+        }
+        if (!s->running || s->locked < 0) return 0;
+        if (!s->options.synthetic && w->stage < WL_READY) return 0;
+        s->stage = PICTURE_READY;
+        return 1;
+    case PICTURE_READY: {
+        if (!s->asked) return 0;
+        const int need_desktop = !is_view(s) || s->no_screen || s->front == FRONT_DESKTOP || s->front == FRONT_GAMING;
+        if (need_desktop && w->display && !w->fixed && (w->heads.changed || w->heads.serial == w->stale_serial)) return 0;
+        if ((r = negotiate(s)) < 0) return -1;
+        if (!r && s->encoding.busy && !s->encoding.picture) return 0; /* it reads the memory screen, which may go now */
+        if (r && w->display && !w->fixed) stop_capture(w); /* its pictures were of another size */
+        if (offer_screen(s) < 0) return -1;
+        s->current = 1;
+        if (!s->options.synthetic && w->stage == WL_READY && !w->fixed) {
+            if (ask_layout(s) < 0) return desktop_failed(s);
+            if (need_desktop) return 1;
+        }
+        return answer(s);
+    }
+    }
+    return 0;
+}
+
 /* Process 1's words about what is in front and the lock (base_display_hold). A
  * locked computer shows nothing and takes no input; what was held is let go. */
 static int hold_event(struct sender *s)
@@ -1537,33 +1622,43 @@ static int hold_event(struct sender *s)
     char line[64];
     int r = read_line(s->hold, line, sizeof line);
     if (r <= 0) return r ? error("Process 1 no longer keeps the shared display running") : 0;
-    int gaming = !strcmp(line, "gaming"); /* one before the view's screen: such a session cannot be shown */
-    if (gaming || !strcmp(line, "stopped")) {
-        (void)error(gaming ? "An exclusive gaming session has this computer" : "The shared display has ended or cannot start");
+    if (!strcmp(line, "gaming")) { /* one before the view's screen: such a session cannot be shown */
+        (void)error("An exclusive gaming session has this computer");
         return desktop_gone(s, line);
+    }
+    if (!strcmp(line, "stopped")) {
+        (void)error("The shared display has ended or cannot start");
+        return desktop_failed(s);
     }
     int front = base_text_index(fronts, 0, COUNT(fronts), line);
     if (!strncmp(line, "error ", 6)) {
         /* Or one that knows no such screen: an update has not replaced it yet. */
         (void)error("Process 1 takes no screen for this view (%s): only the shared display is shown", line + 6);
+        s->no_screen = 1;
+        screen_close(&s->screen);
         front = FRONT_DESKTOP;
     }
     if (front > 0) {
         if (front == (int)s->front) return 0;
         release_input(s, (uint32_t)base_monotonic_ms());
         s->front = (enum front)front;
-        if (!at_home(s)) assert_caps_lock(s); /* whoever had the seat meanwhile left its own */
+        if (front == FRONT_NONE) discard_unsent_media(s);
         show(s);
+        if (s->phase == STREAMING && queue_screen_state(s) < 0) return -1;
         return follow_caps_lock(s);
     }
     int locked = !strcmp(line, "locked");
+    if (!strcmp(line, "view-ready")) s->screen_ready = 1;
     if (!strcmp(line, "ready")) s->running = 1;
     if ((!locked && strcmp(line, "unlocked")) || locked == s->locked) return 0;
     s->locked = locked;
     if (s->phase != STREAMING) return 0;
-    if (locked) release_input(s, (uint32_t)base_monotonic_ms());
-    else assert_caps_lock(s);
+    if (locked) {
+        release_input(s, (uint32_t)base_monotonic_ms());
+        discard_unsent_media(s);
+    }
     show(s);
+    tell_panel(s, s->locked ? "state locked" : "state shown");
     return queue_screen_state(s);
 }
 
@@ -1606,22 +1701,19 @@ static int guarded_key(const struct sender *s, uint32_t code, uint32_t sym, uint
 }
 
 /* The key that types sym in this computer's layout with the modifiers held now
- * (s->mods), which the virtual keyboard is told; else the one in code's place. */
+ * (s->mods); else the one in code's place. */
 static uint32_t key_here(struct sender *s, uint32_t code, xkb_keysym_t sym)
 {
-    struct desktop *w = &s->wl;
-    if (!w->keysym_state) return code;
+    if (!s->keysym_state) return code;
     xkb_mod_mask_t mask = 0;
-    for (size_t k = 0; k < COUNT(w->mod_masks); k++) if (s->mods & (1u << k)) mask |= w->mod_masks[k];
+    for (size_t k = 0; k < COUNT(s->mod_masks); k++) if (s->mods & (1u << k)) mask |= s->mod_masks[k];
     /* The receiver's lock bits aren't the host's: only held modifiers travel, and capsLockToggle. */
-    xkb_state_update_mask(w->keysym_state, mask, 0, 0, 0, 0, 0);
-    w->held = mask;
-    send_modifiers(s);
-    if (!sym || xkb_state_key_get_one_sym(w->keysym_state, code + 8) == sym) return code;
-    struct xkb_keymap *map = xkb_state_get_keymap(w->keysym_state);
+    xkb_state_update_mask(s->keysym_state, mask, 0, 0, 0, 0, 0);
+    if (!sym || xkb_state_key_get_one_sym(s->keysym_state, code + 8) == sym) return code;
+    struct xkb_keymap *map = xkb_state_get_keymap(s->keysym_state);
     xkb_keycode_t lo = xkb_keymap_min_keycode(map), hi = xkb_keymap_max_keycode(map);
     for (xkb_keycode_t k = lo < 9 ? 9 : lo; k <= hi && k <= KEY_MAX + 8; k++)
-        if (xkb_state_key_get_one_sym(w->keysym_state, k) == sym) return k - 8;
+        if (xkb_state_key_get_one_sym(s->keysym_state, k) == sym) return k - 8;
     return code;
 }
 
@@ -1727,8 +1819,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             show(s);
         }
     } else if (!strcmp(type, "capsLockToggle")) {
-        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && s->phase == STREAMING && !s->locked)
-            r = toggle_caps_lock(s, (uint32_t)s->last_rx);
+        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && s->phase == STREAMING && !screen_off(s) && s->front > FRONT_NONE)
+            r = toggle_caps_lock(s);
     } else if (!strcmp(type, "closing")) s->closing = PEER_CLOSING;
     else if (!strcmp(type, "kf")) {
         if (s->newest && s->owed == OWE_NONE) s->newest = s->last_rx; /* the last picture again, as the screen is now */
@@ -1738,7 +1830,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
         if (json_object_object_get_ex(j, "t", NULL)) r = jobj_int_range(j, "t", 0, INT64_MAX, &t);
         if (!r && !strcmp(type, "ping")) r = queue_json(s, "{\"type\":\"pong\",\"t\":%" PRId64 "}", t);
     } else if (!strcmp(type, "hello")) r = -1;
-    else if (s->phase == STREAMING && !s->locked && s->front != FRONT_UNKNOWN) {
+    else if (s->phase == STREAMING && !screen_off(s) && s->front > FRONT_NONE) {
         int i = base_text_index(input_names, 0, COUNT(input_names), type);
         if (i < 0) { json_object_put(j); return 0; }
         uint32_t t = (uint32_t)s->last_rx;
@@ -1771,7 +1863,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             int dup = 0;
             for (size_t k = 0; k < s->nkeys; k++)
                 if ((!state || k != ki) && s->keys[k].injected == inject) { dup = 1; break; }
-            if (!dup) press_key(s, t, inject, (int)state);
+            if (!dup) press_key(s, inject, (int)state);
             break;
         }
         case TOUCH: {
@@ -1898,17 +1990,19 @@ static int session_loop(struct sender *s)
 {
     struct desktop *w = &s->wl;
     int64_t hello_until = base_monotonic_ms() + HELLO_MS;
+    open_keymap(s);
     while (!s->closing && !s->stop) {
-        enum stage stage = s->stage; /* advance can change it before failing */
-        int r;
+        int r, wd;
         /* Process 1 may report the display's end after Wayland does. */
         if ((w->display && wl_display_dispatch_pending(w->display) < 0 && error("Host Wayland connection failed")) ||
             ((w->failed || (w->capturing && !w->capture.session)) && error("Host output capture or output was lost")) ||
-            ((r = advance(s)) < 0 && stage <= WAIT_DEVICE)) {
-            if (desktop_gone(s, "stopped") < 0) return -1;
-            break;
+            (wd = advance_desktop(s)) < 0) {
+            if (desktop_failed(s) < 0) return -1;
+            if (s->closing) break;
+            continue;
         }
-        if (r < 0) return -1;
+        if (wd > 0) continue;
+        if ((r = advance(s)) < 0) return -1;
         if (r > 0) continue;
         if (send_newest(s) < 0) return -1;
         enum { SIGNAL, STREAM, WAYLAND, HOLD, CONTROL, PANEL, ENCODER, SCREEN, SOUND, SOUND_SERVICE, KEYBOARD, CHILD };
@@ -1957,8 +2051,9 @@ static int session_loop(struct sender *s)
             if (prep > 0) continue;
             if (prep < 0) {
                 (void)error("Cannot prepare host Wayland events");
-                if (desktop_gone(s, "stopped") < 0) return -1;
-                break;
+                if (desktop_failed(s) < 0) return -1;
+                if (s->closing) break;
+                continue;
             }
         }
         int n = wait_fds(s, fds, CHILD + nchild, timeout);
@@ -1967,9 +2062,14 @@ static int session_loop(struct sender *s)
         if (n < 0) return error("Polling extended-display session failed");
         gamepad_step(s, fds + CHILD, nchild);
         /* The lock, and what is in front, first: no input that comes with them goes where it no longer belongs. */
-        if (fds[HOLD].revents && hold_event(s) < 0) return -1;
+        if (fds[HOLD].revents) {
+            struct pollfd hold = { .fd = s->hold, .events = POLLIN };
+            do {
+                if (hold_event(s) < 0) return -1;
+            } while (!s->closing && poll(&hold, 1, 0) > 0);
+        }
         if (!s->closing && ((wl_result < 0 && error("Cannot read host Wayland events")) ||
-                            (fds[CONTROL].revents && control_event(w) < 0)) && desktop_gone(s, "stopped") < 0) return -1;
+                            (fds[CONTROL].revents && control_event(w) < 0)) && desktop_failed(s) < 0) return -1;
         if (s->closing) break;
         if (fds[PANEL].revents) panel_event(s);
         if (fds[KEYBOARD].revents && s->hands.link[KEYBOARD_HAND].fd >= 0 && keyboard_event(s) < 0) return -1;
@@ -2277,9 +2377,9 @@ static int load_credentials(struct sender *s)
 
 int main(int argc, char **argv)
 {
-    struct sender s = { .net.fd = -1, .sig = -1, .hold = -1, .panel = -1, .locked = -1, .touch = -1, .motion_scale = 1,
-                        .delay_ms = -1, .wl.control = -1, .gamepad.phase = BC_DONE, .front = FRONT_DESKTOP, .sound_watch = -1,
-                        .screen = { .memfd = -1, .event = -1 }, .pace.window = EXTDISPLAY_FRAME_WINDOW };
+    struct sender s = { .net.fd = -1, .sig = -1, .hold = -1, .panel = -1, .locked = -1, .screen_state = -1, .touch = -1,
+                        .motion_scale = 1, .delay_ms = -1, .wl.control = -1, .gamepad.phase = BC_DONE, .front = FRONT_DESKTOP,
+                        .sound_watch = -1, .screen = { .memfd = -1, .event = -1 }, .pace.window = EXTDISPLAY_FRAME_WINDOW };
     for (int i = 0; i < HANDS; i++) s.hands.link[i].fd = -1;
     static const struct option opts[] = {
         { "peer", required_argument, NULL, 'p' }, { "code", required_argument, NULL, 'c' },
@@ -2384,32 +2484,18 @@ int main(int argc, char **argv)
     if (s.sig < 0) r = error("Cannot set up signal handling");
     else if (s.options.pair) r = pair_with(&s);
     else r = !streaming && (load_credentials(&s) < 0 || connect_tls(&s) < 0) ? -1 : session_loop(&s);
-    struct desktop *w = &s.wl;
     release_input(&s, (uint32_t)base_monotonic_ms());
     report(&s);
     extdisplay_audio_close(s.audio);
     close_encoder(&s); /* before the pictures it reads */
     hands_close(&s.hands);
-    if (w->display) {
-        stop_capture(w);
-        if (w->keyboard) zwp_virtual_keyboard_v1_destroy(w->keyboard);
-        if (w->pointer) zwlr_virtual_pointer_v1_destroy(w->pointer);
-        while (w->outputs) {
-            struct output *out = w->outputs;
-            w->outputs = out->next;
-            wl_output_unwatch(&out->watch);
-            free(out);
-        }
-        (void)wl_display_flush(w->display);
-        wl_display_disconnect(w->display);
-    }
+    close_desktop(&s);
     /* The virtual output goes with its connection; with the hold the view's screen goes, and the
      * shared display may rest again. */
-    base_close(w->control);
     base_close(s.hold);
     base_close(s.panel);
     base_close(s.sound_watch);
-    xkb_state_unref(w->keysym_state);
+    xkb_state_unref(s.keysym_state);
     screen_close(&s.screen);
     wl_image_free(&s.copy);
     base_tx_clear(&s.tx);

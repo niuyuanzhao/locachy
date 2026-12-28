@@ -22,8 +22,8 @@
  * That program can give one more screen, a view's: memory whose picture it
  * sends to the other computer (struct view_screen). The session is there then,
  * home, a direct program or the shared display, and on this computer's own
- * screens the program that links the two, or an exclusive session. Nothing is
- * on it while locked.
+ * screens the program that links the two, or an exclusive session. While
+ * locked the view has its own password-only lock screen.
  *
  * The lock owns the displays until its program exits successfully after PAM
  * authentication. Services run independently of screen focus, each in a
@@ -52,6 +52,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/vfs.h>
@@ -166,6 +167,7 @@ struct frame {
     int *pointer;
     size_t npointer;        /* input devices for its libinput (pointer?) */
     int pointer_wanted;
+    int view_own;            /* the shared display's input in a view: this computer's own devices too (own_in_view) */
     double release_deadline; /* ms: non-blocking release timeout; 0: not releasing */
     int release_freeze;      /* park the frame after release */
     char pointer_paths[64][POINTER_PATH];
@@ -198,6 +200,8 @@ static char *settings_argv[] = { "/usr/local/bin/settings", "settings", "--apply
 static struct frame home;
 static char *lock_argv[] = { "/usr/local/bin/lock", NULL };
 static struct frame locker;        /* the lock screen, while locked */
+static struct frame view_locker;   /* the view's, for the person at the other computer (view_lock_start) */
+static double view_lock_at = -1;   /* start that one again then (ms) */
 enum lock_phase { LOCK_UNLOCKED, LOCK_CLOSED, LOCK_STARTING, LOCK_RENDERED, LOCK_RETRY };
 static enum lock_phase locked;
 static double lock_start_at = -1;  /* start it again then (ms): it ended, not unlocking */
@@ -267,6 +271,8 @@ static struct view_screen {
     int extend;             /* it is one more screen of the shared display, not the only one */
     int renewed;            /* other memory than the program there has */
     int front;              /* enum view_front: what the client was told last */
+    unsigned session;       /* a session picture may still be in the view memory */
+    uint64_t page;          /* process 1's page that is on it (own_page); 0: none */
 } view = { .client = -1, .memfd = -1, .event = -1 };
 static struct { struct task *task; pid_t pid; } view_last; /* in the last view when it ended, and waiting since */
 static struct task *search_prev; /* task replaced by global search on focus_place */
@@ -368,7 +374,7 @@ static int power_listen_fd = -1, power_fds[POWER_CLIENTS] = { -1, -1, -1, -1, -1
 /* What each client of power.sock is, a bit for its slot: told of sleep; a
  * hold of the shared display, and one told that it runs; the display's
  * controller while a person's input comes from another computer. */
-static unsigned power_subscribed, display_holds, holds_ready, view_active;
+static unsigned power_subscribed, display_holds, holds_ready, view_holds, holds_alone, view_active;
 static void power_send(int i, const char *text);
 static void power_broadcast(unsigned clients, const char *line, int end);
 enum handoff_pending { HANDOFF_NONE, HANDOFF_ARRANGE, HANDOFF_REFRESH };
@@ -1840,8 +1846,9 @@ static struct frame *frame_next(int *at)
 {
     if (*at == 0) { ++*at; return &home; }
     if (*at == 1) { ++*at; return &locker; }
-    while (*at < 2 + MAX_TASKS * MAX_DEPTH) {
-        int i = (*at - 2) / MAX_DEPTH, d = (*at - 2) % MAX_DEPTH;
+    if (*at == 2) { ++*at; return &view_locker; }
+    while (*at < 3 + MAX_TASKS * MAX_DEPTH) {
+        int i = (*at - 3) / MAX_DEPTH, d = (*at - 3) % MAX_DEPTH;
         if (d < tasks[i].depth) { ++*at; return &tasks[i].f[d]; }
         *at += MAX_DEPTH - d;
     }
@@ -1866,6 +1873,7 @@ static int place_on(int i)
 }
 
 static struct task *link_task(void);
+static int lock_frame(const struct frame *f) { return f == &locker || f == &view_locker; }
 static int frame_holding(const struct frame *f);
 
 /* The seat's session that is in front on screen i. With a view the shared
@@ -1881,18 +1889,18 @@ static struct task *front_on(int i)
     return there || (!shared && i != VIEW_PLACE) ? display_front : NULL;
 }
 
-/* The program screen i should show: the lock's, the seat's session's while in
- * front, its task's, or home's; NULL for none (it is starting again, the
- * machine goes down once a system job ends, or a restart is asked: process 1
- * says so there). With a view home is there alone, and the link program on the
- * first of the others without a task, if it has none of them. */
+/* The program screen i should show: the lock's (the view has one of its own),
+ * the seat's session's while in front, its task's, or home's; NULL for none (it
+ * is starting again, the machine goes down once a system job ends, or a restart
+ * is asked: process 1 says so there). With a view home is there alone, and the
+ * link program on the first of the others without a task, if it has none of them. */
 static struct frame *showing(int i)
 {
-    if (shutdown_how >= 0 || restart_asked || (i == VIEW_PLACE && (locked || view.client < 0))) return NULL;
+    if (shutdown_how >= 0 || restart_asked || (i == VIEW_PLACE && view.client < 0)) return NULL;
     struct frame *f = &home;
     struct task *t = front_on(i);
     if (!t && place_on(i)) t = places[i].task;
-    if (locked) f = &locker;
+    if (locked) f = i == VIEW_PLACE ? (view_locker.stop_deadline > 0 ? NULL : &view_locker) : &locker;
     else if (t) f = top(t);
     else if (view.client >= 0 && i != VIEW_PLACE) {
         t = link_task();
@@ -1902,8 +1910,8 @@ static struct frame *showing(int i)
     return f != NULL && f->pid > 0 ? f : NULL;
 }
 
-/* The program the keyboard is for: the focused screen's. The lock is on this
- * computer's own only. */
+/* The program this computer's keyboard is for: the focused screen's. Its lock
+ * is on its own screens; the view's is for the viewer's. */
 static struct frame *focused(void)
 {
     return showing(locked && focus_place == VIEW_PLACE ? hover_place : focus_place);
@@ -1915,7 +1923,7 @@ static struct frame *focused(void)
  * keyboard actions and swipe switches are blocked while it is focused. */
 static int frame_holding(const struct frame *f)
 {
-    return f != NULL && f != &locker && f->stop_deadline <= 0 &&
+    return f != NULL && !lock_frame(f) && f->stop_deadline <= 0 &&
            (f->holding == BASE_HOLD_LINK || apps_session_holding(f->cgroup) == BASE_HOLD_LINK);
 }
 
@@ -1945,15 +1953,26 @@ static int exclusive_seat_front(void)
     return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
 }
 
-/* A keyboard or pointer that the view's program made for the person at the
- * other computer (base.h, BASE_VIEW_INPUT_ID): the view's, wherever this
+/* A keyboard or pointer that the holder of the display made for the person at
+ * the other computer (base.h, BASE_VIEW_INPUT_ID): the view's, wherever this
  * computer's own are, which an exclusive session keeps. */
 static int viewer_device(int fd)
 {
     static const struct input_id id = BASE_VIEW_INPUT_ID;
     const struct input_match_list viewer = { .rules = { { id.bustype, id.vendor, id.product } }, .count = 1 };
-    return view.client >= 0 && input_match_fd(&viewer, fd);
+    return display_holds && input_match_fd(&viewer, fd);
 }
+
+/* Whose the viewer's keyboard is: the program's in the view. A hold without a
+ * screen here (view-screen) shows the shared display alone, whatever is in front. */
+static struct frame *viewer_frame(void)
+{
+    if (view.client >= 0 || !display_holds || locked || shutdown_how >= 0 || restart_asked) return showing(VIEW_PLACE);
+    return top(shared_display_task(DISPLAY_LIVE));
+}
+
+/* This computer's own keyboard and mouse are in the view, beside the viewer's. */
+static int own_in_view(void) { return view.client >= 0 && focus_place == VIEW_PLACE; }
 
 static int session_caps_owned;
 static double lid_ext_deadline;
@@ -2097,12 +2116,12 @@ static int send_with_locks(struct frame *f, const char *const *verb, const int *
 }
 
 /* f's keyboards become those it is to have: this computer's on the focused
- * screen, the viewer's in the view. 1 when they changed. A compositor hears
- * the viewer's keys by its own protocol; its bar reads this computer's. */
+ * screen, the viewer's in the view. 1 when they changed. Those of a compositor
+ * are for its bar: it opens the devices itself, by its seat. */
 static int keys_fit(struct frame *f)
 {
     int fresh[MAX_KBD], n = 0, changed = 0;
-    int viewer = !f->seat && !f->shared_display && f == showing(VIEW_PLACE);
+    int viewer = f == viewer_frame();
     int own = f == focused() && (locked || focus_place != VIEW_PLACE || !exclusive_seat_front());
     if (viewer || own) n = keys_lend(fresh, MAX_KBD);
     for (int k = 0; k < n;) {
@@ -2176,13 +2195,18 @@ static void screen_failed(struct frame *f, const char *what)
 _Static_assert(CONTROL_MAX_FDS >= 2 + MAX_KBD, "take-view carries the view's two descriptors and every keyboard");
 
 /* Give f the view's screen: a direct program its memory; the shared display,
- * whose seat opens the devices, the input. The keyboards for its bar come with
+ * whose seat opens the devices, the input: all of it, or the viewer's alone
+ * while this computer's own is elsewhere. The keyboards for its bar come with
  * keys_place. */
 static int lend_view(struct frame *f)
 {
     int rc;
-    if (f->shared_display) rc = control_send(f->ctl, "input", sizeof "input" - 1, NULL, 0);
-    else if ((rc = tell_screens(f, VIEW_BIT)) >= 0) {
+    if (f->shared_display) {
+        f->view_own = own_in_view();
+        const char *what[] = { "background", f->view_own ? "input" : "input-viewer" };
+        rc = 0; /* one that is only starting now: behind this computer's screens */
+        for (size_t i = f->display_ready != 0; i < 2 && rc >= 0; i++) rc = control_send(f->ctl, what[i], strlen(what[i]), NULL, 0);
+    } else if ((rc = tell_screens(f, VIEW_BIT)) >= 0) {
         const uint32_t numbers[] = { view.w, view.h, view.scale };
         char text[3][12];
         for (size_t i = 0; i < 3; i++) snprintf(text[i], sizeof text[i], "%" PRIu32, numbers[i]);
@@ -2191,6 +2215,8 @@ static int lend_view(struct frame *f)
         memcpy(fds + 2, f->kbd, sizeof *fds * (size_t)f->nkbd);
         rc = send_with_locks(f, (const char *const[]){ "take-view", text[0], text[1], text[2], VIEW_NAME, NULL },
                              fds, 2 + f->nkbd);
+        view.session |= !lock_frame(f);
+        view.page = 0;
     }
     if (rc < 0) {
         say("init: cannot give %s the view's screen: %s", f->name, strerror(errno));
@@ -2278,16 +2304,17 @@ static void reclaim(struct frame *f)
             if (screen_take_back(0) < 0) say("init: DRM master still not free after ending %s", f->name);
         }
     }
-    /* Its picture stays until the next program has drawn, but not into the lock. */
-    if (screens && locked && f != &locker) own_page();
     if (f->shared_display) blank_state &= ~BLANK_SHARED;
     /* The next picture's mode set can turn DPMS on.
      * An idle lock restores darkness after its first rendered frame. */
     if (screens && (blank_state & BLANK_DIRECT) && !(blank_state & BLANK_LOCK_DARK)) idle_wake(IDLE_RECLAIM);
+    const int gone = f->screens != 0 && locked && !lock_frame(f);
     f->lessee = 0;
     f->screens = 0;
     f->release_deadline = 0;
     f->release_freeze = 0;
+    /* Its picture stays until the next program has drawn, but not into the lock. */
+    if (gone) own_page();
 }
 
 static void desktop_forget(struct frame *f, int lost)
@@ -2374,7 +2401,14 @@ static int message(struct frame *f)
     int releasing = f->release_deadline > 0;
     if (p.len > 0 && !dispatch(f, &p, releasing ? DISPATCH_RELEASE : DISPATCH_NORMAL)) return 0;
     if (releasing) release_complete(f, p.len > 0);
-    if (p.len <= 0 && !handoff_draining) gone(f);
+    if (p.len <= 0 && !handoff_draining) {
+        if (f == &view_locker && f->stop_deadline > 0 && !f->reaped) {
+            /* The stopped peer has closed its screen channel. Wait for SIGCHLD
+             * in the event loop, not here. The stop deadline still applies. */
+            base_close(f->ctl);
+            f->ctl = -1;
+        } else gone(f);
+    }
     if (!handoff_draining) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     return 1;
 }
@@ -2531,7 +2565,7 @@ static void keys_place(void)
     for (int giving = 0; giving < 2; giving++) {
         int at = 0;
         for (struct frame *f; (f = frame_next(&at));) {
-            if ((f == to) != giving || !(giving ? f->screens && (!f->nkbd || view.client >= 0) : f->nkbd || (f->screens & VIEW_BIT))) continue;
+            if ((f == to) != giving || !(giving ? f->screens && (!f->nkbd || display_holds) : f->nkbd || (f->screens & VIEW_BIT))) continue;
             if (!keys_fit(f) || f->ctl < 0) continue;
             if (!f->nkbd) control_send(f->ctl, "keys", 4, NULL, 0);
             else if (send_with_locks(f, (const char *const[]){ "keys", NULL }, f->kbd, f->nkbd) < 0)
@@ -2585,6 +2619,35 @@ static struct task *shared_display_task(enum shared_display_phase phase)
 
 static void shutdown_draw(void);
 
+/* The view's screen is no different: p is there while no program is, as on this computer's own. */
+static void view_page(const struct page *p)
+{
+    struct view_screen_header head;
+    uint64_t page = 14695981039346656037ULL;
+    int at = 0;
+    if (view.client < 0) return;
+    for (struct frame *f; (f = frame_next(&at));) if (!f->shared_display && (f->screens & VIEW_BIT)) return;
+    for (int row = 0; row < 5; row++) if (p->line[row]) page = base_fnv1a(page, p->line[row], strlen(p->line[row]) + 1);
+    if (page == view.page) return;
+    const size_t size = view_screen_check(view.memfd, &head);
+    void *map = size ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, view.memfd, 0) : MAP_FAILED;
+    if (map == MAP_FAILED) { say("init: cannot write on the view's screen: %s", strerror(errno)); return; }
+    uint32_t *px = (uint32_t *)((char *)map + VIEW_SCREEN_PIXELS);
+    const int w = (int)head.width, h = (int)head.height, stride = (int)head.stride / 4;
+    const struct panel_font *font = panel_font((int)(16 * view.scale / 1000), 0); /* as the text of ours */
+    int cell = 0, line = 0;
+    panel_font_size(font, &cell, &line);
+    view_screen_begin(map);
+    panel_fill(px, w, h, stride, 0, 0, w, h, BG);
+    for (int row = 0; row < 5; row++)
+        if (p->line[row]) panel_text(px, w, h, stride, 2 * cell, (2 + 2 * row) * line, p->line[row], FG, BG, font);
+    view_screen_end(map);
+    munmap(map, size);
+    (void)eventfd_write(view.event, 1);
+    view.page = page;
+    view.session = 0;
+}
+
 /* Process 1's own page, on every screen no program has: what it asks, or what
  * comes next. */
 static void own_page(void)
@@ -2599,39 +2662,41 @@ static void own_page(void)
     for (int i = 0; view.client >= 0 && i < nplaces; i++) elsewhere |= !showing(i);
     if (locked) snprintf(text, sizeof text, locked == LOCK_CLOSED ? "LOCachy: locked. %s is missing: restart the computer." :
                          "LOCachy: locked", lock_argv[0]);
-    else if (elsewhere) snprintf(text, sizeof text, "LOCachy: shown on another computer");
     else snprintf(text, sizeof text, "LOCachy: starting%s%s", f && !f->seat ? " " : "", f && !f->seat ? f->name : "");
-    draw_page(&(const struct page){ { text }, -1 }, 1);
+    view_page(&(const struct page){ { text }, -1 });
+    draw_page(&(const struct page){ { elsewhere && !locked ? "LOCachy: shown on another computer" : text }, -1 }, 1);
 }
 
 /* The screens f is to have. The shared display has the view's by its input
- * devices, which come with a screen here too, and otherwise are there only with
- * the keyboard: else they stay whose they are. */
+ * devices, which come with a screen here too. */
 static uint32_t screens_for(const struct frame *f)
 {
     uint32_t want = 0;
     for (int i = 0; i <= VIEW_PLACE; i++) if (place_on(i)) want |= (uint32_t)(showing(i) == f) << i;
-    return f->shared_display && (focus_place != VIEW_PLACE || want & ~VIEW_BIT) ? want & ~VIEW_BIT : want;
+    if (!f->shared_display) return want;
+    return want & ~VIEW_BIT ? want & ~VIEW_BIT : f == viewer_frame() ? VIEW_BIT : 0;
 }
 
 /* What is in front in the view, for the program that sends it: how it is to
- * take the picture and give the input. */
-enum view_front { FRONT_UNSAID, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING };
+ * take the picture and give the input. Process 1's own pages are in the memory too. */
+enum view_front { FRONT_UNSAID, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING, FRONT_LOCK };
 
 static enum view_front view_front_now(void)
 {
-    const struct task *t = front_on(VIEW_PLACE);
-    return !t ? FRONT_HOST : apps_window_runs(BASE_NATIVE_SEAT) ? FRONT_GAMING : FRONT_DESKTOP;
+    const struct task *t = restart_asked || shutdown_how >= 0 ? NULL : front_on(VIEW_PLACE);
+    return locked ? FRONT_LOCK : !t ? FRONT_HOST : apps_window_runs(BASE_NATIVE_SEAT) ? FRONT_GAMING : FRONT_DESKTOP;
 }
 
 static void view_say_front(void)
 {
     static const char *const lines[] = {
         [FRONT_HOST] = "front host", [FRONT_DESKTOP] = "front desktop", [FRONT_GAMING] = "front gaming",
+        [FRONT_LOCK] = "front lock",
     };
-    if (view.client < 0) return;
+    /* Not while a program still gives the view's screen back: what comes is not on it yet. */
+    if (view.client < 0 || arrange_pending || handoff_deadline >= 0) return;
     int front = view_front_now();
-    if (front == view.front) return;
+    if (front == view.front || (front == FRONT_LOCK && view.session)) return;
     view.front = front;
     power_send(view.client, lines[front]);
 }
@@ -2662,7 +2727,7 @@ static int handoff_step(double now, unsigned request)
     int refresh = (arrange_pending & HANDOFF_REFRESH) != 0;
     if (request && (blank_state & BLANK_DIRECT) && ((!locked && front_on(0)) || shutdown_how >= 0 || restart_asked))
         idle_wake(IDLE_HANDOFF);
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    struct frame *all[3 + MAX_TASKS * MAX_DEPTH];
     int n = frames(all), lent = 0, granted = 0, found = 1;
     uint32_t had = 0;
     handoff_deadline = -1;
@@ -2676,7 +2741,7 @@ static int handoff_step(double now, unsigned request)
                 continue;
             }
             const int in_view = (f->screens & VIEW_BIT) != 0, freeze = !want && (!refresh || in_view);
-            const int renewed = in_view ? view.renewed && !f->shared_display : refresh;
+            const int renewed = !in_view ? refresh : f->shared_display ? f->view_own != own_in_view() : view.renewed;
             if (f->release_deadline > 0) {
                 f->release_freeze = freeze;
                 if (now >= f->release_deadline) { release_complete(f, 0); changed = 1; }
@@ -2701,7 +2766,7 @@ static int handoff_step(double now, unsigned request)
     keys_place();
     pointer_place();
     for (int k = 0; k < n; k++) had |= all[k]->screens;
-    if ((had & ~VIEW_BIT) != (1u << nplaces) - 1) own_page();
+    if ((had & ~VIEW_BIT) != (1u << nplaces) - 1 || (view.client >= 0 && !(had & VIEW_BIT))) own_page();
     if (home.screens) answer_home(home_waits, "shown", NULL, HOME_WAIT_ONLY);
     for (int k = 0; k < n; k++) {
         struct frame *f = all[k];
@@ -2750,7 +2815,7 @@ static void pointer_crossed(struct frame *f, int x, int y)
 }
 
 /* The keyboard goes to screen at; to the view and back this computer's pointer
- * goes with it, and the shared display there gets or gives back its input. */
+ * goes with it, and the shared display there gets or gives back both. */
 static void focus_on(int at)
 {
     int view_too = (focus_place == VIEW_PLACE) != (at == VIEW_PLACE);
@@ -2887,7 +2952,9 @@ static double links_stop_step(double now)
     double next = -1;
     int at = 0;
     for (struct frame *f; (f = frame_next(&at));) {
-        if (f->pid <= 0 || f->stop_deadline <= 0 || f->reaped || f->stop_killed) continue;
+        if (f->pid <= 0 || f->stop_deadline <= 0) continue;
+        if (f == &view_locker && f->reaped) { gone(f); continue; }
+        if (f->reaped || f->stop_killed) continue;
         if (now < f->stop_deadline) {
             if (next < 0 || f->stop_deadline < next) next = f->stop_deadline;
             continue;
@@ -3031,6 +3098,17 @@ static int read_x11_display(void)
     return (errno || !isdigit((unsigned char)buf[1]) || *end || n < 0 || n > 99999) ? -1 : (int)n;
 }
 
+/* The shared display ended or cannot start: who holds it goes, but for a view,
+ * which has home and the direct programs without it. */
+static void holds_stopped(void)
+{
+    const unsigned keep = display_holds & (view_holds | (view.client >= 0 ? 1u << view.client : 0));
+    power_broadcast(display_holds & ~keep, "stopped", 1);
+    power_broadcast(keep, "stopped", 0);
+    holds_ready &= ~keep;
+    holds_alone |= keep;
+}
+
 enum frame_end { FRAME_EXIT, FRAME_KILL, FRAME_GRACE };
 
 static int frame_finish(struct frame *f, enum frame_end cause, int status)
@@ -3058,7 +3136,7 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     }
     char events[96];
     snprintf(events, sizeof events, "%s/cgroup.events", f->cgroup);
-    for (double limit = base_monotonic_ms() + 200;;) {
+    for (double limit = base_monotonic_ms() + 200; f != &view_locker || !f->reaped;) {
         if (reap_pending) {
             pid_t result = waitpid(f->pid, NULL, WNOHANG);
             if (result == f->pid || (result < 0 && errno != EINTR)) reap_pending = 0;
@@ -3069,7 +3147,7 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     if (reap_pending) say("init: %s (pid %d) still awaiting exit after SIGKILL", f->name, (int)f->pid);
     if (!forced && !f->reaped && f->pid > 0 && code == 255) waitpid(f->pid, NULL, WNOHANG);
     /* Holds present during our own stop arrived meanwhile and get the next display. */
-    if (f->shared_display && !was_stopping) power_broadcast(display_holds, "stopped", 1);
+    if (f->shared_display && !was_stopping) holds_stopped();
     if (f->shared_display) {
         static const char *const socks[] = {
             DESKTOP_RUNTIME "/seatd.sock", DESKTOP_RUNTIME "/locachy-0", DESKTOP_RUNTIME "/locachy-control.sock",
@@ -3091,7 +3169,7 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
         f->x11_display = 0;
     }
     reclaim(f);
-    close(f->ctl);
+    base_close(f->ctl);
     f->ctl = -1;
     rmdir(f->cgroup);
     f->holding = f->caps_owned = f->stop_killed = 0;
@@ -3179,10 +3257,23 @@ static void do_switch(int at, int dir)
     display_sync_due = 1;
 }
 
+/* The lock on the view's screen: a program of its own, for no lease can have
+ * the view's memory with it. It has the viewer's keyboard and pointer alone, as
+ * this computer's lock has its own, and asks for the password alone; whichever
+ * is opened first opens both (unlock). */
+static void view_lock_start(void)
+{
+    view_lock_at = -1;
+    if (!locked || locked == LOCK_CLOSED || view.client < 0 || view_locker.pid > 0) return;
+    if (start(&view_locker, (char *[]){ lock_argv[0], "--view", NULL }) < 0) view_lock_at = base_monotonic_ms() + 1000;
+    arrange_pending |= HANDOFF_ARRANGE;
+}
+
 static void lock_start(void)
 {
     lock_start_at = -1;
     locked = LOCK_STARTING;
+    view_lock_start();
     if (start(&locker, lock_argv) < 0) {
         locked = LOCK_RETRY;
         lock_start_at = base_monotonic_ms() + 1000;
@@ -3200,6 +3291,15 @@ static void state_flag(const char *path, int on)
     int fd = on ? open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644) : -1;
     if (fd >= 0) close(fd);
     if (on ? fd < 0 : (unlink(path) < 0 && errno != ENOENT)) say("init: cannot update %s: %s", path, strerror(errno));
+}
+
+/* Who is told of the lock: every holder that was told its state once. */
+static unsigned holds_hearing(void) { return holds_ready | (view.client >= 0 ? 1u << view.client : 0); }
+
+static void lock_end(struct frame *f)
+{
+    if (f == &view_locker) frame_stop(f, "view lock no longer needed");
+    else if (f->pid > 0) frame_finish(f, FRAME_GRACE, 0);
 }
 
 static void lock_enter(unsigned flags)
@@ -3220,7 +3320,9 @@ static void lock_enter(unsigned flags)
         locked = installed ? LOCK_STARTING : LOCK_CLOSED;
         own_page(); /* and on each screen as its program gives it back (reclaim) */
         state_flag(LOCK_STATE_FILE, 1);
-        power_broadcast(holds_ready, "locked", 0);
+        if (view.client >= 0) power_send(view.client, "front none"); /* until its lock is on it (view_say_front) */
+        view.front = FRONT_UNSAID;
+        power_broadcast(holds_hearing(), "locked", 0);
         apps_sessions_locked(1);
         if (display_front) display_front->f[0].stay_on_display = 0;
         if (installed) lock_start();
@@ -3258,9 +3360,12 @@ static double idle_blank_at(void)
 static void unlock(void)
 {
     if (!locked) return;
+    lock_end(&locker);
+    lock_end(&view_locker);
+    view_lock_at = -1;
     locked = LOCK_UNLOCKED;
     state_flag(LOCK_STATE_FILE, 0);
-    power_broadcast(holds_ready, "unlocked", 0);
+    power_broadcast(holds_hearing(), "unlocked", 0);
     apps_sessions_locked(0);
     lock_start_at = -1;
     idle_wake(IDLE_INPUT);
@@ -3534,7 +3639,6 @@ static void input_seen(void)
     if (locked && lock_grace_until >= 0 && base_monotonic_ms() < lock_grace_until) {
         say("init: input within the lock's %d s grace: unlocked without the password", lock_grace);
         lock_grace_until = -1;
-        if (locker.pid > 0) frame_finish(&locker, FRAME_GRACE, 0);
         unlock();
     } else lock_grace_until = -1;
     idle_wake(IDLE_INPUT);
@@ -3589,7 +3693,7 @@ static int sync_display(int apps_changed)
     struct frame *f = t ? &t->f[0] : NULL;
     int exclusive = exclusive_seat_front();
     view_say_front(); /* its session's window can have come or gone */
-    if (display_holds && !f && !shared_display_task(DISPLAY_STOPPING)) {
+    if ((display_holds & ~holds_alone) && !f && !shared_display_task(DISPLAY_STOPPING)) {
         /* A hold starts the shared display in the background, without screens. */
         char key[128];
         struct task *slot = NULL;
@@ -3598,9 +3702,9 @@ static int sync_display(int apps_changed)
         if (shutdown_how < 0 && access(desktop_argv[1], X_OK) == 0 && (slot = task_start(slot, desktop_argv, key)) &&
             control_send(slot->f[0].ctl, "background", sizeof "background" - 1, NULL, 0) >= 0) return 1;
         say("init: cannot start the shared display for a view");
-        power_broadcast(display_holds, "stopped", 1);
+        holds_stopped();
     } else if (display_holds && f) {
-        if (f->frozen && frame_set_frozen(f, 0) < 0) power_broadcast(display_holds, "stopped", 1);
+        if (f->frozen && frame_set_frozen(f, 0) < 0) holds_stopped();
         else if (f->display_ready && !f->reaped) {
             unsigned told = display_holds & ~holds_ready;
             for (int i = 0; i < POWER_CLIENTS; i++) if (told & 1u << i) {
@@ -3609,6 +3713,8 @@ static int sync_display(int apps_changed)
                 holds_ready |= 1u << i;
                 power_send(i, locked ? "locked" : "unlocked");
             }
+            holds_alone = 0;
+            if (screens_for(f) & ~f->screens) arrange_pending |= HANDOFF_ARRANGE; /* the viewer's input */
         }
     }
     int held = display_holds != 0;
@@ -3679,11 +3785,17 @@ static void lock_retry(void)
 static void gone(struct frame *f)
 {
     latch_lock_due();
+    const int ending_view = f == &view_locker && f->stop_deadline > 0;
     int status = frame_finish(f, FRAME_EXIT, f->status);
     const char *name = f->name;
-    if (f == &locker) {
+    if (ending_view) { view_lock_start(); return; } /* may have reconnected while it was stopping */
+    if (lock_frame(f)) {
         if (status == 0) unlock();
-        else if (locked) {
+        else if (locked && f == &view_locker) {
+            say("init: the view's lock ended (status %d); starting it again", status);
+            view_lock_at = base_monotonic_ms() + 500;
+            handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
+        } else if (locked) {
             say("init: the lock ended (status %d); starting it again", status);
             lock_retry();
         }
@@ -3803,6 +3915,7 @@ static void shutdown_draw(void)
         force = "To go ahead now anyway: Ctrl+Alt+Del reboots; as root, poweroff --force or reboot --force.";
     }
     const struct page page = { { head, job, hint, force }, -1 };
+    view_page(&page);
     draw_page(&page, 1);
 }
 
@@ -4023,7 +4136,8 @@ static int audio_key_entry(void *arg)
 enum { KEYBOARD_PHYSICAL_POWER = -1 };
 
 /* One of process 1's keys, pressed on a keyboard here or on the viewer's: that
- * one's screen is the view's, an exclusive session has the others. */
+ * one's screen is the view's, an exclusive session has the others. What process 1
+ * asks is on both (own_page), and either answers. */
 static void key_action_from(int key, int viewer)
 {
     if (key == KEYBOARD_PHYSICAL_POWER) {
@@ -4041,7 +4155,7 @@ static void key_action_from(int key, int viewer)
         person_asked(action);
         return;
     }
-    if (viewer && (locked || restart_asked || shutdown_how >= 0)) return; /* they are not seen there */
+    if (viewer && (locked || view.client < 0)) return; /* the view's lock's, or the shared display's (viewer_frame) */
     int exclusive_seat = !viewer && exclusive_seat_front();
     int at = viewer ? VIEW_PLACE : exclusive_seat ? 0 : focus_place;
     const struct task *front = front_on(at);
@@ -4112,8 +4226,8 @@ static void key_action_from(int key, int viewer)
             };
             if (base_child_start(&audio_key_child, &spec) < 0)
                 say("init: cannot start audio key helper: %s", strerror(errno));
-        } else if (!locked && !viewer && key == K_DEL && (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT))
-            person_asked(RB_AUTOBOOT); /* asked on this computer's own screens */
+        } else if (!locked && key == K_DEL && (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT))
+            person_asked(RB_AUTOBOOT);
     }
     if (key != 0 && (key != K_ACT_LOCK || held) && !restart_asked) input_seen();
 }
@@ -4526,7 +4640,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         (verb == CALL || verb == APP || verb == WINDOW || verb == OPEN || (verb == OPEN_ON && n >= 3) ||
          verb == REBOOT || verb == POWEROFF);
     if (!lock_denied && (n < route[verb].min || n > route[verb].max)) return 0;
-    int roles = (f == &home ? HOME : 0) | (f == &locker ? LOCKER : 0) |
+    int roles = (f == &home ? HOME : 0) | (lock_frame(f) ? LOCKER : 0) |
                 ((f->seat || f->shared_display) && f->stop_deadline <= 0 ? SEAT : 0) |
                 (f->shared_display && f->stop_deadline <= 0 ? SHARED : 0) | (f->screens || f == showing(VIEW_PLACE) ? SCREENS : 0) |
                 (f->shared_display && f->screens && f == top(display_front) ? FRONT : 0) |
@@ -4695,7 +4809,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case WAIT_LOST: desktop_forget(f, 1); break;
     case LOCKS: if (f->nkbd > 0) keys_set_locks(atoi(fields[1])); break;
     case GO_HOME:
-        if (locked || frame_holding(f)) break;
+        if (locked || frame_holding(f) || (f->shared_display && f != top(display_front))) break;
         go_home(place_find(PLACE_FRAME, f));
         break;
     case LOCK: lock_enter(0); break;
@@ -4717,6 +4831,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         if (!locked) { blank_state &= ~BLANK_SHARED; blank_active_at = base_monotonic_ms(); go_home(focus_place); }
         break;
     case LOCKED:
+        if (f == &view_locker) { view.session = 0; view_say_front(); break; }
         if (locked != LOCK_STARTING) break;
         locked = LOCK_RENDERED;
         if ((blank_state & BLANK_LOCK_DARK) && blank_after > 0) idle_blank_enter();
@@ -4864,10 +4979,11 @@ static void lid_wake(int on)
     if (d) closedir(d);
 }
 
+/* Another screen is connected; a view is one. */
 static int docked(void)
 {
-    DIR *d = opendir("/sys/class/drm");
-    int found = 0;
+    DIR *d = view.client >= 0 ? NULL : opendir("/sys/class/drm");
+    int found = view.client >= 0;
     for (struct dirent *e; d && !found && (e = readdir(d)) != NULL;) {
         const char *dash = strchr(e->d_name, '-');
         char path[300], status[16] = "";
@@ -5289,12 +5405,20 @@ static void view_end(void)
     places[VIEW_PLACE].task = NULL;
     if (front && link && place_find(PLACE_TASK, link) >= 0) unplace(front);
     else front = NULL;
+    lock_end(&view_locker);
+    view_lock_at = -1;
     int to = t ? place_left(t, VIEW_NAME) : -1;
     view_last.task = front ? front : to < 0 ? t : NULL;
     view_last.pid = view_last.task ? view_last.task->f[0].pid : 0;
     if (focus_place == VIEW_PLACE) focus_place = to >= 0 ? to : hover_place;
     arrange_pending |= HANDOFF_ARRANGE;
     display_sync_due = 1;
+    /* The last screen with the lid closed, perhaps: it can come back at once, as one does after a start. */
+    if (switch_active(pfd, npfd, SW_LID)) {
+        double until = base_monotonic_ms() + lid_holdoff * 1e3;
+        if (lid_holdoff_until < until) lid_holdoff_until = until;
+        lid_check_at = lid_holdoff_until;
+    }
 }
 
 static void view_place(struct task *t)
@@ -5310,7 +5434,8 @@ static void view_place(struct task *t)
 static void view_begin(int i, const uint32_t numbers[3], int extend, const int fds[2])
 {
     struct task *t = places[VIEW_PLACE].task;
-    if (view.client < 0) {
+    const int first = view.client < 0;
+    if (first) {
         struct task *link = link_task(), *here = place_on(focus_place) ? places[focus_place].task : NULL, *was = view_last.task;
         if (display_front) t = NULL;
         else if (here != link) { if ((t = here)) places[focus_place].task = NULL; }
@@ -5324,7 +5449,11 @@ static void view_begin(int i, const uint32_t numbers[3], int extend, const int f
     base_close(view.event);
     view = (struct view_screen){ .client = i, .memfd = fds[0], .event = fds[1], .w = numbers[0], .h = numbers[1],
                                  .scale = numbers[2], .extend = extend, .renewed = 1 };
+    if (first && locked) power_send(i, "front none"); /* as lock_enter */
+    if (first && view.client == i && !(holds_ready & 1u << i)) power_send(i, locked ? "locked" : "unlocked");
+    if (view.client < 0) return; /* it has gone */
     view_place(t);
+    if (first) view_lock_start();
     say("init: a view's screen: %" PRIu32 "x%" PRIu32 " pixels, scale %.2f", view.w, view.h, view.scale / 1000.0);
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
 }
@@ -5333,6 +5462,8 @@ static void view_begin(int i, const uint32_t numbers[3], int extend, const int f
 static int view_event_valid(int fd)
 {
     char path[48], text[256];
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || !(flags & O_NONBLOCK)) return 0;
     snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
     return base_read_text(path, text, sizeof text) > 0 && strstr(text, "eventfd-count:") != NULL;
 }
@@ -5355,12 +5486,12 @@ static void view_command(int i, const char *args, const int fds[2], size_t nfds)
         p = k == 2 ? p + digits : p[digits] == ' ' ? p + digits + 1 : NULL;
     }
     const int extend = p && !strcmp(p, " extend");
-    if (!(holds_ready & 1u << i)) why = "without a display hold that is ready";
+    if (!(display_holds & 1u << i)) why = "without a display hold";
     else if (!p || (*p && !extend) || nfds != 2) why = "not W H SCALE_MILLI [extend] with two descriptors";
     else if (n[0] < VIEW_SIDE_MIN || n[0] > VIEW_SIDE_MAX || n[1] < VIEW_SIDE_MIN || n[1] > VIEW_SIDE_MAX ||
              (uint64_t)n[0] * n[1] > VIEW_PIXELS_MAX || n[2] < VIEW_SCALE_MIN || n[2] > VIEW_SCALE_MAX) why = "a size or scale out of range";
     else if (!view_screen_check(fds[0], &head) || head.width != n[0] || head.height != n[1]) why = "its header, size or seals are wrong";
-    else if (!view_event_valid(fds[1])) why = "the second descriptor is no eventfd";
+    else if (!view_event_valid(fds[1])) why = "the second descriptor is not a nonblocking eventfd";
     if (!why) { view_begin(i, n, extend, fds); return; }
     while (nfds) close(fds[--nfds]);
     char reply[96];
@@ -5375,9 +5506,14 @@ static void power_drop(int i)
     if (power_fds[i] >= 0) close(power_fds[i]);
     power_fds[i] = -1;
     if (view_active & bit) view_input();
-    if (display_holds & bit) display_sync_due = 1; /* perhaps the last: the display goes as it would have */
+    if (display_holds & bit) { /* perhaps the last: the display goes as it would have */
+        display_sync_due = 1;
+        arrange_pending |= HANDOFF_ARRANGE;
+    }
     power_subscribed &= ~bit;
     display_holds &= ~bit;
+    view_holds &= ~bit;
+    holds_alone &= ~bit;
     view_active &= ~bit;
     holds_ready &= ~bit;
     if (view.client == i) view_end();
@@ -5422,9 +5558,9 @@ static void power_accept(void)
 
 static void power_command(int i)
 {
-    enum { SUBSCRIBE, SCAN, HOLD, ACTIVE, IDLE, STATUS, SUSPEND, RESTART, OFF };
+    enum { SUBSCRIBE, SCAN, HOLD, VIEW_HOLD, ACTIVE, IDLE, STATUS, SUSPEND, RESTART, OFF };
     static const char *const commands[] = {
-        [SUBSCRIBE] = "subscribe", [SCAN] = "update-scan", [HOLD] = "display-hold",
+        [SUBSCRIBE] = "subscribe", [SCAN] = "update-scan", [HOLD] = "display-hold", [VIEW_HOLD] = "view-hold",
         [ACTIVE] = "view-active", [IDLE] = "view-idle", [STATUS] = "status",
         [SUSPEND] = "sleep", [RESTART] = "reboot", [OFF] = "poweroff",
     };
@@ -5456,7 +5592,11 @@ static void power_command(int i)
         return;
     }
     if (action == SUBSCRIBE) power_subscribed |= 1u << i;
-    else if (action == HOLD) { display_holds |= 1u << i; display_sync_due = 1; }
+    else if (action == HOLD || action == VIEW_HOLD) {
+        display_holds |= 1u << i;
+        if (action == VIEW_HOLD) view_holds |= 1u << i;
+        display_sync_due = 1;
+    }
     else if (action == SCAN) upd.scan_due = upd.dirty = 1; /* the result goes to UPDATE_STATE */
     else if (action == STATUS) {
         char states[64];
@@ -5711,7 +5851,13 @@ static void lid_changed(int edge)
     int is_docked = docked();
     int stopping = edge || (!is_docked && now >= lid_holdoff_until && !apps_sleep_inhibited());
     if (stopping) latch_lock_due();
-    int ext_stopping = stopping && links_stop(NULL, "lid closed");
+    /* The program that sends the view goes on; another computer's picture that it shows here ends all the same. */
+    const int keep_view = stopping && view.client >= 0;
+    struct frame *link = keep_view ? top(link_task()) : NULL;
+    /* SIGURG's default action is ignore: a link started before the update may
+     * have no handler for this notification and must not end with the view. */
+    if (link && frame_holding(link)) kill(link->pid, SIGURG);
+    int ext_stopping = stopping && !keep_view && links_stop(NULL, "lid closed");
     (void)links_stop_step(now);
     if (!ext_stopping) lid_ext_deadline = 0;
     else if (lid_ext_deadline <= 0) lid_ext_deadline = now + LINKS_STOP_MS + 1000.0;
@@ -6030,6 +6176,8 @@ static const struct reexec_field reexec_globals[] = {
     REEXEC_VAR(power_subscribed, "power_subscribed", 'u'),
     REEXEC_VAR(display_holds, "display_holds", 'u'),
     REEXEC_VAR(holds_ready, "holds_ready", 'u'),
+    REEXEC_VAR(view_holds, "view_holds", 'u'),
+    REEXEC_VAR(holds_alone, "holds_alone", 'u'),
     REEXEC_VAR(view_active, "view_active", 'u'),
     REEXEC_VAR(view.client, "view_client", 'i'),
     REEXEC_VAR(view.memfd, "view_memory", 'f'),
@@ -6077,6 +6225,7 @@ static const struct reexec_field frame_fields[] = {
     REEXEC_MEMBER(struct frame, desktop_wait, "desktop_wait", 'q'),
     REEXEC_MEMBER(struct frame, lessee, "lessee", 'u'),
     REEXEC_MEMBER(struct frame, screens, "screens", 'u'),
+    REEXEC_MEMBER(struct frame, view_own, "view_own", 'i'),
     REEXEC_MEMBER(struct frame, pointer_kinds, "pointer_kinds", 'i'),
     REEXEC_MEMBER(struct frame, pointer_wanted, "pointer_wanted", 'i'),
     REEXEC_MEMBER(struct frame, cgroup, "cgroup", 's'),
@@ -6180,6 +6329,7 @@ static void reexec_save(FILE *out)
         if (reexec_objects[k].base == tasks) {
             if (home.pid > 0) reexec_put(out, "f.home", frame_fields, REEXEC_COUNT(frame_fields), &home);
             if (locker.pid > 0) reexec_put(out, "f.locker", frame_fields, REEXEC_COUNT(frame_fields), &locker);
+            if (view_locker.pid > 0) reexec_put(out, "f.view_locker", frame_fields, REEXEC_COUNT(frame_fields), &view_locker);
         }
     }
     apps_reexec_save(out);
@@ -6258,6 +6408,7 @@ static void reexec_apply(char *text)
             continue;
         }
         struct frame *f = !strcmp(object, "f.home") ? &home : !strcmp(object, "f.locker") ? &locker :
+                          !strcmp(object, "f.view_locker") ? &view_locker :
                           sscanf(object, "f.%d.%d%c", &a, &b, &extra) == 2 && a >= 0 && a < MAX_TASKS && b >= 0 &&
                           b < MAX_DEPTH ? &tasks[a].f[b] : NULL;
         if (f) reexec_get(key, value, frame_fields, REEXEC_COUNT(frame_fields), f);
@@ -6958,6 +7109,7 @@ static void reexec_restore(char *record)
         snprintf(events, sizeof events, "%s/cgroup.events", f->cgroup);
         f->frozen = cgroup_frozen(events);
     }
+    view_lock_start(); /* the image before may have had none */
     for (int i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
         task_trim(t);
@@ -7313,7 +7465,7 @@ running:
         double top_now = base_monotonic_ms();
         if (handoff_step(top_now, HANDOFF_NONE) || pending_sleep_step(top_now, SLEEP_NONE)) { upd.dirty = 1; continue; }
         if (update_tick(top_now)) continue;
-        struct pollfd p[1 + 8 + MAX_KBD + MAX_SUPPRESSED + MAX_ACTIVITY + 3 + MAX_TASKS * MAX_DEPTH +
+        struct pollfd p[1 + 8 + MAX_KBD + MAX_SUPPRESSED + MAX_ACTIVITY + 4 + MAX_TASKS * MAX_DEPTH +
                         6 + BASE_CHILD_POLL_MAX + APPS_POLL_MAX + POWER_CLIENTS];
         struct frame *who[sizeof p / sizeof p[0]] = { 0 };
         int n = 0, nkfd = keys_fds(kfd, MAX_KBD);
@@ -7329,7 +7481,7 @@ running:
         int activity_end = n;
         int frame_at = 0;
         for (struct frame *f; (f = frame_next(&frame_at));) {
-            if ((f == &home || f == &locker) && f->pid == 0) continue;
+            if ((f == &home || lock_frame(f)) && f->pid == 0) continue;
             who[n] = f;
             p[n++] = (struct pollfd){ .fd = f->ctl, .events = POLLIN };
         }
@@ -7348,6 +7500,7 @@ running:
 
         static const struct { const double *at; void (*work)(void); } due[] = {
             { &battery_act_at, battery_act }, { &battery_check_at, battery_check }, { &shutdown_at, shutdown_look },
+            { &view_lock_at, view_lock_start },
         };
         double next = -1, timers[] = {
             display_pending ? display_refresh_at : -1, handoff_deadline,

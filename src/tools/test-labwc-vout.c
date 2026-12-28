@@ -305,7 +305,7 @@ int main(int argc, char **argv)
 
     char path[108], text[160];
     if (holding) {
-        if ((process1 = base_display_hold()) < 0) return fail("process 1 gives no hold");
+        if ((process1 = base_display_hold(NULL)) < 0) return fail("process 1 gives no hold");
         struct pollfd starting = { process1, POLLIN, 0 };
         ssize_t said = poll(&starting, 1, 60000) > 0 ? recv(process1, text, sizeof text - 1, MSG_DONTWAIT) : 0;
         text[said > 0 ? said : 0] = '\0';

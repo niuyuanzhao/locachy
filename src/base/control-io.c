@@ -541,16 +541,29 @@ int base_open_request(const char *path, const char *with, const char *target,
     return -2;
 }
 
-int base_display_hold(void)
+int base_display_hold(int *view)
 {
-    static const char ask[] = "display-hold";
+    static const char ask_view[] = "view-hold", ask_display[] = "display-hold";
     char reply[64];
     /* Process 1 answers at once but for what it does itself: a freeze or a
      * sleep's hooks can take it some seconds. */
     const struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 5000 };
     int fd = base_unix_connect(LOCACHY_POWER_SOCK, SOCK_SEQPACKET, &deadline);
     if (fd < 0) return -1;
-    ssize_t n = base_packet_exchange(fd, ask, sizeof ask - 1, -1, reply, sizeof reply, NULL, &deadline, BP_STRICT_CMSG);
+    ssize_t n;
+    if (view) {
+        n = base_packet_exchange(fd, ask_view, sizeof ask_view - 1, -1, reply, sizeof reply, NULL, &deadline, BP_STRICT_CMSG);
+        if (n == 2 && !memcmp(reply, "ok", 2)) { *view = 1; return fd; }
+        /* An older process 1 knows display-hold alone and answers "error ..." while keeping the socket. */
+        if (n < 6 || memcmp(reply, "error ", 6)) {
+            int error = n < 0 ? errno : n == 0 ? ECONNRESET : EPROTO;
+            close(fd);
+            errno = error;
+            return -1;
+        }
+        *view = 0;
+    }
+    n = base_packet_exchange(fd, ask_display, sizeof ask_display - 1, -1, reply, sizeof reply, NULL, &deadline, BP_STRICT_CMSG);
     if (n == 2 && !memcmp(reply, "ok", 2)) return fd;
     int error = n < 0 ? errno : n == 0 ? ECONNRESET : EPROTO; /* closed: every slot is taken */
     close(fd);

@@ -22,6 +22,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <pipewire/pipewire.h>
+#include <spa/param/props.h>
+#include <spa/pod/builder.h>
+
 #ifdef CONFIG_CANBERRA
 #include <pthread.h>
 #include <stdatomic.h>
@@ -939,6 +944,69 @@ static int pred_sink_b_vol60_muted(void)
     return sb && audio_node_volume_pct(&au, sb) == 60 && audio_node_is_muted(&au, sb) == 1;
 }
 
+static int pred_hotplug_sink(void)
+{
+    const struct audio_node *s = audio_find_by_ref(&au, "test-sink-hotplug", AUDIO_NODE_SINK);
+    return s && s->has_props && s->n_channels == 2;
+}
+
+static int pred_hotplug_after_key(void)
+{
+    const struct audio_node *s = audio_find_by_ref(&au, "test-sink-hotplug", AUDIO_NODE_SINK);
+    return s && audio_node_volume_pct(&au, s) == 42 && !audio_node_is_muted(&au, s);
+}
+
+/* Keep the status connection open but don't run its event loop while creating the
+ * sink. The first working key must consume the new registry entry, subscribe to
+ * Props, and use the server's saved level and mute state, not 100% and unmuted. */
+static void test_part3_hotplug_key(void)
+{
+    audio_init(&au);
+    CHECK(audio_connect(&au) == 0);
+    CHECK(audio_sync_wait(&au, 3000) == 0);
+    struct pw_core *core = audio_pw_core(&au);
+    CHECK(core != NULL);
+
+    /* Simulate the default report arriving before the node's registry event. The
+     * first key must not land on test-sink-a while waiting for the new output. */
+    CHECK(audio_set_current_sink(&au, "test-sink-hotplug") == 0);
+    CHECK(audio_sync_wait(&au, 3000) == 0);
+    CHECK(base_audio_key(K_VOL_DOWN, NULL, 0) < 0);
+
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_FACTORY_NAME, "support.null-audio-sink", PW_KEY_MEDIA_CLASS, "Audio/Sink",
+        PW_KEY_NODE_NAME, "test-sink-hotplug", "audio.position", "[ FL FR ]", NULL);
+    CHECK(props != NULL);
+    struct pw_proxy *proxy = pw_core_create_object(core, "adapter", PW_TYPE_INTERFACE_Node,
+                                                   PW_VERSION_NODE, &props->dict, 0);
+    pw_properties_free(props);
+    CHECK(proxy != NULL);
+    CHECK(pw_pump_until(3000, pred_hotplug_sink));
+    /* Write through the owner proxy, not the observer's optimistic local cache. */
+    uint8_t buf[256];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
+    float vol = audio_pct_to_linear(37), channels[] = { vol, vol };
+    CHECK(pw_node_set_param((struct pw_node *)proxy, SPA_PARAM_Props, 0,
+                            spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, channels),
+                                SPA_PROP_mute, SPA_POD_Bool(1))) >= 0);
+    CHECK(audio_sync_wait(&au, 3000) == 0);
+    const struct audio_node *s = audio_find_by_ref(&au, "test-sink-hotplug", AUDIO_NODE_SINK);
+    CHECK(s && audio_node_volume_pct(&au, s) == 37 && audio_node_is_muted(&au, s));
+
+    CHECK(base_audio_key(K_VOL_UP, NULL, 0) == 0);
+    CHECK(pw_pump_until(3000, pred_hotplug_after_key));
+    const struct audio_node *a = audio_find_by_ref(&au, "test-sink-a", AUDIO_NODE_SINK);
+    CHECK(a && audio_node_volume_pct(&au, a) == 55 && !audio_node_is_muted(&au, a));
+    CHECK(pred_sink_b_vol60_muted());
+
+    CHECK(audio_set_current_sink(&au, "test-sink-a") == 0);
+    pw_proxy_destroy(proxy);
+    CHECK(audio_sync_wait(&au, 3000) == 0);
+    audio_disconnect(&au);
+    puts("PASS mixer: first volume key on hotplugged default uses its saved volume and mute without changing another sink");
+}
+
 /* The environment every private daemon starts with: PIPEWIRE_RUNTIME_DIR, XDG_CONFIG_HOME,
  * XDG_RUNTIME_DIR and HOME, all inside live_pw_tmp (filled by test_part3_live_pipewire). */
 static char live_env[4][192];
@@ -1241,6 +1309,7 @@ static void test_part3_live_pipewire(void)
     CHECK(base_audio_set_default("test-sink-a") == 0);
     CHECK(base_status_poll_prepare(status_fds, 66, &status_timeout) == idle_fds + 1);
     CHECK(base_audio_set_default("test-sink-b") == 0);
+    test_part3_hotplug_key();
     base_audio_set_persistent(0);
     CHECK(base_status_poll_prepare(status_fds, 66, &status_timeout) == idle_fds);
     puts("PASS mixer: live PipeWire daemon graph sync, default sink, cubic volume/mute, pw_stream test, and base_audio_* CC layer (lazy open, sinks, volume, default switch, zero idle fd)");

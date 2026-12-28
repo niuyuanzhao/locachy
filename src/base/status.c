@@ -147,11 +147,24 @@ static int pw_socket_present(void)
 
 static const struct audio_node *pw_default_node(enum audio_node_kind kind)
 {
-    const struct audio_node *n = audio_find_by_ref(&pw_audio, audio_default_name(&pw_audio, kind), kind);
-    if (n) return n;
+    const char *name = audio_default_name(&pw_audio, kind);
+    /* Metadata can name a new device before its registry event arrives. */
+    if (name[0]) return audio_find_by_ref(&pw_audio, name, kind);
     for (int i = 0; i < pw_audio.nnodes; i++)
         if (pw_audio.nodes[i].kind == kind) return &pw_audio.nodes[i];
     return NULL;
+}
+
+/* Wait for the graph and its Props subscriptions, not a delay after hotplug.
+ * Bound the synchronous input path if the local daemon stops responding. */
+static const struct audio_node *pw_default_node_ready(enum audio_node_kind kind)
+{
+    for (int synced = 0; ; synced = 1) {
+        const struct audio_node *n = pw_default_node(kind);
+        const struct audio_route *r = audio_find_route(&pw_audio, n, NULL);
+        if (n && (n->has_props || (r && r->has_props))) return n;
+        if (synced || audio_sync_wait(&pw_audio, 150) < 0) return NULL;
+    }
 }
 
 static void pw_apply_status_fields(void)
@@ -763,7 +776,7 @@ int base_audio_get(int *pct, int *muted)
 {
 #ifdef CONFIG_PIPEWIRE
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
+    const struct audio_node *s = pw_default_node_ready(AUDIO_NODE_SINK);
     int p = s ? base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100) : 0;
     int m = s && audio_node_is_muted(&pw_audio, s);
     pw_apply_status_fields();
@@ -782,7 +795,7 @@ int base_audio_set(int pct, int unmute)
 {
 #ifdef CONFIG_PIPEWIRE
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
+    const struct audio_node *s = pw_default_node_ready(AUDIO_NODE_SINK);
     if (!s) {
         pw_maybe_drop();
         return -1;
@@ -891,7 +904,7 @@ int base_audio_key(int action_key, char *toast, size_t size)
         action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
         return -1;
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+    const struct audio_node *n = pw_default_node_ready(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
     if (!n) {
         audio_format_fields(is_mic, NULL, 0);
         pw_maybe_drop();

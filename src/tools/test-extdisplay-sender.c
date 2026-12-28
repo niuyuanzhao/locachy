@@ -1392,8 +1392,10 @@ static int lock_case(struct viewer *v)
     if (extdisplay_button_json(press, sizeof press, BTN_LEFT, 1, 0.5, 0.5) < 0 ||
         extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.25, 0.25, 0, 0, 0) < 0 ||
         extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0) return view_fail(v, "cannot format input");
-    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_silent(v, "an answer before the display is ready") < 0 ||
-        hold_say(v, "ready") < 0 || view_silent(v, "an answer before it is known whether the computer is locked") < 0 ||
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_silent(v, "an answer before the display is ready") < 0) return -1;
+    struct pollfd held_screen = { .fd = v->hold, .events = POLLIN };
+    if (poll(&held_screen, 1, 0) != 0) return view_fail(v, "the sender offered a screen before old process 1 was ready");
+    if (hold_say(v, "ready") < 0 || view_silent(v, "an answer before it is known whether the computer is locked") < 0 ||
         hold_say(v, "locked") < 0 || view_welcome(v, 1) < 0 ||
         view_config(v, 320, 240, 60, "no streamConfig while locked") < 0 ||
         view_screen(v, 0, "a locked computer does not say that its screen is off") < 0 ||
@@ -1457,7 +1459,8 @@ static int stopped_case(struct viewer *v)
 {
     v->acks = 1;
     if (hold_say(v, "ready") < 0 || hold_say(v, "unlocked") < 0 || view_start(v) < 0 ||
-        view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
+        view_screen(v, 1, "no screenState on after the first streamConfig") < 0 ||
+        hold_say(v, "error unknown command") < 0) return -1;
     return hold_say(v, "stopped") < 0 ? -1 : view_unavailable(v, "stopped");
 }
 
@@ -1491,9 +1494,16 @@ static int panel_line(struct viewer *v, const char *expected, long long *rest, c
 
 static int no_wayland_case(struct viewer *v)
 {
-    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || hold_say(v, "ready") < 0 || hold_say(v, "unlocked") < 0 ||
-        view_unavailable(v, "stopped") < 0) return -1;
-    return v->panel < 0 ? 0 : panel_line(v, "state stopped", NULL, "the panel is not told the desktop could not start");
+    static const uint32_t RED = 0xffc00001;
+    v->acks = 1;
+    /* Without a compositor, a view with a memory screen still starts, streams home, and survives "stopped" even before view-screen. */
+    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || hold_say(v, "view-ready") < 0 ||
+        hold_say(v, "stopped") < 0 || screen_take(v, 320, 240, 1000) < 0 ||
+        hold_say(v, "unlocked") < 0 || hold_say(v, "front host") < 0 || view_welcome(v, 1) < 0 ||
+        view_config(v, 320, 240, 60, "no streamConfig without Wayland") < 0 ||
+        view_screen(v, 1, "no screenState on without Wayland") < 0 || screen_draw(v, RED) < 0 ||
+        view_color(v, RED, "home is not shown without Wayland") < 0) return -1;
+    return view_close(v);
 }
 
 /* The line of counters: what was agreed on, every frame so far (all have come here: the window is
@@ -1701,13 +1711,14 @@ static int home_input_case(struct viewer *v)
         DID(v, MOUSE, "a motion is not the mouse's at home", { EV_REL, REL_X, -12 }, { EV_REL, REL_Y, 3 }) < 0 ||
         view_say(v, "{\"type\":\"motion\",\"dx\":-0.5,\"dy\":0}") < 0 ||
         DID(v, MOUSE, "two half pixels are not one at home", { EV_REL, REL_X, -1 }) < 0) return -1;
-    /* The desktop comes in front: what is held is let go where it was pressed, and nothing more goes there. */
+    /* The desktop comes in front: what is held is let go; keys still go through the keyboard hand, pointer does not. */
     if (hold_say(v, "front desktop") < 0 || DID(v, POINTER, "a button stays down at home", { EV_KEY, BTN_LEFT, 0 }) < 0 ||
         DID(v, KEYBOARD, "a key stays down at home", { EV_KEY, KEY_A, 0 }) < 0 ||
-        view_desktop(v, "no desktop after home") < 0 || key_say(v, KEY_S, 's', 0, 1) < 0 || view_say(v, press) < 0 ||
-        hands_rest(v, "the desktop's input went to home too") < 0) return -1;
-    /* Home again. The pointer is still held there: a click stays where it is. */
-    if (hold_say(v, "front host") < 0) return -1;
+        view_desktop(v, "no desktop after home") < 0 || key_say(v, KEY_S, 's', 0, 1) < 0 ||
+        DID(v, KEYBOARD, "a key on the desktop does not use the keyboard hand", { EV_KEY, KEY_S, 1 }) < 0 ||
+        view_say(v, press) < 0 || hands_rest(v, "the desktop's pointer went to home's hands too") < 0) return -1;
+    /* Home again: keys held on the desktop are released; pointer click stays where it is. */
+    if (hold_say(v, "front host") < 0 || DID(v, KEYBOARD, "a key stays down from the desktop", { EV_KEY, KEY_S, 0 }) < 0) return -1;
     for (int r; (r = view_next(v, QUIET_MS)) != 0;) if (r < 0) return -1;
     if (view_say(v, right) < 0 || DID(v, POINTER, "a click after a motion moves the pointer", { EV_KEY, BTN_RIGHT, 1 }) < 0) return -1;
     /* Ctrl+Alt+F2 is another console's, by the modifiers said or by the keys held. */
@@ -1725,12 +1736,25 @@ static int home_input_case(struct viewer *v)
     light.value = 0;
     if (base_packet_send(v->hand[KEYBOARD], &light, sizeof light, NULL, 0, 0) < 0 ||
         view_caps(v, 0, "Caps Lock switched off by this computer is not told") < 0) return -1;
-    /* The lock lets everything go and takes nothing. */
-    if (hold_say(v, "locked") < 0 || DID(v, POINTER, "a button stays down at the lock", { EV_KEY, BTN_RIGHT, 0 }) < 0 ||
-        DID(v, KEYBOARD, "Ctrl stays down at the lock", { EV_KEY, KEY_LEFTCTRL, 0 }) < 0 ||
-        DID(v, KEYBOARD, "Alt stays down at the lock", { EV_KEY, KEY_LEFTALT, 0 }) < 0 ||
-        view_screen(v, 0, "the locking is not said") < 0 || key_say(v, KEY_A, 'a', 0, 1) < 0 || view_say(v, press) < 0 ||
-        hands_rest(v, "the lock got the viewer's input") < 0) return -1;
+    /* A distinct pre-lock frame makes stale output on the same shared memory observable. */
+    static const uint32_t PRELOCK_COL = 0xffb00000, LOCK_COL = 0xff203040;
+    if (screen_draw(v, PRELOCK_COL) < 0 || view_color(v, PRELOCK_COL, "no marked picture before lock") < 0) return -1;
+    /* front none + locked lets everything go and drops input until front lock, which streams the view lock with input. */
+    if (hold_say(v, "front none") < 0 || DID(v, POINTER, "a button stays down at front none", { EV_KEY, BTN_RIGHT, 0 }) < 0 ||
+        DID(v, KEYBOARD, "Ctrl stays down at front none", { EV_KEY, KEY_LEFTCTRL, 0 }) < 0 ||
+        DID(v, KEYBOARD, "Alt stays down at front none", { EV_KEY, KEY_LEFTALT, 0 }) < 0 ||
+        hold_say(v, "locked") < 0 || view_screen(v, 0, "the viewer did not clear its pre-lock frame") < 0 ||
+        key_say(v, KEY_A, 'a', 0, 1) < 0 || view_say(v, press) < 0 ||
+        hands_rest(v, "front none passed input") < 0 || screen_draw(v, PRELOCK_COL) < 0 ||
+        view_silent(v, "front none sent a pre-lock frame") < 0) return -1;
+    /* PID 1's own locked page, or the lock itself, has replaced the pixels before it changes front. */
+    if (screen_draw(v, LOCK_COL) < 0 || hold_say(v, "front lock") < 0 ||
+        view_screen(v, 1, "front lock did not turn the viewer's screen back on") < 0 ||
+        view_color(v, LOCK_COL, "front lock did not show the view lock") < 0 ||
+        key_say(v, KEY_A, 'a', 0, 1) < 0 || DID(v, KEYBOARD, "front lock did not take keyboard input", { EV_KEY, KEY_A, 1 }) < 0 ||
+        view_say(v, press) < 0 ||
+        DID(v, POINTER, "front lock did not take pointer input", { EV_KEY, BTN_LEFT, 1 }) < 0)
+        return -1;
     return view_close(v);
 }
 
@@ -1844,15 +1868,15 @@ static const struct {
     { "--stream: Caps Lock toggled and answered; scrolling in Wayland's directions; motion and the eight mouse buttons, let go "
       "at the end", "synthetic input: pointer=1 button=8 scroll=2 touch=0 key=0 cancel=0 motion=1 released=8\n"
       "synthetic scroll: right=15 down=-27.5 steps right=1 down=-2\n", input_case, 0, 0, NULL },
-    { "--stream: nothing before the display is ready; locked it shows nothing, takes no input and lets go what was held",
+    { "--stream: nothing before the lock state is known; locked it shows nothing, takes no input and lets go what was held",
       "synthetic input: pointer=0 button=1 scroll=0 touch=0 key=1 cancel=0 motion=0 released=2\n", lock_case, HOLD, 0, NULL },
     { "--stream: above 60 pictures a second, never above the agreed rate", NULL, rate_case, 0, 0, NULL },
     { "--stream: a displayConfig that was not negotiated ends the view with the reason",
       "Receiver sent displayConfig without negotiating it\n", unnegotiated_case, 0, 1, NULL },
     { "--stream: the end of the shared display ends the view with the reason",
       "The shared display has ended or cannot start\n", stopped_case, HOLD, 1, NULL },
-    { "--stream: failure to open the shared display tells the viewer and the panel it stopped",
-      "Cannot connect to the host Wayland display\n", no_wayland_case, HOLD | PANEL | NO_WAYLAND, 1, NULL },
+    { "--stream: without Wayland a view with a memory screen still starts, streams home, and survives stopped",
+      NULL, no_wayland_case, HOLD | DOUBLES | NO_WAYLAND, 0, NULL },
     { "--stream: what is in front is shown, home from the memory screen and the desktop, in one stream; each new size and "
       "the lock on both; a picture in the middle of its drawing waits once", "from capture to shown", front_case, HOLD | DOUBLES, 0, NULL },
     { "--stream: at home the input comes from this computer's own devices: keys, places, wheel and motion, Caps Lock by its "

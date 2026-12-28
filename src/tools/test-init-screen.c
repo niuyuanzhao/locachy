@@ -90,6 +90,7 @@ void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
 int apps_stop_program(const char *program) { (void)program; return 0; }
+int apps_reap(pid_t pid, int status) { (void)pid; (void)status; return 0; }
 static const char *app_rows = ""; /* what apps_list gives: home's rows */
 void apps_list(char *buf, size_t size) { if (size) snprintf(buf, size, "%s", app_rows); }
 
@@ -208,7 +209,7 @@ const struct base_native_program *test_base_native_find(const char *program)
 {
     static const struct base_native_program session = {
         .program = "gaming-session", .title = "Gaming", .binary = "/usr/local/lib/locachy/gaming-session",
-        .argument = "--window", .single = 1, .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT, .window_id = "gamescope",
+        .argument = "--window", .single = 1, .flags = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_SEAT,
     };
     return program && !strcmp(program, session.program) ? &session : base_native_find(program);
 }
@@ -286,7 +287,14 @@ int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
     if (strcmp(msg, "release") == 0) {
         releases++;
         step('r');
-        if (!silent_release) assert(send(peer[fd], "released", 8, 0) == 8);
+        if (!silent_release) {
+            if (peer[fd] > 0) assert(send(peer[fd], "released", 8, 0) == 8);
+            else {
+                assert(send(fd, "release", 7, 0) == 7);
+                struct pollfd w = { .fd = fd, .events = POLLIN };
+                assert(poll(&w, 1, 2000) == 1);
+            }
+        }
         return 0;
     }
     if (strcmp(msg, "take") == 0) {
@@ -413,7 +421,7 @@ static void reset(int screens, int keyboards, int devices)
         if (power_fds[i] >= 0) close(power_fds[i]);
         power_fds[i] = -1;
     }
-    power_subscribed = display_holds = holds_ready = view_active = 0;
+    power_subscribed = display_holds = holds_ready = view_holds = holds_alone = view_active = 0;
     view_last.task = NULL;
     base_close(view.memfd);
     base_close(view.event);
@@ -2206,9 +2214,11 @@ static void says(int client, int slot, const char *command)
 static int power_client(int slot, const char *command)
 {
     int pair[2];
-    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, pair) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
     power_fds[slot] = pair[0];
     says(pair[1], slot, command);
+    if (!strcmp(command, "display-hold") || !strcmp(command, "view-hold"))
+        hears(pair[1], "ok");
     return pair[1];
 }
 
@@ -2231,7 +2241,6 @@ static void display_hold_test(void)
     assert(sync_display(0) == 0 && sh->frozen && seat_suspend_last == -1);
     display_sync_due = 0;
     int a = power_client(0, "display-hold");
-    hears(a, "ok");
     assert(display_sync_due && sync_display(0) == 0 && !sh->frozen && seat_suspend_last == 0);
     hears(a, NULL); /* the compositor is still starting */
     tell(sh, (const char *const[]){ "display-ready", NULL });
@@ -2239,7 +2248,6 @@ static void display_hold_test(void)
     hears(a, "ready");
     hears(a, "unlocked");
     int b = power_client(1, "display-hold");
-    hears(b, "ok");
     app_display = APPS_DISPLAY_STOPPED;
     assert(sync_display(0) == 0 && !sh->frozen && tasks[1].depth == 1);
     hears(b, "ready");
@@ -2249,14 +2257,13 @@ static void display_hold_test(void)
 
     char *term_argv[] = { "term", NULL };
     task(0, "term");
-    assert(do_open(0, term_argv) == 0 && sync_display(0) == 0 && !sh->frozen && !sh->screens);
+    assert(do_open(0, term_argv) == 0 && sync_display(0) == 0 && !sh->frozen && sh->screens == VIEW_BIT);
     lock_argv[0] = "/proc/self/exe";
     lock_enter(0);
     hears(a, "locked");
     hears(b, "locked");
     assert(locker.pid > 0 && locker.screens == 3 && sync_display(0) == 0 && !sh->frozen && tasks[1].depth == 1);
     int late = power_client(2, "display-hold");
-    hears(late, "ok");
     assert(sync_display(0) == 0);
     hears(late, "ready");
     hears(late, "locked");
@@ -2279,7 +2286,7 @@ static void display_hold_test(void)
     sh->display_retained = 1;
     assert(sync_display(1) == 0 && sh->desktop_wait);
     tell_close(sh, sh->desktop_wait);
-    assert(tasks[1].depth == 1 && !display_front && !sh->screens && !sh->display_retained && desktop_watch < 0);
+    assert(tasks[1].depth == 1 && !display_front && sh->screens == VIEW_BIT && !sh->display_retained && desktop_watch < 0);
     char events[256];
     snprintf(events, sizeof events, "%s/cgroup.events", sh->cgroup);
     assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
@@ -2300,7 +2307,6 @@ static void display_hold_test(void)
     desktop_argv[0] = "/does-not-exist/locachy-seat";
     desktop_argv[1] = "/proc/self/exe";
     a = power_client(0, "display-hold");
-    hears(a, "ok");
     assert(sync_display(0) == 1 && shared_display_task(DISPLAY_LIVE) && !display_front && home.screens == 1);
     assert(strstr(log_, "background 0\n"));
     sh = &shared_display_task(DISPLAY_LIVE)->f[0];
@@ -2314,7 +2320,6 @@ static void display_hold_test(void)
     close(a);
     desktop_argv[1] = "/does-not-exist/labwc";
     a = power_client(0, "display-hold");
-    hears(a, "ok");
     assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE));
     hears(a, "stopped");
     hears(a, "");
@@ -2333,11 +2338,11 @@ static void display_hold_test(void)
     assert(do_open(-1, (char *[]){ "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL }) == 0);
     assert(exclusive_seat_front() && sync_display(0) == 0 && sh->frozen);
     a = power_client(0, "display-hold");
-    hears(a, "ok");
     assert(sync_display(0) == 0 && !sh->frozen && exclusive_seat_front() && game->screens == 1);
     hears(a, "ready");
     hears(a, "unlocked");
     leaves(a, 0);
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     assert(sync_display(0) == 1 && sh->frozen);
     puts("PASS a hold begins behind an exclusive session, which stays; without it the display is suspended as ever");
 }
@@ -2353,7 +2358,6 @@ static void view_input_test(void)
     keep_awake = lock_due = 0;
     lock_after = blank_after = 2;
     int hold = power_client(0, "display-hold"), view = power_client(1, "view-active");
-    hears(hold, "ok");
     hears(view, NULL); /* a report has no answer */
     active_at = blank_active_at = base_monotonic_ms() - 2500;
     assert(idle_lock_at() < 0 && idle_blank_at() < 0 && idle_tick(base_monotonic_ms()) == 0 && blank_state == BLANK_LIT);
@@ -2442,8 +2446,8 @@ static int sending(int screens, struct frame **panel, struct frame **sh, struct 
     tell(*panel, (const char *const[]){ "hold", "2", NULL });
     tell(*panel, (const char *const[]){ "pointer?", NULL });
     int holder = power_client(0, "display-hold");
-    hears(holder, "ok");
-    assert(sync_display(0) == 0 && !arrange_pending);
+    assert(sync_display(0) == 0 && arrange_pending);
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     hears(holder, "ready");
     hears(holder, "unlocked");
     order[0] = log_[0] = said[0] = 0;
@@ -2451,14 +2455,15 @@ static int sending(int screens, struct frame **panel, struct frame **sh, struct 
 }
 
 /* A screen's memory of w by h, sealed as it must be; and how it can be wrong. */
-enum wrong { RIGHT, UNSEALED, SHORT, OTHER_SIZE, NO_EVENT, ONE_FD };
+enum wrong { RIGHT, UNSEALED, SHORT, OTHER_SIZE, NO_EVENT, BLOCKING_EVENT, ONE_FD };
 static void view_screen(int client, int slot, const char *numbers, unsigned w, unsigned h, enum wrong wrong)
 {
     struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = w + (wrong == OTHER_SIZE), .height = h, .stride = w * 4 + 16 };
     size_t size = VIEW_SCREEN_PIXELS + (size_t)head.stride * h - (wrong == SHORT);
     char line[80];
     int fds[2] = { wrong == UNSEALED ? memfd_create("view", MFD_CLOEXEC | MFD_ALLOW_SEALING) : base_memfd_sealed("view", size, NULL),
-                   wrong == NO_EVENT ? open("/dev/null", O_RDWR | O_CLOEXEC) : eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+                   wrong == NO_EVENT ? open("/dev/null", O_RDWR | O_CLOEXEC) :
+                   eventfd(0, EFD_CLOEXEC | (wrong == BLOCKING_EVENT ? 0 : EFD_NONBLOCK)) };
     assert(fds[0] >= 0 && fds[1] >= 0 && (wrong != UNSEALED || ftruncate(fds[0], (off_t)size) == 0));
     assert(pwrite(fds[0], &head, sizeof head, 0) == sizeof head);
     int len = snprintf(line, sizeof line, "view-screen %s", numbers);
@@ -2497,7 +2502,8 @@ static void view_screen_test(void)
         { "3024 1964 2000", UNSEALED, "its header, size or seals are wrong" },
         { "3024 1964 2000", SHORT, "its header, size or seals are wrong" },
         { "3024 1964 2000", OTHER_SIZE, "its header, size or seals are wrong" },
-        { "3024 1964 2000", NO_EVENT, "the second descriptor is no eventfd" },
+        { "3024 1964 2000", NO_EVENT, "the second descriptor is not a nonblocking eventfd" },
+        { "3024 1964 2000", BLOCKING_EVENT, "the second descriptor is not a nonblocking eventfd" },
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         char answer[128];
@@ -2505,15 +2511,15 @@ static void view_screen_test(void)
         view_screen(holder, 0, bad[i].numbers, 3024, 1964, bad[i].wrong);
         hears(holder, answer);
     }
-    int early = power_client(1, "display-hold");
-    hears(early, "ok");
-    view_screen(early, 1, "3024 1964 2000", 3024, 1964, RIGHT); /* it has not heard that the display runs */
-    hears(early, "error view-screen: without a display hold that is ready");
-    leaves(early, 1);
+    int nohold = power_client(1, "view-active");
+    hears(nohold, NULL);
+    view_screen(nohold, 1, "3024 1964 2000", 3024, 1964, RIGHT);
+    hears(nohold, "error view-screen: without a display hold");
+    leaves(nohold, 1);
     says(holder, 0, "view-screen off");
     hears(holder, NULL);
     assert(view.client < 0 && !order[0] && panel->screens == 1 && panel->nkbd == 1 && focus_place == 0);
-    puts("PASS a view's screen is taken from a ready hold only, with a size in range, sealed memory of that size and an eventfd");
+    puts("PASS a view's screen is taken from a hold only, with a size in range, sealed memory of that size and an eventfd");
 
     /* It appears: home there, with the keyboard and the mouse; the panel keeps its lease. */
     view_screen(holder, 0, "3024 1964 2000", 3024, 1964, RIGHT);
@@ -2521,7 +2527,7 @@ static void view_screen_test(void)
     hears(holder, NULL);
     assert(strstr(log_, "home:screens VIEW 0 0 1512 982\n") && strstr(log_, "home:take-view 3024 1964 2000 VIEW 0 fds 3\n"));
     tell(&home, (const char *const[]){ "pointer?", NULL });
-    assert(in_view(&home, panel, lessee) && home.npointer == 2 && !strpbrk(order, "rLTBSR"));
+    assert(in_view(&home, panel, lessee) && home.npointer == 2 && !strpbrk(order, "LTBSR"));
     assert(!strstr(log_, "pointer-left")); /* it goes on from there when it comes back */
     puts("PASS a view's screen shows home, focused; the program that links the computers keeps this one's");
 
@@ -2695,17 +2701,18 @@ static void view_desktop_test(void)
     keyboard_action(K_HOME);
     keyboard_action(K_ACT_SEARCH);
     assert(display_front == &tasks[1] && !strstr(said, "search"));
-    /* A touch here goes to the panel, and the desktop has no key of that; home from the viewer's keyboard still works. */
+    /* A touch here goes to the panel: the desktop gives back this computer's own input, keeping input-viewer for the viewer's keyboard. */
     order[0] = 0;
     pressed(panel, 0);
-    assert(focus_place == 0 && !sh->screens && !sh->nkbd && panel->nkbd == 1 && display_front == &tasks[1] && strchr(order, 'r'));
+    assert(focus_place == 0 && sh->screens == VIEW_BIT && !sh->view_own && !sh->nkbd && panel->nkbd == 1 &&
+           display_front == &tasks[1] && strchr(order, 'r') && strstr(log_, "input-viewer"));
     hears(holder, NULL);
     tell(sh, (const char *const[]){ "home", NULL });
     assert(!display_front && home.screens == VIEW_BIT && panel->nkbd == 1 && focus_place == 0);
     hears(holder, "front host");
     keyboard_action(K_HOME);
     assert(focus_place == VIEW_PLACE && home.nkbd == 1);
-    puts("PASS the desktop in the view has its own keys; pressed on the panel it gives the input back, and goes home from the viewer too");
+    puts("PASS the desktop in the view keeps input-viewer when the panel takes own input, and goes home from the viewer too");
 
     /* The seat does not take the message: again at the next look. */
     input_fail = 1;
@@ -2716,7 +2723,7 @@ static void view_desktop_test(void)
     /* The view ends with the desktop in front: it goes on behind the panel; without one it has this screen. */
     says(holder, 0, "view-screen off");
     if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
-    assert(!display_front && !sh->screens && panel->nkbd == 1);
+    assert(!display_front && sh->screens == VIEW_BIT && !sh->view_own && panel->nkbd == 1);
     go_home(0);
     assert(do_open(-1, desktop_argv) == 0 && sh->screens == 1);
     order[0] = 0;
@@ -2728,7 +2735,7 @@ static void view_desktop_test(void)
     leaves(holder, 0);
     puts("PASS a desktop in front moves to the view and back; opened there it stays behind the panel");
 
-    /* The display ends: the view with it. */
+    /* The display ends: the view stays alive on home, and direct programs still work without a compositor. */
     holder = sending(1, &panel, &sh, &term);
     view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
     hears(holder, "front host");
@@ -2736,11 +2743,36 @@ static void view_desktop_test(void)
     hears(holder, "front desktop");
     gone(sh);
     hears(holder, "stopped");
-    hears(holder, "");
+    hears(holder, "front host");
     if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
-    assert(view.client < 0 && panel->screens == 1 && panel->nkbd == 1 && !home.screens);
-    close(holder);
-    puts("PASS the shared display's end is the view's");
+    assert(view.client == 0 && home.screens == VIEW_BIT && panel->screens == 1);
+    assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
+    /* Process 1's own page (Ctrl+Alt+Del) draws into the view's memory and Esc cancels it. */
+    uint64_t before_page = view.page;
+    asked_at = -1;
+    person_asked(RB_AUTOBOOT);
+    assert(restart_asked && view.page != before_page && !term->screens);
+    key_action_from(27, 1);
+    assert(!restart_asked && term->screens == VIEW_BIT);
+    leaves(holder, 0);
+    if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    puts("PASS the view outlives the shared display, runs direct programs, and shows process 1's pages");
+
+    /* A view-hold survives the shared display failing before view-screen even arrives. */
+    char *saved_comp = desktop_argv[1];
+    reset(1, 0, 0);
+    desktop_argv[1] = "/does-not-exist/labwc";
+    holder = power_client(0, "view-hold");
+    assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE) && display_holds == 1 && holds_alone == 1);
+    hears(holder, "stopped");
+    hears(holder, NULL); /* kept open, not EOF */
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    hears(holder, "unlocked");
+    hears(holder, "front host");
+    assert(view.client == 0 && home.screens == VIEW_BIT && sync_display(0) == 0);
+    leaves(holder, 0);
+    desktop_argv[1] = saved_comp;
+    puts("PASS a view-hold survives immediate compositor failure before view-screen arrives");
 }
 
 /* extdisplay_send_screens="extend": the view is one more screen of the desktop. */
@@ -2789,20 +2821,32 @@ static void view_lock_test(void)
     assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
     order[0] = log_[0] = 0;
     keyboard_action(K_ACT_LOCK);
+    hears(holder, "front none");
     hears(holder, "locked");
-    assert(locked && locker.screens == 1 && locker.nkbd == 1 && !term->screens && term->frozen && !panel->screens && !showing(VIEW_PLACE));
-    assert(!strchr(order, 'V'));
+    hears(holder, "front lock"); /* reclaim() overwrote view.memfd with own_page() before view_say_front() */
+    assert(locked && locker.screens == 1 && locker.nkbd == 1 && view_locker.pid > 0 && view_locker.screens == VIEW_BIT &&
+           !term->screens && term->frozen && !panel->screens && showing(VIEW_PLACE) == &view_locker && !view.session);
+    assert(strchr(order, 'V'));
+    struct pollfd vl = { .fd = view_locker.ctl, .events = POLLIN };
+    assert(poll(&vl, 1, 2000) == 1 && message(&view_locker) == 0);
+    hears(holder, NULL);
+    order[0] = log_[0] = 0;
     view_screen(holder, 0, "2560 1440 1000", 2560, 1440, RIGHT); /* the window there is resized meanwhile */
-    hears(holder, "front host");
-    assert(!strchr(order, 'V') && locker.nkbd == 1);
+    hears(holder, "front lock");
+    assert(strchr(order, 'V') && locker.nkbd == 1 && strstr(log_, ":take-view 2560 1440 1000 VIEW"));
     key_action_from(K_HOME, 1);
     assert(locked && places[VIEW_PLACE].task == &tasks[2]);
+    /* view_locker crash while locked arms a retry. */
+    kill(view_locker.pid, SIGKILL);
+    waitpid(view_locker.pid, NULL, 0);
+    gone(&view_locker);
+    assert(view_locker.pid == 0 && view_lock_at > 0);
     unlocked();
     hears(holder, "unlocked");
-    hears(holder, NULL);
+    hears(holder, "front host");
     assert(term->screens == VIEW_BIT && term->nkbd == 1 && panel->screens == 1 && focused() == term);
     assert(strstr(log_, "term:take-view 2560 1440 1000 VIEW"));
-    puts("PASS locked, the view shows nothing and the lock is here with the keyboard; unlocked, all is as it was, in the new size");
+    puts("PASS locked, the view runs lock --view after front none, resizes and retries it; unlocked, all is as it was in the new size");
 
     /* What does not give it back does not see what is typed, nor draws there next. */
     assert(do_open(-1, desktop_argv) == 0);
@@ -2838,6 +2882,25 @@ static void view_lock_test(void)
     handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     lock_argv[0] = lock_program;
     puts("PASS the view's memory goes on only once the last program has given it back or is frozen");
+
+    /* A stopped view lock stays tracked until SIGCHLD, rather than waiting
+     * for it while handling the screen's unplug event. */
+    lock_argv[0] = "/proc/self/exe";
+    holder = sending(1, &panel, &sh, &term);
+    view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
+    keyboard_action(K_ACT_LOCK);
+    const pid_t view_pid = view_locker.pid;
+    assert(view_pid > 0 && locked);
+    leaves(holder, 0);
+    assert(locked && view_locker.pid == view_pid && view_locker.stop_deadline > 0);
+    siginfo_t ended;
+    assert(waitid(P_PID, (id_t)view_pid, &ended, WEXITED | WNOWAIT) == 0 && ended.si_pid == view_pid);
+    reap();
+    links_stop_step(base_monotonic_ms());
+    assert(locked && !view_locker.pid && !view_locker.stop_deadline);
+    unlocked();
+    lock_argv[0] = lock_program;
+    puts("PASS ending a view stops its lock asynchronously and cannot unlock the local screen");
 }
 
 /* A gaming session: in a view one window of the shared display. */
@@ -2911,7 +2974,7 @@ static void view_gaming_test(void)
     tell(&home, (const char *const[]){ "pointer?", NULL });
     assert(game->screens == 1 && !game->frozen && exclusive_seat_front() && home.screens == VIEW_BIT && home.nkbd == 1 && home.npointer == 1);
     assert(input_match_fd(&(struct input_match_list){ .rules = { { 6, 0x4C43, 0x5649 } }, .count = 1 }, home.kbd[0]) &&
-           !strcmp(home.pointer_paths[0], "/dev/input/event2") && !strpbrk(order, "rTB"));
+           !strcmp(home.pointer_paths[0], "/dev/input/event2") && !strpbrk(order, "TB"));
     assert(do_open(VIEW_PLACE, term_argv) == 0 && term->screens == VIEW_BIT && game->screens == 1);
     keyboard_action(K_HOME); /* here: the game's */
     assert(term->screens == VIEW_BIT);
@@ -2949,7 +3012,9 @@ static void viewer_devices_test(void)
     key_action_from(K_HOME, 1); /* at home there: nobody here is taken along */
     assert(focus_place == 0 && home.screens == VIEW_BIT);
     focus_on(VIEW_PLACE);
-    assert(do_open(-1, desktop_argv) == 0 && sh->screens == VIEW_BIT && sh->nkbd == 1); /* its bar reads this computer's alone */
+    assert(do_open(-1, desktop_argv) == 0 && sh->screens == VIEW_BIT && sh->nkbd == 2); /* its bar reads both keyboards */
+    pressed(panel, 0);
+    assert(sh->screens == VIEW_BIT && !sh->view_own && sh->nkbd == 1 && panel->nkbd == 1); /* viewer keyboard alone */
     leaves(holder, 0);
     handoff_step(base_monotonic_ms(), HANDOFF_NONE);
     puts("PASS the viewer's devices work in the view alone, also while this computer's are at the panel, and move none of these");
@@ -3074,7 +3139,6 @@ static void shared_display_stop_test(void)
     sh->pid = spawn_sleeper();
     assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     int hold = power_client(0, "display-hold");
-    hears(hold, "ok");
     assert(sync_display(0) == 0 && !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     hears(hold, NULL);
     finish_stopping(sh);
@@ -3153,6 +3217,8 @@ int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
         if (send(3, "locked", 6, 0) < 0) {}
+        char buf[64];
+        while (recv(3, buf, sizeof buf, 0) > 0) if (send(3, "released", 8, 0) < 0) break;
         for (;;) pause();
     }
     if (strcmp(argv[0], "./extdisplay") == 0) for (;;) pause(); /* one_link_test's started link program */

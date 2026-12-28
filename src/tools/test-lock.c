@@ -358,8 +358,8 @@ static void sensor_goes(void)
 }
 static void assert_no_rotate(void) { assert(!shown("Rotate") && !shown("Cannot write")); }
 
-/* Run the lock from the start with this script; it must exit 0. */
-static void run(void)
+/* Run the lock with this script and check that completion wipes input. */
+static void run_as(int viewing, int status)
 {
     memset(grid, ' ', sizeof grid);
     memset(fake_hits, 0, sizeof fake_hits);
@@ -379,10 +379,19 @@ static void run(void)
     set_devices();
     step_at = key_at = 0;
     t0 = step_since = base_monotonic_ms();
-    assert(lock_main() == 0);
+    assert(lock_main(viewing ? 2 : 1, (char *[]){ "lock", viewing ? "--view" : NULL, NULL }) == status);
     for (int i = 0; i < NWAYS; i++) assert(ways[i].a.pid == 0);
     assert(password.caret == 0 && !memcmp(typed, (char[sizeof typed]){0}, sizeof typed));
     assert(!memcmp(pending_pw, (char[sizeof pending_pw]){0}, sizeof pending_pw));
+}
+
+static void run(void) { run_as(0, 0); }
+
+static void stop_view(void)
+{
+    assert(!shown("New password:") && !ways[0].on && !ways[0].a.pid && !ways[1].on && !ways[2].on);
+    assert(!typed[0] && !pending_pw[0] && !submitted);
+    assert(raise(SIGTERM) == 0);
 }
 
 int main(int argc, char **argv)
@@ -601,6 +610,13 @@ int main(int argc, char **argv)
     /* No password at all (empty shadow field): one is set first (passwd), then it unlocks. */
     strcpy(shadow_pw, "");
     fingerprint_on = 1; /* not while setting one */
+    script[0].when = "Set the first password on this computer, not in the view.";
+    script[0].keys = "n3w pass\n";
+    script[1] = (typeof(script[1])){ .when = script[0].when, .keys = "", .then = stop_view };
+    run_as(1, 128 + SIGTERM);
+    snprintf(path, sizeof path, "%s/changed.to", dir);
+    assert(access(path, F_OK) < 0 && errno == ENOENT);
+    puts("PASS lock --view refuses first password setup and directs the user to the local screen");
     script[0].when = "There is no password yet";
     script[0].keys = "n3w pass\n";
     script[1].keys = NULL;

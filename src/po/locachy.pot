@@ -5024,6 +5024,10 @@ msgid "The decoder worker could not be started."
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "The lid was closed."
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "The session owner has gone."
 msgstr ""
 
@@ -5093,7 +5097,6 @@ msgstr ""
 msgid "%u x %u at %u%%"
 msgstr ""
 
-#. TRANSLATORS: the window's pixels on the other computer; the picture is smaller.
 #: progs/extdisplay.c
 #, c-format
 msgid " (%u x %u is more than this computer encodes)"
@@ -9525,6 +9528,10 @@ msgid "waiting"
 msgstr ""
 
 #. TRANSLATORS: Enter and Esc are key names; keep them.
+#: progs/lock.c
+msgid "Set the first password on this computer, not in the view."
+msgstr ""
+
 #: progs/lock.c
 msgid "There is no password yet: type one, then again.   Esc: clear"
 msgstr ""

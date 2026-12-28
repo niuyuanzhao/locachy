@@ -140,6 +140,7 @@ double fixture_uptime(void) { return boot_s; }
 static int lid_shut, sleeps, disk_writes, poweroffs, refuse_errno, open_on_sleep = 1, polls;
 static int sigterm_count, sigkill_count, caps_owner_state, caps_set_state = -1;
 static pid_t last_killed_pid;
+static int last_killed_sig;
 static char log_text[32768];
 
 void say(const char *fmt, ...)
@@ -338,6 +339,7 @@ static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode
 static int fixture_kill(pid_t pid, int sig)
 {
     last_killed_pid = pid;
+    last_killed_sig = sig;
     if (sig == SIGTERM) sigterm_count++;
     else if (sig == SIGKILL) sigkill_count++;
     return 0;
@@ -436,6 +438,38 @@ int main(int argc, char **argv)
     assert(disk_writes == 0); /* the old deadline dropped while docked: asleep, not hibernated */
     puts("PASS docked: locked at the closing, up, an old deadline dropped; a display change with it still there "
          "changes nothing; with it gone, locked and asleep");
+
+    /* A view counts as another screen: lid close locks without sleeping, notifies a holding link with SIGURG,
+     * and ending the view with the lid still closed waits lid_holdoff before sleeping. */
+    {
+        int pair[2];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, pair) == 0);
+        reset_case(); lid_shut = 1; lid_holdoff = 20;
+        power_fds[0] = pair[0];
+        view.client = 0;
+        assert(docked() == 1);
+        tasks[0].depth = 1;
+        snprintf(tasks[0].f[0].name, sizeof tasks[0].f[0].name, "extdisplay");
+        tasks[0].f[0].pid = 4321;
+        tasks[0].f[0].holding = BASE_HOLD_LINK;
+        lid_changed(1);
+        assert(locked && sleeps == 0 && logged("another screen connected: not sleeping"));
+        assert(last_killed_pid == 4321 && last_killed_sig == SIGURG);
+        tasks[0].depth = 0;
+        view_end();
+        assert(lid_check_at == mono_s * 1e3 + 20e3);
+        mono_s += 3;
+        lid_changed(0); /* an unrelated graphics/udev event cannot shorten the holdoff */
+        assert(sleeps == 0 && lid_check_at == lid_holdoff_until && lid_check_at == (mono_s + 17) * 1e3);
+        mono_s += 17;
+        lid_check_at = -1;
+        lid_changed(0);
+        assert(sleeps == 1);
+        close(pair[0]);
+        close(pair[1]);
+        power_fds[0] = -1;
+    }
+    puts("PASS a view counts as docked on lid close, signals a holding link, and waits lid_holdoff when the view ends");
 
     reset_case(); lid_shut = 1; refuse_errno = EBUSY;
     lid_changed(1);

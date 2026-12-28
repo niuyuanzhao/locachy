@@ -104,7 +104,7 @@ static int test_udev_trigger(const struct base_child_spec *trigger, int timeout_
 }
 static double fixture_uptime(void) { ticks += 0.02; return ticks; }
 static struct input_id device_id; /* the opened input device's, and whether it is a touch screen */
-static int device_direct;
+static int device_direct, device_keyboard;
 static int test_access(const char *path, int mode)
 {
     return mode == X_OK && !strcmp(path, CONTROL_PROGRAM) ? 0 : access(path, mode);
@@ -166,13 +166,16 @@ static int test_control_recv(int fd, char *msg, size_t size, int *fds, int *n)
 static int fake_ioctl(int fd, unsigned long request, ...)
 {
     (void)fd;
-    if (request == EVIOCGID || _IOC_NR(request) == _IOC_NR(EVIOCGPROP(0))) {
+    if (request == EVIOCGID || _IOC_NR(request) == _IOC_NR(EVIOCGPROP(0)) ||
+        _IOC_NR(request) == _IOC_NR(EVIOCGBIT(0, 0))) {
         va_list ap;
         va_start(ap, request);
         void *out = va_arg(ap, void *);
         va_end(ap);
         if (request == EVIOCGID) memcpy(out, &device_id, sizeof device_id);
-        else if (device_direct) *(unsigned long *)out |= 1ul << INPUT_PROP_DIRECT;
+        else if (_IOC_NR(request) == _IOC_NR(EVIOCGBIT(0, 0))) {
+            if (device_keyboard) *(unsigned long *)out |= 1ul << EV_REP;
+        } else if (device_direct) *(unsigned long *)out |= 1ul << INPUT_PROP_DIRECT;
         return 0;
     }
     if (request == DRM_IOCTL_SET_MASTER) {
@@ -257,22 +260,40 @@ static void input_test(void)
     close(bar[0]); close(bar[1]); bar_keys = -1;
     puts("PASS a bar that starts anew in a view gets the empty desktop's panel again");
 
-    /* What the person at the other computer types there is not for the
-     * compositor's own devices; a touch screen is touched elsewhere. */
+    /* The viewer's keyboard is open to labwc (also in SEAT_VIEWER, where own
+     * devices are refused); the viewer's pointer is never opened, and a direct
+     * touch screen is refused when another program has the built-in panel. */
     static const struct input_id viewer = BASE_VIEW_INPUT_ID, own = { .bustype = BUS_USB, .vendor = 1, .product = 1 };
     device_id = viewer;
+    device_keyboard = 0;
     assert(device_refused(0) == EACCES);
+    device_keyboard = 1;
+    assert(device_refused(0) == 0);
+    is_labwc = 0;
+    assert(device_refused(0) == EACCES);
+    is_labwc = 1;
     device_id = own;
     assert(device_refused(0) == 0);
+    seat_phase = SEAT_VIEWER;
+    assert(device_refused(0) == EACCES);
+    device_id = viewer;
+    assert(device_refused(0) == 0);
+    device_keyboard = 0;
+    assert(device_refused(0) == EACCES);
+    seat_phase = SEAT_INPUT;
+    device_id = own;
     device_direct = 1;
     assert(device_refused(0) == EACCES);
     seat_phase = SEAT_ACTIVE;
     assert(device_refused(0) == 0);
     device_id = viewer;
     assert(device_refused(0) == EACCES);
+    device_keyboard = 1;
+    assert(device_refused(0) == 0);
     seat_phase = SEAT_INPUT;
     device_direct = 0;
-    puts("PASS no compositor opens the viewer's devices, nor in a view a touch screen that shows another program");
+    device_keyboard = 0;
+    puts("PASS labwc opens the viewer's keyboard alone in SEAT_VIEWER, refuses own devices there, and never opens the viewer's pointer");
 
     seat_set_phase(ctl[0], SEAT_RELEASED);
     devs[ndevs++].is_drm = 0;

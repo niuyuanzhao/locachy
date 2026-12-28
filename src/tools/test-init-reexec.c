@@ -338,7 +338,28 @@ static void view_record_test(void)
     CHECK(view.client < 0 && focused() == &tasks[2].f[0] && holds_ready == 1);
     frame_restore(&tasks[2].f[0]);
     frame_restore(&tasks[3].f[0]);
-    CHECK(tasks[2].f[0].holding == BASE_HOLD_BACKGROUND && tasks[3].f[0].screens == VIEW_BIT && !screens_for(&tasks[3].f[0]));
+    CHECK(tasks[2].f[0].holding == BASE_HOLD_BACKGROUND && tasks[3].f[0].screens == VIEW_BIT &&
+          screens_for(&tasks[3].f[0]) == VIEW_BIT);
+
+    /* view_locker crosses reexec_save / reexec_restore when locked with a view. */
+    locked = LOCK_RENDERED;
+    view_locker.pid = 4555;
+    view_locker.screens = VIEW_BIT;
+    snprintf(view_locker.name, sizeof view_locker.name, "lock");
+    char *vlock = NULL;
+    size_t vlen = 0;
+    FILE *vout = open_memstream(&vlock, &vlen);
+    reexec_save(vout);
+    CHECK(fclose(vout) == 0 && vlock && strstr(vlock, "f.view_locker.pid=4555\n") && strstr(vlock, "f.view_locker.screens=256\n"));
+    memset(&view_locker, 0, sizeof view_locker);
+    view_locker.ctl = -1;
+    places_back(vlock);
+    CHECK(view_locker.pid == 4555 && view_locker.screens == VIEW_BIT);
+    free(vlock);
+    memset(&view_locker, 0, sizeof view_locker);
+    view_locker.ctl = -1;
+    locked = LOCK_UNLOCKED;
+    arrange_pending = HANDOFF_NONE;
 
     free(text);
     free(lost);

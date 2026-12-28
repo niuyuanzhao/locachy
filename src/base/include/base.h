@@ -592,7 +592,7 @@ struct panel_hit {
  *   front desktop   the shared display: on an output the holder made there
  *   front gaming    that too, with a gaming session's window
  * or with `error view-screen: REASON`, and nothing has changed. */
-int base_display_hold(void);
+int base_display_hold(int *view);
 /* What the holder's uinput devices for the person at the other computer are
  * (UI_DEV_SETUP's id). They work in the view, with `front host`, wherever this
  * computer's own keyboard and mouse are; no compositor opens them, as the

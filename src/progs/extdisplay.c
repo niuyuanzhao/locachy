@@ -43,6 +43,7 @@
 #define RELEASE_DRAIN_MS 250
 
 static volatile sig_atomic_t stop;
+static volatile sig_atomic_t leave; /* the lid was closed under the picture shown here; the views go on (init.c, lid_changed) */
 static int wake = -1; /* an eventfd: a signal ends a wait that has no other end */
 static struct extdisplay_setup setup = { .fd = -1, .stream = -1 };
 static int diagnostics, selected_host = -1;
@@ -143,8 +144,8 @@ static void on_rc_load(void)
 static void ending(int sig)
 {
     int error = errno;
-    (void)sig;
-    stop = 1;
+    if (sig == SIGURG) leave = 1;
+    else stop = 1;
     if (write(wake, &(const uint64_t){ 1 }, sizeof(uint64_t)) < 0) { } /* it is counted already */
     errno = error;
 }
@@ -806,11 +807,19 @@ static void session_run(int transport)
 
     double started = uptime();
     while (!stop && setup.lobby == LOBBY_PAIRED && setup.state != EXTDISPLAY_SETUP_BROKEN) {
+        if (leave) { /* until the person asks for it again (Enter), as after Esc; who views this computer still can */
+            disconnected(N_("The lid was closed."), "extdisplay: the lid was closed: leaving the other computer's picture");
+            setup.wait = EXTDISPLAY_WAIT_PAUSE;
+            extdisplay_auto_pause(&auto_state, 1);
+            break;
+        }
         int drm_fd = s.flip.kind ? screen_flip_fd() : -1;
         if (drm_fd < 0 && service_flip(&s, FLIP_POLL) < 0) break;
-        enum { OWN_FDS = 4, NP = OWN_FDS + SEND_FDS };
-        struct pollfd p[NP] = { { s.ipc, POLLIN, 0 }, { owner, POLLIN, 0 }, { setup.fd, POLLIN, 0 }, { drm_fd, POLLIN, 0 } };
+        enum { OWN_FDS = 5, NP = OWN_FDS + SEND_FDS };
+        struct pollfd p[NP] = { { s.ipc, POLLIN, 0 }, { owner, POLLIN, 0 }, { setup.fd, POLLIN, 0 },
+                                { drm_fd, POLLIN, 0 }, { wake, POLLIN, 0 } };
         int key = poll_display(p, OWN_FDS, 100), redraw = 0;
+        if (leave || stop) continue;
         /* Poll even when queued input made key_poll_many return early. */
         if (drm_fd >= 0 && ((p[3].revents & POLLIN) || key != 0 || uptime() - s.flip.sent_at >= 0.5) &&
             service_flip(&s, FLIP_POLL) < 0) break;
@@ -1373,7 +1382,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: extdisplay [%s]\n", ways[1].option);
         return 64;
     }
-    static const int endings[] = { SIGTERM, SIGINT, SIGHUP };
+    static const int endings[] = { SIGTERM, SIGINT, SIGHUP, SIGURG };
     wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     for (size_t i = 0; i < sizeof endings / sizeof endings[0]; i++) signal(endings[i], ending);
     signal(SIGPIPE, SIG_IGN);
@@ -1417,6 +1426,11 @@ int main(int argc, char **argv)
         /* Kept running in the background (link_hold), it wakes only for events. */
         const int leaving = setup.state == EXTDISPLAY_SETUP_RELEASING;
         int key = poll_display(p, OWN_FDS, leaving || p[0].fd < 0 ? -1 : stepped ? 100 : idle_ms(now));
+        if (p[1].revents & POLLIN) {
+            uint64_t count;
+            (void)eventfd_read(wake, &count);
+            leave = 0; /* there is no received picture here */
+        }
         int mods = keys_modifiers();
         int pressed = raw_input(NULL);
         if (key && key != K_POINTER && key != K_RAW_KEY && key != K_SHOWN && key != K_REPAINT &&

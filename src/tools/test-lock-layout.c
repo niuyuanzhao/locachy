@@ -180,5 +180,11 @@ int main(void) {
     extended_fixture = 0; selected = 0;
     screen_draw_outputs(screen_output_current(), draw_output, NULL); check();
     puts("PASS lock retains one safely mirrored layout when native per-output mode is unavailable");
+    /* In a view: no Rotate button even when the host has an accelerometer, while OSK stays available. */
+    in_view = 1; can_rotate = 1; rotate_on = 1;
+    screen_draw_outputs(screen_output_current(), draw_output, NULL);
+    assert(osk_btn(0).id == HIT_OSK && rotate_btn(0).id == 0 && line_of(0, "Rotate") < 0);
+    in_view = 0; can_rotate = 0;
+    puts("PASS lock --view hides the rotation button while keeping On-screen keyboard");
     return 0;
 }

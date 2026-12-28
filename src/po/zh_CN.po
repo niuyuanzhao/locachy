@@ -5095,6 +5095,10 @@ msgid "The decoder worker could not be started."
 msgstr "无法启动解码工作进程。"
 
 #: progs/extdisplay.c
+msgid "The lid was closed."
+msgstr "盖子已合上。"
+
+#: progs/extdisplay.c
 msgid "The session owner has gone."
 msgstr "会话所有者已退出。"
 
@@ -5164,7 +5168,6 @@ msgstr "还不知道"
 msgid "%u x %u at %u%%"
 msgstr "%u x %u，缩放 %u%%"
 
-#. TRANSLATORS: the window's pixels on the other computer; the picture is smaller.
 #: progs/extdisplay.c
 #, c-format
 msgid " (%u x %u is more than this computer encodes)"
@@ -9587,6 +9590,10 @@ msgid "waiting"
 msgstr "正在等待"
 
 #. TRANSLATORS: Enter and Esc are key names; keep them.
+#: progs/lock.c
+msgid "Set the first password on this computer, not in the view."
+msgstr "请在这台电脑上设置初始密码，不要在远程画面中设置。"
+
 #: progs/lock.c
 msgid "There is no password yet: type one, then again.   Esc: clear"
 msgstr "尚未设置密码：请输入新密码，再输入一次确认。   Esc: 清除"
