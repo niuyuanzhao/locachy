@@ -47,6 +47,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -365,6 +366,92 @@ def select_interface_addresses(*, family=socket.AF_UNSPEC, prefix=(), scopes=Non
                  if not entry.address.is_unspecified and not entry.flags & {"tentative", "dadfailed"}
                  and (scopes is None or entry.scope in scopes) and (not require_up or "UP" in entry.link_flags)
                  and (predicate is None or predicate(entry)))
+
+
+NM = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_CONNECTING, NM_CONNECTED = 40, 50  # NMState: from 50 on there is a connection, 60 and 70 say how far it reaches
+NM_PORTAL, NM_FULL = 2, 4  # NMConnectivityState
+
+
+def bus_call(dest, path, method, *args):
+    """What a method on the system bus answers, as gdbus prints it; "" when nobody does."""
+    return subprocess.run(["gdbus", "call", "--system", "--dest", dest, "--object-path", path, "--method", method, *args],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, check=False).stdout
+
+
+def nm_state():
+    """NetworkManager now: owner (its name on the system bus, new with every start),
+    State, Connectivity and Startup (its first connections are still being made).
+    {} without one."""
+    try:
+        owner = re.search(r":[0-9.]+", bus_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                "org.freedesktop.DBus.GetNameOwner", NM))
+        said = bus_call(owner[0], NM_PATH, "org.freedesktop.DBus.Properties.GetAll", NM) if owner else ""
+    except OSError:
+        return {}
+    found = dict(re.findall(r"'(State|Connectivity|Startup)': <(?:uint32 )?(\w+)>", said))
+    return {"owner": owner[0], "State": int(found["State"]), "Connectivity": int(found["Connectivity"]),
+            "Startup": found["Startup"] == "true"} if len(found) == 3 else {}
+
+
+def wait_restored(before, state_file, since):
+    """After an install: wait until process 1 has restarted the services whose files that replaced
+    (it says so in state_file; what is there from the time since on counts), and then until the
+    network is again what it was (before: nm_state()). "" then, or why it is not waited for.
+    Both are waited for by their events (the file's replacement, NetworkManager's signals), for as
+    long as they take: what ends it early is a state that no longer leads there, never a time."""
+    if not before:
+        return ""  # nothing here to wait for
+    if before["State"] < NM_CONNECTED:
+        return "there was no network before either"
+    run = Path(state_file).parent
+    restarted = lambda: set(locachy_config.read_kv_file(state_file).get("restarted", "").split(","))
+    look = partial(locachy_sys.file_identity, state_file, with_meta=True)
+    watch = locachy_sys.inotify_open([run, run / "jobs"], 0x180)  # IN_CREATE | IN_MOVED_TO
+    if watch is None:
+        return f"{run} cannot be watched"
+    with locachy_sys.owned_fd(watch), subprocess.Popen(
+            ["gdbus", "monitor", "--system", "--dest", NM, "--object-path", NM_PATH],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as monitor:
+        try:
+            # Asked once more: this look comes after everything the install replaced, whoever asked before.
+            seen, scanned = look(), False
+            names = restarted() if seen and seen[2] >= since * 1e9 else set()
+            if locachy_sys.seqpacket_request(run / "power.sock", b"update-scan") != b"ok":
+                return "process 1 did not look at what was installed"
+            while not (run / "jobs/drain").exists():
+                if not scanned and look() != seen:
+                    scanned, names = True, names | restarted()
+                now = nm_state() if scanned else {}
+                if now and not ("network" in names and now["owner"] == before["owner"]):  # else the old one is still there
+                    if now["State"] >= before["State"]:
+                        return ""
+                    if now["State"] < NM_CONNECTING and not now["Startup"]:
+                        return "the network did not come back"
+                    reach = now["Connectivity"]
+                    if now["State"] >= NM_CONNECTED and (not now["Startup"] or before["Startup"]):
+                        # Nothing more comes up (a cable without DHCP says for good that something does), and before its check it does not know how far it reaches:
+                        # this answers when that is done. State follows a full one; none is a manager that has gone.
+                        said = re.search(r"uint32 (\d+)", bus_call(now["owner"], NM_PATH, NM + ".CheckConnectivity"))
+                        reach = int(said[1]) if said else NM_FULL
+                        if reach not in (NM_PORTAL, NM_FULL):
+                            return "the network is back, but not the internet"
+                    if reach == NM_PORTAL:
+                        return "the network asks for a login first"
+                elif scanned and not now and not locachy_config.read_rc(RC).get("service_network"):
+                    return "the network service is off"
+                ready = select.select([watch, monitor.stdout], [], [])[0]
+                if watch in ready:
+                    drain_fd(watch)
+                if monitor.stdout in ready and not os.read(monitor.stdout.fileno(), 65536):
+                    return "NetworkManager cannot be watched"
+            return "the computer is being shut down"
+        except OSError as e:
+            return str(e)
+        finally:
+            monitor.terminate()
 
 
 def configured(*, missing_ok=True):

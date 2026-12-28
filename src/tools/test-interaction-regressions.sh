@@ -586,7 +586,7 @@ for test in security config-transactions app-generation; do
         check "$test" python3 -B "$src/tools/test-$test.py"
     fi
 done
-for test in pacman-guard update-transaction updater-repair; do
+for test in pacman-guard update-transaction network-wait updater-repair; do
     check "$test" python3 -B "$src/tools/test-$test.py" "$out"
 done
 mapfile -t archive_cflags < <(pkg --cflags libarchive libcrypto)

@@ -321,6 +321,12 @@ reason. `locachy-pkg status` prints it, and an Apply prints it at its end.
 They all read `/run/locachy/update-state`, which process 1 alone writes, and
 show only what it says.
 
+At its end an Apply first records, from what is known on the machine, what was
+done, what is left and that the source is installed. It then waits until process
+1 has restarted the services whose files were replaced and the network is again
+what it was, and checks online once more; if the network does not come back or
+that check fails, it says so and the first record stands.
+
 ## If the running updater cannot check
 
 Check looks for a newer LOCachy source before anything else. When one is

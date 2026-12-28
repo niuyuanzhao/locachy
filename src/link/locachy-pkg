@@ -847,12 +847,13 @@ PACKAGE_FILE = re.compile(r"(.+)-[^-]+\.pkg\.tar(?:\.\w+)?(?:\.sig)?(?:\.part)?"
 
 
 class Plan(list):
-    """Plan rows and their checked inputs and prepared reference."""
+    """Plan rows, their checked inputs and prepared reference, and when they were checked."""
 
-    def __init__(self, rows=(), inputs=None, prepared=None):
+    def __init__(self, rows=(), inputs=None, prepared=None, checked=""):
         super().__init__(rows)
         self.inputs = inputs
         self.prepared = prepared
+        self.checked = checked or time.strftime("%Y-%m-%d %H:%M")
 
 
 helper_module = importlib.import_module
@@ -1284,7 +1285,7 @@ def finish_source_update():
 
 
 def settle_source_update(rows):
-    """A fresh plan (rows) with nothing left of the pending source update: finished."""
+    """A plan (rows) with nothing left of the pending source update: finished."""
     pending = _read_commit(SOURCE_PENDING_FILE)
     if not pending:
         return rows
@@ -1295,8 +1296,10 @@ def settle_source_update(rows):
             rows.inputs = dict(rows.inputs, commit=pending, pending="")
         return rows
     applied = recorded_source_commit()
-    rows.append(("locachy", "note", f"source {pending[:7]} installed, its update not finished "
-                 f"(last applied: {applied[:7] if applied else 'not recorded'})", "", ""))
+    note = ("locachy", "note", f"source {pending[:7]} installed, its update not finished "
+            f"(last applied: {applied[:7] if applied else 'not recorded'})", "", "")
+    if note not in rows:
+        rows.append(note)
     return rows
 
 
@@ -1760,13 +1763,15 @@ def read_plan(path, *, validate=False):
         raise RuntimeError(f"update plan is unreadable or unbound ({e}); Check again") from e
     if validate and inputs != plan_inputs():
         raise RuntimeError("update plan inputs changed; Check again before applying")
-    return Plan(map(tuple, rows), inputs, prepared), checked
+    return Plan(map(tuple, rows), inputs, prepared, checked), checked
 
 
 def save_plan(plan):
-    inputs, prepared = (plan.inputs, plan.prepared) if isinstance(plan, Plan) else (plan_inputs(), None)
-    locachy_config.write_json_record(PLAN_FILE, {"checked": time.strftime("%Y-%m-%d %H:%M"),
-                                                 "rows": plan, "inputs": inputs, "prepared": prepared}, mode=0o644)
+    if not isinstance(plan, Plan):
+        plan = Plan(plan, plan_inputs())
+    prepared = plan.prepared
+    locachy_config.write_json_record(PLAN_FILE, {"checked": plan.checked, "rows": plan, "inputs": plan.inputs,
+                                                 "prepared": prepared}, mode=0o644)
     parent = Path(LOCAL_RECORDS) / "transactions"
     if not on_host_root() or not parent.is_dir():
         return
@@ -2387,7 +2392,8 @@ def cmd_apply(targets, after_source=False):
         print("===> host: repository databases published", flush=True)
     if source_first:
         return handoff("its source and updater first", commits[-1], "source installed")
-    failed, host_failed, status = [], False, 0
+    failed, done, host_failed, status = [], set(order), False, 0
+    network, rebuilt_at = {}, 0.0
     system_targets = [t for t in order if t in ("apps", "host")]
     container_targets = [t for t in order if t not in ("apps", "host", "locachy")]
     # The host transactions below (keyring, host, GPU packages, host AUR
@@ -2421,6 +2427,8 @@ def cmd_apply(targets, after_source=False):
         planned = finished and not host_failed and "locachy" in order and "locachy" in targets_of(rows)
         if planned or ((on_host_root() or os.environ.get("LOCACHY_RESCUE_TARGET") == "1") and
                        lsys.read_text_or(BUILT_HOST_FILE) != host_hash()):
+            done.add("locachy")
+            network, rebuilt_at = locachy_network.nm_state() if on_host_root() else {}, time.time()
             status = max(status, apply_step(
                 "locachy", lambda: apply_target("locachy", rows) if planned else int(not rebuild_locachy()), failed))
     print_update_state(started)
@@ -2428,10 +2436,24 @@ def cmd_apply(targets, after_source=False):
     if system_failed:
         print("===> not done: " + " ".join(failed), flush=True)
         return status or 1
+    # What is left of that check, from what is known here: it holds whatever comes of the next one.
+    left = [r for r in rows if r[0] not in done or r[0] in failed or r[1] == "state" or (r[1] == "aur" and r[2] in failed)]
     try:
-        save_plan(settle_source_update(plan()))
+        save_plan(settle_source_update(Plan(left, plan_inputs(), None if "host" in done else rows.prepared, rows.checked)))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"locachy-pkg: could not refresh the update plan after apply: {e}", file=sys.stderr, flush=True)
+        print(f"locachy-pkg: could not record what is left of the update: {e}", file=sys.stderr, flush=True)
+    # Process 1 restarts the network service when this install replaced its files: that check waits for it.
+    print(f"===> {'the rest of ' if failed else ''}the update is complete; one more check follows, online, "
+          "as soon as the network is there", flush=True)
+    try:
+        if why := locachy_network.wait_restored(network, UPDATE_STATE, rebuilt_at):
+            print(f"===> not checked once more: {why}. Check does it at any time", flush=True)
+        else:
+            save_plan(settle_source_update(plan()))
+    except KeyboardInterrupt:
+        print("===> not checked once more: stopped. Check does it at any time", flush=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"locachy-pkg: the update is in place, but this check failed: {e}", file=sys.stderr, flush=True)
     prune_caches()
     if failed:
         print("===> not done: " + " ".join(failed), flush=True)

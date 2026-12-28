@@ -111,6 +111,23 @@ def user_environment(user, *, xdg=False):
     return env
 
 
+def user_dirs_restore(user):
+    """Give the user those of their standard directories that root made by mistake (the cloud service did
+    until 2026-12-26): no program of theirs could keep anything there, compiled shaders and settings
+    included. The directories alone, not what is in them. The names given back."""
+    given = []
+    try:
+        with owned_fd(open_checked_dir(user.pw_dir, owner=user.pw_uid, forbidden_mode=0)) as home:
+            for name in (".cache", ".config"):
+                with contextlib.suppress(FileNotFoundError, NotADirectoryError, PermissionError), \
+                        owned_fd(open_checked_dir(name, owner=0, dir_fd=home, forbidden_mode=0)) as fd:
+                    os.fchown(fd, user.pw_uid, user.pw_gid)
+                    given.append(name)
+    except (FileNotFoundError, PermissionError):
+        pass
+    return given
+
+
 def setpriv_argv(uid, gid, *, groups=(), nnp=False, env=None):
     """A privilege-drop prefix; env supplies an entire, non-secret environment."""
     groups = ",".join(map(str, groups))
@@ -1474,15 +1491,19 @@ def boot_target(*given, target=None, tool=None):
 
 
 def _facts_cli(argv: Sequence[str]) -> int:
-    """For a shell script: board-aliases, one per line, or arch [--level LEVEL] FACT: one fact of this
-    machine's architecture, or LEVEL's; a list as words, a boolean as 1 or 0."""
+    """For a shell script: board-aliases, one per line; user-dirs (user_dirs_restore, for the primary user); or
+    arch [--level LEVEL] FACT: one fact of this machine's architecture, or LEVEL's; a list as words, a boolean as 1 or 0."""
     if list(argv) == ["board-aliases"]:
         for alias in board_aliases():
             print(alias)
         return 0
+    if list(argv) == ["user-dirs"]:
+        for name in user_dirs_restore(primary_user()):
+            print(f"~/{name} was root's; it is the user's again")
+        return 0
     level = argv[2] if len(argv) == 4 and argv[1] == "--level" else None
     if not argv or argv[0] != "arch" or len(argv) != (4 if level else 2):
-        raise ValueError("usage: locachy_sys.py board-aliases | arch [--level LEVEL] FACT")
+        raise ValueError("usage: locachy_sys.py board-aliases | user-dirs | arch [--level LEVEL] FACT")
     value = arch_info(level=level)[argv[-1]]
     print(" ".join(value) if isinstance(value, list) else int(value) if isinstance(value, bool) else value)
     return 0

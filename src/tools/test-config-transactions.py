@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -149,6 +150,25 @@ class PinnedFiles(unittest.TestCase):
         (self.root / "symlink").symlink_to(path)
         with self.assertRaises(OSError):
             lsys.open_checked_dir("symlink", **opts)
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root makes and gives back another user's directories")
+    def test_the_user_gets_back_what_root_made_in_their_home(self):
+        home, outside = self.root / "home", self.root / "outside"
+        for path in (home / ".cache/rclone", home / ".config", home / ".local", outside):
+            path.mkdir(parents=True)
+        user = SimpleNamespace(pw_dir=str(home), pw_uid=12345, pw_gid=12346)
+        owner = lambda path: (path.lstat().st_uid, path.lstat().st_gid)
+        self.assertEqual(lsys.user_dirs_restore(user), [])  # a home that is not theirs
+        os.chown(home, 12345, 12346)
+        os.chown(home / ".config", 777, 777)  # another's: not ours to give
+        self.assertEqual(lsys.user_dirs_restore(user), [".cache"])
+        self.assertEqual([owner(home / d) for d in (".cache", ".cache/rclone", ".config", ".local")],
+                         [(12345, 12346), (0, 0), (777, 777), (0, 0)])
+        (home / ".config").rmdir()
+        (home / ".config").symlink_to(outside)
+        self.assertEqual(lsys.user_dirs_restore(user), [])
+        self.assertEqual([owner(outside), owner(home / ".config")], [(0, 0), (0, 0)])
+        self.assertEqual(lsys.user_dirs_restore(SimpleNamespace(pw_dir=str(home / "none"), pw_uid=12345, pw_gid=12346)), [])
 
     def test_only_the_lock_holder_normalizes_and_writes_pid(self):
         path = self.root / "lock"

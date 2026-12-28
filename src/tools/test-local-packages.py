@@ -604,7 +604,7 @@ class LocalPackages(unittest.TestCase):
         rows = [("host", "repo", "base", "1", "2"), ("locachy", "repo", "locachy-src", "old", "new"),
                 ("locachy", "rebuild", "new source", "old", "c" * 40)]
         applied = []
-        self.patch("read_plan", lambda path, **kwargs: (rows, "checked"))
+        self.patch("read_plan", lambda path, **kwargs: (pkg.Plan(rows), "checked"))
         self.patch("apply_target", lambda target, r: applied.append(target) or 0)
         self.patch("plan", lambda: [])
         self.patch("save_plan", lambda r: None)
@@ -1155,6 +1155,65 @@ class LocalPackages(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pkg.cmd_apply([]), 0)  # once more
         self.assertEqual((out.getvalue(), len(applied)), ("Everything is up to date.\n", 3))
+
+    def test_the_end_of_an_apply_holds_without_the_network_and_checks_again_with_it(self):
+        """Process 1 restarts the network service at that moment. What was done and that the
+        source is installed is recorded first, from what is known here; the check online comes
+        after the wait, and nothing of the record is lost when it fails or is left out."""
+        self.patch("PLAN_FILE", str(self.root / "plan"))
+        self.patch("on_host_root", lambda: True)
+        self.patch("print_update_state", lambda started: None)
+        self.patch("prune_caches", lambda: None)
+        c1, c2 = "b" * 40, "c" * 40
+        rows = [("host", "repo", "base", "1", "2"), ("locachy", "rebuild", "its programs, against the updated host", "", ""),
+                ("alpha", "state", "closed", "", ""), ("alpha", "repo", "a", "1", "2"),
+                ("beta", "state", "closed", "", ""), ("beta", "repo", "b", "1", "2"), ("gamma", "repo", "c", "1", "2")]
+        left = [r for r in rows if r[1] == "state" or r[0] in ("beta", "gamma")]
+        newer = [("host", "repo", "base", "2", "3")]
+        network = {"owner": ":1.5", "State": 70, "Connectivity": 4, "Startup": False}
+        self.patch("apply_target", lambda target, r: 0)
+        self.patch("apply_container_targets", lambda targets, r, failed: failed.append("beta") or 1)
+        for name in ("alpha", "beta", "gamma"):
+            (self.conf / (name + ".conf")).write_text(f'package="{name}"\n')
+        offline = RuntimeError("Could not resolve host: github.com")
+        for restored, found, expected, said in (
+                ("", newer, newer, "one more check follows"),
+                ("", offline, left, "this check failed: Could not resolve host: github.com"),
+                ("the network did not come back", None, left, "not checked once more: the network did not come back"),
+                (KeyboardInterrupt(), None, left, "not checked once more: stopped")):
+            with self.subTest(restored=restored, found=found):
+                self.source_commit.write_text(c1 + "\n")
+                Path(pkg.SOURCE_PENDING_FILE).write_text(c2 + "\n")
+                pkg.save_plan(pkg.Plan(rows, pkg.plan_inputs(), None, "2026-01-02 03:04"))
+                order = []
+
+                def wait(before, state_file, since):
+                    order.append("wait")
+                    self.assertEqual((before, state_file), (network, pkg.UPDATE_STATE))
+                    recorded, checked = pkg.read_plan(pkg.PLAN_FILE, validate=True)
+                    self.assertEqual((recorded, checked), (left, "2026-01-02 03:04"))  # when it was really checked
+                    self.assertEqual(self.source_commit.read_text(), c2 + "\n")
+                    if isinstance(restored, BaseException):
+                        raise restored
+                    return restored
+
+                def check():
+                    order.append("check")
+                    if isinstance(found, Exception):
+                        raise found
+                    return pkg.Plan(found, pkg.plan_inputs())
+                self.patch("plan", check)
+                output = io.StringIO()
+                with mock.patch.object(pkg.locachy_network, "wait_restored", wait), \
+                        mock.patch.object(pkg.locachy_network, "nm_state", lambda: dict(network)), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    self.assertEqual(pkg.cmd_apply(["host", "locachy", "alpha", "beta"]), 1)
+                self.assertEqual(order, ["wait", "check"] if found else ["wait"], output.getvalue())
+                self.assertEqual(pkg.read_plan(pkg.PLAN_FILE)[0], expected)
+                self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
+                self.assertIn("the rest of the update is complete", output.getvalue())
+                self.assertIn(said, output.getvalue())
+                self.assertIn("===> not done: beta", output.getvalue())
 
     def test_github_source_and_recipe_update_and_trusted_signers(self):
         self.record()

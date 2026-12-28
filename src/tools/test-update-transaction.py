@@ -39,6 +39,7 @@ tx = load("transaction_test_module", LINK / "locachy_transaction.py")
 pkg = load("transaction_pkg_module", LINK / "locachy-pkg")
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 OWN = pkg.lsys.assume_installed_args()  # as this machine's architecture has them (test-build-matrix.py)
+END = ["save plan", "save plan"]  # of an Apply: what is left of its check, then the check after it
 HAVE_PACMAN = all(shutil.which(tool) for tool in ("pacman", "pacman-conf", "bsdtar"))
 
 
@@ -631,7 +632,7 @@ class UpdateTransaction(unittest.TestCase):
             "publish databases",
             ["pacman", "-S", "--needed", "--noconfirm", *OWN, "fixture-keyring"],
             ["pacman", "-Su", "--noconfirm", *OWN],
-            "save plan",
+            *END,
         ])
         self.assertIn("===> host: keyring packages first (fixture-keyring)", out)
 
@@ -642,7 +643,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(seq, [
             "publish databases",
             ["pacman", "-Su", "--noconfirm", *OWN],
-            "save plan",
+            *END,
         ])
         self.assertNotIn("keyring packages first", out)
 
@@ -927,7 +928,7 @@ class UpdateTransaction(unittest.TestCase):
         # Unselected targets are not looked up: a host-only apply ignores a container's AUR row.
         status, seq, out = self.apply_with_keys([("demo", "aur", "lyrebird-proxy", "1", "2")], 3,
                                                 targets=["host"], containers=["demo"])
-        self.assertEqual((status, seq), (0, ["save plan"]))
+        self.assertEqual((status, seq), (0, END))
         # Tracked local recipes report their upstream.json repository URL, not AUR.
         pkgbuilds = self.root / "pkgbuilds"
         (pkgbuilds / "libinput").mkdir(parents=True)
@@ -1115,7 +1116,7 @@ class UpdateTransaction(unittest.TestCase):
                                ["pacman", "-Su", "--noconfirm", *OWN],
                                [pkg.BUILD_TOOL, "tor-browser-bin"],
                                ["/usr/local/bin/locachy-app", "build", "demo"],
-                               "save plan"])
+                               *END])
         self.assertIn("===> host: done", out)
         self.assertIn("===> demo: done", out)
 
@@ -1126,7 +1127,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "tor-browser-bin"],
                                [pkg.BUILD_TOOL, "tor-browser-bin"],
                                ["/usr/local/bin/locachy-app", "build", "demo"],
-                               "save plan"])
+                               *END])
 
     def test_open_container_does_not_trigger_key_refusal(self):
         """A running or frozen container is skipped by apply_target and must
@@ -1139,7 +1140,7 @@ class UpdateTransaction(unittest.TestCase):
                 self.assertEqual(status, 1, out)  # demo skipped by apply_target, not KEYS_REFUSED
                 self.assertEqual(seq, ["publish databases",
                                        ["pacman", "-Su", "--noconfirm", *OWN],
-                                       "save plan"])
+                                       *END])
                 self.assertIn("===> host: done", out)
                 self.assertIn(f"===> demo is {state}: stop it first; left as it is", out)
                 self.assertNotIn("refused before any change", out)
@@ -1153,7 +1154,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 1, out)
         self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "lyrebird-proxy"],
                                [pkg.BUILD_TOOL, "-i", "-r", "lyrebird-proxy"],
-                               "save plan"])
+                               *END])
         self.assertIn("===> host: done", out)
         self.assertIn("===> host AUR lyrebird-proxy: done", out)
         self.assertIn("===> demo is running: stop it first; left as it is", out)
@@ -1188,12 +1189,12 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [check, "publish databases",
                                ["pacman", "-Su", "--noconfirm", *OWN],
-                               build, "save plan"])
+                               build, *END])
         self.assertIn("===> host: done", out)
         self.assertIn("===> host AUR lyrebird-proxy: done", out)
         status, seq, out = self.apply_with_keys(optional_rows, 0, targets=["host"], tracked=True)
         self.assertEqual(status, 0, out)
-        self.assertEqual(seq, [check, "prepared transaction", build, "save plan"])
+        self.assertEqual(seq, [check, "prepared transaction", build, *END])
         self.assertIn("===> host: done", out)
         self.assertIn("===> host AUR lyrebird-proxy: done", out)
 
@@ -1205,7 +1206,7 @@ class UpdateTransaction(unittest.TestCase):
         for tracked in (False, True):
             status, seq, out = self.apply_with_keys(blocking_rows, 0, targets=["host"], tracked=tracked)
             self.assertEqual(status, 0, out)
-            self.assertEqual(seq, [check_b, "prepared transaction", "save plan"])
+            self.assertEqual(seq, [check_b, "prepared transaction", *END])
             self.assertIn("===> host: done", out)
         status, seq, out = self.apply_with_keys(blocking_rows, 0, targets=["host"], tracked=False, build_status=3)
         self.assertEqual(status, 1, out)
@@ -1265,7 +1266,7 @@ class UpdateTransaction(unittest.TestCase):
             status = pkg.cmd_apply([])
         out = output.getvalue()
         self.assertEqual(status, 1, out)
-        self.assertEqual(settled, ["settled"])
+        self.assertEqual(settled, ["settled"] * 2)
         self.assertEqual(seq, [
             [pkg.BUILD_TOOL, "--check-keys", "bad-aur", "good-aur"],
             "publish databases",
@@ -1275,7 +1276,7 @@ class UpdateTransaction(unittest.TestCase):
             ["/usr/local/bin/locachy-app", "build", "alpha"],
             # LOCachy's programs: built once, after every transaction of the Apply.
             "make.sh",
-            "save plan",
+            *END,
         ])
         self.assertIn("===> host: done", out)
         self.assertIn("===> locachy: done", out)
@@ -2063,7 +2064,7 @@ class ContainerParallelApply(unittest.TestCase):
         output = io.StringIO()
         patches = {
             "CONF_DIR": str(self.conf),
-            "read_plan": mock.Mock(return_value=(rows, "checked")),
+            "read_plan": mock.Mock(return_value=(pkg.Plan(rows), "checked")),
             "source_setup_pending": lambda: False,
             "container_state": lambda name: container_states.get(name, "closed"),
             "in_net": lambda cmd: cmd,
@@ -2109,7 +2110,7 @@ class ContainerParallelApply(unittest.TestCase):
             env={"LOCACHY_CONTAINER_WORKERS": "2"},
         )
         self.assertEqual(status, 0, out)
-        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved), 2)
         # Check-keys once, AUR batch build once, local build once, all BEFORE any overlay build.
         build_cmds = [c for c in calls if c[0] == pkg.BUILD_TOOL]
         self.assertEqual(build_cmds, [
@@ -2146,7 +2147,7 @@ class ContainerParallelApply(unittest.TestCase):
 
         status, out, saved = self.run_apply(rows, fake_run, env={"LOCACHY_CONTAINER_WORKERS": "2"})
         self.assertEqual(status, 1, out)
-        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved), 2)
         self.assertIn(["/usr/local/bin/locachy-app", "build", "alpha"], calls)
         self.assertNotIn(["/usr/local/bin/locachy-app", "build", "beta"], calls)
         self.assertIn("===> alpha: done", out)
@@ -2206,8 +2207,9 @@ class ContainerParallelApply(unittest.TestCase):
             status = pkg.cmd_apply([])
         out = output.getvalue()
         self.assertEqual(status, 1, out)
-        self.assertEqual(settled, ["settled"])
-        self.assertEqual(len(saved), 1)
+        self.assertEqual(settled, ["settled"] * 2)
+        self.assertEqual(len(saved), 2)
+        self.assertEqual({r[0] for r in saved[0]}, {"beta"})  # recorded before the check after it
         self.assertIn("===> host: done", out)
         self.assertIn("===> locachy: done", out)
         self.assertIn("===> alpha: done", out)
@@ -2255,7 +2257,7 @@ class ContainerParallelApply(unittest.TestCase):
             env={"LOCACHY_CONTAINER_WORKERS": "3"},
         )
         self.assertEqual(status, 1, out)
-        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved), 2)
         self.assertGreaterEqual(max_active, 2)
         self.assertCountEqual(built, ["alpha", "beta", "delta"])
         self.assertNotIn("gamma", built)
@@ -2314,7 +2316,7 @@ class ContainerParallelApply(unittest.TestCase):
 
         status, out, saved = self.run_apply(rows, fake_run, env={"LOCACHY_CONTAINER_WORKERS": "4"})
         self.assertEqual(status, 0, out)
-        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved), 2)
         self.assertEqual(host_observations, [
             ("host1", 1, {"alpha", "beta"}),
             ("host2", 1, {"alpha", "beta"}),

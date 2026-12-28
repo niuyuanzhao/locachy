@@ -784,6 +784,7 @@ if [ -n "$IME_CFLAGS" ] && [ -x /usr/bin/rime_deployer ] &&
         "After fixing the reason: sudo locachy-pkg ime-deploy" >&2
 fi
 if root_of 1; then
+    python3 -I "$src/link/locachy_sys.py" user-dirs || echo "make: the user's directories were not looked at (above)" >&2
     for _proc in /proc/[0-9]*; do
         [ "$(cat "$_proc/comm" 2>/dev/null)" = locachy-bar ] && root_of "${_proc#/proc/}" &&
             kill -HUP "${_proc#/proc/}" 2>/dev/null || true
