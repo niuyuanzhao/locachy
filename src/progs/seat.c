@@ -862,7 +862,7 @@ static pid_t start_compositor(char **argv, const char *sock_path, const char *dr
         unsetenv("DISPLAY");
         unsetenv("XAUTHORITY");
         const char *rc = access(LABWC_RC, R_OK) == 0 ? LABWC_RC :
-            labwc_fallback_from("/etc/locachy/labwc/rc.xml", "/run/locachy/labwc-rc.fallback.xml");
+            labwc_fallback_from("/etc/locachy/labwc/rc.xml", LABWC_FALLBACK_RC);
         execl(argv[0], argv[0], "-C", "/etc/locachy/labwc", "-c", rc, (char *)NULL);
     } else {
         execvp(argv[0], argv);

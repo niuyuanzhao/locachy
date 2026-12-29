@@ -10,6 +10,7 @@ static const char *fixture_touchpad_clicks;
 static const char *fixture_touchpad_scroll;
 static const char *fixture_touchpad_circular;
 static const char *fixture_middle_button_scroll;
+static const char *fixture_xwayland_scaling;
 static int fixture_rc_read_fields(struct conf_field *fields, size_t count);
 #define rc_read_fields fixture_rc_read_fields
 /* Compile the real renderer against the settings fixture while keeping the
@@ -33,6 +34,7 @@ static int fixture_rc_read_fields(struct conf_field *fields, size_t count)
         { "touchpad_scroll", fixture_touchpad_scroll },
         { "touchpad_circular", fixture_touchpad_circular },
         { "middle_button_scroll", fixture_middle_button_scroll },
+        { "xwayland_scaling", fixture_xwayland_scaling },
     };
     for (size_t i = 0; i < count; i++) {
         fields[i].found = 0;
@@ -94,7 +96,11 @@ int main(int argc, char **argv)
     snprintf(out_path, sizeof out_path, "%s/labwc-rc.xml", argv[1]);
     FILE *t = fopen(template_path, "we");
     if (!t) return 2;
-    fputs("<libinput>\n"
+    fputs("<openbox_config>\n"
+          "<core>\n"
+          "  <xwaylandScale>system</xwaylandScale>\n"
+          "</core>\n"
+          "<libinput>\n"
           "  <device>\n"
           "    <pointerSpeed>0.4</pointerSpeed>\n"
           "    <scrollMethod></scrollMethod>\n"
@@ -115,7 +121,8 @@ int main(int argc, char **argv)
           "  <keybind key=\"SEARCH-KEY\"><action name=\"Execute\" command=\"/usr/local/bin/locachy-seat --window search\" /></keybind>\n"
           "  <keybind key=\"TERMINAL-KEY\"><action name=\"Execute\" command=\"foot\" /></keybind>\n"
           "  <keybind key=\"IME-KEY\"><action name=\"Execute\" command=\"ime\" /></keybind>\n"
-          "</keyboard>\n", t);
+          "</keyboard>\n"
+          "</openbox_config>\n", t);
     fclose(t);
 
     fixture_touchpad_clicks = fixture_touchpad_scroll = fixture_touchpad_circular = fixture_middle_button_scroll = NULL;
@@ -138,6 +145,27 @@ int main(int argc, char **argv)
           !has_line(out_path, "<dragLock>") && !has_line(out_path, "<clickMethod>") &&
           !has_line(out_path, "<scrollMethod>") && !has_line(out_path, "<scrollButton>"),
           "unset touchpad_clicks and scroll settings keep tap yes and drop empty placeholders in fallback");
+
+    check(has_line(out_path, "<xwaylandScale>system</xwaylandScale>"),
+          "missing X11 scaling defaults to system in the seat fallback");
+    static const struct { const char *value, *tag; } scales[] = {
+        { "native", "<xwaylandScale>native</xwaylandScale>" },
+        { "system", "<xwaylandScale>system</xwaylandScale>" },
+        { "unknown", "<xwaylandScale>system</xwaylandScale>" },
+        { "", "<xwaylandScale>system</xwaylandScale>" },
+    };
+    for (size_t i = 0; i < sizeof scales / sizeof *scales; i++) {
+        fixture_xwayland_scaling = scales[i].value;
+        rc = labwc_fallback_from(template_path, out_path);
+        check(rc == out_path && has_line(out_path, scales[i].tag), scales[i].tag);
+    }
+    fixture_xwayland_scaling = NULL;
+    const struct labwc_render_spec invalid = { .template_path = template_path, .xwayland_scale = -1 };
+    char *xml = NULL;
+    size_t len = 0;
+    check(fixture_labwc_render(&invalid, &xml, &len) == -1 && errno == EINVAL,
+          "the renderer rejects an out-of-range X11 scaling enum");
+    free(xml);
 
     fixture_touchpad_clicks = "pointing";
     rc = labwc_fallback_from(template_path, out_path);

@@ -5,6 +5,7 @@
 
 /* Seconds the compositor has to start: a slow computer needs over 5 the first time. */
 #define COMPOSITOR_WAIT 30
+#define LABWC_FALLBACK_RC "/run/locachy/labwc-rc.fallback.xml"
 
 enum labwc_click_mode { LABWC_CLICK_DEFAULT, LABWC_CLICK_TAP, LABWC_CLICK_POINTING };
 enum labwc_touchpad_scroll {
@@ -19,6 +20,7 @@ enum labwc_middle_scroll {
     LABWC_MID_SCROLL_ON,
     LABWC_MID_SCROLL_OFF,
 };
+enum labwc_xwayland_scale { LABWC_XWAYLAND_SYSTEM = 0, LABWC_XWAYLAND_NATIVE };
 struct labwc_render_spec {
     const char *template_path;
     /* Comma/space-separated key specs. NULL uses key defaults, except IME:
@@ -29,6 +31,7 @@ struct labwc_render_spec {
     enum labwc_click_mode clicks;
     enum labwc_touchpad_scroll touchpad_scroll;
     enum labwc_middle_scroll middle_scroll;
+    enum labwc_xwayland_scale xwayland_scale;
     const char *touch_output;
     void (*bad_key)(const char *rc_key, const char *key, void *arg);
     void *arg;

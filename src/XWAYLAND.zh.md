@@ -51,11 +51,28 @@ X11：显示的 socket 比 X11 先出现。Xwayland 是 labwc
 `/tmp/.X11-unix` 中只读绑定这个显示的套接字；不接收宿主 `/tmp` 的其他内容、其他显示、
 TCP 访问或 `XAUTHORITY`。写了 `x11="1"` 的宿主程序（`host="1"`）收到相同的
 `DISPLAY`。这样的程序还会得到 `GDK_BACKEND=x11`，让它的 GTK 对话框以及它向 GTK
-询问的缩放与它的窗口一样属于 X11：labwc 自己按屏幕缩放比例放大 X11 窗口，而 Wayland
-上的 GTK 报告的正是这个比例（向上取整）。在 1.5 倍缩放下实测：fre:ac（smooth 调用
+询问的缩放与它的窗口一样属于 X11。由系统缩放时，labwc 按屏幕的比例缩放 X11 窗口，
+而 Wayland 上的 GTK 报告的正是这个比例（向上取整）。在 1.5 倍缩放下实测：fre:ac（smooth 调用
 `gdk_screen_get_monitor_scale_factor`）先把自己的 X11 窗口画大两倍，再被 labwc
 放大，总共大了三倍，控件互相重叠；设置 `GDK_BACKEND=x11` 后大小正常，它的 GTK
 文件对话框作为 X11 窗口打开。应用仍各自拥有受管理的进程树以及冻结、关闭控制。
+
+## X11 应用缩放
+
+在“设置 → 输入与输出 → 显示与显示器 → X11 应用缩放”中，可以选择由谁缩放 X11 窗口。
+选项保存在 `/etc/locachy/rc.conf` 的 `xwayland_scaling` 中：
+
+- **由系统缩放**（`xwayland_scaling="system"`，默认）：labwc 按窗口所在屏幕的比例缩放。
+  老应用在高分屏上也能放大，但把已经画好的窗口放大，画面可能变模糊。
+- **由应用自行缩放**（`xwayland_scaling="native"`）：所有 X11 应用共用一个比例，取正在
+  使用的屏幕中最大的缩放比例，最低为 1 倍。能按 DPI 调整大小的应用在比例最大的屏幕上
+  可以逐像素显示；在比例较小的屏幕上，labwc 会把窗口缩小。有些老应用不理会 DPI，用这项
+  时可能比由系统缩放时更小。
+
+由应用自行缩放时，如果没有其他程序负责管理 XSettings，labwc 会让 X 资源中的 `Xft.dpi`
+和通过 `_XSETTINGS_S0` 向应用提供的 `Xft/DPI` 都随这个比例变化。设置界面更新 labwc 的
+XML 配置后，会发送 `SIGHUP` 让它立即读取新设置，无须重启 Xwayland。只在启动时读取 DPI
+的应用可能要关掉再打开。Wayland 应用不受影响。
 
 ## 安全边界
 

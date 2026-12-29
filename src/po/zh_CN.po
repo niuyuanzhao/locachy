@@ -15283,6 +15283,14 @@ msgid "Middle-button scrolling turned off."
 msgstr "已关闭中键滚动。"
 
 #: progs/settings.c
+msgid "Scaled by the system"
+msgstr "由系统缩放"
+
+#: progs/settings.c
+msgid "Apply scaling themselves"
+msgstr "由应用自行缩放"
+
+#: progs/settings.c
 msgid "Thunderbolt sharing set to auto; updating firewall..."
 msgstr "雷电共享已设为自动；正在更新防火墙..."
 
@@ -17606,6 +17614,16 @@ msgstr "排列显示器...  [Enter]"
 #: progs/settings.c
 msgid "Enter: arrange the screens with the direction buttons."
 msgstr "Enter: 使用方向按钮排列显示器。"
+
+#: progs/settings.c
+msgid "X11 application scaling"
+msgstr "X11 应用缩放"
+
+#: progs/settings.c
+msgid ""
+"The system scales X11 windows, or DPI-aware apps draw at 1:1 on the highest-"
+"scale screen. labwc reloads immediately."
+msgstr "由系统缩放 X11 窗口，或让支持 DPI 的应用在缩放比例最大的屏幕上逐像素显示。labwc 会立即读取新设置。"
 
 #: progs/settings.c
 msgid "Extended display video"

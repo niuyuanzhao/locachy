@@ -28,31 +28,18 @@ static const char *const touchpad_scroll_names[] = {
     [LABWC_TP_SCROLL_NONE] = "none",
 };
 
-static int xml_text(FILE *out, const char *value)
+static int xml_replace(FILE *out, const char *line, size_t prefix, const char *value, const char *suffix)
 {
+    if (fwrite(line, 1, prefix, out) != prefix) return -1;
+    static const char special[] = "&<>\"'";
+    static const char *const escapes[] = { "&amp;", "&lt;", "&gt;", "&quot;", "&apos;" };
     for (; *value; value++) {
-        const char *escape = NULL;
-        switch (*value) {
-        case '&': escape = "&amp;"; break;
-        case '<': escape = "&lt;"; break;
-        case '>': escape = "&gt;"; break;
-        case '"': escape = "&quot;"; break;
-        case '\'': escape = "&apos;"; break;
-        default:
-            if ((unsigned char)*value < 32) { errno = EINVAL; return -1; }
-            break;
-        }
-        if ((escape ? fputs(escape, out) : fputc((unsigned char)*value, out)) == EOF) return -1;
+        unsigned char c = (unsigned char)*value;
+        if (c < 32) { errno = EINVAL; return -1; }
+        const char *escape = strchr(special, c);
+        if ((escape ? fputs(escapes[escape - special], out) : fputc(c, out)) == EOF) return -1;
     }
-    return 0;
-}
-
-static const char *scroll_method_value(const struct labwc_render_spec *s, int in_touchpad)
-{
-    if (in_touchpad)
-        return s->touchpad_scroll == LABWC_TP_SCROLL_CIRCULAR ? NULL : touchpad_scroll_names[s->touchpad_scroll];
-    if (s->middle_scroll == LABWC_MID_SCROLL_ON) return "onbutton";
-    return s->middle_scroll == LABWC_MID_SCROLL_OFF ? "none" : NULL;
+    return fputs(suffix, out) == EOF ? -1 : 0;
 }
 
 static int render_line(FILE *out, char *line, const struct labwc_render_spec *s, int in_touchpad)
@@ -73,9 +60,8 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
                 if (s->bad_key) s->bad_key(rc ? rc : "key_ime", p, s->arg);
                 continue;
             }
-            size_t before = (size_t)(at - line);
-            if (fwrite(line, 1, before, out) != before || fputs("key=\"", out) == EOF ||
-                xml_text(out, key) < 0 || fputc('"', out) == EOF || fputs(at + strlen(mark), out) == EOF) {
+            if (xml_replace(out, line, (size_t)(at - line) + sizeof "key=\"" - 1,
+                            key, at + strlen(mark) - 1) < 0) {
                 error = errno ? errno : EIO;
                 break;
             }
@@ -87,29 +73,30 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
     char speed[48];
     int v = s->pointer_speed_tenths;
     snprintf(speed, sizeof speed, "%s%d.%d", v < 0 ? "-" : "", abs(v / 10), abs(v % 10));
-    const struct { const char *tag, *end, *value; int empty_only, fallback_click, fallback_scroll; } tags[] = {
-        { "<pointerSpeed>", "</pointerSpeed>", speed, 0, 0, 0 },
-        { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0, 1, 0 },
-        { "<tapAndDrag>", "</tapAndDrag>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, 1, 0 },
-        { "<dragLock>", "</dragLock>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, 1, 0 },
-        { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1, 1, 0 },
-        { "<scrollMethod>", "</scrollMethod>", scroll_method_value(s, in_touchpad), 1, 0, 1 },
-        { "<scrollButton>", "</scrollButton>", !in_touchpad && s->middle_scroll == LABWC_MID_SCROLL_ON ? "274" : NULL, 1, 0, 1 },
-        { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1, 0, 0 },
+    int apply_clicks = s->full || (in_touchpad && s->clicks != LABWC_CLICK_TAP);
+    const char *scroll = in_touchpad ?
+        (s->touchpad_scroll == LABWC_TP_SCROLL_CIRCULAR ? NULL : touchpad_scroll_names[s->touchpad_scroll]) :
+        s->middle_scroll == LABWC_MID_SCROLL_ON ? "onbutton" : s->middle_scroll == LABWC_MID_SCROLL_OFF ? "none" : NULL;
+    const struct { const char *tag, *end, *value; int empty_only, apply; } tags[] = {
+        { "<xwaylandScale>", "</xwaylandScale>", s->xwayland_scale == LABWC_XWAYLAND_NATIVE ? "native" : "system", 0, 1 },
+        { "<pointerSpeed>", "</pointerSpeed>", speed, 0, s->full },
+        { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0, apply_clicks },
+        { "<tapAndDrag>", "</tapAndDrag>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, apply_clicks },
+        { "<dragLock>", "</dragLock>", s->clicks == LABWC_CLICK_TAP ? NULL : "no", 1, apply_clicks },
+        { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1, apply_clicks },
+        { "<scrollMethod>", "</scrollMethod>", scroll, 1, 1 },
+        { "<scrollButton>", "</scrollButton>", !in_touchpad && s->middle_scroll == LABWC_MID_SCROLL_ON ? "274" : NULL, 1, 1 },
+        { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1, s->full },
     };
-    int fallback_clicks = !s->full && in_touchpad && s->clicks != LABWC_CLICK_TAP;
     for (size_t i = 0; i < sizeof tags / sizeof tags[0]; i++) {
-        int apply = s->full || (fallback_clicks && tags[i].fallback_click) || tags[i].fallback_scroll;
-        if (!apply && !tags[i].empty_only) continue;
+        if (!tags[i].apply && !tags[i].empty_only) continue;
         char *begin = strstr(line, tags[i].tag);
         if (!begin) continue;
         begin += strlen(tags[i].tag);
         const char *end = strstr(begin, tags[i].end);
         if (!end || (tags[i].empty_only && end != begin)) continue;
-        const char *value = apply ? tags[i].value : NULL;
-        if (!value || !*value) return 0;
-        size_t n = (size_t)(begin - line);
-        return fwrite(line, 1, n, out) == n && xml_text(out, value) == 0 && fputs(end, out) != EOF ? 0 : -1;
+        return tags[i].apply && tags[i].value && *tags[i].value ?
+            xml_replace(out, line, (size_t)(begin - line), tags[i].value, end) : 0;
     }
     return fputs(line, out) == EOF ? -1 : 0;
 }
@@ -117,7 +104,8 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s,
 int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
 {
     if (!s || !s->template_path || !xml || !len || (unsigned)s->clicks > LABWC_CLICK_POINTING ||
-        (unsigned)s->touchpad_scroll > LABWC_TP_SCROLL_NONE || (unsigned)s->middle_scroll > LABWC_MID_SCROLL_OFF) {
+        (unsigned)s->touchpad_scroll > LABWC_TP_SCROLL_NONE || (unsigned)s->middle_scroll > LABWC_MID_SCROLL_OFF ||
+        (unsigned)s->xwayland_scale > LABWC_XWAYLAND_NATIVE) {
         errno = EINVAL;
         return -1;
     }
@@ -149,14 +137,15 @@ int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
 int labwc_render_from_rc(const char *template_path, char **xml, size_t *len,
                          void (*bad_key)(const char *, const char *, void *), void *arg)
 {
-    enum { CLICKS, SCROLL, CIRCULAR, MIDDLE, KEY_START };
-    char clicks[32] = "", scroll[32] = "", circular[32] = "", middle[32] = "";
+    enum { CLICKS, SCROLL, CIRCULAR, MIDDLE, XWAYLAND_SCALE, KEY_START };
+    char clicks[32] = "", scroll[32] = "", circular[32] = "", middle[32] = "", xwayland_scale[32] = "";
     char keys[sizeof labwc_keys / sizeof *labwc_keys][256];
     struct conf_field fields[KEY_START + sizeof keys / sizeof *keys] = {
         [CLICKS] = { "touchpad_clicks", clicks, sizeof clicks, 0 },
         [SCROLL] = { "touchpad_scroll", scroll, sizeof scroll, 0 },
         [CIRCULAR] = { "touchpad_circular", circular, sizeof circular, 0 },
         [MIDDLE] = { "middle_button_scroll", middle, sizeof middle, 0 },
+        [XWAYLAND_SCALE] = { "xwayland_scaling", xwayland_scale, sizeof xwayland_scale, 0 },
     };
     struct labwc_render_spec spec = {
         .template_path = template_path, .clicks = LABWC_CLICK_TAP, .bad_key = bad_key, .arg = arg,
@@ -186,6 +175,7 @@ int labwc_render_from_rc(const char *template_path, char **xml, size_t *len,
         else if (!strcmp(circular, "0")) spec.touchpad_scroll = LABWC_TP_SCROLL_TWOFINGER;
         if (!strcmp(middle, "on")) spec.middle_scroll = LABWC_MID_SCROLL_ON;
         else if (!strcmp(middle, "off")) spec.middle_scroll = LABWC_MID_SCROLL_OFF;
+        spec.xwayland_scale = !strcmp(xwayland_scale, "native") ? LABWC_XWAYLAND_NATIVE : LABWC_XWAYLAND_SYSTEM;
     }
     return labwc_render(&spec, xml, len);
 }

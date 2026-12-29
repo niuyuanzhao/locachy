@@ -298,7 +298,7 @@ static int tp_scroll = LABWC_TP_SCROLL_AUTO, tp_scroll_seen; /* rc.conf's touchp
 enum { CIRCULAR_WIDTH_DEFAULT = 25, CIRCULAR_DELAY_DEFAULT = 300 };
 static int circular_width = CIRCULAR_WIDTH_DEFAULT, circular_delay = CIRCULAR_DELAY_DEFAULT;
 static int circular_width_set, circular_delay_set;
-static int mid_scroll = LABWC_MID_SCROLL_AUTO; /* rc.conf's middle_button_scroll */
+static int mid_scroll = LABWC_MID_SCROLL_AUTO, xwayland_scale = LABWC_XWAYLAND_SYSTEM;
 /* rc.conf's touchpad_clicks (Touchpad Clicks): unset, a touchpad clicks when tapped and when pressed; "pres */
 enum { CLICKS_TAP, CLICKS_PRESS, CLICKS_POINTING };
 static int clicks;
@@ -791,7 +791,7 @@ static int render_desktop(const char *template_path, char **text, size_t *size)
         .touch_output = internal >= 0 ? monitors[internal].name : connected == 1 ? monitors[only].name : "",
         .clicks = clicks == CLICKS_TAP ? LABWC_CLICK_TAP :
                   clicks == CLICKS_POINTING ? LABWC_CLICK_POINTING : LABWC_CLICK_DEFAULT,
-        .touchpad_scroll = tp_scroll, .middle_scroll = mid_scroll,
+        .touchpad_scroll = tp_scroll, .middle_scroll = mid_scroll, .xwayland_scale = xwayland_scale,
     };
     return labwc_render(&spec, text, size);
 }
@@ -840,7 +840,7 @@ static int rewrite_filtered_lines(const char *path, const char *missing, const c
     return ok ? 0 : -1;
 }
 
-/* Write labwc's XKB environment from key table (NULL destination writes LABWC_ENV atomically). */
+/* Write labwc's XKB environment from the key table. */
 static int keymap_environment(const char *table, const char *destination)
 {
     static const char *const fields[] = { "layout", "model", "variant", "options" };
@@ -859,42 +859,38 @@ static int keymap_environment(const char *table, const char *destination)
     char *result = realloc(text, length + 4 * (sizeof values[0] + 32) + 1);
     if (!result) { free(text); return -1; }
     for (int i = 0; i < 4 - preserve; i++) length += (size_t)sprintf(result + length, "%s%s\n", vars[i], values[i]);
-    int ok;
-    if (!destination) ok = conf_write_atomic(LABWC_ENV, result, length, 0644) == 0;
-    else {
-        FILE *out = fopen(destination, "we");
-        ok = out && fwrite(result, 1, length, out) == length;
-        if (out && fclose(out) != 0) ok = 0;
-    }
+    int rc = conf_write_atomic(destination, result, length, 0644);
     free(result);
-    return ok ? 0 : -1;
+    return rc;
 }
 
 /* What apply_all (or apply_labwc) could not do, when it returns -1. */
 static char apply_why[256];
 
-/* Render LABWC_RC and update LABWC_ENV, then signal labwc to reload. 0, or -1 with apply_why. */
+/* Publish the desktop configuration before asking labwc to reload its startup path. */
 static int apply_labwc(void)
 {
-    if (access(SYSTEM_KEYMAP_TABLE, R_OK) == 0 && keymap_environment(SYSTEM_KEYMAP_TABLE, NULL) < 0) {
-        snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), LABWC_ENV, strerror(errno));
-        say("settings: %s", apply_why);
-        return -1;
-    }
-    char *text = NULL;
-    size_t length = 0;
-    const char *template = "/etc/locachy/labwc/rc.xml";
-    if (render_desktop(template, &text, &length) < 0) {
-        if (errno == ENOENT) { if (access(SYSTEM_KEYMAP_TABLE, R_OK) == 0) base_signal_programs("labwc", SIGHUP); return 0; }
+    const char *path = LABWC_ENV, *template = "/etc/locachy/labwc/rc.xml";
+    int have_keymap = access(SYSTEM_KEYMAP_TABLE, R_OK) == 0;
+    char *text;
+    size_t length;
+    if (have_keymap && keymap_environment(SYSTEM_KEYMAP_TABLE, path) < 0) goto write_failed;
+    if (render_desktop(template, &text, &length) == 0) {
+        mkdir("/run/locachy", 0755);
+        path = conf_write_atomic(LABWC_RC, text, length, 0644) < 0 ? LABWC_RC : NULL;
+        if (!path && (access(LABWC_FALLBACK_RC, F_OK) == 0 ? conf_write_atomic(LABWC_FALLBACK_RC, text, length, 0644) < 0 : errno != ENOENT))
+            path = LABWC_FALLBACK_RC;
+        free(text);
+        if (path) goto write_failed;
+    } else if (errno != ENOENT) {
         snprintf(apply_why, sizeof apply_why, _("Cannot render %s: %s."), template, strerror(errno));
         return -1;
-    }
-    mkdir("/run/locachy", 0755);
-    int ok = conf_write_atomic(LABWC_RC, text, length, 0644) == 0;
-    free(text);
-    if (!ok) { snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), LABWC_RC, strerror(errno)); return -1; }
+    } else if (!have_keymap) return 0;
     base_signal_programs("labwc", SIGHUP);
     return 0;
+write_failed:
+    snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), path, strerror(errno));
+    return -1;
 }
 
 /* libinput's file for local device quirks ("Installing temporary local device quirks" in its documentation) */
@@ -1138,6 +1134,10 @@ static const struct setting_option mid_scroll_options[] = {
     { .value = LABWC_MID_SCROLL_ON, .wire = "on", .label = N_("on"), .notice = N_("Middle-button scrolling on for mice and pointing devices.") },
     { .value = LABWC_MID_SCROLL_OFF, .wire = "off", .label = N_("off"), .notice = N_("Middle-button scrolling turned off.") },
 };
+static const struct setting_option xwayland_scale_options[] = {
+    { .value = LABWC_XWAYLAND_SYSTEM, .wire = "system", .label = N_("Scaled by the system") },
+    { .value = LABWC_XWAYLAND_NATIVE, .wire = "native", .label = N_("Apply scaling themselves") },
+};
 static const struct setting_option tb_options[] = {
     { .value = -1, .label = N_("auto"), .notice = N_("Thunderbolt sharing set to auto; updating firewall...") },
     { .value = 1, .wire = "1", .label = N_("on"), .notice = N_("Thunderbolt link shared inside locachy-net; updating firewall...") },
@@ -1165,7 +1165,7 @@ static const struct setting_option osk_dock_options[] = {
 };
 
 enum {
-    RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_EXTD,
+    RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_XWAYLAND_SCALE, RB_EXTD,
     RB_EXTD_TB_SHARED, RB_AUTO_ROTATE, RB_TABLET_INPUT, RB_OSK, RB_OSK_DOCK,
     RB_EXTD_SEND_SCREENS, RB_PERIPH_HID, RB_POWER_PROFILE, RB_POWER_BUTTON, RB_BOOT_SESSION, RB_GPU_GSP,
     RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_EXTD_LAN, RB_EXTD_SEND, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
@@ -1179,6 +1179,7 @@ static const struct rc_binding rc_bindings[] = {
     [RB_CIRC] = { .key = "touchpad_scroll", .type = RC_ENUM, .target = &tp_scroll, .options = tp_scroll_options, .count = sizeof tp_scroll_options / sizeof *tp_scroll_options, .def = LABWC_TP_SCROLL_AUTO, .seen = &tp_scroll_seen, .flags = RC_MACHINE },
     [RB_MID_SCROLL] = { .key = "middle_button_scroll", .type = RC_ENUM, .target = &mid_scroll, .options = mid_scroll_options, .count = sizeof mid_scroll_options / sizeof *mid_scroll_options, .def = LABWC_MID_SCROLL_AUTO, .flags = RC_MACHINE },
     [RB_GAMEPAD_NAV] = { .key = "gamepad_nav", .type = RC_INT, .target = &gamepad_nav, .flags = RC_MACHINE | RC_LOGICAL, .def = 1 },
+    [RB_XWAYLAND_SCALE] = { .key = "xwayland_scaling", .type = RC_ENUM, .target = &xwayland_scale, .options = xwayland_scale_options, .count = sizeof xwayland_scale_options / sizeof *xwayland_scale_options, .def = LABWC_XWAYLAND_SYSTEM },
     [RB_EXTD] = { .key = "extdisplay_decode", .type = RC_ENUM, .target = &extd_decode, .options = extd_options, .count = sizeof extd_options / sizeof *extd_options, .def = EXTD_AUTO },
     [RB_EXTD_TB_SHARED] = { .key = "extdisplay_tb_shared", .type = RC_ENUM, .target = &extd_tb_shared, .options = tb_options, .count = sizeof tb_options / sizeof *tb_options, .def = -1 },
     [RB_EXTD_SEND_SCREENS] = { .key = "extdisplay_send_screens", .type = RC_ENUM, .target = &extd_send_screens, .options = extd_screens_options, .count = sizeof extd_screens_options / sizeof *extd_screens_options },
@@ -2754,7 +2755,7 @@ enum setting_id {
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
-    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_VOLUME_FEEDBACK,
+    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_XWAYLAND_SCALE, SR_RULE, SR_VOLUME_FEEDBACK,
     SR_BOOT_SESSION, SR_POWER_BUTTON, SR_GAMEPAD_NAV,
     SR_PERIPH_SVC, SR_PERIPH_HID, SR_PERIPH_CAM, SR_PERIPH_MANAGE, SR_UPDATE_APPLY, SR_KERNEL_SWAP, SR_COUNT
 };
@@ -5246,6 +5247,8 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_MONITOR_MODE, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_OUTPUT, .flags = SF_IND },
     { .id = SR_MONITOR_SCALE, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_OUTPUT, .flags = SF_IND },
     { .id = SR_MONITOR_ROTATION, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_OUTPUT, .flags = SF_IND },
+    { .id = SR_XWAYLAND_SCALE, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("X11 application scaling"), .rc = &rc_bindings[RB_XWAYLAND_SCALE], .flags = SF_LABWC,
+      .hint = N_("The system scales X11 windows, or DPI-aware apps draw at 1:1 on the highest-scale screen. labwc reloads immediately.") },
     { .id = SR_EXTD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display video"), .rc = &rc_bindings[RB_EXTD] },
     { .id = SR_DISPLAY_CARD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Display GPU"), .key = "display_card", .target = display_card_cfg, .size = sizeof display_card_cfg },
     { .id = SR_EXTD_CARD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display GPU"), .key = "extdisplay_card", .target = extdisplay_card_cfg, .size = sizeof extdisplay_card_cfg },
@@ -6388,7 +6391,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (flags & SF_HUP) kill(1, SIGHUP);
         if (r->reload) base_signal_programs(r->reload, SIGHUP);
         if ((flags & SF_CIRCULAR) && apply_circular() < 0) { noticef(_("Cannot write %s."), LOCAL_QUIRKS); return; }
-        if (flags & SF_LABWC) apply_labwc();
+        if ((flags & SF_LABWC) && apply_labwc() < 0) { noticef(_("Saved to %s; not in effect: %s."), RC_CONF, apply_why); return; }
         /* Boolean rows announce the save before any follow-up; enum rows
          * signal the bar before announcing the new selection. */
         if (!is_bool && (flags & SF_BAR)) base_signal_programs("locachy-bar", SIGHUP);

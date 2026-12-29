@@ -315,9 +315,9 @@ package() { printf 'package:%s\\n' \"$pkgname\" >>\"$TEST_LOG\"; }
         for name in ("clipboard-guard.patch", "inner-edge-hold.patch", "corner-edge-hold.patch",
                      "drop-gate.patch", "touch-interactive.patch", "keyboard-locks.patch",
                      "floating-usable-area.patch", "backend-lifetime.patch", "virtual-output-ipc.patch",
-                     "window-owner.patch", "locachy-window-owner-v1.xml", "locachy-clipboard.c", "locachy-clipboard.h",
-                     "locachy-drop.c", "locachy-drop.h",
-                     "locachy-vout.c", "locachy-vout.h"):
+                     "window-owner.patch", "xwayland-native-scale.patch", "locachy-window-owner-v1.xml",
+                     "locachy-clipboard.c", "locachy-clipboard.h", "locachy-drop.c", "locachy-drop.h",
+                     "locachy-vout.c", "locachy-vout.h", "locachy-xscale.c", "locachy-xscale.h"):
             shutil.copyfile(recipe / name, recipe / "src" / name)
         binary = self.root / "bin"
         binary.mkdir()
@@ -330,7 +330,7 @@ srcdir=$PWD/src
 source ./PKGBUILD
 [[ $pkgname == labwc-locachy && $epoch == 1 && $pkgver == 0.21.0 && $pkgrel == 2 ]]
 [[ ${depends[*]} == 'new-wlroots cairo' && ${options[*]} == '!lto debug' ]]
-[[ ${#source[@]} == 18 && ${#sha256sums[@]} == 18 && ${sha256sums[0]} == upstream-sum ]]
+[[ ${#source[@]} == 21 && ${#sha256sums[@]} == 21 && ${sha256sums[0]} == upstream-sum ]]
 prepare
 build
 check
@@ -356,7 +356,12 @@ package
         self.assertIn("backend-lifetime.patch", lines)
         self.assertIn("virtual-output-ipc.patch", lines)
         self.assertIn("window-owner.patch", lines)
-        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 10)
+        self.assertIn("xwayland-native-scale.patch", lines)
+        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 11)
+        self.assertEqual((recipe / "src/labwc/src/locachy-xscale.c").read_bytes(),
+                         (self.baseline / "locachy-xscale.c").read_bytes())
+        self.assertEqual((recipe / "src/labwc/include/locachy-xscale.h").read_bytes(),
+                         (self.baseline / "locachy-xscale.h").read_bytes())
         self.assertEqual((recipe / "src/labwc/src/locachy-clipboard.c").read_bytes(),
                          (self.baseline / "locachy-clipboard.c").read_bytes())
         self.assertEqual((recipe / "src/labwc/src/locachy-drop.c").read_bytes(),

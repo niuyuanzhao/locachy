@@ -548,6 +548,7 @@ run tablet-state "$out/tablet-state" "$out/tablet-state-fixtures"
 # The screens' arrangement end to end: settings' saved file -> labwc-control -> a private headless
 # labwc's actual output state (places, scales, turns), in private mount and PID namespaces.
 check screens env LOCACHY_SCREENS_TEST_OUT="$out/screens" bash "$src/tools/test-screens.sh"
+check xwayland-scale bash "$src/tools/test-xwayland-scale.sh" "$out/xwayland-scale" "${LOCACHY_TEST_LABWC:-/usr/bin/labwc}"
 check files sh "$src/tools/test-files.sh" "$out/files"
 check fonts sh "$src/tools/test-fonts.sh" "$out/fonts" # fontconfig's fonts in fixture configurations
 check app-init sh "$src/tools/test-app-init.sh" "$out/app-init"

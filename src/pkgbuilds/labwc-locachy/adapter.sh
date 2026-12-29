@@ -26,14 +26,17 @@ prepare() {
     _locachy_call_upstream prepare || return
     _locachy_apply_patches "$srcdir/labwc" clipboard-guard.patch inner-edge-hold.patch \
         corner-edge-hold.patch drop-gate.patch touch-interactive.patch keyboard-locks.patch \
-        floating-usable-area.patch backend-lifetime.patch virtual-output-ipc.patch window-owner.patch || return
+        floating-usable-area.patch backend-lifetime.patch virtual-output-ipc.patch window-owner.patch \
+        xwayland-native-scale.patch || return
     cp -- "$srcdir/locachy-window-owner-v1.xml" "$srcdir/labwc/protocols/" || return
     cp -- "$srcdir/locachy-clipboard.c" "$srcdir/labwc/src/locachy-clipboard.c" || return
     cp -- "$srcdir/locachy-clipboard.h" "$srcdir/labwc/include/locachy-clipboard.h" || return
     cp -- "$srcdir/locachy-drop.c" "$srcdir/labwc/src/locachy-drop.c" || return
     cp -- "$srcdir/locachy-drop.h" "$srcdir/labwc/include/locachy-drop.h" || return
     cp -- "$srcdir/locachy-vout.c" "$srcdir/labwc/src/locachy-vout.c" || return
-    cp -- "$srcdir/locachy-vout.h" "$srcdir/labwc/include/locachy-vout.h"
+    cp -- "$srcdir/locachy-vout.h" "$srcdir/labwc/include/locachy-vout.h" || return
+    cp -- "$srcdir/locachy-xscale.c" "$srcdir/labwc/src/locachy-xscale.c" || return
+    cp -- "$srcdir/locachy-xscale.h" "$srcdir/labwc/include/locachy-xscale.h"
 }
 build() { _locachy_call_upstream build; }
 check() { _locachy_call_upstream check; }

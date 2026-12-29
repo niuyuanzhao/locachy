@@ -64,8 +64,10 @@ is upright and tablet `auto_rotate` stays free), or into
 live EDID profile) for an external display.
 
 In Settings under Input & Output → Display & Monitor, each connected output
-has a Rotation row beside its Resolution and Scale rows. It cycles through
-Automatic (omits `transform=` and shows the effective resolved rotation from
+has a Rotation row beside its Resolution and Scale rows. For how the
+per-screen Scale interacts with the shared X11 scaling mode, see
+[X11 application scaling](../XWAYLAND.md#x11-application-scaling).
+Rotation cycles through Automatic (omits `transform=` and shows the effective resolved rotation from
 `monitor_transform()`, including any active automatic rotation or kernel panel
 orientation), No rotation (`normal`), 90° clockwise (`270`), Upside down
 (`180`) and 90° counterclockwise (`90`). Choosing an explicit rotation keeps

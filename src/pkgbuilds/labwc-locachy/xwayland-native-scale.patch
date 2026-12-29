@@ -1,0 +1,700 @@
+diff --git a/include/config/rcxml.h b/include/config/rcxml.h
+index ea360a1..beb458b 100644
+--- a/include/config/rcxml.h
++++ b/include/config/rcxml.h
+@@ -85,6 +85,7 @@ struct rcxml {
+ 	bool reuse_output_mode;
+ 	uint32_t allowed_interfaces;
+ 	bool xwayland_persistence;
++	bool xwayland_native_scale;
+ 	bool primary_selection;
+ 	char *prompt_command;
+ 	char *error_command;
+diff --git a/meson.build b/meson.build
+index c1f83a5..61cc580 100644
+--- a/meson.build
++++ b/meson.build
+@@ -163,6 +163,7 @@ labwc_deps = [
+   wayland_server,
+   wlroots,
+   xkbcommon,
++  xcb,
+ 	xcb_ewmh,
+   xcb_icccm,
+   xml2,
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 63e1f1f..3350e48 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -17,6 +17,7 @@ server_protocols = [
+ 	'locachy-window-owner-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
++	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
+ ]
+ 
+ server_protos_src = []
+diff --git a/src/config/rcxml.c b/src/config/rcxml.c
+index aa6f394..470d077 100644
+--- a/src/config/rcxml.c
++++ b/src/config/rcxml.c
+@@ -1205,6 +1205,14 @@ entry(xmlNode *node, char *nodename, char *content)
+ 		set_bool(content, &rc.reuse_output_mode);
+ 	} else if (!strcasecmp(nodename, "xwaylandPersistence.core")) {
+ 		set_bool(content, &rc.xwayland_persistence);
++	} else if (!strcasecmp(nodename, "xwaylandScale.core")) {
++		if (!strcasecmp(content, "native")) {
++			rc.xwayland_native_scale = true;
++		} else if (!strcasecmp(content, "system")) {
++			rc.xwayland_native_scale = false;
++		} else {
++			wlr_log(WLR_ERROR, "invalid xwaylandScale '%s' (expected 'system' or 'native')", content);
++		}
+ 	} else if (!strcasecmp(nodename, "primarySelection.core")) {
+ 		set_bool(content, &rc.primary_selection);
+ 
+@@ -1589,6 +1597,7 @@ rcxml_init(void)
+ 	rc.reuse_output_mode = false;
+ 	rc.allowed_interfaces = UINT32_MAX;
+ 	rc.xwayland_persistence = false;
++	rc.xwayland_native_scale = false;
+ 	rc.primary_selection = true;
+ 
+ 	init_font_defaults(&rc.font_activewindow);
+diff --git a/src/input/cursor.c b/src/input/cursor.c
+index ab994d2..c2bd30b 100644
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -30,6 +30,7 @@
+ #include "input/tablet.h"
+ #include "input/touch.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "locachy-clipboard.h"
+ #include "locachy-drop.h"
+ #include "layers.h"
+@@ -201,7 +202,7 @@ handle_request_set_cursor(struct wl_listener *listener, void *data)
+ 		 * continue to do so as the cursor moves between outputs.
+ 		 */
+ 
+-		wlr_cursor_set_surface(seat->cursor, event->surface,
++		locachy_xscale_set_cursor(seat->cursor, event->surface,
+ 			event->hotspot_x, event->hotspot_y);
+ 	}
+ }
+@@ -248,6 +249,7 @@ handle_request_set_shape(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	wlr_log(WLR_DEBUG, "set xcursor to shape %s", shape_name);
++	locachy_xscale_clear_cursor();
+ 	wlr_cursor_set_xcursor(seat->cursor, seat->xcursor_manager, shape_name);
+ }
+ 
+@@ -403,6 +405,7 @@ cursor_set(struct seat *seat, enum lab_cursors cursor)
+ 	}
+ 
+ 	if (seat->cursor_visible) {
++		locachy_xscale_clear_cursor();
+ 		wlr_cursor_set_xcursor(seat->cursor, seat->xcursor_manager,
+ 			cursor_names[cursor]);
+ 	}
+@@ -426,6 +429,7 @@ cursor_update_image(struct seat *seat)
+ 	enum lab_cursors cursor = seat->server_cursor;
+ 
+ 	if (!seat->cursor_visible) {
++		locachy_xscale_clear_cursor();
+ 		wlr_cursor_unset_image(seat->cursor);
+ 		return;
+ 	}
+@@ -438,6 +442,7 @@ cursor_update_image(struct seat *seat)
+ 		 * the surface so the client sets its own cursor again.
+ 		 */
+ 		if (seat->wlr_seat->pointer_state.focused_surface) {
++			locachy_xscale_clear_cursor();
+ 			seat->server_cursor = LAB_CURSOR_DEFAULT;
+ 			wlr_cursor_set_xcursor(seat->cursor, seat->xcursor_manager, "");
+ 			wlr_seat_pointer_clear_focus(seat->wlr_seat);
+@@ -451,6 +456,7 @@ cursor_update_image(struct seat *seat)
+ 	 * wlr_cursor_set_xcursor() may detect that we are setting the
+ 	 * same cursor as before, and do nothing.
+ 	 */
++	locachy_xscale_clear_cursor();
+ 	wlr_cursor_unset_image(seat->cursor);
+ 	wlr_cursor_set_xcursor(seat->cursor, seat->xcursor_manager,
+ 		cursor_names[cursor]);
+@@ -584,8 +590,9 @@ cursor_update_common(const struct cursor_context *ctx,
+ 			int lx, ly;
+ 			wlr_scene_node_coords(seat->pressed.ctx.node, &lx, &ly);
+ 			*notified_ctx = seat->pressed.ctx;
+-			notified_ctx->sx = server.seat.cursor->x - lx;
+-			notified_ctx->sy = server.seat.cursor->y - ly;
++			locachy_xscale_node_to_surface(seat->pressed.ctx.node,
++				server.seat.cursor->x - lx, server.seat.cursor->y - ly,
++				&notified_ctx->sx, &notified_ctx->sy);
+ 		}
+ 		return;
+ 	}
+@@ -778,7 +785,9 @@ warp_cursor_to_constraint_hint(struct seat *seat,
+ 		} else {
+ 			return;
+ 		}
+-		wlr_cursor_warp(seat->cursor, NULL, x + sx, y + sy);
++		double scale = locachy_xscale_is_xwayland_surface(surface)
++			? locachy_xscale_factor() : 1.0;
++		wlr_cursor_warp(seat->cursor, NULL, x + sx / scale, y + sy / scale);
+ 
+ 		/* Make sure we are not sending unnecessary surface movements */
+ 		wlr_seat_pointer_warp(seat->wlr_seat, sx, sy);
+@@ -900,14 +909,18 @@ apply_constraint(struct seat *seat, struct wlr_pointer *pointer, double *x, doub
+ 		return;
+ 	}
+ 
++	double scale = locachy_xscale_is_xwayland_surface(surface)
++		? locachy_xscale_factor() : 1.0;
++	sx *= scale;
++	sy *= scale;
+ 	double sx_confined, sy_confined;
+ 	if (!wlr_region_confine(&seat->current_constraint->region, sx, sy,
+-			sx + *x, sy + *y, &sx_confined, &sy_confined)) {
++			sx + (*x) * scale, sy + (*y) * scale, &sx_confined, &sy_confined)) {
+ 		return;
+ 	}
+ 
+-	*x = sx_confined - sx;
+-	*y = sy_confined - sy;
++	*x = (sx_confined - sx) / scale;
++	*y = (sy_confined - sy) / scale;
+ }
+ 
+ static bool
+@@ -1200,11 +1213,14 @@ handle_motion(struct wl_listener *listener, void *data)
+ 			pointer_axis_step * scroll_factor * delta, 0,
+ 			WL_POINTER_AXIS_SOURCE_CONTINUOUS, event->time_msec);
+ 	} else {
++		double rscale = locachy_xscale_is_xwayland_surface(
++			seat->wlr_seat->pointer_state.focused_surface)
++			? locachy_xscale_factor() : 1.0;
+ 		wlr_relative_pointer_manager_v1_send_relative_motion(
+ 			server.relative_pointer_manager,
+ 			seat->wlr_seat, (uint64_t)event->time_msec * 1000,
+-			event->delta_x, event->delta_y, event->unaccel_dx,
+-			event->unaccel_dy);
++			event->delta_x * rscale, event->delta_y * rscale,
++			event->unaccel_dx, event->unaccel_dy);
+ 
+ 		preprocess_cursor_motion(seat, event->pointer,
+ 			event->time_msec, event->delta_x, event->delta_y);
+@@ -1784,10 +1800,13 @@ cursor_emulate_move(struct seat *seat, struct wlr_input_device *device,
+ 		return;
+ 	}
+ 
++	double rscale = locachy_xscale_is_xwayland_surface(
++		seat->wlr_seat->pointer_state.focused_surface)
++		? locachy_xscale_factor() : 1.0;
+ 	wlr_relative_pointer_manager_v1_send_relative_motion(
+ 		server.relative_pointer_manager,
+ 		seat->wlr_seat, (uint64_t)time_msec * 1000,
+-		dx, dy, dx, dy);
++		dx * rscale, dy * rscale, dx, dy);
+ 
+ 	inner_edge_hold(seat, &dx, &dy);
+ 	corner_edge_hold(seat, &dx, &dy);
+diff --git a/src/input/tablet.c b/src/input/tablet.c
+index 139b456..31607a1 100644
+--- a/src/input/tablet.c
++++ b/src/input/tablet.c
+@@ -18,6 +18,7 @@
+ #include "input/cursor.h"
+ #include "input/tablet-pad.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "idle.h"
+ #include "action.h"
+ #include "view.h"
+@@ -58,7 +59,7 @@ handle_set_cursor(struct wl_listener *listener, void *data)
+ 		return;
+ 	}
+ 
+-	wlr_cursor_set_surface(seat->cursor, ev->surface,
++	locachy_xscale_set_cursor(seat->cursor, ev->surface,
+ 		ev->hotspot_x, ev->hotspot_y);
+ }
+ 
+diff --git a/src/input/touch.c b/src/input/touch.c
+index 03769ae..82ae7c1 100644
+--- a/src/input/touch.c
++++ b/src/input/touch.c
+@@ -18,6 +18,7 @@
+ #include "idle.h"
+ #include "labwc.h"
+ #include "locachy-drop.h"
++#include "locachy-xscale.h"
+ #include "node.h"
+ #include "session-lock.h"
+ #include "ssd.h"
+@@ -29,9 +30,28 @@ struct touch_point {
+ 	/* Layout-to-surface offset for normal client motion. wlroots owns
+ 	 * the surface and client references and clears them on destruction. */
+ 	double x_offset, y_offset;
++	struct wlr_scene_node *node;
++	struct wl_listener node_destroy;
+ 	struct wl_list link; /* seat.touch_points */
+ };
+ 
++static void
++touch_point_clear_node(struct touch_point *point)
++{
++	if (point->node) {
++		wl_list_remove(&point->node_destroy.link);
++		point->node = NULL;
++	}
++}
++
++static void
++touch_point_handle_node_destroy(struct wl_listener *listener, void *data)
++{
++	(void)data;
++	struct touch_point *point = wl_container_of(listener, point, node_destroy);
++	touch_point_clear_node(point);
++}
++
+ static struct touch_point *
+ find_touch_point(struct seat *seat, int32_t id)
+ {
+@@ -98,6 +118,11 @@ touch_get_coords(struct touch_point *point, struct wlr_touch *touch,
+ 
+ 	point->x_offset = point->lx - ctx->sx;
+ 	point->y_offset = point->ly - ctx->sy;
++	if (ctx->node && ctx->surface && locachy_xscale_is_xwayland_surface(ctx->surface)) {
++		point->node = ctx->node;
++		point->node_destroy.notify = touch_point_handle_node_destroy;
++		wl_signal_add(&ctx->node->events.destroy, &point->node_destroy);
++	}
+ 	return ctx->surface;
+ }
+ 
+@@ -195,8 +220,16 @@ handle_touch_motion(struct wl_listener *listener, void *data)
+ 				&& drag->grab_touch_id == point->touch_id) {
+ 			touch_drag_motion(seat, point, event->time_msec);
+ 		} else {
++			double sx = point->lx - point->x_offset;
++			double sy = point->ly - point->y_offset;
++			if (point->node) {
++				int nx = 0, ny = 0;
++				wlr_scene_node_coords(point->node, &nx, &ny);
++				locachy_xscale_node_to_surface(point->node,
++					point->lx - nx, point->ly - ny, &sx, &sy);
++			}
+ 			wlr_seat_touch_notify_motion(seat->wlr_seat, event->time_msec,
+-				point->touch_id, point->lx - point->x_offset, point->ly - point->y_offset);
++				point->touch_id, sx, sy);
+ 		}
+ 	}
+ }
+@@ -235,6 +268,7 @@ handle_touch_down(struct wl_listener *listener, void *data)
+ 	bool client_touch = surface && wlr_surface_accepts_touch(surface, seat->wlr_seat);
+ 	if (!first && !client_touch) {
+ 		/* An extra contact must not emulate a click or grab a border. */
++		touch_point_clear_node(point);
+ 		zfree(point);
+ 		return;
+ 	}
+@@ -259,6 +293,7 @@ handle_touch_down(struct wl_listener *listener, void *data)
+ 		if (!wlr_seat_touch_notify_down(seat->wlr_seat, surface, event->time_msec,
+ 				point->touch_id, ctx.sx, ctx.sy)) {
+ 			wl_list_remove(&point->link);
++			touch_point_clear_node(point);
+ 			zfree(point);
+ 		}
+ 	} else if (resize_type != LAB_NODE_NONE) {
+@@ -283,6 +318,7 @@ end_touch(struct seat *seat, int32_t id, uint32_t time_msec, bool cancelled)
+ 		return;
+ 	}
+ 	wl_list_remove(&point->link);
++	touch_point_clear_node(point);
+ 	if (seat->touch_interactive == point) {
+ 		seat->touch_interactive = NULL;
+ 		if (server.grabbed_view) {
+@@ -363,6 +399,7 @@ touch_finish(struct seat *seat)
+ 	struct touch_point *point, *tmp;
+ 	wl_list_for_each_safe(point, tmp, &seat->touch_points, link) {
+ 		wl_list_remove(&point->link);
++		touch_point_clear_node(point);
+ 		zfree(point);
+ 	}
+ }
+diff --git a/src/meson.build b/src/meson.build
+index ac07f6e..a28e82e 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -40,6 +40,7 @@ labwc_sources = files(
+ 
+ if have_xwayland
+   labwc_sources += files(
++    'locachy-xscale.c',
+     'xwayland.c',
+     'xwayland-unmanaged.c',
+   )
+diff --git a/src/output.c b/src/output.c
+index c6a712f..2107bd7 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -32,6 +32,7 @@
+ #include "labwc.h"
+ #include "layers.h"
+ #include "locachy-vout.h"
++#include "locachy-xscale.h"
+ #include "node.h"
+ #include "output-state.h"
+ #include "output-virtual.h"
+@@ -814,8 +815,10 @@ output_init(void)
+ 	}
+ 
+ 	/* Enable screen recording with wf-recorder */
+-	wlr_xdg_output_manager_v1_create(server.wl_display,
+-		server.output_layout);
++	struct wlr_xdg_output_manager_v1 *xdg_output_mgr =
++		wlr_xdg_output_manager_v1_create(server.wl_display,
++			server.output_layout);
++	locachy_xscale_init(xdg_output_mgr);
+ 
+ 	wl_list_init(&server.outputs);
+ 	server.next_output_id_bit = (1 << 0);
+@@ -1100,6 +1103,7 @@ do_output_layout_change(void)
+ 			wlr_log(WLR_ERROR,
+ 				"wlr_output_manager_v1_set_configuration()");
+ 		}
++		locachy_xscale_update(/* force_outputs */ true);
+ 		output_update_for_layout_change();
+ 		seat_output_layout_changed(&server.seat);
+ 	}
+diff --git a/src/server.c b/src/server.c
+index f17447a..8abeda9 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -69,6 +69,7 @@
+ #include "locachy-clipboard.h"
+ #include "locachy-drop.h"
+ #include "locachy-vout.h"
++#include "locachy-xscale.h"
+ #include "layers.h"
+ #include "magnifier.h"
+ #include "menu/menu.h"
+@@ -127,6 +128,7 @@ reload_config_and_theme(void)
+ 	resize_indicator_reconfigure();
+ 	kde_server_decoration_update_default();
+ 	workspaces_reconfigure();
++	locachy_xscale_reconfigure();
+ 
+ 	wl_event_loop_add_idle(server.wl_event_loop, nag_show_callback, NULL);
+ }
+@@ -326,6 +328,9 @@ server_global_filter(const struct wl_client *client, const struct wl_global *glo
+ 	if (!locachy_owner_visible(client, iface->name)) {
+ 		return false;
+ 	}
++	if (!locachy_xscale_global_visible(client, global)) {
++		return false;
++	}
+ 
+ #if HAVE_XWAYLAND
+ 	struct wl_client *xwayland_client = (server.xwayland && server.xwayland->server)
+@@ -923,6 +928,7 @@ server_finish(void)
+ {
+ #if HAVE_XWAYLAND
+ 	xwayland_server_finish();
++	locachy_xscale_finish();
+ #endif
+ #if HAVE_LIBSFDO
+ 	desktop_entry_finish();
+diff --git a/src/ssd/resize-indicator.c b/src/ssd/resize-indicator.c
+index fa1166a..b13e3b8 100644
+--- a/src/ssd/resize-indicator.c
++++ b/src/ssd/resize-indicator.c
+@@ -6,6 +6,7 @@
+ #include "common/scene-helpers.h"
+ #include "config/rcxml.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "resize-indicator.h"
+ #include "resize-outlines.h"
+ #include "scaled-buffer/scaled-font-buffer.h"
+@@ -175,10 +176,18 @@ resize_indicator_update(struct view *view)
+ 
+ 	if (server.input_mode == LAB_INPUT_STATE_RESIZE) {
+ 		struct view_size_hints hints = view_get_size_hints(view);
++		int disp_w = view_box.width;
++		int disp_h = view_box.height;
++#if HAVE_XWAYLAND
++		if (view->type == LAB_XWAYLAND_VIEW && locachy_xscale_active()) {
++			disp_w = locachy_xscale_size_to_x(disp_w);
++			disp_h = locachy_xscale_size_to_x(disp_h);
++		}
++#endif
+ 		snprintf(text, sizeof(text), "%d x %d",
+-			MAX(0, view_box.width - hints.base_width)
++			MAX(0, disp_w - hints.base_width)
+ 				/ MAX(1, hints.width_inc),
+-			MAX(0, view_box.height - hints.base_height)
++			MAX(0, disp_h - hints.base_height)
+ 				/ MAX(1, hints.height_inc));
+ 	} else if (server.input_mode == LAB_INPUT_STATE_MOVE) {
+ 		struct border margin = ssd_get_margin(view->ssd);
+diff --git a/src/view.c b/src/view.c
+index b15d8c2..be72a99 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -20,6 +20,7 @@
+ #include "foreign-toplevel/foreign.h"
+ #include "input/keyboard.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "menu/menu.h"
+ #include "output.h"
+ #include "placement.h"
+@@ -698,6 +699,14 @@ view_adjust_size(struct view *view, int *w, int *h)
+ {
+ 	assert(view);
+ 	struct view_size_hints hints = view_get_size_hints(view);
++#if HAVE_XWAYLAND
++	if (view->type == LAB_XWAYLAND_VIEW && locachy_xscale_active()) {
++		locachy_xscale_adjust_size(w, h, hints.min_width, hints.min_height,
++			hints.base_width, hints.base_height, hints.width_inc, hints.height_inc,
++			LAB_MIN_VIEW_WIDTH, LAB_MIN_VIEW_HEIGHT);
++		return;
++	}
++#endif
+ 
+ 	/*
+ 	 * "If a base size is not provided, the minimum size is to be
+diff --git a/src/xwayland-unmanaged.c b/src/xwayland-unmanaged.c
+index 89d40e8..d04a77f 100644
+--- a/src/xwayland-unmanaged.c
++++ b/src/xwayland-unmanaged.c
+@@ -8,6 +8,7 @@
+ #include "common/macros.h"
+ #include "common/mem.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "xwayland.h"
+ 
+ static void
+@@ -33,7 +34,9 @@ handle_request_configure(struct wl_listener *listener, void *data)
+ 	struct wlr_xwayland_surface_configure_event *ev = data;
+ 	wlr_xwayland_surface_configure(xsurface, ev->x, ev->y, ev->width, ev->height);
+ 	if (unmanaged->node) {
+-		wlr_scene_node_set_position(unmanaged->node, ev->x, ev->y);
++		wlr_scene_node_set_position(unmanaged->node,
++			locachy_xscale_pos_x_to_logical(ev->x),
++			locachy_xscale_pos_y_to_logical(ev->y));
+ 		cursor_update_focus();
+ 	}
+ }
+@@ -45,7 +48,9 @@ handle_set_geometry(struct wl_listener *listener, void *data)
+ 		wl_container_of(listener, unmanaged, set_geometry);
+ 	struct wlr_xwayland_surface *xsurface = unmanaged->xwayland_surface;
+ 	if (unmanaged->node) {
+-		wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
++		wlr_scene_node_set_position(unmanaged->node,
++			locachy_xscale_pos_x_to_logical(xsurface->x),
++			locachy_xscale_pos_y_to_logical(xsurface->y));
+ 		cursor_update_focus();
+ 	}
+ }
+@@ -72,8 +77,11 @@ handle_map(struct wl_listener *listener, void *data)
+ 		server.unmanaged_tree, xsurface->surface);
+ 	die_if_null(scene_surface);
+ 	unmanaged->node = &scene_surface->buffer->node;
++	locachy_xscale_attach_buffer(scene_surface->buffer);
+ 
+-	wlr_scene_node_set_position(unmanaged->node, xsurface->x, xsurface->y);
++	wlr_scene_node_set_position(unmanaged->node,
++		locachy_xscale_pos_x_to_logical(xsurface->x),
++		locachy_xscale_pos_y_to_logical(xsurface->y));
+ 	cursor_update_focus();
+ }
+ 
+diff --git a/src/xwayland.c b/src/xwayland.c
+index 5dd1a47..c4e5280 100644
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -18,6 +18,7 @@
+ #include "config/session.h"
+ #include "foreign-toplevel/foreign.h"
+ #include "labwc.h"
++#include "locachy-xscale.h"
+ #include "node.h"
+ #include "output.h"
+ #include "view.h"
+@@ -250,10 +251,13 @@ ensure_initial_geometry_and_output(struct view *view)
+ 	 */
+ 	struct wlr_xwayland_surface *xsurface = xwayland_surface_from_view(view);
+ 	if (wlr_box_empty(&view->pending)) {
+-		view->pending.x = xsurface->x;
+-		view->pending.y = xsurface->y;
+-		view->pending.width = xsurface->width;
+-		view->pending.height = xsurface->height;
++		struct wlr_box xgeo = {
++			.x = xsurface->x,
++			.y = xsurface->y,
++			.width = xsurface->width,
++			.height = xsurface->height,
++		};
++		view->pending = locachy_xscale_rect_to_logical(xgeo);
+ 	}
+ 
+ 	/*
+@@ -300,8 +304,10 @@ handle_commit(struct wl_listener *listener, void *data)
+ 	 * the position and the size of the view at the same time,
+ 	 * reducing visual glitches.
+ 	 */
+-	if (current->width != state->width || current->height != state->height) {
+-		view_impl_apply_geometry(view, state->width, state->height);
++	int width = 0, height = 0;
++	locachy_xscale_surface_size_to_logical(view->surface, state->width, state->height, &width, &height);
++	if (current->width != width || current->height != height) {
++		view_impl_apply_geometry(view, width, height);
+ 		view_moved(view);
+ 	}
+ }
+@@ -446,8 +452,9 @@ static void
+ xwayland_view_configure(struct view *view, struct wlr_box geo)
+ {
+ 	view->pending = geo;
++	struct wlr_box xgeo = locachy_xscale_rect_to_x(geo);
+ 	wlr_xwayland_surface_configure(xwayland_surface_from_view(view),
+-		geo.x, geo.y, geo.width, geo.height);
++		xgeo.x, xgeo.y, xgeo.width, xgeo.height);
+ 
+ 	/*
+ 	 * For unknown reasons, XWayland surfaces that are completely
+@@ -481,8 +488,21 @@ handle_request_configure(struct wl_listener *listener, void *data)
+ 
+ 	if (view_is_floating(view) && !ignore_configure_requests) {
+ 		/* Honor client configure requests for floating views */
+-		struct wlr_box box = {.x = event->x, .y = event->y,
+-			.width = event->width, .height = event->height};
++		locachy_xscale_clear_stale(view->surface);
++		struct wlr_box box = view->pending;
++		bool empty = wlr_box_empty(&box);
++		if (empty || (event->mask & XCB_CONFIG_WINDOW_X)) {
++			box.x = locachy_xscale_pos_x_to_logical(event->x);
++		}
++		if (empty || (event->mask & XCB_CONFIG_WINDOW_Y)) {
++			box.y = locachy_xscale_pos_y_to_logical(event->y);
++		}
++		if (empty || (event->mask & XCB_CONFIG_WINDOW_WIDTH)) {
++			box.width = locachy_xscale_size_to_logical(event->width);
++		}
++		if (empty || (event->mask & XCB_CONFIG_WINDOW_HEIGHT)) {
++			box.height = locachy_xscale_size_to_logical(event->height);
++		}
+ 		view_adjust_size(view, &box.width, &box.height);
+ 		xwayland_view_configure(view, box);
+ 	} else {
+@@ -780,6 +800,7 @@ handle_map(struct wl_listener *listener, void *data)
+ 			view->scene_tree, view->surface);
+ 		die_if_null(view->content_tree);
+ 		wlr_scene_subsurface_tree_create(&view->capture.scene->tree, view->surface);
++		locachy_xscale_attach_tree(view->content_tree);
+ 		/*
+ 		 * Connect our commit signal after wlr_scene_surface
+ 		 * is created and its signals connected by the function
+@@ -1078,6 +1099,7 @@ handle_new_surface(struct wl_listener *listener, void *data)
+ static void
+ handle_server_ready(struct wl_listener *listener, void *data)
+ {
++	locachy_xscale_xwayland_ready();
+ 	/* Fire an Xwayland startup script if one (or many) can be found */
+ 	session_run_script("xinitrc");
+ }
+@@ -1149,12 +1171,13 @@ xwayland_server_finish(void)
+ 	 * Reset server.xwayland to NULL first to prevent callbacks (like
+ 	 * server_global_filter) from accessing it as it is destroyed
+ 	 */
++	locachy_xscale_xwayland_finish();
+ 	server.xwayland = NULL;
+ 	wlr_xwayland_destroy(xwayland);
+ }
+ 
+ static bool
+-intervals_overlap(int start_a, int end_a, int start_b, int end_b)
++intervals_overlap(int64_t start_a, int64_t end_a, int64_t start_b, int64_t end_b)
+ {
+ 	/* check for empty intervals */
+ 	if (end_a <= start_a || end_b <= start_b) {
+@@ -1200,10 +1223,14 @@ xwayland_adjust_usable_area(struct view *view, struct wlr_output_layout *layout,
+ 	 * of the X11 screen, which should generally correspond with the
+ 	 * lower right corner of the output layout
+ 	 */
+-	double strut_left = strut->left;
+-	double strut_right = (lb.x + lb.width) - strut->right;
+-	double strut_top = strut->top;
+-	double strut_bottom = (lb.y + lb.height) - strut->bottom;
++	struct wlr_box rx = locachy_xscale_active()
++		? locachy_xscale_root_box_x()
++		: (struct wlr_box){ 0, 0, lb.x + lb.width, lb.y + lb.height };
++	struct wlr_box ob_x = locachy_xscale_rect_to_x(ob);
++	double strut_left = locachy_xscale_pos_x_to_logical((int)strut->left);
++	double strut_right = locachy_xscale_pos_x_to_logical(rx.width - (int)strut->right);
++	double strut_top = locachy_xscale_pos_y_to_logical((int)strut->top);
++	double strut_bottom = locachy_xscale_pos_y_to_logical(rx.height - (int)strut->bottom);
+ 
+ 	/* convert layout to output coordinates */
+ 	wlr_output_layout_output_coords(layout, output,
+@@ -1217,23 +1244,23 @@ xwayland_adjust_usable_area(struct view *view, struct wlr_output_layout *layout,
+ 
+ 	/* here we mix output and layout coordinates; be careful */
+ 	if (strut_left > usable->x && strut_left < usable_right
+-			&& intervals_overlap(ob.y, ob.y + ob.height,
+-			strut->left_start_y, strut->left_end_y + 1)) {
++			&& intervals_overlap(ob_x.y, (int64_t)ob_x.y + ob_x.height,
++			strut->left_start_y, (int64_t)strut->left_end_y + 1)) {
+ 		usable->x = strut_left;
+ 	}
+ 	if (strut_right > usable->x && strut_right < usable_right
+-			&& intervals_overlap(ob.y, ob.y + ob.height,
+-			strut->right_start_y, strut->right_end_y + 1)) {
++			&& intervals_overlap(ob_x.y, (int64_t)ob_x.y + ob_x.height,
++			strut->right_start_y, (int64_t)strut->right_end_y + 1)) {
+ 		usable_right = strut_right;
+ 	}
+ 	if (strut_top > usable->y && strut_top < usable_bottom
+-			&& intervals_overlap(ob.x, ob.x + ob.width,
+-			strut->top_start_x, strut->top_end_x + 1)) {
++			&& intervals_overlap(ob_x.x, (int64_t)ob_x.x + ob_x.width,
++			strut->top_start_x, (int64_t)strut->top_end_x + 1)) {
+ 		usable->y = strut_top;
+ 	}
+ 	if (strut_bottom > usable->y && strut_bottom < usable_bottom
+-			&& intervals_overlap(ob.x, ob.x + ob.width,
+-			strut->bottom_start_x, strut->bottom_end_x + 1)) {
++			&& intervals_overlap(ob_x.x, (int64_t)ob_x.x + ob_x.width,
++			strut->bottom_start_x, (int64_t)strut->bottom_end_x + 1)) {
+ 		usable_bottom = strut_bottom;
+ 	}
+ 
+@@ -1255,11 +1282,11 @@ xwayland_update_workarea(void)
+ 	struct wlr_box lb;
+ 	wlr_output_layout_get_box(server.output_layout, NULL, &lb);
+ 
+-	/* Compute outer edges of layout (excluding negative regions) */
+-	int layout_left = MAX(0, lb.x);
+-	int layout_right = MAX(0, lb.x + lb.width);
+-	int layout_top = MAX(0, lb.y);
+-	int layout_bottom = MAX(0, lb.y + lb.height);
++	/* Compute outer edges of layout (negative regions are shifted in native mode) */
++	int layout_left = locachy_xscale_active() ? lb.x : MAX(0, lb.x);
++	int layout_right = locachy_xscale_active() ? lb.x + lb.width : MAX(0, lb.x + lb.width);
++	int layout_top = locachy_xscale_active() ? lb.y : MAX(0, lb.y);
++	int layout_bottom = locachy_xscale_active() ? lb.y + lb.height : MAX(0, lb.y + lb.height);
+ 
+ 	/* Workarea is initially the entire layout */
+ 	int workarea_left = layout_left;
+@@ -1317,6 +1344,7 @@ xwayland_update_workarea(void)
+ 		.width = workarea_right - workarea_left,
+ 		.height = workarea_bottom - workarea_top,
+ 	};
++	workarea = locachy_xscale_rect_to_x(workarea);
+ 	wlr_xwayland_set_workareas(server.xwayland, &workarea, 1);
+ }
+ 

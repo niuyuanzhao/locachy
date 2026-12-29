@@ -15191,6 +15191,14 @@ msgid "Middle-button scrolling turned off."
 msgstr ""
 
 #: progs/settings.c
+msgid "Scaled by the system"
+msgstr ""
+
+#: progs/settings.c
+msgid "Apply scaling themselves"
+msgstr ""
+
+#: progs/settings.c
 msgid "Thunderbolt sharing set to auto; updating firewall..."
 msgstr ""
 
@@ -17504,6 +17512,16 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Enter: arrange the screens with the direction buttons."
+msgstr ""
+
+#: progs/settings.c
+msgid "X11 application scaling"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"The system scales X11 windows, or DPI-aware apps draw at 1:1 on the highest-"
+"scale screen. labwc reloads immediately."
 msgstr ""
 
 #: progs/settings.c

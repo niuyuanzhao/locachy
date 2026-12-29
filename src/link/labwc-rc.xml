@@ -10,6 +10,8 @@
        first client is checked before xinitrc runs. -->
   <core>
     <xwaylandPersistence>yes</xwaylandPersistence>
+    <xwaylandScale>system</xwaylandScale>
+    <!-- Replaced by rc.conf's X11 application scaling policy. -->
   </core>
   <!-- Window frames keep labwc's own geometry (a 1 pixel border, rounded
        top corners). A soft drop shadow marks the focused window instead

@@ -32,6 +32,8 @@ static int fixture_fclose(FILE *);
 static int make_keymap_table_at(const char *, const char *);
 static int fixture_kill(pid_t, int);
 static int fixture_sethostname(const char *, size_t);
+static int fixture_mkdir(const char *, mode_t);
+#define mkdir fixture_mkdir
 #define fopen fixture_fopen
 #define opendir fixture_opendir
 #define rename fixture_rename
@@ -78,6 +80,7 @@ static int fake_settings_run_io(char *const argv[], const void *input, size_t in
                                 char *out, size_t size, char *err, size_t err_size,
                                 int timeout, unsigned flags);
 #include "../progs/settings.c"
+#undef mkdir
 #undef base_periph_status
 #undef control_send_fields
 #undef control_fd
@@ -496,10 +499,13 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/labwc-fragment.xml", root);
     else if (strncmp(path, LABWC_ENV, strlen(LABWC_ENV)) == 0)
         snprintf(out, size, "%s/labwc-environment%s", root, path + strlen(LABWC_ENV));
-    else if (strcmp(path, LABWC_RC) == 0 || strcmp(path, LABWC_RC ".tmp") == 0)
-        snprintf(out, size, "%s/labwc-rc%s", root, path + strlen(LABWC_RC));
+    else if (!strcmp(path, LABWC_RC) || !strcmp(path, LABWC_RC ".tmp") || !strcmp(path, LABWC_FALLBACK_RC))
+        snprintf(out, size, "%s/labwc-rc%s", root, path + sizeof "/run/locachy/labwc-rc" - 1);
     else if (strncmp(path, SYSTEM_KEYMAP_TABLE, strlen(SYSTEM_KEYMAP_TABLE)) == 0)
         snprintf(out, size, "%s/keymap.table%s", root, path + strlen(SYSTEM_KEYMAP_TABLE));
+    else if (!strcmp(path, KEYMAP_TABLES) || !strcmp(path, "/run/locachy") ||
+             !strcmp(path, TOR_STATE) || !strcmp(path, CLASH_STATE))
+        snprintf(out, size, "%s", root);
     else if (strncmp(path, KEYMAP_TABLES "/", strlen(KEYMAP_TABLES) + 1) == 0)
         snprintf(out, size, "%s/%s", root, path + strlen(KEYMAP_TABLES) + 1);
     else if (strncmp(path, "/etc/vconsole.conf", 18) == 0)
@@ -554,6 +560,12 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s", path);
     else { fprintf(stderr, "Unexpected file access: %s\n", path); abort(); }
     return out;
+}
+
+static int fixture_mkdir(const char *path, mode_t mode)
+{
+    char mapped[1400];
+    return mkdir(map_path(path, mapped, sizeof mapped), mode);
 }
 
 static FILE *fixture_fopen(const char *path, const char *mode)
@@ -786,7 +798,7 @@ static int fixture_access(const char *path, int mode)
     if (!strcmp(path, FWUPDMGR)) return fake_fwupd ? 0 : -1;
     if (!strcmp(path, NVIDIA_DRIVER)) return fake_nvidia ? 0 : -1;
     if (!strcmp(path, "/etc/libinput")) return 0; /* its file is the fixture's */
-    if (!strcmp(path, MONITOR_RUNTIME_CONF) ||
+    if (!strcmp(path, MONITOR_RUNTIME_CONF) || !strcmp(path, LABWC_FALLBACK_RC) ||
         !strncmp(path, SYSTEM_KEYMAP_TABLE, strlen(SYSTEM_KEYMAP_TABLE)) ||
         !strncmp(path, LABWC_ENV, strlen(LABWC_ENV)) || !strncmp(path, "/etc/vconsole.conf", 18)) {
         char mapped[1400];
@@ -4326,6 +4338,74 @@ static void test_power_profile_zram_search(void)
     puts("PASS Perf invariants: fast partial repaint keeps ui_hits bounded, language switch invalidates cached strings");
 }
 
+static void test_xwayland_scaling(void)
+{
+    const struct setting_row *r = setting_spec(SR_XWAYLAND_SCALE);
+    assert(r && r->section == SS_DISPLAY && r->kind == SK_CYCLE_RC && r->view == SV_CHOICE &&
+           r->rc == &rc_bindings[RB_XWAYLAND_SCALE] && r->flags == SF_LABWC);
+    assert(r > setting_rows && r[-1].id == SR_MONITOR_ROTATION && r[1].id == SR_EXTD);
+    int category_before = category, selected_before = selected, matches = 0;
+    category = CAT_INPUT;
+    build_entries();
+    for (int i = 0; i < nentries; i++) matches += entries[i].idx == SR_XWAYLAND_SCALE;
+    assert(matches == 1);
+    char line[256], full[256], fallback[256], value[32];
+    assert(xwayland_scale == LABWC_XWAYLAND_SYSTEM && r->rc->def == LABWC_XWAYLAND_SYSTEM);
+    setting_render(SR_XWAYLAND_SCALE, line, sizeof line);
+    assert(strstr(line, "X11 application scaling") && strstr(line, "< Scaled by the system >"));
+
+    rc_file_fixture = 1;
+    file_text("rc.conf", "xwayland_scaling=\"native\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && xwayland_scale == LABWC_XWAYLAND_NATIVE);
+    file_text("rc.conf", "xwayland_scaling=\"unknown\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && xwayland_scale == LABWC_XWAYLAND_SYSTEM);
+    file_text("absent-labwc.xml", "<core>\n  <xwaylandScale>system</xwaylandScale>\n</core>\n");
+    selected = SR_XWAYLAND_SCALE;
+    int before = labwc_hups;
+
+    /* A refused save leaves the previous choice and does not reload. */
+    fail_rc = 1;
+    fixture_commit(+1);
+    fail_rc = 0;
+    assert(xwayland_scale == LABWC_XWAYLAND_SYSTEM && labwc_hups == before && strstr(notice, "Cannot write"));
+    assert(rc_get("xwayland_scaling", value, sizeof value) && !strcmp(value, "unknown"));
+
+    /* rc_set writes through the base library's locked transaction here. */
+    fixture_commit(+1);
+    assert(xwayland_scale == LABWC_XWAYLAND_NATIVE && labwc_hups == before + 1);
+    assert(rc_get("xwayland_scaling", value, sizeof value) && !strcmp(value, "native"));
+    setting_render(SR_XWAYLAND_SCALE, line, sizeof line);
+    assert(strstr(line, "< Apply scaling themselves >"));
+    read_fixture("labwc-rc.xml", full, sizeof full);
+    assert(strstr(full, "<xwaylandScale>native</xwaylandScale>"));
+    assert(fixture_access(LABWC_FALLBACK_RC, F_OK) != 0);
+
+    file_text("labwc-rc.fallback.xml", full);
+    fixture_commit(+1);
+    assert(xwayland_scale == LABWC_XWAYLAND_SYSTEM && labwc_hups == before + 2);
+    assert(rc_get("xwayland_scaling", value, sizeof value) && !strcmp(value, "system"));
+    read_fixture("labwc-rc.xml", full, sizeof full);
+    read_fixture("labwc-rc.fallback.xml", fallback, sizeof fallback);
+    assert(strstr(full, "<xwaylandScale>system</xwaylandScale>") && !strcmp(full, fallback));
+
+    /* Do not ask a compositor to reload a file that was not published. */
+    fail_rename_target = LABWC_FALLBACK_RC;
+    fixture_commit(+1);
+    assert(labwc_hups == before + 2 && strstr(notice, "not in effect") && strstr(notice, LABWC_FALLBACK_RC));
+    read_fixture("labwc-rc.fallback.xml", fallback, sizeof fallback);
+    assert(!strcmp(full, fallback));
+    assert(rc_set("xwayland_scaling", NULL) == 0);
+    on_rc("xwayland_scaling", NULL, NULL);
+    rc_log[0] = '\0';
+    assert(fixture_unlink("/etc/locachy/labwc/rc.xml") == 0 && fixture_unlink(LABWC_RC) == 0 &&
+           fixture_unlink(LABWC_FALLBACK_RC) == 0);
+    rc_file_fixture = 0;
+    category = category_before;
+    selected = selected_before;
+    entries_dirty = 1;
+    puts("PASS X11 application scaling: one display row, safe defaults, transactional save and live reload of both labwc configurations");
+}
+
 static void test_display_rotation(void)
 {
     char line[256], saved[4096];
@@ -5954,6 +6034,7 @@ int main(int argc, char **argv)
     test_colors();
     test_pages();
     test_display_rotation();
+    test_xwayland_scaling();
     test_tablet_mode();
     test_winmaint_status();
     /* Line editing in prompts: cursor movement, Delete and Ctrl+U; Ctrl+A
