@@ -11,6 +11,7 @@ enum {
     APPS_DISPLAY_STOPPED = 0,
     APPS_DISPLAY_FROZEN  = 1,
     APPS_DISPLAY_ACTIVE  = 2,
+    APPS_DISPLAY_DRAINING = 3, /* only descendants of ended native launchers are left */
 };
 
 /* Dedicated policy owner channels, bound by process 1 to a frontend PID and
@@ -35,7 +36,7 @@ void apps_tick(void);
 /* Native readiness pipes, pending window-control sockets, session owner sockets,
  * and config/runtime watches for process 1's poll() loop, and ms until the next
  * application deadline (-1: event-driven only). */
-#define APPS_POLL_MAX (32 + APPS_SESSION_POLL_MAX)
+#define APPS_POLL_MAX (48 + APPS_SESSION_POLL_MAX)
 int apps_poll_fds(struct pollfd *p, int max);
 int apps_wait_ms(void);
 /* The shared display has said display-ready: programs start on it from now
@@ -61,6 +62,8 @@ int apps_request(const char *action, const char *name, const char *target, char 
 int apps_window_open(const char *program, const char *target, char *why, size_t size);
 /* A window of a program with all these flags (enum base_native_flags) runs. */
 int apps_window_runs(unsigned flags);
+/* The requested seat window is still starting (0), mapped (1), or failed (-1). */
+int apps_seat_window_status(const char *program);
 
 /* Process 1 replacing itself (reexec.h): the containers and native windows
  * with their launchers, request pipes and session owner channels, as record

@@ -170,7 +170,7 @@ static int keys_here(void)
 /* What the broker does for the views: as the option says, or what this program was opened for. */
 static void send_follow(void)
 {
-    int on = way->sends || (sending.option && sending.installed);
+    int on = sending.installed && (way->sends || sending.option);
     if (on == sending.on ||
         extdisplay_setup_request(&setup, way->sends ? EXTDISPLAY_SETUP_SEND_NOW :
                                          on ? EXTDISPLAY_SETUP_SEND_ON : EXTDISPLAY_SETUP_SEND_OFF, -1) < 0) return;

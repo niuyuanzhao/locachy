@@ -238,6 +238,7 @@ TLS、封包格式、`frameAck` 与 `frameShown` 以及 `ping`/`pong` 都与扩�
 3. `welcome` 之后，对方随时可以发送 `{"type":"displayConfig","pixelsWide":W,"pixelsHigh":H,"scale":S,"displayMaxFrameRate":R}`（`scale` 的含义与 `hello` 中相同），要求换一个尺寸或帧率。每条都按顺序得到且只得到一条 `streamConfig`，即使什么都没有变；之后的第一条视频消息是新尺寸的关键帧。对方收到答复后才发下一条，因此拖动窗口期间只有最新的尺寸在等候。这期间 `frameShown` 照常逐条回复。
 4. `streamConfig` 中的尺寸是偶数，不会超过对方要求的尺寸；`framesPerSecond` 取对方的 `displayMaxFrameRate` 与这台电脑在该尺寸下的输出、编码能力中较低的一个。
 5. `{"type":"motion","dx":DX,"dy":DY}` 让指针移动相应数量的画面像素，供已锁定自身指针的一方使用（例如玩游戏时）；`pointer` 仍是绝对位置。`button` 使用 evdev 代码 272 至 279。
+   - `hello.input` 和 `welcome.input` 都有 `"gamepad"` 时，查看端最多可以把四个手柄接入 Linux，作为虚拟手柄使用。`gamepad` 用 `id`（0 至 3）、`connected` 和可选的 `rumble` 通知接入或移除；`gamepadState` 传送按键、摇杆、扳机和方向键状态。黑屏期间仍可接入或移除手柄，但不会接收手柄操作。取消操作、锁屏或切换当前画面时，会松开按键、将各轴归零并停止振动，但不会移除设备。启用 `rumble` 后，Linux 用 `gamepadRumble` 回传 `id`、`strong`、`weak` 和 `duration`（毫秒；时长为 0 表示不限定时长，三个值全为 0 表示停止振动）。
 6. 声音消息以 `LAU1` 四个字节开头（视频消息在这个位置是起始码），后面是第一个采样帧的位置（32 位大端整数，到头后从零继续），再后面是至多 128 帧 16 位小端立体声，采样率 48 kHz。它没有对应的 `frameShown`，也不等待任何画面。没有声音播放时不发送消息，但位置照常往前走；如果一条消息不是从上一条结束的位置开始，说明中间是静音，或者有声音被丢弃了。
 7. 开始锁屏时，发送进程停止接收输入，也不再采集原来的画面。随后对方看到锁屏并可以输入，声音仍然静音。没有查看屏幕的连接在锁定期间会收到 `{"type":"screenState","on":false}`，此时不采集画面，也不接收输入。
 8. 这台电脑主动结束显示，或者同一主机的新连接、在这里选中的另一台电脑取代了它时，原来的连接会收到 `{"type":"closing"}`。

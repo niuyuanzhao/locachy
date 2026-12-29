@@ -323,8 +323,13 @@ int apps_request(const char *action, const char *name, const char *target, char 
     return app_action_result;
 }
 static int app_display, app_watch_changes, app_watch_opens, app_watch_fail;
-static int seat_window_runs, seat_window_opens, seat_window_refused; /* a gaming session's window on the shared display */
+static int seat_window_runs, seat_window_opens, seat_window_refused, seat_window_status;
 int apps_window_runs(unsigned flags) { assert(flags == BASE_NATIVE_SEAT); return seat_window_runs; }
+int apps_seat_window_status(const char *program)
+{
+    assert(!strcmp(program, "gaming-session"));
+    return seat_window_status;
+}
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 {
     snprintf(why, size, "none");
@@ -341,14 +346,15 @@ int apps_display_watch_open(void)
 {
     app_watch_opens++;
     if (app_watch_fail) { errno = EIO; return -1; }
-    return open("/dev/null", O_RDONLY | O_CLOEXEC);
+    return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 }
 int apps_display_watch_drain(int fd)
 {
     assert(fd == desktop_watch && fd >= 0);
+    eventfd_t value;
     int changes = app_watch_changes;
     app_watch_changes = 0;
-    return changes;
+    return eventfd_read(fd, &value) == 0 || changes;
 }
 int apps_display_state(void) { return app_display; }
 static int seat_suspend_calls, seat_suspend_last = -99, seat_suspend_pending, seat_suspend_resumes;
@@ -427,7 +433,9 @@ static void reset(int screens, int keyboards, int devices)
     base_close(view.event);
     view = (struct view_screen){ .client = -1, .memfd = -1, .event = -1 };
     viewer_files[0] = viewer_files[1] = NULL;
-    seat_window_runs = seat_window_opens = seat_window_refused = 0;
+    seat_window_runs = seat_window_opens = seat_window_refused = seat_window_status = 0;
+    pending_seat_window = NULL;
+    pending_seat_view = -1;
     memset(tasks, 0, sizeof tasks);
     memset(&home, 0, sizeof home);
     memset(&locker, 0, sizeof locker);
@@ -1647,7 +1655,7 @@ static void desktop_session(void)
     assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
     seat->pid = spawn_sleeper();
     tell_close(seat, seat->desktop_wait);
-    assert(!display_front && !seat->display_retained && desktop_watch == -1);
+    assert(!display_front && !seat->display_retained && desktop_watch >= 0);
     assert(home.screens == 1 && other->screens == 2 && places[1].task == &tasks[0]);
     assert(sync_display(0) == 1 && !shared_display_task(DISPLAY_LIVE) && shared_display_task(DISPLAY_STOPPING));
     finish_stopping(seat);
@@ -1663,7 +1671,7 @@ static void desktop_session(void)
     tell(&home, open_desktop);
     assert(seat->display_retained && !seat->desktop_wait);
     tell(seat, (const char *const[]){ "desktop-wait-lost", NULL });
-    assert(seat->display_bar_lost && !seat->display_retained && desktop_watch == -1);
+    assert(seat->display_bar_lost && !seat->display_retained && desktop_watch >= 0);
     assert(sync_display(0) == 0 && seat->screens); /* don't disrupt a live app */
     app_display = APPS_DISPLAY_STOPPED;
     snprintf(events, sizeof events, "%s/cgroup.events", seat->cgroup);
@@ -2282,11 +2290,10 @@ static void display_hold_test(void)
 
     /* In front with nothing open it stays; closed by the person it goes on behind home. */
     assert(do_open(-1, desktop_argv) == 0 && sync_display(0) == 0 && display_front == &tasks[1] && sh->screens == 3);
-    desktop_watch = apps_display_watch_open();
     sh->display_retained = 1;
     assert(sync_display(1) == 0 && sh->desktop_wait);
     tell_close(sh, sh->desktop_wait);
-    assert(tasks[1].depth == 1 && !display_front && sh->screens == VIEW_BIT && !sh->display_retained && desktop_watch < 0);
+    assert(tasks[1].depth == 1 && !display_front && sh->screens == VIEW_BIT && !sh->display_retained && desktop_watch >= 0);
     char events[256];
     snprintf(events, sizeof events, "%s/cgroup.events", sh->cgroup);
     assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
@@ -2911,10 +2918,15 @@ static void view_gaming_test(void)
     view_screen(holder, 0, "3840 2160 1000", 3840, 2160, RIGHT);
     hears(holder, "front host");
     seat_suspend_pending = 1; /* an application that cannot run beside it is still ending */
-    assert(do_open(-1, gaming_argv) == 0 && pending_seat_argc == 2 && !seat_window_opens);
+    tell(&home, (const char *const[]){ "open", gaming_argv[0], gaming_argv[1], NULL });
+    assert(pending_seat_argc == 2 && !seat_window_opens && !home_waits[0] && strstr(log_, "home:back "));
     assert(sync_display(0) == 0 && !seat_window_opens);
     seat_suspend_pending = 0;
-    assert(sync_display(0) == 1 && seat_window_opens == 1 && display_front == &tasks[1] && sh->screens == VIEW_BIT && sh->stay_on_display);
+    assert(sync_display(0) == 1 && seat_window_opens == 1 && pending_seat_window);
+    assert(sync_display(0) == 0 && !display_front && home.screens == VIEW_BIT && !sh->screens && desktop_watch >= 0);
+    hears(holder, NULL);
+    seat_window_status = 1;
+    assert(sync_display(0) == 1 && !pending_seat_window && display_front == &tasks[1] && sh->screens == VIEW_BIT);
     assert(!exclusive_seat_front() && panel->screens == 1 && display_holds == 1);
     hears(holder, "front gaming");
     /* A controller is no input the compositor knows of. */
@@ -2925,15 +2937,21 @@ static void view_gaming_test(void)
     assert(sync_display(1) == 0 && display_front == &tasks[1]);
     tell(sh, (const char *const[]){ "home", NULL });
     hears(holder, "front host");
-    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 2); /* raised */
+    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 2 && sync_display(0) == 1); /* raised */
     hears(holder, "front gaming");
-    seat_window_runs = 0; /* it has ended, with nothing else open */
+    seat_window_runs = 0;
+    app_display = APPS_DISPLAY_DRAINING; /* SIGCHLD came first, cgroup.kill is still taking effect. */
+    assert(!view_in_use() && idle_lock_at() >= 0 && sync_display(0) == 0 && display_front == &tasks[1]);
+    hears(holder, NULL);
     app_display = APPS_DISPLAY_STOPPED;
-    assert(!view_in_use() && idle_lock_at() >= 0 && sync_display(1) == 1 && !display_front && home.screens == VIEW_BIT);
+    struct pollfd watched = { .fd = desktop_watch, .events = POLLIN };
+    assert(eventfd_write(desktop_watch, 1) == 0 && poll(&watched, 1, 0) == 1);
+    assert(sync_display(desktop_watch_drain()) == 1 && !display_front && home.screens == VIEW_BIT);
+    assert(desktop_watch >= 0 && !sh->display_retained && !sh->stop_deadline);
     lock_after = 600;
     blank_after = 0;
-    hears(holder, "front desktop");
     hears(holder, "front host");
+    hears(holder, NULL);
     puts("PASS a gaming session opened in a view is a window of the shared display, once what it excludes has ended; home follows it");
 
     seat_window_runs = 1;
@@ -2943,11 +2961,49 @@ static void view_gaming_test(void)
     leaves(holder, 0);
     go_home(0);
     log_[0] = 0;
-    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 3 && display_front == &tasks[1] && sh->screens == 1);
+    assert(do_open(-1, gaming_argv) == 0 && seat_window_opens == 3 && sync_display(0) == 1 &&
+           display_front == &tasks[1] && sh->screens == 1);
     puts("PASS its window outlives the view: opened again it is raised, on this computer's screens");
+    char events[256];
+    snprintf(events, sizeof events, "%s/cgroup.events", sh->cgroup);
+    assert(base_write_file(AT_FDCWD, events, "populated 0\nfrozen 0\n") == 0);
+    sh->pid = spawn_sleeper();
+    seat_window_runs = 0;
+    app_display = APPS_DISPLAY_DRAINING;
+    assert(sync_display(0) == 0 && desktop_watch >= 0 && !sh->stop_deadline);
+    app_display = APPS_DISPLAY_STOPPED;
+    watched = (struct pollfd){ .fd = desktop_watch, .events = POLLIN };
+    assert(eventfd_write(desktop_watch, 1) == 0 && poll(&watched, 1, 0) == 1);
+    assert(sync_display(desktop_watch_drain()) == 1 && !display_front && home.screens == 1 &&
+           shared_display_task(DISPLAY_STOPPING) && desktop_watch < 0);
+    finish_stopping(sh);
+    puts("PASS an unheld compositor stops only after its last app cgroup empties");
 
     holder = sending(1, &panel, &sh, &term);
     view_screen(holder, 0, "3840 2160 1000", 3840, 2160, RIGHT);
+    hears(holder, "front host");
+    sh->display_retained = 1; /* previously opened explicitly, then left for Home */
+    seat_window_status = 0;
+    tell(&home, (const char *const[]){ "open", gaming_argv[0], gaming_argv[1], NULL });
+    assert(pending_seat_window && !display_front && home.screens == VIEW_BIT && sh->display_retained);
+    assert(strstr(log_, "home:back ") && !home_waits[0]);
+    seat_window_status = -1;
+    seat_window_runs = 0;
+    app_display = APPS_DISPLAY_STOPPED;
+    assert(sync_display(0) == 0 && !pending_seat_window && !display_front && home.screens == VIEW_BIT);
+    hears(holder, NULL);
+    seat_window_status = 0;
+    assert(do_open(-1, gaming_argv) == 0 && pending_seat_window);
+    seat_window_status = 1;
+    assert(sync_display(0) == 1 && !sh->display_retained);
+    hears(holder, "front gaming");
+    go_home(-1);
+    hears(holder, "front host");
+    assert(do_open(-1, desktop_argv) == 0);
+    sh->display_retained = 1;
+    hears(holder, "front gaming");
+    assert(do_open(-1, gaming_argv) == 0 && sync_display(0) == 1 && sh->display_retained);
+    go_home(-1);
     hears(holder, "front host");
     seat_window_refused = 1;
     log_[0] = 0;
@@ -2955,8 +3011,14 @@ static void view_gaming_test(void)
     assert(strstr(log_, "home:ended /usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session -1\n"));
     assert(do_open(-1, (char *[]){ "/usr/local/bin/locachy-seat", "/usr/bin/cage", NULL }) < 0 && !exclusive_seat_front());
     hears(holder, NULL);
+    seat_window_refused = 0;
+    seat_window_status = 0;
+    assert(do_open(-1, gaming_argv) == 0 && pending_seat_window);
     leaves(holder, 0);
-    puts("PASS one that cannot be a window is refused in a view, and takes nothing from it");
+    handoff_step(base_monotonic_ms(), HANDOFF_NONE);
+    seat_window_status = 1; /* late map is not a request for the local screen */
+    assert(!pending_seat_window && sync_display(0) == 0 && !display_front);
+    puts("PASS a failed or disconnected View launch never takes the screen from Home");
 
     /* An exclusive session that was here first: it stays, with this computer's
      * keyboard and mouse; home is in the view, with the viewer's. */
@@ -3162,12 +3224,12 @@ static void shared_display_stop_test(void)
     assert(sync_display(0) == 1 && shared_display_task(DISPLAY_STOPPING));
     log_[0] = 0;
     tell(&home, (const char *const[]){ "desktop-open", NULL });
-    assert(pending_seat_argc == 2 && (pending_seat_flags & PENDING_SEAT_RETAIN) && desktop_watch == -1 && !app_watch_opens);
+    assert(pending_seat_argc == 2 && (pending_seat_flags & PENDING_SEAT_RETAIN) && desktop_watch == -1 && app_watch_opens == 1);
     assert(!strstr(log_, "home:ended "));
     assert(sync_display(0) == 0 && pending_seat_argc == 2 && !display_front);
     finish_stopping(sh);
     assert(sync_display(0) == 1 && pending_seat_argc == 0 && display_front != NULL &&
-           display_front->f[0].display_retained && desktop_watch >= 0 && app_watch_opens == 1);
+           display_front->f[0].display_retained && desktop_watch >= 0 && app_watch_opens == 2);
     next = &display_front->f[0];
     child = (struct pollfd){ .fd = next->ctl, .events = POLLIN };
     assert(poll(&child, 1, 2000) == 1);

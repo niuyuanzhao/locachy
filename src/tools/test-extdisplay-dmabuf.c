@@ -11,8 +11,8 @@
  *      - Rejects overlapping flips with EBUSY until screen_flip_complete().
  *      - Caches FBs per (generation, slot) and returns ENOENT when invalidated.
  *      - Retires non-cached FBs only on FLIP_COMPLETE.
- *   3. FFmpeg libswscale VUYX -> RGB32 render_frame() in extdisplay-decode.c:
- *      - Exact 1:1 per-pixel conversion with no horizontal chroma shift.
+ *   3. FFmpeg libswscale render_frame() in extdisplay-decode.c:
+ *      - Exact 1:1 VUYX conversion and correct 4:2:0 chroma alignment.
  *
  * Build on Linux:
  *   gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
@@ -35,6 +35,9 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef EXTDISPLAY_DECODE_TEST
+#include <libavutil/frame.h>
+#endif
 
 static int mock_ioctl(int fd, unsigned long request, ...);
 static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
@@ -591,8 +594,7 @@ static void test_handover(void)
 
 #ifdef EXTDISPLAY_DECODE_TEST
 /* From progs/extdisplay-decode.c (built with -DEXTDISPLAY_DECODE_TEST). */
-int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full, int bt709,
-                                    uint32_t *dst, int w, int h);
+int extdisplay_render_frame_for_test(const AVFrame *frame, uint32_t *dst);
 
 /* One 2560-pixel row: a white and a saturated red pixel at x=1280 and x=2550,
  * black elsewhere. Packed VUYX bytes are [V, U, Y, X] per pixel. FFmpeg's
@@ -620,7 +622,11 @@ static void test_vuyx_exact_placement(void)
         uint8_t *red = src + (size_t)y * STRIDE + (size_t)2550 * 4;
         red[0] = 240; red[1] = 90; red[2] = 82;
     }
-    assert(extdisplay_render_vuyx_for_test(src, STRIDE, 0, 0, out, W, H) == 0);
+    AVFrame frame = { .width = W, .height = H, .format = AV_PIX_FMT_VUYX,
+                      .color_primaries = AVCOL_PRI_UNSPECIFIED, .color_trc = AVCOL_TRC_UNSPECIFIED,
+                      .color_range = AVCOL_RANGE_MPEG, .colorspace = AVCOL_SPC_BT470BG,
+                      .data = { src }, .linesize = { STRIDE } };
+    assert(extdisplay_render_frame_for_test(&frame, out) == 0);
     for (int y = 0; y < H; y++) {
         const uint32_t *row = out + (size_t)y * W;
         assert(row[1280] == 0xFFFFFFu);
@@ -634,6 +640,41 @@ static void test_vuyx_exact_placement(void)
     }
     puts("PASS: libswscale VUYX render_frame places white and red 1:1 with no chroma bleed or shift");
 }
+
+static void test_420_chroma_placement(void)
+{
+    enum { W = 32, H = 8, X = W / 2, Y = H / 2 };
+    uint32_t reference[W * H], out[W * H];
+    AVFrame *f = av_frame_alloc();
+    assert(f);
+    f->width = W;
+    f->height = H;
+    f->format = AV_PIX_FMT_YUV420P;
+    f->color_range = AVCOL_RANGE_MPEG;
+    f->colorspace = AVCOL_SPC_BT709;
+    f->chroma_location = AVCHROMA_LOC_LEFT;
+    assert(av_frame_get_buffer(f, 0) == 0);
+    for (int y = 0; y < H; y++) memset(f->data[0] + y * f->linesize[0], 128, W);
+    for (int y = 0; y < H / 2; y++) {
+        memset(f->data[1] + y * f->linesize[1], 128, W / 2);
+        memset(f->data[2] + y * f->linesize[2], 128, W / 2);
+        f->data[1][y * f->linesize[1] + X / 2] = 168;
+    }
+    assert(extdisplay_render_frame_for_test(f, reference) == 0);
+    const uint32_t *left = reference + Y * W;
+    /* Only Cb changes. The unclipped blue peak sits on the even luma column,
+     * with matching interpolated neighbors and no color two columns away. */
+    assert((left[X] & 255) > (left[X - 1] & 255) && (left[X - 1] & 255) > (left[X - 2] & 255));
+    assert(left[X - 1] == left[X + 1] && left[X - 2] == left[X + 2]);
+    f->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+    assert(extdisplay_render_frame_for_test(f, out) == 0 && memcmp(reference, out, sizeof out) == 0);
+    f->chroma_location = AVCHROMA_LOC_CENTER;
+    assert(extdisplay_render_frame_for_test(f, out) == 0);
+    const uint32_t *center = out + Y * W;
+    assert(center[X] == center[X + 1] && (center[X] & 255) < (left[X] & 255));
+    av_frame_free(&f);
+    puts("PASS: libswscale 4:2:0 Left aligns the chroma peak with even luma columns; Center shifts it half a pixel");
+}
 #endif
 
 int main(void)
@@ -645,6 +686,7 @@ int main(void)
     test_handover();
 #ifdef EXTDISPLAY_DECODE_TEST
     test_vuyx_exact_placement();
+    test_420_chroma_placement();
 #endif
     puts("ALL PASSED");
     return 0;

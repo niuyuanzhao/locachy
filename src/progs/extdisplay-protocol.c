@@ -83,6 +83,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_CAPS_LOCK_NAME, EXTDISPLAY_INPUT_CAPS_LOCK },
     { EXTDISPLAY_CAP_SCREEN_STATE_NAME, EXTDISPLAY_INPUT_SCREEN_STATE },
     { EXTDISPLAY_CAP_MOTION_NAME, EXTDISPLAY_INPUT_MOTION },
+    { EXTDISPLAY_CAP_GAMEPAD_NAME, EXTDISPLAY_INPUT_GAMEPAD },
 };
 
 int extdisplay_input_caps(struct json_object *o, uint32_t *caps_out)

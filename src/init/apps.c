@@ -656,7 +656,7 @@ static int show_window_reply(struct app *app, double now, int running, char *why
     ssize_t n = recv(app->show_fd, reply, sizeof reply - 1, MSG_DONTWAIT);
     const char *detail = "window control closed";
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-        if (now < app->show_deadline) return 0;
+        if (!app->show_deadline || now < app->show_deadline) return 0;
         detail = "window control timed out";
     } else if (n > 0) {
         reply[n] = '\0';
@@ -665,6 +665,17 @@ static int show_window_reply(struct app *app, double now, int running, char *why
     close(app->show_fd);
     app->show_fd = -1;
     int ok = n > 0 && strncmp(reply, "ok ", 3) == 0;
+    if (!app->show_deadline) { /* one-shot compositor map subscription */
+        if (!app->launcher.pid || app->phase == APP_STOPPING) return 0;
+        if (n > 0 && !strcmp(reply, "ok mapped")) {
+            app->seen_ready = 1;
+        } else {
+            failure(app, "cannot confirm a mapped window (%s); inspect " APP_RUN "/%.63s.log", detail, app->name);
+            if (app->launcher.pid > 0) kill(app->launcher.pid, SIGKILL);
+            cg_kill(app);
+        }
+        return 0;
+    }
     if (!why) {
         if (!ok) say("apps: %s: window control: %s", app->name, detail);
         return 0;
@@ -713,7 +724,7 @@ int apps_wait_ms(void)
     int poll_fallback = 0;
     for (int i = 0; i < count; i++) {
         const struct app *app = &apps[i];
-        if (app->show_fd >= 0 && (soonest < 0 || app->show_deadline < soonest))
+        if (app->show_fd >= 0 && app->show_deadline > 0 && (soonest < 0 || app->show_deadline < soonest))
             soonest = app->show_deadline;
         if (!app->phase && app->job.pid <= 0) continue; /* stale idle deadline never shortens wait */
         if (app->deadline > 0 && (soonest < 0 || app->deadline < soonest)) soonest = app->deadline;
@@ -737,7 +748,8 @@ int apps_wait_ms(void)
 }
 
 /* Arm the parent first: an app created during the scan will either be found
- * here or queue another notification. cgroup2 makes cgroup.events visible
+ * here or queue another notification. Both containers and native windows use
+ * cg_path(), including the app_ prefix. cgroup2 makes cgroup.events visible
  * before it reports IN_CREATE for the cgroup. No state is sampled here. */
 int apps_display_watch_open(void)
 {
@@ -796,16 +808,17 @@ int apps_display_watch_drain(int fd)
 int apps_display_state(void)
 {
     discover();
-    int any_frozen = 0;
+    int result = APPS_DISPLAY_STOPPED;
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
         if (app->phase || app->job.pid > 0) return APPS_DISPLAY_ACTIVE;
         struct cgroup_events state = cg_read(app);
         if (state.populated == 0) continue;
-        if (state.populated != 1 || state.frozen != 1) return APPS_DISPLAY_ACTIVE;
-        any_frozen = 1;
+        if (app->native && !app->launcher.pid && state.populated == 1) result = APPS_DISPLAY_DRAINING;
+        else if (state.populated != 1 || state.frozen != 1) return APPS_DISPLAY_ACTIVE;
+        else if (result == APPS_DISPLAY_STOPPED) result = APPS_DISPLAY_FROZEN;
     }
-    return any_frozen ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
+    return result;
 }
 
 /* Pre-stop apps that cannot share the seat; suspend the others without
@@ -885,26 +898,59 @@ void apps_list(char *buf, size_t size)
     }
 }
 
-/* Poll at most 150 ms for a reply, never in the request handler. */
-static int show_window(struct app *app, int running, char *why, size_t size)
+/* Raise/show has a bounded reply; a map watch ends on a reply or child exit. */
+static int request_window(struct app *app, int watch, int running, char *why, size_t size)
 {
-    if (app->show_fd >= 0) close(app->show_fd);
+    base_close(app->show_fd);
     int fd = base_unix_connect(APP_WINDOW_CONTROL, SOCK_SEQPACKET | SOCK_NONBLOCK, NULL);
     app->show_fd = fd;
-    const char *verb = app->native ? "raise" : "show";
+    const char *verb = watch ? "watch" : app->native ? "raise" : "show";
     const char *name = app->name;
     char message[128];
     int n = snprintf(message, sizeof message, "%s %s", verb, name);
     if (fd >= 0 && send(fd, message, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n) {
-        double now = uptime();
-        app->show_deadline = now + 0.15;
+        double now = watch ? 0 : uptime();
+        app->show_deadline = watch ? 0 : now + 0.15;
+        if (watch) return 0;
         answer(why, size, 0, "%s", message);
         return show_window_reply(app, now, running, why, size);
     }
-    if (fd >= 0) close(fd);
+    int error = errno;
+    base_close(fd);
     app->show_fd = -1;
+    if (watch) {
+        failure(app, "cannot subscribe to window readiness: %s", strerror(error));
+        if (app->launcher.pid > 0) kill(app->launcher.pid, SIGKILL);
+        return -1;
+    }
     return answer(why, size, running ? 0 : -1, "%s%s", running ? "running; its window was not raised: " : "",
                   fd >= 0 ? "cannot send window request" : "the shared display's window control (labwc-control) is not running");
+}
+
+/* Seat launchers do not implement the native UI's readiness pipe. Ask the
+ * compositor for an owned toplevel, on the same nonblocking reply channel
+ * used by raise/show. The launcher or the control socket can end the wait. */
+int apps_seat_window_status(const char *program)
+{
+    for (int i = 0; i < count; i++) {
+        struct app *app = &apps[i];
+        if (!app->native || strcmp(app->native->program, program) ||
+            (!app->launcher.pid && app->phase != APP_WAIT_DISPLAY)) continue;
+        if (app->error[0] || app->phase == APP_STOPPING) return -1;
+        if (!app->launcher.pid) return 0;
+        if (app->seen_ready) {
+            siginfo_t ended = {0};
+            /* If the map reply and SIGCHLD are both ready, do not hand over
+             * to a zombie before the main loop gets to the signal fd. */
+            int rc;
+            do { rc = waitid(P_PID, app->launcher.pid, &ended, WEXITED | WNOHANG | WNOWAIT); }
+            while (rc < 0 && errno == EINTR);
+            return rc < 0 ? -1 : ended.si_pid ? 0 : 1;
+        }
+        if (app->show_fd >= 0 && !app->show_deadline) return 0;
+        return request_window(app, 1, 0, NULL, 0);
+    }
+    return -1;
 }
 
 /* A host program as a window of its own on the shared display (the top
@@ -951,6 +997,11 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
             if (write(app->request_fd, line, (size_t)n) != n) {
                 return answer(why, size, -1, "%s does not take requests now: %s", p->program, strerror(errno));
             }
+        }
+        if (p->flags & BASE_NATIVE_SEAT) {
+            if (phases[app->phase].visible == APP_STARTING) return answer(why, size, 0, "%s is starting", p->program);
+            /* A re-open must confirm a current window, not a previous map. */
+            app->seen_ready = 0;
         }
         return apps_request("open", app->name, NULL, why, size);
     }
@@ -1107,6 +1158,12 @@ static int app_request(struct app *app, enum app_action action, const char *targ
     struct cgroup_events occupancy = observed ? *observed : cg_read(app);
     int native = app->native != NULL, pop = occupancy.populated == 1, exists = pop || (native && app->launcher.pid);
     enum app_phase phase = phases[app->phase].visible;
+    if (native && (app->native->flags & BASE_NATIVE_SEAT) && app->launcher.pid && !pop && action == APP_ACT_STOP) {
+        /* The launcher may still be between fork and entering its cgroup. */
+        kill(app->launcher.pid, SIGKILL);
+        set_phase(app, APP_STOPPING, 0);
+        return answer(why, size, 0, "stop accepted");
+    }
     const char *busy = native ? "window operation still in progress" : "container operation still in progress";
     if (action == APP_ACT_UNKNOWN || (native && own_tor))
         return answer(why, size, -1, native ? "unknown window action" : "unknown container action");
@@ -1130,12 +1187,12 @@ static int app_request(struct app *app, enum app_action action, const char *targ
             int err = errno;
             if (dir >= 0) close(dir);
             if (rc < 0) return answer(why, size, -1, N_("cannot confirm window thaw: %s"), strerror(err));
-            if (action != APP_ACT_RESUME) return show_window(app, 1, why, size);
+            if (action != APP_ACT_RESUME) return request_window(app, 0, 1, why, size);
             if (state.populated < 0) return answer(why, size, -1, N_("window occupancy is unknown after thaw"));
             if (!state.populated) return answer(why, size, -1, "window exited while resuming");
             return answer(why, size, 0, "resume accepted");
         } else {
-            if (occupancy.frozen == 0) return show_window(app, action == APP_ACT_OPEN, why, size);
+            if (occupancy.frozen == 0) return request_window(app, 0, action == APP_ACT_OPEN, why, size);
             show_after = action;
             action = APP_ACT_RESUME;
         }
@@ -1210,9 +1267,9 @@ static int app_request(struct app *app, enum app_action action, const char *targ
     *(starting ? &app->launcher : &app->job) = (struct app_child){ pid, app->generation };
     set_phase(app, phase, starting ? 20 : leaving ? 12 : 8);
     app->error[0] = '\0';
-    if (show_after != APP_ACT_UNKNOWN) return show_window(app, show_after == APP_ACT_OPEN, why, size);
+    if (show_after != APP_ACT_UNKNOWN) return request_window(app, 0, show_after == APP_ACT_OPEN, why, size);
     if (target && !starting) {
-        if (show_window(app, 0, why, size) != 0) answer(why, size, 0, "opening in %s", app->name);
+        if (request_window(app, 0, 0, why, size) != 0) answer(why, size, 0, "opening in %s", app->name);
         return 0;
     }
     return answer(why, size, 0, "%s accepted", actions[starting ? APP_ACT_START : action]);
@@ -1329,8 +1386,15 @@ int apps_reap(pid_t pid, int status)
                 apps_session_close(app->session_owner);
                 app->session_owner = -1;
                 cg_kill(app);
-                if (app->request_fd >= 0) close(app->request_fd);
+                base_close(app->request_fd);
                 app->request_fd = -1;
+                if (app->show_fd >= 0 && !app->show_deadline) {
+                    close(app->show_fd);
+                    app->show_fd = -1;
+                }
+                if ((app->native->flags & BASE_NATIVE_SEAT) && !app->seen_ready && !app->error[0] && !(reap & LAUNCHER_IGNORE))
+                    failure(app, "the program ended before showing a window (status %d); inspect " APP_RUN "/%.63s.log",
+                            code, app->name);
                 role = app->native->program;
                 if (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM) code = 0;
             }
@@ -1361,7 +1425,7 @@ int apps_reap(pid_t pid, int status)
                     for (char *p = reason; *p; p++)
                         if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = ' ';
                     failure(app, "%s", reason);
-                } else if (code) {
+                } else if (code && (!launcher || !app->native || !app->error[0])) {
                     failure(app, "%s exited with status %d; inspect " APP_RUN "/%.63s.log", role, code, app->name);
                 } else if ((launcher && app->native) || !(reap & (launcher ? LAUNCHER_KEEP : JOB_KEEP))) {
                     set_phase(app, APP_IDLE, 0);

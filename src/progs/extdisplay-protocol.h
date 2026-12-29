@@ -66,13 +66,16 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_CAP_CAPS_LOCK_NAME "capsLock"
 #define EXTDISPLAY_CAP_SCREEN_STATE_NAME "screenState"
 #define EXTDISPLAY_CAP_MOTION_NAME "motion" /* {"type":"motion","dx":..,"dy":..}: relative, in stream pixels */
+#define EXTDISPLAY_CAP_GAMEPAD_NAME "gamepad"
 #define EXTDISPLAY_INPUT_TOUCH        (1u << 0)
 #define EXTDISPLAY_INPUT_TABLET       (1u << 1)
 #define EXTDISPLAY_INPUT_CAPS_LOCK    (1u << 2)
 #define EXTDISPLAY_INPUT_SCREEN_STATE (1u << 3)
 #define EXTDISPLAY_INPUT_MOTION       (1u << 4) /* only a sender takes it: never in a receiver's offer here */
+#define EXTDISPLAY_INPUT_GAMEPAD      (1u << 5) /* viewer only */
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
                               EXTDISPLAY_INPUT_SCREEN_STATE)
+#define EXTDISPLAY_GAMEPADS_MAX 4u
 
 /* Sizes, to a viewer only: a hello with "displayConfig":true is answered with it in
  * welcome, and there with "maxEncodeWide" and "maxEncodeHigh" (EXTDISPLAY_DIM_MIN to

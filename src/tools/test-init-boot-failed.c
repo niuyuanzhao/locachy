@@ -122,6 +122,7 @@ static void test_say(const char *, ...) __attribute__((format(printf, 1, 2)));
 #undef base_deadline_left_ms
 
 int apps_seat_suspend(int suspend) { (void)suspend; return 0; }
+int apps_stop_program(const char *program) { (void)program; return 0; }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 
 static char dir[512];

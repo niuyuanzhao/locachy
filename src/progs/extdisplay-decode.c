@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 #ifdef CONFIG_EXTDISPLAY_VAAPI
 #include <drm/drm_fourcc.h>
@@ -117,44 +118,41 @@ static enum AVPixelFormat pick_vaapi_or_sw(AVCodecContext *ctx, const enum AVPix
     return fmts[0];
 }
 #endif
+static enum AVChromaLocation chroma_location(enum AVPixelFormat format, enum AVChromaLocation location)
+{
+    int h, v;
+    if (av_pix_fmt_get_chroma_sub_sample(format, &h, &v) < 0 || (!h && !v)) return AVCHROMA_LOC_UNSPECIFIED;
+    /* H.264/HEVC 4:2:0 defaults to Left (VUI type 0); swscale defaults to Center. */
+    return location == AVCHROMA_LOC_UNSPECIFIED && h == 1 && v == 1 ? AVCHROMA_LOC_LEFT : location;
+}
 static int render_frame(struct extdisplay_decoder *d, const AVFrame *f, uint32_t * restrict dst)
 {
-    /* Same-size format conversion through FFmpeg libswscale with full horizontal
-     * chroma interpolation and accurate rounding (avoids SWS_FAST_BILINEAR's
-     * biased horizontal step and chroma shift on 1:1 desktop frames). */
-    d->scale = sws_getCachedContext(d->scale, f->width, f->height, f->format,
-                    f->width, f->height, AV_PIX_FMT_RGB32,
-                    SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND, NULL, NULL, NULL);
-    if (!d->scale) return -1;
-    /* The stream's own matrix and range (its VUI), not swscale's guess. */
-    const int *coefficients = sws_getCoefficients(f->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
-    sws_setColorspaceDetails(d->scale, coefficients, f->color_range == AVCOL_RANGE_JPEG,
-                             coefficients, 1, 0, 1 << 16, 1 << 16);
-    uint8_t *dest[4] = { (uint8_t *)dst, NULL, NULL, NULL };
-    int strides[4] = { (int)d->width * 4, 0, 0, 0 };
-    if (sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dest, strides) != f->height) return -1;
+    if (!d->scale) {
+        if (!(d->scale = sws_alloc_context())) return -1;
+        d->scale->flags = SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+    }
+    /* Frame-based swscale reads the source chroma position on both axes. Keep
+     * the same BT.709/BT.601 matrix selection and video-range default as VPP. */
+    AVFrame src = *f;
+    src.chroma_location = chroma_location(f->format, f->chroma_location);
+    src.colorspace = f->colorspace == AVCOL_SPC_BT709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
+    src.color_range = f->color_range == AVCOL_RANGE_JPEG ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    AVFrame out = { .width = f->width, .height = f->height, .format = AV_PIX_FMT_RGB32,
+                    .color_primaries = f->color_primaries, .color_trc = f->color_trc,
+                    .flags = f->flags & AV_FRAME_FLAG_INTERLACED,
+                    .data = { (uint8_t *)dst }, .linesize = { (int)d->width * 4 } };
+    if (sws_scale_frame(d->scale, &out, &src) < 0) return -1;
     for (size_t i = 0, end = (size_t)d->width * d->height; i < end; i++) dst[i] &= 0x00ffffff;
     return 0;
 }
 #ifdef EXTDISPLAY_DECODE_TEST
-/* Test hook only (tools/test-extdisplay-dmabuf.c): exercises render_frame()
- * directly on an AV_PIX_FMT_VUYX frame through FFmpeg libswscale. */
-int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full, int bt709,
-                                    uint32_t *dst, int w, int h)
+/* Test hook only (tools/test-extdisplay-dmabuf.c): convert real AVFrames. */
+int extdisplay_render_frame_for_test(const AVFrame *f, uint32_t *dst)
 {
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-    struct extdisplay_decoder d = { .width = (uint32_t)w, .height = (uint32_t)h };
-    AVFrame f = { .width = w, .height = h, .format = AV_PIX_FMT_VUYX,
-                  .color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG,
-                  .colorspace = bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG,
-                  .data = { (uint8_t *)base }, .linesize = { linesize } };
-    int r = render_frame(&d, &f, dst);
-    sws_freeContext(d.scale);
+    struct extdisplay_decoder d = { .width = (uint32_t)f->width, .height = (uint32_t)f->height };
+    int r = render_frame(&d, f, dst);
+    sws_free_context(&d.scale);
     return r;
-#else
-    (void)base; (void)linesize; (void)full; (void)bt709; (void)dst; (void)w; (void)h;
-    return -1;
-#endif
 }
 #endif
 int extdisplay_decoder_available(enum extdisplay_codec codec) { return codec_for(codec) != NULL; }
@@ -172,7 +170,7 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
     destroy_vpp_resources(d);
     if (va_disp && d->vpp_cfg != VA_INVALID_ID) vaDestroyConfig(va_disp, d->vpp_cfg);
 #endif
-    sws_freeContext(d->scale);
+    sws_free_context(&d->scale);
     av_frame_free(&d->sw_frame);
     av_frame_free(&d->ready);
     av_frame_free(&d->frame);
@@ -410,6 +408,19 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         if (++vpp_gen_seq == 0) vpp_gen_seq = 1;
         d->vpp_gen = vpp_gen_seq;
     }
+    /* The VA surface's underlying pixel format determines whether siting matters.
+     * Mapping follows FFmpeg's libavfilter/vaapi_vpp.c and libva's va_vpp.h. */
+    const AVHWFramesContext *frames = (const AVHWFramesContext *)d->ready->hw_frames_ctx->data;
+    const enum AVChromaLocation location = chroma_location(frames->sw_format, d->ready->chroma_location);
+    static const uint8_t siting[AVCHROMA_LOC_NB] = {
+        [AVCHROMA_LOC_UNSPECIFIED] = VA_CHROMA_SITING_UNKNOWN,
+        [AVCHROMA_LOC_LEFT]       = VA_CHROMA_SITING_HORIZONTAL_LEFT   | VA_CHROMA_SITING_VERTICAL_CENTER,
+        [AVCHROMA_LOC_CENTER]     = VA_CHROMA_SITING_HORIZONTAL_CENTER | VA_CHROMA_SITING_VERTICAL_CENTER,
+        [AVCHROMA_LOC_TOPLEFT]    = VA_CHROMA_SITING_HORIZONTAL_LEFT   | VA_CHROMA_SITING_VERTICAL_TOP,
+        [AVCHROMA_LOC_TOP]        = VA_CHROMA_SITING_HORIZONTAL_CENTER | VA_CHROMA_SITING_VERTICAL_TOP,
+        [AVCHROMA_LOC_BOTTOMLEFT] = VA_CHROMA_SITING_HORIZONTAL_LEFT   | VA_CHROMA_SITING_VERTICAL_BOTTOM,
+        [AVCHROMA_LOC_BOTTOM]     = VA_CHROMA_SITING_HORIZONTAL_CENTER | VA_CHROMA_SITING_VERTICAL_BOTTOM,
+    };
     VASurfaceID src = (VASurfaceID)(uintptr_t)d->ready->data[3];
     VASurfaceID dst = d->vpp_surf[slot];
     VAProcColorStandardType cs = d->ready->colorspace == AVCOL_SPC_BT709
@@ -429,6 +440,7 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         .surface_color_standard = cs,
         .output_color_standard = cs,
         .input_color_properties = {
+            .chroma_sample_location = (unsigned)location < AVCHROMA_LOC_NB ? siting[location] : VA_CHROMA_SITING_UNKNOWN,
             .color_range = d->ready->color_range == AVCOL_RANGE_JPEG ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED,
         },
         .output_color_properties = {
@@ -522,8 +534,7 @@ int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
         if (!d->sw_frame && !(d->sw_frame = av_frame_alloc())) return -1;
         av_frame_unref(d->sw_frame);
         if (av_hwframe_transfer_data(d->sw_frame, d->ready, 0) < 0) return -1;
-        d->sw_frame->colorspace = d->ready->colorspace;
-        d->sw_frame->color_range = d->ready->color_range;
+        if (av_frame_copy_props(d->sw_frame, d->ready) < 0) return -1;
         src = d->sw_frame;
     }
 #endif

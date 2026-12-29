@@ -58,6 +58,7 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
 /* The CPU's way: enough for the conversion of a large picture to take a few milliseconds. */
@@ -484,18 +485,38 @@ static VADisplay va_display(const AVBufferRef *device)
 }
 
 /* Whether VA-API's driver encodes the codec, how large at most (into max_width and max_height, as FFmpeg asks
- * before it refuses), and whether in its low-power kind alone, which FFmpeg has to be told: 1, 0, or an error. */
+ * before it refuses), and whether its low-power fixed-function entrypoint should be used (1, 0, or an error).
+ * Prefer EncSliceLP whenever it accepts YUV420 + CBR so encoding stays off the 3D/render EUs; otherwise use
+ * EncSlice, falling back to non-CBR EncSliceLP only when EncSlice is absent. */
 static int va_limits(AVBufferRef *device, struct extdisplay_encode_cfg *cfg)
 {
     const VADisplay va = va_display(device);
     const VAProfile profile = cfg->codec == EXTDISPLAY_CODEC_HEVC ? VAProfileHEVCMain : VAProfileH264High;
     VAEntrypoint kinds[32], kind = 0;
     VAConfigAttrib format = { .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 };
-    VAConfigID config;
-    int n = 0;
+    VAConfigAttrib lp_attrs[2] = {
+        { .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+        { .type = VAConfigAttribRateControl, .value = VA_RC_CBR },
+    };
+    VAConfigID config = VA_INVALID_ID;
+    int n = 0, has_slice = 0, has_lp = 0;
     if (vaMaxNumEntrypoints(va) > (int)FF_ARRAY_ELEMS(kinds) || vaQueryConfigEntrypoints(va, profile, kinds, &n)) n = 0;
-    while (n-- > 0) if (kinds[n] == VAEntrypointEncSlice || (kinds[n] == VAEntrypointEncSliceLP && !kind)) kind = kinds[n];
-    if (!kind || vaCreateConfig(va, profile, kind, &format, 1, &config)) return AVERROR(ENOSYS);
+    while (n-- > 0) {
+        if (kinds[n] == VAEntrypointEncSlice) has_slice = 1;
+        else if (kinds[n] == VAEntrypointEncSliceLP) has_lp = 1;
+    }
+    if (has_lp) {
+        VAConfigAttrib rc = { .type = VAConfigAttribRateControl };
+        if (vaGetConfigAttributes(va, profile, VAEntrypointEncSliceLP, &rc, 1) == VA_STATUS_SUCCESS &&
+            rc.value != VA_ATTRIB_NOT_SUPPORTED && (rc.value & VA_RC_CBR) &&
+            vaCreateConfig(va, profile, VAEntrypointEncSliceLP, lp_attrs, 2, &config) == VA_STATUS_SUCCESS)
+            kind = VAEntrypointEncSliceLP;
+    }
+    if (!kind && has_slice && vaCreateConfig(va, profile, VAEntrypointEncSlice, &format, 1, &config) == VA_STATUS_SUCCESS)
+        kind = VAEntrypointEncSlice;
+    if (!kind && has_lp && vaCreateConfig(va, profile, VAEntrypointEncSliceLP, &format, 1, &config) == VA_STATUS_SUCCESS)
+        kind = VAEntrypointEncSliceLP;
+    if (!kind) return AVERROR(ENOSYS);
     AVVAAPIHWConfig *question = av_hwdevice_hwconfig_alloc(device);
     if (question) question->config_id = config;
     AVHWFramesConstraints *most = question ? av_hwdevice_get_hwframe_constraints(device, question) : NULL;
@@ -589,8 +610,8 @@ static int graph_open(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
 {
     char scaling[160];
     const int w = d->w, h = d->h, dma = d->planes > 0, same = w == enc->ctx->width && h == enc->ctx->height;
-    snprintf(scaling, sizeof scaling, "w=%d:h=%d:format=nv12:mode=%s:out_color_matrix=bt709:out_color_primaries=bt709:out_range=limited",
-             enc->ctx->width, enc->ctx->height, same ? "fast" : "hq");
+    snprintf(scaling, sizeof scaling, "w=%d:h=%d:format=nv12:mode=%s:out_color_matrix=bt709:out_color_primaries=bt709:out_range=limited:out_chroma_location=%s",
+             enc->ctx->width, enc->ctx->height, same ? "fast" : "hq", av_chroma_location_name(enc->ctx->chroma_sample_location));
     graph_close(enc);
     int r = frames_new(dma ? enc->drm : enc->device, dma ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_VAAPI, pixel_format(d->format), w, h,
                        &enc->from_frames);
@@ -927,6 +948,10 @@ static int codec_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backen
     ctx->max_b_frames = 0;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_CLOSED_GOP;
     ctx->pix_fmt = frames ? ((AVHWFramesContext *)frames->data)->format : staging;
+    int chroma_w, chroma_h;
+    /* Match H.264/HEVC's 4:2:0 default, rather than swscale's centered default. */
+    if (av_pix_fmt_get_chroma_sub_sample(staging, &chroma_w, &chroma_h) == 0 && chroma_w == 1 && chroma_h == 1)
+        ctx->chroma_sample_location = AVCHROMA_LOC_LEFT;
     /* NVENC converts RGB itself, by BT.601, and FFmpeg writes that into the stream (nvenc.c). */
     ctx->colorspace = rgb ? AVCOL_SPC_BT470BG : AVCOL_SPC_BT709;
     ctx->color_range = AVCOL_RANGE_MPEG;
@@ -966,12 +991,16 @@ static int codec_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backen
     enc->scale = sws_alloc_context();
     if (!enc->packet || !enc->source || !enc->staging || !enc->surface || !enc->scale) return AVERROR(ENOMEM);
     enc->scale->flags = SWS_BILINEAR;
+    /* Keep the phase-aware filter: the fast RGB paths can pre-average pairs. */
+    if (ctx->chroma_sample_location != AVCHROMA_LOC_UNSPECIFIED)
+        enc->scale->flags |= SWS_FULL_CHR_H_INP | SWS_ACCURATE_RND;
     enc->scale->threads = CPU_THREADS;
     enc->staging->format = staging;
     enc->staging->width = ctx->width;
     enc->staging->height = ctx->height;
     enc->staging->colorspace = rgb ? AVCOL_SPC_RGB : ctx->colorspace;
     enc->staging->color_range = rgb ? AVCOL_RANGE_JPEG : ctx->color_range;
+    enc->staging->chroma_location = ctx->chroma_sample_location;
     enc->backend = backend;
     return av_frame_get_buffer(enc->staging, 0);
 }
@@ -992,6 +1021,10 @@ static int gpu_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backend 
     if (r >= 0) r = frames_new(enc->device, nvenc ? AV_PIX_FMT_CUDA : AV_PIX_FMT_VAAPI,
                                nvenc ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_NV12, w, h, &frames);
     if (r >= 0) r = codec_open(enc, backend, frames, low_power);
+    if (r < 0 && !nvenc && low_power && !enc->packet) {
+        avcodec_free_context(&enc->ctx);
+        r = codec_open(enc, backend, frames, 0);
+    }
     av_buffer_unref(&frames);
     if (r < 0) {
         backend_close(enc);

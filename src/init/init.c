@@ -276,7 +276,9 @@ static struct view_screen {
 } view = { .client = -1, .memfd = -1, .event = -1 };
 static struct { struct task *task; pid_t pid; } view_last; /* in the last view when it ended, and waiting since */
 static struct task *search_prev; /* task replaced by global search on focus_place */
-static int desktop_watch = -1; /* app cgroup changes, only while explicitly retained */
+static int desktop_watch = -1; /* app cgroup changes while the shared display lives */
+static const struct base_native_program *pending_seat_window;
+static int pending_seat_view = -1;
 static int display_sync_due;    /* reap or lost retention can require a display handoff */
 static int apps_publish_due;    /* the shared display was thawed: push what changed while it was frozen */
 static uint64_t desktop_generation;
@@ -2310,10 +2312,7 @@ static void desktop_forget(struct frame *f, int lost)
         if (f->display_retained) display_sync_due = 1;
     }
     f->desktop_wait = 0;
-    if (!f->display_retained) return;
     f->display_retained = 0;
-    if (desktop_watch >= 0) close(desktop_watch);
-    desktop_watch = -1;
 }
 
 static void desktop_refresh(struct frame *f, int state, int apps_changed)
@@ -2335,13 +2334,19 @@ static void desktop_refresh(struct frame *f, int state, int apps_changed)
 enum dispatch_phase { DISPATCH_NORMAL = 1, DISPATCH_RELEASE = 2 };
 struct frame_packet { char text[CONTROL_MAX]; int len, nfds; };
 
-static int desktop_watch_drain(struct frame *f)
+static int desktop_watch_drain(void)
 {
     int changed = apps_display_watch_drain(desktop_watch);
     if (changed < 0) {
         say("init: lost application cgroup watch: %s", strerror(errno));
-        desktop_refresh(f, APPS_DISPLAY_ACTIVE, 0);
-        desktop_forget(f, 0);
+        struct task *t = shared_display_task(DISPLAY_LIVE);
+        struct frame *f = t ? &t->f[0] : NULL;
+        if (f && f->display_retained) {
+            desktop_refresh(f, APPS_DISPLAY_ACTIVE, 0);
+            desktop_forget(f, 0);
+        }
+        close(desktop_watch);
+        desktop_watch = -1;
         display_sync_due = 1;
     }
     return changed;
@@ -2673,7 +2678,7 @@ static enum view_front view_front_now(void)
     return locked ? FRONT_LOCK : !t ? FRONT_HOST : apps_window_runs(BASE_NATIVE_SEAT) ? FRONT_GAMING : FRONT_DESKTOP;
 }
 
-static void view_say_front(void)
+static void view_say_front(int settled)
 {
     static const char *const lines[] = {
         [FRONT_HOST] = "front host", [FRONT_DESKTOP] = "front desktop", [FRONT_GAMING] = "front gaming",
@@ -2682,7 +2687,8 @@ static void view_say_front(void)
     /* Not while a program still gives the view's screen back: what comes is not on it yet. */
     if (view.client < 0 || arrange_pending || handoff_deadline >= 0) return;
     int front = view_front_now();
-    if (front == view.front || (front == FRONT_LOCK && view.session)) return;
+    if (front == view.front || (front == FRONT_LOCK && view.session) ||
+        (!settled && front == FRONT_DESKTOP && view.front == FRONT_GAMING)) return;
     view.front = front;
     power_send(view.client, lines[front]);
 }
@@ -2761,7 +2767,7 @@ static int handoff_step(double now, unsigned request)
         if (f->reclaim_bytes > 0) reclaim_worker(f, 1);
     }
     if (desktop_watch >= 0 || shared_display_task(DISPLAY_LIVE)) display_sync_due = 1;
-    view_say_front();
+    view_say_front(0); /* publish a gaming-to-desktop change only after sync_display settles it */
     if (refresh) {
         char count[40];
         snprintf(count, sizeof count, "refreshed, %d screen%s", nplaces, nplaces == 1 ? "" : "s");
@@ -2876,13 +2882,19 @@ static unsigned pending_seat_flags;
 
 static void pending_seat_cancel(int resume)
 {
+    pending_seat_view = -1;
+    if (pending_seat_window) {
+        (void)apps_stop_program(pending_seat_window->program);
+        pending_seat_window = NULL;
+        answer_home(pending_seat_key, "ended", "-1", HOME_WAIT_ONLY);
+    }
     if (!pending_seat_argc) return;
     unsigned flags = pending_seat_flags;
     int exclusive = pending_seat_argc >= 2 && strcmp(pending_seat_argv[1], desktop_argv[1]) != 0;
     pending_seat_argc = 0;
     pending_seat_flags = 0;
     if (!(flags & PENDING_SEAT_BOOT) && ((flags & PENDING_SEAT_RETAIN) || !(flags & PENDING_SEAT_STAY)))
-        answer_home(pending_seat_key, "ended", "-1", HOME_ALWAYS);
+        answer_home(pending_seat_key, "ended", "-1", HOME_WAIT_ONLY);
     if (resume && exclusive) (void)apps_seat_suspend(APPS_SEAT_LEAVE);
 }
 
@@ -2975,8 +2987,8 @@ static const struct base_native_program *seat_window(char *const argv[])
 
 static int do_open(int at, char *const argv[]);
 
-/* In a view, where no exclusive session can be, its program is opened as a
- * window of the shared display; and it is afterwards, while that window is there. */
+/* In a view an exclusive seat's program runs as a window instead. Keep the
+ * current screen until the compositor confirms a toplevel in its cgroup. */
 static int open_seat_window(const struct base_native_program *p, const char *key)
 {
     char why[192] = "it cannot run as a window";
@@ -2984,12 +2996,14 @@ static int open_seat_window(const struct base_native_program *p, const char *key
     if (t && t->f[0].frozen) frame_set_frozen(&t->f[0], 0);
     int rc = p ? apps_window_open(p->program, "", why, sizeof why) : -1;
     say("init: %s on the shared display: %s", key, why);
-    if (rc == 0 && do_open(-1, desktop_argv) == 0) {
-        if (display_front && display_front->f[0].shared_display) display_front->f[0].stay_on_display = 1;
+    if (rc == 0) {
+        pending_seat_window = p;
+        pending_seat_view = view.client;
+        if (key != pending_seat_key) base_copy_z(pending_seat_key, sizeof pending_seat_key, key);
         display_sync_due = 1;
         return 0;
     }
-    answer_home(key, "ended", "-1", HOME_UNTRACKED);
+    answer_home(key, "ended", "-1", HOME_ALWAYS);
     return -1;
 }
 
@@ -2997,7 +3011,7 @@ static int do_open(int at, char *const argv[])
 {
     char open_key[128];
     join(argv, open_key, sizeof open_key);
-    if (pending_seat_argc > 0) {
+    if (pending_seat_argc > 0 || pending_seat_window) {
         if (!strcmp(pending_seat_key, open_key)) return 0;
         pending_seat_cancel(0);
     }
@@ -3022,6 +3036,7 @@ static int do_open(int at, char *const argv[])
             base_copy_z(pending_seat_key, sizeof pending_seat_key, open_key);
             pending_seat_argc = argc;
             pending_seat_flags = 0;
+            pending_seat_view = exclusive_req ? view.client : -1;
             display_sync_due = 1;
             say("init: waiting for %s to stop before opening %s",
                 exclusive_req ? "conflicting apps" : "shared display", open_key);
@@ -3071,7 +3086,9 @@ static int do_open(int at, char *const argv[])
 static void home_wait(char *const argv[])
 {
     join(argv, home_waits, sizeof home_waits);
-    if (home.screens && !arrange_pending && !pending_seat_argc && home.release_deadline <= 0)
+    if ((pending_seat_window || (pending_seat_argc && pending_seat_view >= 0)) && !strcmp(home_waits, pending_seat_key))
+        answer_home(home_waits, "back", NULL, HOME_WAIT_ONLY); /* Home stays usable; its app list reports failures. */
+    else if (home.screens && !arrange_pending && !pending_seat_argc && home.release_deadline <= 0)
         answer_home(home_waits, "shown", NULL, HOME_WAIT_ONLY);
 }
 
@@ -3135,6 +3152,12 @@ static int frame_finish(struct frame *f, enum frame_end cause, int status)
     /* Holds present during our own stop arrived meanwhile and get the next display. */
     if (f->shared_display && !was_stopping) holds_stopped();
     if (f->shared_display) {
+        base_close(desktop_watch);
+        desktop_watch = -1;
+        if (!was_stopping && pending_seat_window) {
+            say("init: %s: the shared display ended before showing its window", pending_seat_key);
+            pending_seat_cancel(1);
+        }
         static const char *const socks[] = {
             DESKTOP_RUNTIME "/seatd.sock", DESKTOP_RUNTIME "/locachy-0", DESKTOP_RUNTIME "/locachy-control.sock",
             DESKTOP_RUNTIME "/locachy-bar.sock", DESKTOP_RUNTIME "/locachy-x11-display",
@@ -3663,6 +3686,7 @@ static int sync_display(int apps_changed)
             unsigned flags = pending_seat_flags;
             pending_seat_argc = 0;
             pending_seat_flags = 0;
+            pending_seat_view = -1;
             if (flags & PENDING_SEAT_RETAIN) {
                 if (!strcmp(home_waits, pending_seat_key)) home_waits[0] = '\0';
                 desktop_open(0, (flags & PENDING_SEAT_BOOT) != 0);
@@ -3678,16 +3702,37 @@ static int sync_display(int apps_changed)
     struct task *t = shared_display_task(DISPLAY_LIVE);
     struct frame *f = t ? &t->f[0] : NULL;
     int exclusive = exclusive_seat_front();
-    view_say_front(); /* its session's window can have come or gone */
-    if ((display_holds & ~holds_alone) && !f && !shared_display_task(DISPLAY_STOPPING)) {
-        /* A hold starts the shared display in the background, without screens. */
+    if (pending_seat_window && (locked || shutdown_how >= 0 || restart_asked || exclusive))
+        pending_seat_cancel(1);
+    if (f && desktop_watch < 0 && (desktop_watch = apps_display_watch_open()) < 0)
+        say("init: cannot watch application cgroups: %m");
+    if (pending_seat_window && (!f || !f->reaped)) {
+        int status = apps_seat_window_status(pending_seat_window->program);
+        if (status < 0 || (status > 0 && f && f->display_ready)) {
+            pending_seat_window = NULL;
+            pending_seat_view = -1;
+            if (status < 0) say("init: %s ended before entering the shared display", pending_seat_key);
+            else {
+                /* An explicit desktop already in front stays pinned. Opening
+                 * the seat window from Home must not inherit a hidden pin. */
+                if (display_front != t) desktop_forget(f, 0);
+                return do_open(-1, desktop_argv) == 0;
+            }
+        }
+    }
+    if (((display_holds & ~holds_alone) || pending_seat_window) && !f && !shared_display_task(DISPLAY_STOPPING)) {
+        /* A hold or a pending seat window starts the display without screens. */
         char key[128];
         struct task *slot = NULL;
         join(desktop_argv, key, sizeof key);
         (void)task_find(key, NULL, &slot);
         if (shutdown_how < 0 && access(desktop_argv[1], X_OK) == 0 && (slot = task_start(slot, desktop_argv, key)) &&
-            control_send(slot->f[0].ctl, "background", sizeof "background" - 1, NULL, 0) >= 0) return 1;
-        say("init: cannot start the shared display for a view");
+            control_send(slot->f[0].ctl, "background", sizeof "background" - 1, NULL, 0) >= 0) {
+            display_sync_due = 1;
+            return 1;
+        }
+        say("init: cannot start the shared display in the background");
+        if (pending_seat_window) pending_seat_cancel(1);
         holds_stopped();
     } else if (display_holds && f) {
         if (f->frozen && frame_set_frozen(f, 0) < 0) holds_stopped();
@@ -3711,17 +3756,20 @@ static int sync_display(int apps_changed)
     int state = apps_display_state();
     if (!exclusive && f && f->display_retained) {
         desktop_refresh(f, state, apps_changed);
-        if (f->display_retained) return 0;
+        if (f->display_retained) { view_say_front(1); return 0; }
     }
+    /* Reaped native launchers may leave dying descendants. Do not advertise
+     * a desktop while waiting for their cgroup to empty. */
+    if (state == APPS_DISPLAY_DRAINING) return 0;
     if (held) {
-        /* It runs on for the view, but with nothing open no screen stays on it, as without one. A
-         * hold that has no screen here (view-screen) sees the shared display alone, whatever is here. */
-        if (view.client < 0 || !front || state == APPS_DISPLAY_ACTIVE) return 0;
-        go_home(-1);
-        return 1;
+        /* A hold keeps the compositor, not an empty desktop in the View. */
+        if (view.client >= 0 && front && state != APPS_DISPLAY_ACTIVE) { go_home(-1); return 1; }
+        view_say_front(1);
+        return 0;
     }
     if (state == APPS_DISPLAY_ACTIVE) {
         if (exclusive) return 0;
+        view_say_front(1);
         if (!f) {
             int all_home = !display_front && !locked;
             for (int i = 0; i < nplaces; i++) all_home &= places[i].task == NULL;
@@ -3732,7 +3780,7 @@ static int sync_display(int apps_changed)
         } else if (f->frozen) { frame_set_frozen(f, 0); return 1; }
         return 0;
     }
-    if (!f) return 0;
+    if (!f) { view_say_front(1); return 0; }
     if (state == APPS_DISPLAY_STOPPED && !f->display_retained) {
         /* Release screens/input first: an ending seat discards release requests. */
         int acted = 0;
@@ -3744,7 +3792,9 @@ static int sync_display(int apps_changed)
         }
         t->key[0] = t->open_key[0] = 0;
         unlink(DESKTOP_RUNTIME "/wayland-0");
-        frame_stop(f, "all containers closed");
+        frame_stop(f, "all applications closed");
+        base_close(desktop_watch);
+        desktop_watch = -1;
         return 1;
     }
     if (exclusive) desktop_refresh(f, APPS_DISPLAY_ACTIVE, 0);
@@ -4539,8 +4589,7 @@ static void desktop_open(int releasing, int from_boot)
             answer_home(key, "ended", "-1", HOME_UNTRACKED);
         }
     } else if (do_open(-1, desktop_argv) < 0) {
-        close(desktop_watch);
-        desktop_watch = -1;
+        if (!t) { close(desktop_watch); desktop_watch = -1; }
     } else if (display_front) {
         struct frame *f = &display_front->f[0];
         f->stay_on_display = 0;
@@ -4661,7 +4710,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         char expected[21];
         snprintf(expected, sizeof expected, "%" PRIu64, f->desktop_wait);
         if (strcmp(fields[1], expected) != 0) break;
-        int changed = desktop_watch_drain(f);
+        int changed = desktop_watch_drain();
         if (changed < 0) break;
         apps_tick();
         int state = apps_display_state();
@@ -4817,7 +4866,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         if (!locked) { blank_state &= ~BLANK_SHARED; blank_active_at = base_monotonic_ms(); go_home(focus_place); }
         break;
     case LOCKED:
-        if (f == &view_locker) { view.session = 0; view_say_front(); break; }
+        if (f == &view_locker) { view.session = 0; view_say_front(1); break; }
         if (locked != LOCK_STARTING) break;
         locked = LOCK_RENDERED;
         if ((blank_state & BLANK_LOCK_DARK) && blank_after > 0) idle_blank_enter();
@@ -5383,6 +5432,8 @@ enum { VIEW_SIDE_MIN = 64, VIEW_SIDE_MAX = 8192, VIEW_PIXELS_MAX = 8192 * 4608, 
  * connection is lost more easily than a screen. */
 static void view_end(void)
 {
+    if (pending_seat_view >= 0 && pending_seat_view == view.client && (pending_seat_window || pending_seat_argc))
+        pending_seat_cancel(1);
     struct task *t = places[VIEW_PLACE].task, *link = link_task();
     struct task *front = front_on(0) ? NULL : front_on(VIEW_PLACE);
     base_close(view.memfd);
@@ -6794,7 +6845,7 @@ static void update_blockers(struct blockers *b, int restart)
         return;
     }
     if (arrange_pending || handoff_deadline >= 0 || (display_pending && display_refresh_at >= 0) || apps_busy() ||
-        lid_ext_deadline > 0)
+        pending_seat_window || lid_ext_deadline > 0)
         blocker(b, "handover", "display");
     if (shutdown_how >= 0 || restart_asked) blocker(b, "handover", "restart");
     int at = 0;
@@ -7163,7 +7214,7 @@ static void reexec_restore(char *record)
     struct task *sh = shared_display_task(DISPLAY_LIVE);
     if (sh) {
         if (sh->f[0].display_ready) apps_display_ready();
-        if (sh->f[0].display_retained && (desktop_watch = apps_display_watch_open()) < 0) desktop_forget(&sh->f[0], 0);
+        if ((desktop_watch = apps_display_watch_open()) < 0) desktop_forget(&sh->f[0], 0);
     }
     for (int i = 0; i < POWER_CLIENTS; i++) if (power_fds[i] < 0) power_drop(i); /* one that did not come across */
     if (adopted <= 0) display_changed("process 1 replaced itself", 0);
@@ -7523,9 +7574,8 @@ running:
 
         int apps_changed = 0, apps_fd_ready = 0;
         if (ready > 0 && p[desktop_j].revents) {
-            struct task *t = shared_display_task(DISPLAY_LIVE);
-            if (t && t->f[0].display_retained) apps_changed = desktop_watch_drain(&t->f[0]) > 0;
-            display_sync_due = 1;
+            apps_changed = desktop_watch_drain() > 0;
+            display_sync_due |= apps_changed;
         }
         for (int i = 0; ready > 0 && i < apps_n; i++) if (p[apps_j + i].revents) { apps_fd_ready = upd.dirty = 1; break; }
         if (apps_fd_ready || apps_busy() || display_sync_due || apps_publish_due) {
@@ -7536,11 +7586,9 @@ running:
             apps_publish();
             if (apps_fd_ready && lock_when_unheld()) continue;
         }
-        if (display_sync_due || apps_changed) {
+        if (display_sync_due) {
             display_sync_due = 0;
-            if ((desktop_watch >= 0 || display_holds || ready == 0 || !apps_busy() || !shared_display_task(DISPLAY_LIVE) ||
-                 exclusive_seat_front() || display_front == shared_display_task(DISPLAY_LIVE) || pending_seat_argc > 0) && sync_display(apps_changed))
-                continue;
+            if (sync_display(apps_changed)) continue;
         }
         reconcile_services(NULL, 0, 0, now, 1);
         if (locked == LOCK_RETRY && lock_start_at <= now) { lock_start(); continue; }

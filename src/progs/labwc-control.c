@@ -16,6 +16,8 @@
  *   raise NAME       the same, without locachy-bar: for a window that is
  *                    still coming (a file just handed to the program). NAME
  *                    is the exact managed app or native window name
+ *   watch NAME       reply "ok mapped" once NAME owns a mapped toplevel;
+ *                    the host's one outstanding watch ends on disconnect
  *   close NAME       ask the windows of container NAME to close cleanly:
  *                    "ok closed N" (0 when none is open)
  *   reload-monitors  apply MONITORS_CONF: "ok monitors" or "error ..."
@@ -110,8 +112,17 @@ struct window {
     int announced;
 };
 
+static int map_client = -1;
+static char map_owner[64];
+
 static void window_done(struct wl_toplevel *t)
 {
+    if (map_client >= 0 && !strcmp(t->owned_by, map_owner)) {
+        if (send(map_client, "ok mapped", sizeof "ok mapped" - 1, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+            say("labwc-control: cannot report mapped window: %m");
+        close(map_client);
+        map_client = -1;
+    }
     struct window *w = (struct window *)t;
     if (!w->announced && w->tl.app_id[0]) {
         w->announced = 1;
@@ -760,6 +771,7 @@ static void serve(int listener)
     if (client < 0) return;
     struct base_unix_peer peer;
     int ok = base_unix_host_peer(client, 0, NULL, &peer) != BASE_PEER_UNKNOWN;
+    int from_init = ok && peer.id.pid == 1;
     if (!ok)
         say("labwc-control: pid %d (%s) refused: %s%s", (int)peer.id.pid, peer.comm[0] ? peer.comm : "?",
             peer.cgroup[0] ? "0::" : "", peer.cgroup[0] ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno));
@@ -772,9 +784,9 @@ static void serve(int listener)
     if (n <= 0) { close(client); return; }
     request[n] = '\0';
 
-    enum dispatch { SHOW, RAISE, CLOSE, NATIVE, APP, FOCUSED, MONITORS, VIRTUAL };
+    enum dispatch { SHOW, RAISE, CLOSE, WATCH, NATIVE, APP, FOCUSED, MONITORS, VIRTUAL };
     static const struct { const char *name; enum dispatch op; int takes_arg; } commands[] = {
-        { "show", SHOW, 1 }, { "raise", RAISE, 1 }, { "close", CLOSE, 1 },
+        { "show", SHOW, 1 }, { "raise", RAISE, 1 }, { "close", CLOSE, 1 }, { "watch", WATCH, 1 },
         { "window", NATIVE, 1 }, { "open", APP, 1 }, { "open-own-tor", APP, 1 }, { "stop", APP, 1 },
         { "focused", FOCUSED, 0 }, { "reload-monitors", MONITORS, 0 },
         { "virtual-add", VIRTUAL, 1 }, { "virtual-remove", VIRTUAL, 1 },
@@ -795,6 +807,23 @@ static void serve(int listener)
             if (memchr(request, '\0', (size_t)n)) snprintf(reply, sizeof reply, "error invalid packet");
             else virtual_output_request(name + sizeof "virtual-" - 1, args, client, reply, sizeof reply);
             break;
+        case WATCH:
+            if (!from_init || memchr(request, '\0', (size_t)n) || !base_valid_app_name(args, 1)) {
+                snprintf(reply, sizeof reply, "error invalid window watch");
+                break;
+            }
+            if (!windows.mgr || !windows.ownership) {
+                snprintf(reply, sizeof reply, "error the compositor offers no managed window control");
+                break;
+            }
+            /* The window list is already subscribed. Arm before checking it;
+             * window_done also handles a map received in a later dispatch. */
+            base_close(map_client);
+            map_client = client;
+            base_copy_z(map_owner, sizeof map_owner, args);
+            for (struct wl_toplevel *t = windows.first; t; t = t->next)
+                if (!strcmp(t->owned_by, map_owner)) { window_done(t); break; }
+            return;
         case SHOW: case RAISE: case CLOSE:
             wl_display_roundtrip(display);
             change_windows(args, reply, sizeof reply,
@@ -912,7 +941,7 @@ int main(int argc, char **argv)
     for (;;) {
         struct pollfd p[] = {
             {0}, { listener, POLLIN, 0 }, { watch, POLLIN, 0 },
-            { seat_requests, POLLIN, 0 }, { sigfd, POLLIN, 0 },
+            { seat_requests, POLLIN, 0 }, { sigfd, POLLIN, 0 }, { map_client, POLLIN, 0 },
         };
         int prepared;
         while ((prepared = wl_poll_prepare(display, &p[0])) > 0 && wl_display_dispatch_pending(display) >= 0) {}
@@ -932,6 +961,7 @@ int main(int argc, char **argv)
             }
             break;
         }
+        if (p[5].revents && map_client >= 0) { close(map_client); map_client = -1; }
         if (p[3].revents & (POLLIN | POLLHUP | POLLERR)) seat_request();
         if (wl_display_dispatch_pending(display) < 0) break;
         if (p[1].revents & POLLIN) serve(listener);

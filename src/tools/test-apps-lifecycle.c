@@ -705,8 +705,9 @@ static void nonblocking_peer_ipc(void)
     close(child);
     put_file(APP_CGROUP_ROOT "/owner/cgroup.events", "populated 1\nfrozen 0\n");
 
-    /* 2. show_window never blocks on a silent labwc-control socket: completes
-     *    asynchronously on late reply, and times out cleanly after 150 ms. */
+    /* 2. request_window never blocks on a silent labwc-control socket: raise/show
+     *    completes asynchronously on late reply or times out after 150 ms; watch
+     *    stays open past that deadline until "ok mapped" arrives. */
     int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     assert(srv >= 0);
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -720,18 +721,18 @@ static void nonblocking_peer_ipc(void)
     stub.show_fd = -1;
     char why[128] = "";
     t0 = fixture_uptime();
-    int rc = show_window(&stub, 1, why, sizeof why);
+    int rc = request_window(&stub, 0, 1, why, sizeof why);
     dt = fixture_uptime() - t0;
     int peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     check(rc == 0 && dt < 0.1 && stub.show_fd >= 0 && peer >= 0,
-          "show_window returns immediately when labwc-control has not replied yet");
+          "request_window returns immediately when labwc-control has not replied yet");
     assert(send(peer, "ok raised", 9, 0) == 9);
     show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
     check(stub.show_fd < 0, "show_window_reply consumes late ok reply and closes show_fd");
     close(peer);
 
     said[0] = '\0';
-    assert(show_window(&stub, 1, why, sizeof why) == 0 && stub.show_fd >= 0);
+    assert(request_window(&stub, 0, 1, why, sizeof why) == 0 && stub.show_fd >= 0);
     peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     assert(peer >= 0);
     show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
@@ -740,6 +741,23 @@ static void nonblocking_peer_ipc(void)
     show_window_reply(&stub, fixture_uptime(), 1, NULL, 0);
     check(stub.show_fd < 0 && strstr(said, "window control timed out") != NULL,
           "show_window_reply times out a silent labwc-control after 150 ms without blocking");
+    close(peer);
+
+    stub.launcher.pid = getpid();
+    stub.seen_ready = 0;
+    assert(request_window(&stub, 1, 0, NULL, 0) == 0 && stub.show_fd >= 0 && stub.show_deadline == 0);
+    peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    assert(peer >= 0);
+    char req[32] = "";
+    assert(recv(peer, req, sizeof req - 1, 0) == 8 && strcmp(req, "watch a1") == 0);
+    clock_offset += 0.50;
+    show_window_reply(&stub, fixture_uptime(), 0, NULL, 0);
+    check(stub.show_fd >= 0 && !stub.seen_ready,
+          "window map watch stays open past the 150 ms raise deadline");
+    assert(send(peer, "ok mapped", 9, 0) == 9);
+    show_window_reply(&stub, fixture_uptime(), 0, NULL, 0);
+    check(stub.show_fd < 0 && stub.seen_ready == 1,
+          "window map watch marks seen_ready and closes show_fd on ok mapped");
     close(peer);
     close(srv);
     unlink(addr.sun_path);

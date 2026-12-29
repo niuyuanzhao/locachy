@@ -216,6 +216,7 @@ void extdisplay_audio_close(struct extdisplay_audio *a)
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -771,7 +772,7 @@ static int run_case(char *binary, enum scenario kind, char *tmp, char *peer_iden
     if (!s.failure && ((kind == TAKEOVER && !strstr(log, "Receiver switched to another host\n")) ||
                        (kind == REPLACE && !strstr(log, "Receiver switched to Desk B\n"))))
         s.failure = "missing replacement message";
-    if (!s.failure && kind == CODE && !strstr(log, "synthetic input: pointer=1 button=0 scroll=0 touch=1 key=1 cancel=1 motion=0 released=2\n"))
+    if (!s.failure && kind == CODE && !strstr(log, "synthetic input: pointer=1 button=0 scroll=0 touch=1 key=1 cancel=1 motion=0 gamepadState=0 released=2\n"))
         s.failure = "sender did not accept the expected input events";
     if (!s.failure && kind == REMEMBER) s.failure = check_record(tmp, &remembered, "Desk Host");
     if (s.failure) {
@@ -1004,12 +1005,13 @@ static int pairing_cases(char *binary)
 enum { OUTPUT_RATE = 120 };
 /* DOUBLES: the second sender. SLOW: its encoder takes ENCODE_MS. SOUND: it has sound, and
  * the first time it ends after SOUND_ENDS messages. HANDS: a socket is its uinput. */
-enum { HOLD = 1, PANEL = 2, NO_WAYLAND = 4, DOUBLES = 8, SLOW = 16, SOUND = 32, HANDS = 64, LIMITED = 128 };
+enum { HOLD = 1, PANEL = 2, NO_WAYLAND = 4, DOUBLES = 8, SLOW = 16, SOUND = 32, HANDS = 64, LIMITED = 128, GAMEPAD = 256 };
 enum { ENCODE_MS = 400, SOUND_ENDS = 800, SOUND_FRAMES = 128 };
 enum hand { KEYBOARD, POINTER, MOUSE, HAND_COUNT };
 struct viewer {
     int fd, hold, panel, log_fd, acks; /* hold, panel: -1 without; acks: every frame is acknowledged at once */
     int limited;                       /* the encoder takes 640x480 at most */
+    int gamepad;                       /* offer gamepad in the hello */
     pid_t engine;
     struct base_deadline deadline;
     const char *failure;
@@ -1025,7 +1027,7 @@ struct viewer {
     uint32_t position;     /* where the next one does */
     struct view_screen_header *screen; /* the memory screen, and its eventfd */
     size_t screen_size;
-    int screen_event, hands, hand[HAND_COUNT]; /* hands: the socket that uinput is */
+    int screen_event, hands, hand[HAND_COUNT], pad; /* hands: the socket that uinput is */
     char runtime[PATH_MAX]; /* a directory of this case's: the sound service's name, and that socket */
 };
 
@@ -1207,9 +1209,10 @@ static int view_silent(struct viewer *v, const char *failure)
 
 #define DISPLAY(w, h, scale, fps) "\"pixelsWide\":" #w ",\"pixelsHigh\":" #h ",\"scale\":" #scale ",\"displayMaxFrameRate\":" #fps
 #define DISPLAY_CONFIG(w, h, scale, fps) "{\"type\":\"displayConfig\"," DISPLAY(w, h, scale, fps) "}"
-#define VIEW_HELLO(more, fps) "{\"type\":\"hello\",\"pv\":3,\"locachy\":1,\"frameAck\":true," more DISPLAY(320, 240, 1.0, fps) \
+#define VIEW_HELLO_INPUT(more, fps, input) "{\"type\":\"hello\",\"pv\":3,\"locachy\":1,\"frameAck\":true," more DISPLAY(320, 240, 1.0, fps) \
     ",\"videoCaps\":[{\"codec\":\"h264\"}],\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"touch\"," \
-    "\"capsLock\",\"screenState\",\"motion\"]}"
+    "\"capsLock\",\"screenState\",\"motion\"" input "]}"
+#define VIEW_HELLO(more, fps) VIEW_HELLO_INPUT(more, fps, "")
 #define RESIZABLE "\"displayConfig\":true,"
 #define WITH_SOUND "\"audio\":[\"flac\",\"" EXTDISPLAY_SOUND_FORMAT "\"],"
 
@@ -1226,8 +1229,8 @@ static int view_answered(struct viewer *v, int resizable, int sound)
     snprintf(expected, sizeof expected, most, v->limited ? "640" : "4096", v->limited ? "480" : "2304");
     if (view_expect(v, EXTDISPLAY_MSG_WELCOME, "the hello is not answered by a welcome first") < 0) return -1;
     if (v->c.input_caps != (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_CAPS_LOCK | EXTDISPLAY_INPUT_SCREEN_STATE |
-                            EXTDISPLAY_INPUT_MOTION))
-        return view_fail(v, "the welcome does not echo touch, capsLock, screenState and motion");
+                            EXTDISPLAY_INPUT_MOTION | (v->gamepad ? EXTDISPLAY_INPUT_GAMEPAD : 0)))
+        return view_fail(v, "the welcome's optional input capabilities do not match the hello");
     if ((memmem(v->data, v->size, "\"displayConfig\":true", 20) != NULL) != resizable ||
         (memmem(v->data, v->size, "\"maxEncode", 10) != NULL) != resizable)
         return view_fail(v, "the welcome's displayConfig is not what the hello asked for");
@@ -1244,7 +1247,8 @@ static int view_welcome(struct viewer *v, int resizable) { return view_answered(
 /* hello, and what answers it up to the first streamConfig: 60 of the output's 120 pictures for a 60 Hz viewer. */
 static int view_start(struct viewer *v)
 {
-    if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_welcome(v, 1) < 0) return -1;
+    const char *hello = v->gamepad ? VIEW_HELLO_INPUT(RESIZABLE, 60, ",\"gamepad\"") : VIEW_HELLO(RESIZABLE, 60);
+    if (view_say(v, hello) < 0 || view_welcome(v, 1) < 0) return -1;
     return view_config(v, 320, 240, 60, "the streamConfig is not 320x240 at min(viewer 60, output 120)");
 }
 
@@ -1376,6 +1380,14 @@ static int view_desktop(struct viewer *v, const char *failure)
 {
     if (view_expect(v, EXTDISPLAY_MSG_VIDEO, failure) < 0) return -1;
     return v->first >> 24 == 0xff && (v->first >> 16 & 255) == (v->first >> 8 & 255) && !(v->first & 255) ? 0 : view_fail(v, failure);
+}
+
+/* The next virtual input device on the shared mock listener. */
+static int mock_input(struct viewer *v, int *fd, const char *failure)
+{
+    if (wait_event(&v->deadline, v->hands, POLLIN) < 0 || (*fd = accept4(v->hands, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) < 0)
+        return view_fail(v, failure);
+    return 0;
 }
 
 /* Process 1 with a computer that is not locked, up to the engine's memory screen. */
@@ -1654,23 +1666,29 @@ static int front_case(struct viewer *v)
 struct did { unsigned type, code; int value; };
 
 /* The next report of a hand is this, and its end. */
-static int hand_did(struct viewer *v, enum hand hand, const struct did *want, size_t n, const char *failure)
+static int input_did(struct viewer *v, int fd, const struct did *want, size_t n, const char *failure)
 {
-    struct input_event got[8];
-    if (wait_event(&v->deadline, v->hand[hand], POLLIN) < 0 ||
-        base_packet_recv(v->hand[hand], got, sizeof got, NULL, 0, NULL, MSG_DONTWAIT) != (ssize_t)((n + 1) * sizeof *got))
+    struct input_event got[32];
+    if (n >= COUNT(got) || wait_event(&v->deadline, fd, POLLIN) < 0 ||
+        base_packet_recv(fd, got, sizeof got, NULL, 0, NULL, MSG_DONTWAIT) != (ssize_t)((n + 1) * sizeof *got))
         return view_fail(v, failure);
     for (size_t i = 0; i < n; i++)
         if (got[i].type != want[i].type || got[i].code != want[i].code || got[i].value != want[i].value) return view_fail(v, failure);
-    return got[n].type == EV_SYN && got[n].code == SYN_REPORT ? 0 : view_fail(v, failure);
+    return got[n].type == EV_SYN && got[n].code == SYN_REPORT && got[n].value == 0 ? 0 : view_fail(v, failure);
 }
-#define DID(v, hand, failure, ...) hand_did(v, hand, (const struct did[]){ __VA_ARGS__ }, \
-                                            COUNT(((const struct did[]){ __VA_ARGS__ })), failure)
+#define INPUT_DID(v, fd, failure, ...) input_did(v, fd, (const struct did[]){ __VA_ARGS__ }, \
+                                                COUNT(((const struct did[]){ __VA_ARGS__ })), failure)
+#define DID(v, which, failure, ...) INPUT_DID(v, (v)->hand[which], failure, __VA_ARGS__)
+
+static int view_sync(struct viewer *v)
+{
+    return view_say(v, "{\"type\":\"ping\",\"t\":1}") < 0 ? -1 : view_expect(v, EXTDISPLAY_MSG_PONG, "no pong");
+}
 
 /* Everything said so far has been read (a pong comes), and no hand has done anything. */
 static int hands_rest(struct viewer *v, const char *failure)
 {
-    if (view_say(v, "{\"type\":\"ping\",\"t\":1}") < 0 || view_expect(v, EXTDISPLAY_MSG_PONG, "no pong") < 0) return -1;
+    if (view_sync(v) < 0) return -1;
     for (int i = 0; i < HAND_COUNT; i++)
         if (poll(&(struct pollfd){ v->hand[i], POLLIN, 0 }, 1, 0) != 0) return view_fail(v, failure);
     return 0;
@@ -1694,8 +1712,7 @@ static int home_input_case(struct viewer *v)
         return view_fail(v, "cannot format input");
     if (view_start_held(v) < 0) return -1;
     for (int i = 0; i < HAND_COUNT; i++)
-        if (wait_event(&v->deadline, v->hands, POLLIN) < 0 || (v->hand[i] = accept4(v->hands, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) < 0)
-            return view_fail(v, "the engine makes no keyboard, pointer and mouse with the memory screen");
+        if (mock_input(v, &v->hand[i], "the engine makes no keyboard, pointer and mouse with the memory screen") < 0) return -1;
     if (key_say(v, KEY_A, 'a', 0, 1) < 0 || hands_rest(v, "input went somewhere before process 1 said what is in front") < 0 ||
         hold_say(v, "front host") < 0 || view_silent(v, "a frame before home was drawn") < 0) return -1;
     if (key_say(v, KEY_A, 'a', 0, 1) < 0 || DID(v, KEYBOARD, "a key is not pressed at home", { EV_KEY, KEY_A, 1 }) < 0 ||
@@ -1755,6 +1772,128 @@ static int home_input_case(struct viewer *v)
         view_say(v, press) < 0 ||
         DID(v, POINTER, "front lock did not take pointer input", { EV_KEY, BTN_LEFT, 1 }) < 0)
         return -1;
+    return view_close(v);
+}
+
+#define PAD_CONNECT "{\"type\":\"gamepad\",\"id\":3,\"connected\":true,\"rumble\":true}"
+#define PAD_DISCONNECT "{\"type\":\"gamepad\",\"id\":3,\"connected\":false}"
+#define PAD_CONNECT_QUIET "{\"type\":\"gamepad\",\"id\":3,\"connected\":true}"
+#define PAD_SINGLE "{\"type\":\"gamepadState\",\"id\":3,\"buttons\":1,\"lx\":-10,\"ly\":0,\"rx\":0,\"ry\":0,\"lt\":0,\"rt\":0,\"hx\":0,\"hy\":0}"
+#define PAD_STATE(buttons, lx, ly) "{\"type\":\"gamepadState\",\"id\":3,\"buttons\":" #buttons \
+    ",\"lx\":" #lx ",\"ly\":" #ly ",\"rx\":34,\"ry\":-567,\"lt\":88,\"rt\":32767,\"hx\":-1,\"hy\":1}"
+#define PAD_RUMBLE(strong, weak, duration) "{\"type\":\"gamepadRumble\",\"id\":3,\"strong\":" #strong \
+    ",\"weak\":" #weak ",\"duration\":" #duration "}"
+
+static int pad_rumble(struct viewer *v, const char *expected)
+{
+    const char *failure = "wrong or missing gamepadRumble";
+    if (view_expect(v, EXTDISPLAY_MSG_UNKNOWN, failure) < 0) return -1;
+    return v->size == strlen(expected) && !memcmp(v->data, expected, v->size) ? 0 : view_fail(v, failure);
+}
+
+static int pad_play(struct viewer *v, int value, const char *expected)
+{
+    const struct input_event ev = { .type = EV_FF, .code = 2, .value = value };
+    if (base_packet_send(v->pad, &ev, sizeof ev, NULL, 0, 0) < 0) return view_fail(v, "cannot send gamepad playback event");
+    return expected ? pad_rumble(v, expected) : 0;
+}
+
+static int pad_request(struct viewer *v, unsigned code, void *body, size_t size)
+{
+    const struct input_event ev = { .type = EV_UINPUT, .code = (uint16_t)code, .value = 7 };
+    /* The event and body are separate mock packets. A ping between them must
+     * be answered before the body is sent, even with an upload pending. */
+    if (base_packet_send(v->pad, &ev, sizeof ev, NULL, 0, 0) < 0 || view_sync(v) < 0 ||
+        base_packet_send(v->pad, body, size, NULL, 0, 0) < 0 || wait_event(&v->deadline, v->pad, POLLIN) < 0 ||
+        base_packet_recv(v->pad, body, size, NULL, 0, NULL, MSG_DONTWAIT) != (ssize_t)size)
+        return view_fail(v, "no answer to a force feedback request");
+    return 0;
+}
+
+static int pad_closed(struct viewer *v)
+{
+    char byte;
+    if (wait_event(&v->deadline, v->pad, POLLIN) < 0 || recv(v->pad, &byte, 1, MSG_DONTWAIT) != 0)
+        return view_fail(v, "the sender did not remove the virtual gamepad");
+    base_close(v->pad);
+    v->pad = -1;
+    return 0;
+}
+
+static int gamepad_case(struct viewer *v)
+{
+    if (view_start_held(v) < 0) return -1;
+    for (int i = 0; i < HAND_COUNT; i++)
+        if (mock_input(v, &v->hand[i], "no keyboard or pointer device before gamepad negotiation") < 0) return -1;
+    if (!v->gamepad) {
+        /* A bad state as well as a valid connect must be ignored without the capability. */
+        const char *const unasked[] = { PAD_CONNECT, PAD_STATE(2048, 0, 0) };
+        if (hold_say(v, "front desktop") < 0 || view_desktop(v, "no desktop") < 0 ||
+            view_send(v, unasked, COUNT(unasked)) < 0 || view_sync(v) < 0) return -1;
+        return poll(&(struct pollfd){ v->hands, POLLIN, 0 }, 1, 0) == 0 ? view_close(v) :
+            view_fail(v, "an unnegotiated virtual gamepad was made");
+    }
+    /* Connect with no front; state is ignored. Wait for a frame to know the
+     * desktop front has taken over before sending the first active state. */
+    if (view_say(v, PAD_CONNECT) < 0 || mock_input(v, &v->pad, "no gamepad before the front is known") < 0 ||
+        view_say(v, PAD_STATE(2047, -32768, 32767)) < 0 || view_sync(v) < 0 ||
+        poll(&(struct pollfd){ v->pad, POLLIN, 0 }, 1, 0) != 0)
+        return view_fail(v, "gamepad input did not wait for a front");
+    if (hold_say(v, "front desktop") < 0 || view_desktop(v, "no desktop") < 0 || view_say(v, PAD_STATE(2047, -32768, 32767)) < 0 ||
+        INPUT_DID(v, v->pad, "wrong initial gamepad report",
+                  { EV_KEY, BTN_A, 1 }, { EV_KEY, BTN_B, 1 }, { EV_KEY, BTN_X, 1 }, { EV_KEY, BTN_Y, 1 },
+                  { EV_KEY, BTN_TL, 1 }, { EV_KEY, BTN_TR, 1 }, { EV_KEY, BTN_SELECT, 1 }, { EV_KEY, BTN_START, 1 },
+                  { EV_KEY, BTN_MODE, 1 }, { EV_KEY, BTN_THUMBL, 1 }, { EV_KEY, BTN_THUMBR, 1 },
+                  { EV_ABS, ABS_X, -32768 }, { EV_ABS, ABS_Y, 32767 }, { EV_ABS, ABS_RX, 34 }, { EV_ABS, ABS_RY, -567 },
+                  { EV_ABS, ABS_Z, 88 }, { EV_ABS, ABS_RZ, 32767 }, { EV_ABS, ABS_HAT0X, -1 }, { EV_ABS, ABS_HAT0Y, 1 }) < 0)
+        return -1;
+    /* The duplicate adds nothing; the next report changes only one button and axis. */
+    const char *const delta[] = { PAD_STATE(2047, -32768, 32767), PAD_STATE(2046, -10, 32767) };
+    if (view_send(v, delta, COUNT(delta)) < 0 ||
+        INPUT_DID(v, v->pad, "an unchanged gamepad input was emitted", { EV_KEY, BTN_SOUTH, 0 }, { EV_ABS, ABS_X, -10 }) < 0)
+        return -1;
+    struct uinput_ff_upload up = { .request_id = 7, .effect = { .type = FF_RUMBLE, .id = 2, .replay.length = 20000,
+        .u.rumble = { .strong_magnitude = 40000, .weak_magnitude = 5000 } } };
+    if (pad_request(v, UI_FF_UPLOAD, &up, sizeof up) < 0 || up.request_id != 7 || up.retval != 0)
+        return view_fail(v, "a valid rumble effect was not accepted");
+    up.effect.type = FF_PERIODIC;
+    if (pad_request(v, UI_FF_UPLOAD, &up, sizeof up) < 0 || up.retval != -EINVAL)
+        return view_fail(v, "a non-rumble effect was accepted");
+    if (pad_play(v, 2, PAD_RUMBLE(40000, 5000, 40000)) < 0 || pad_play(v, 0, PAD_RUMBLE(0, 0, 0)) < 0 ||
+        pad_play(v, 4, PAD_RUMBLE(40000, 5000, 65535)) < 0 || view_say(v, EXTDISPLAY_CANCEL_JSON) < 0 ||
+        pad_rumble(v, PAD_RUMBLE(0, 0, 0)) < 0 ||
+        INPUT_DID(v, v->pad, "cancel did not neutralize the connected gamepad",
+                  { EV_KEY, BTN_B, 0 }, { EV_KEY, BTN_X, 0 }, { EV_KEY, BTN_Y, 0 }, { EV_KEY, BTN_TL, 0 },
+                  { EV_KEY, BTN_TR, 0 }, { EV_KEY, BTN_SELECT, 0 }, { EV_KEY, BTN_START, 0 }, { EV_KEY, BTN_MODE, 0 },
+                  { EV_KEY, BTN_THUMBL, 0 }, { EV_KEY, BTN_THUMBR, 0 }, { EV_ABS, ABS_X, 0 }, { EV_ABS, ABS_Y, 0 },
+                  { EV_ABS, ABS_RX, 0 }, { EV_ABS, ABS_RY, 0 }, { EV_ABS, ABS_Z, 0 }, { EV_ABS, ABS_RZ, 0 },
+                  { EV_ABS, ABS_HAT0X, 0 }, { EV_ABS, ABS_HAT0Y, 0 }) < 0) return -1;
+    struct uinput_ff_erase er = { .request_id = 7, .effect_id = 2 };
+    if (pad_play(v, 1, PAD_RUMBLE(40000, 5000, 20000)) < 0 || pad_request(v, UI_FF_ERASE, &er, sizeof er) < 0 ||
+        er.request_id != 7 || er.retval != 0 || pad_rumble(v, PAD_RUMBLE(0, 0, 0)) < 0)
+        return view_fail(v, "erasing a playing effect did not stop rumble");
+    if (pad_play(v, 1, NULL) < 0 || view_sync(v) < 0 || view_say(v, PAD_SINGLE) < 0 ||
+        INPUT_DID(v, v->pad, "no gamepad report after cancel", { EV_KEY, BTN_SOUTH, 1 }, { EV_ABS, ABS_X, -10 }) < 0 ||
+        view_say(v, PAD_CONNECT) < 0 ||
+        INPUT_DID(v, v->pad, "a repeated connect did not neutralize the same gamepad", { EV_KEY, BTN_SOUTH, 0 }, { EV_ABS, ABS_X, 0 }) < 0 ||
+        view_say(v, PAD_SINGLE) < 0 ||
+        INPUT_DID(v, v->pad, "no gamepad report after reconnect", { EV_KEY, BTN_SOUTH, 1 }, { EV_ABS, ABS_X, -10 }) < 0 ||
+        hold_say(v, "front none") < 0 || view_screen(v, 0, "the front went away without screenState off") < 0 ||
+        INPUT_DID(v, v->pad, "changing front did not neutralize the gamepad", { EV_KEY, BTN_SOUTH, 0 }, { EV_ABS, ABS_X, 0 }) < 0)
+        return -1;
+    if (view_say(v, PAD_SINGLE) < 0 || view_sync(v) < 0 || poll(&(struct pollfd){ v->pad, POLLIN, 0 }, 1, 0) != 0)
+        return view_fail(v, "gamepad input went through while the screen was off");
+    if (view_say(v, PAD_CONNECT_QUIET) < 0 || pad_closed(v) < 0 ||
+        mock_input(v, &v->pad, "changing rumble capability did not make a new device") < 0 ||
+        view_say(v, PAD_DISCONNECT) < 0 || pad_closed(v) < 0) return -1;
+    return view_close(v);
+}
+
+static int gamepad_missing_case(struct viewer *v)
+{
+    const char *const input[] = { PAD_CONNECT, PAD_SINGLE };
+    if (view_start(v) < 0 || view_screen(v, 1, "no screenState with a missing uinput node") < 0 ||
+        view_send(v, input, COUNT(input)) < 0 || view_sync(v) < 0) return -1;
     return view_close(v);
 }
 
@@ -1866,10 +2005,10 @@ static const struct {
     { "--stream: every displayConfig is answered in order by one streamConfig, then a keyframe of that size and none of "
       "the old; the frame window runs on across it; 60 pictures of a 120 Hz output for a 60 Hz viewer", NULL, sizes_case, 0, 0, NULL },
     { "--stream: Caps Lock toggled and answered; scrolling in Wayland's directions; motion and the eight mouse buttons, let go "
-      "at the end", "synthetic input: pointer=1 button=8 scroll=2 touch=0 key=0 cancel=0 motion=1 released=8\n"
+      "at the end", "synthetic input: pointer=1 button=8 scroll=2 touch=0 key=0 cancel=0 motion=1 gamepadState=0 released=8\n"
       "synthetic scroll: right=15 down=-27.5 steps right=1 down=-2\n", input_case, 0, 0, NULL },
     { "--stream: nothing before the lock state is known; locked it shows nothing, takes no input and lets go what was held",
-      "synthetic input: pointer=0 button=1 scroll=0 touch=0 key=1 cancel=0 motion=0 released=2\n", lock_case, HOLD, 0, NULL },
+      "synthetic input: pointer=0 button=1 scroll=0 touch=0 key=1 cancel=0 motion=0 gamepadState=0 released=2\n", lock_case, HOLD, 0, NULL },
     { "--stream: above 60 pictures a second, never above the agreed rate", NULL, rate_case, 0, 0, NULL },
     { "--stream: a displayConfig that was not negotiated ends the view with the reason",
       "Receiver sent displayConfig without negotiating it\n", unnegotiated_case, 0, 1, NULL },
@@ -1882,6 +2021,19 @@ static const struct {
     { "--stream: at home the input comes from this computer's own devices: keys, places, wheel and motion, Caps Lock by its "
       "light; let go when the front changes and at the lock; Ctrl+Alt+F2 stays away", NULL, home_input_case,
       HOLD | DOUBLES | HANDS, 0, NULL },
+    { "--stream: negotiated gamepad emits only changed input, releases on cancel and sends rumble back", NULL, gamepad_case,
+      HOLD | DOUBLES | HANDS | GAMEPAD, 0, NULL },
+    { "--stream: gamepad messages are ignored without negotiation", NULL, gamepad_case, HOLD | DOUBLES | HANDS, 0, NULL },
+    { "--stream: a missing uinput node does not end a gamepad viewer's stream", "Cannot make a gamepad here for the viewer (",
+      gamepad_missing_case, DOUBLES | GAMEPAD, 0, NULL },
+    { "--stream: refused: a gamepad past the last slot", "Malformed or unserviceable receiver frame\n", NULL, DOUBLES | GAMEPAD, 1,
+      "{\"type\":\"gamepad\",\"id\":4,\"connected\":true}" },
+    { "--stream: refused: a null gamepad rumble flag", "Malformed or unserviceable receiver frame\n", NULL, DOUBLES | GAMEPAD, 1,
+      "{\"type\":\"gamepad\",\"id\":3,\"connected\":true,\"rumble\":null}" },
+    { "--stream: refused: a gamepad button mask outside 11 bits", "Malformed or unserviceable receiver frame\n", NULL,
+      DOUBLES | GAMEPAD, 1, PAD_STATE(2048, 0, 0) },
+    { "--stream: refused: a non-integer gamepad axis", "Malformed or unserviceable receiver frame\n", NULL, DOUBLES | GAMEPAD, 1,
+      PAD_STATE(1, 0.0, 0) },
     { "--stream: a process 1 without screens for a view: the desktop is shown, and the log says so",
       "Process 1 takes no screen for this view (unknown command)", old_init_case, HOLD | DOUBLES, 0, NULL },
     { "--stream: while the encoder is busy everything else goes on, a new size too, and its next picture is the newest",
@@ -1919,7 +2071,8 @@ static int view_case(char *const binaries[2], size_t kind)
     char rate[16], log[8192] = "", path[PATH_MAX + 32];
     int status = -1, raw;
     int flags = view_cases[kind].flags;
-    struct viewer v = { .limited = flags & LIMITED, .hold = -1, .panel = -1, .screen_event = -1, .hands = -1, .hand = { -1, -1, -1 },
+    struct viewer v = { .limited = flags & LIMITED, .gamepad = flags & GAMEPAD, .hold = -1, .panel = -1,
+                        .screen_event = -1, .hands = -1, .hand = { -1, -1, -1 }, .pad = -1,
                         .log_fd = memfd_create("extdisplay-sender-test-log", MFD_CLOEXEC) };
     const char *tmpdir = getenv("TMPDIR");
     snprintf(v.runtime, sizeof v.runtime, "%s/extdisplay-view.XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
@@ -1984,6 +2137,7 @@ static int view_case(char *const binaries[2], size_t kind)
     close(v.log_fd);
     screen_drop(&v);
     base_close(v.hands);
+    base_close(v.pad);
     for (int i = 0; i < HAND_COUNT; i++) base_close(v.hand[i]);
     (void)base_remove_tree(v.runtime);
     if (v.failure) {
