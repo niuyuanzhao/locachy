@@ -28,14 +28,28 @@ cleanup() {
 }
 trap cleanup EXIT
 export PIPEWIRE_RUNTIME_DIR=$runtime
-mkdir -p "$runtime/cfg/pipewire/pipewire.conf.d"
-export XDG_CONFIG_HOME=$runtime/cfg
+cat >"$runtime/pipewire.conf" <<'EOF'
+context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = { support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-protocol-native args = { sockets = [ { name = "pipewire-0" } ] } }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-metadata }
+]
+EOF
+# Use a standalone config so host /etc/pipewire/pipewire.conf.d drop-ins cannot
+# require extra socket subdirectories inside this private runtime directory.
 mkfifo "$runtime/pw-ready"
 exec 7<>"$runtime/pw-ready"
-PIPEWIRE_NOTIFICATION_FD=7 pipewire >"$out/pipewire.log" 2>&1 8>&- &
+PIPEWIRE_NOTIFICATION_FD=7 pipewire -c "$runtime/pipewire.conf" >"$out/pipewire.log" 2>&1 8>&- &
 pw=$!
-IFS= read -r -t 10 -u 7 _ || { printf '%s\n' 'FAIL private pipewire socket did not appear' >&2; exit 1; }
+IFS= read -r -t 10 -u 7 _ || :
 exec 7>&-
+if ! kill -0 "$pw" 2>/dev/null || [ ! -S "$runtime/pipewire-0" ]; then
+    printf '%s\n' 'FAIL private pipewire socket did not appear' >&2
+    exit 1
+fi
 labwc -C "$runtime" -c "$runtime/rc.xml" -s 'sh -c '\''printf "%s\n" "$WAYLAND_DISPLAY" >"$XDG_RUNTIME_DIR/ready"'\''' \
     >"$out/compositor.log" 2>&1 8>&- &
 comp=$!
