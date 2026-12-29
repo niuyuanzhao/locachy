@@ -1996,6 +1996,35 @@ static int sound_case(struct viewer *v)
     return v->sounds != before ? view_close(v) : view_fail(v, "no sound after its service came back");
 }
 
+static int pointer_lock_caps_case(struct viewer *v)
+{
+    /* pointerLock is echoed only when offered together with motion. */
+    const char *const with_motion = VIEW_HELLO_INPUT(RESIZABLE, 60, ",\"pointerLock\"");
+    if (view_say(v, with_motion) < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_WELCOME, "no welcome for pointerLock+motion") < 0) return -1;
+    if (!(v->c.input_caps & EXTDISPLAY_INPUT_POINTER_LOCK) || !(v->c.input_caps & EXTDISPLAY_INPUT_MOTION))
+        return view_fail(v, "welcome did not echo pointerLock with motion");
+    if (view_caps(v, 0, "no initial Caps Lock") < 0 ||
+        view_config(v, 320, 240, 60, "no streamConfig") < 0 ||
+        view_screen(v, 1, "no screenState") < 0) return -1;
+    return view_close(v);
+}
+
+static int pointer_lock_no_motion_case(struct viewer *v)
+{
+    const char *const without_motion = "{\"type\":\"hello\",\"pv\":3,\"locachy\":1,\"frameAck\":true," RESIZABLE
+        DISPLAY(320, 240, 1.0, 60) ",\"videoCaps\":[{\"codec\":\"h264\"}],"
+        "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"capsLock\",\"screenState\",\"pointerLock\"]}";
+    if (view_say(v, without_motion) < 0 ||
+        view_expect(v, EXTDISPLAY_MSG_WELCOME, "no welcome for pointerLock without motion") < 0) return -1;
+    if (v->c.input_caps & (EXTDISPLAY_INPUT_POINTER_LOCK | EXTDISPLAY_INPUT_MOTION))
+        return view_fail(v, "welcome echoed pointerLock without motion");
+    if (view_caps(v, 0, "no initial Caps Lock") < 0 ||
+        view_config(v, 320, 240, 60, "no streamConfig") < 0 ||
+        view_screen(v, 1, "no screenState") < 0) return -1;
+    return view_close(v);
+}
+
 static const struct {
     const char *description, *log;
     int (*run)(struct viewer *);
@@ -2007,6 +2036,8 @@ static const struct {
     { "--stream: Caps Lock toggled and answered; scrolling in Wayland's directions; motion and the eight mouse buttons, let go "
       "at the end", "synthetic input: pointer=1 button=8 scroll=2 touch=0 key=0 cancel=0 motion=1 gamepadState=0 released=8\n"
       "synthetic scroll: right=15 down=-27.5 steps right=1 down=-2\n", input_case, 0, 0, NULL },
+    { "--stream: pointerLock is negotiated when offered with motion", NULL, pointer_lock_caps_case, DOUBLES, 0, NULL },
+    { "--stream: pointerLock is withheld when motion is not offered", NULL, pointer_lock_no_motion_case, DOUBLES, 0, NULL },
     { "--stream: nothing before the lock state is known; locked it shows nothing, takes no input and lets go what was held",
       "synthetic input: pointer=0 button=1 scroll=0 touch=0 key=1 cancel=0 motion=0 gamepadState=0 released=2\n", lock_case, HOLD, 0, NULL },
     { "--stream: above 60 pictures a second, never above the agreed rate", NULL, rate_case, 0, 0, NULL },

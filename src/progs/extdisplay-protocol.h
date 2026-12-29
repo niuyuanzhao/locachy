@@ -67,12 +67,14 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_CAP_SCREEN_STATE_NAME "screenState"
 #define EXTDISPLAY_CAP_MOTION_NAME "motion" /* {"type":"motion","dx":..,"dy":..}: relative, in stream pixels */
 #define EXTDISPLAY_CAP_GAMEPAD_NAME "gamepad"
+#define EXTDISPLAY_CAP_POINTER_LOCK_NAME "pointerLock" /* {"type":"pointerLock","locked":bool}: sender -> viewer */
 #define EXTDISPLAY_INPUT_TOUCH        (1u << 0)
 #define EXTDISPLAY_INPUT_TABLET       (1u << 1)
 #define EXTDISPLAY_INPUT_CAPS_LOCK    (1u << 2)
 #define EXTDISPLAY_INPUT_SCREEN_STATE (1u << 3)
 #define EXTDISPLAY_INPUT_MOTION       (1u << 4) /* only a sender takes it: never in a receiver's offer here */
 #define EXTDISPLAY_INPUT_GAMEPAD      (1u << 5) /* viewer only */
+#define EXTDISPLAY_INPUT_POINTER_LOCK (1u << 6) /* viewer only, paired with motion */
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
                               EXTDISPLAY_INPUT_SCREEN_STATE)
 #define EXTDISPLAY_GAMEPADS_MAX 4u
@@ -116,7 +118,7 @@ enum extdisplay_codec { EXTDISPLAY_CODEC_NONE, EXTDISPLAY_CODEC_H264, EXTDISPLAY
 enum extdisplay_message { EXTDISPLAY_MSG_UNKNOWN, EXTDISPLAY_MSG_WELCOME, EXTDISPLAY_MSG_CONFIG,
                    EXTDISPLAY_MSG_PING, EXTDISPLAY_MSG_PONG, EXTDISPLAY_MSG_CLOSING, EXTDISPLAY_MSG_VIDEO,
                    EXTDISPLAY_MSG_CAPS_LOCK_STATE, EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE, EXTDISPLAY_MSG_SCREEN_STATE,
-                   EXTDISPLAY_MSG_RELEASE, EXTDISPLAY_MSG_FRAME_SHOWN };
+                   EXTDISPLAY_MSG_POINTER_LOCK, EXTDISPLAY_MSG_RELEASE, EXTDISPLAY_MSG_FRAME_SHOWN };
 struct extdisplay_control {
     enum extdisplay_message type;
     enum extdisplay_codec codec;
@@ -124,6 +126,7 @@ struct extdisplay_control {
     uint32_t input_caps; /* welcome and hello: EXTDISPLAY_INPUT_* bitmask */
     int caps_lock;      /* EXTDISPLAY_MSG_CAPS_LOCK_STATE: 0 or 1 */
     int screen_on;      /* EXTDISPLAY_MSG_SCREEN_STATE: 0 or 1 */
+    int pointer_locked; /* EXTDISPLAY_MSG_POINTER_LOCK: 0 or 1 */
     int64_t timestamp;
     size_t video_offset; /* EXTDISPLAY_MSG_VIDEO: the first start code, after any prefix */
 };

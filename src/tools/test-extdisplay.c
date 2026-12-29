@@ -64,6 +64,15 @@ static void protocol(void)
     CHECK(parse("{\"type\":\"screenState\",\"caps\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"screenState\",\"on\":true,\"locked\":true}", &c) < 0);
     CHECK(parse("{\"type\":\"screenState\"}", &c) < 0);
+    /* Remote pointer lock: negotiated with motion; exact {"type","locked"} boolean. */
+    CHECK(parse("{\"type\":\"welcome\",\"locachy\":1,\"extended\":true,\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"motion\",\"pointerLock\"]}", &c) == 0 &&
+          c.input_caps == (EXTDISPLAY_INPUT_MOTION | EXTDISPLAY_INPUT_POINTER_LOCK));
+    CHECK(parse("{\"type\":\"pointerLock\",\"locked\":true}", &c) == 0 && c.type == EXTDISPLAY_MSG_POINTER_LOCK && c.pointer_locked == 1);
+    CHECK(parse("{\"type\":\"pointerLock\",\"locked\":false}", &c) == 0 && c.type == EXTDISPLAY_MSG_POINTER_LOCK && c.pointer_locked == 0);
+    CHECK(parse("{\"type\":\"pointerLock\",\"locked\":1}", &c) < 0);
+    CHECK(parse("{\"type\":\"pointerLock\",\"on\":true}", &c) < 0);
+    CHECK(parse("{\"type\":\"pointerLock\",\"locked\":true,\"extra\":1}", &c) < 0);
+    CHECK(parse("{\"type\":\"pointerLock\"}", &c) < 0);
     CHECK(parse("{\"type\":\"release\"}", &c) == 0 && c.type == EXTDISPLAY_MSG_RELEASE);
     CHECK(parse("{ \"type\": \"release\" }", &c) == 0 && c.type == EXTDISPLAY_MSG_RELEASE);
     CHECK(parse("{\"type\":\"release\",\"slot\":0}", &c) < 0);

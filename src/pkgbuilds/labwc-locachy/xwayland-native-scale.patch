@@ -184,6 +184,21 @@ index ab994d2..c2bd30b 100644
  
  		preprocess_cursor_motion(seat, event->pointer,
  			event->time_msec, event->delta_x, event->delta_y);
+@@ -1236,10 +1252,13 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
+ 	if (cursor_locked(seat, event->pointer)) {
+ 		double rdx, rdy;
+ 		if (locachy_vout_locked_abs_delta(event->pointer, lx, ly, &rdx, &rdy)) {
++			double rscale = locachy_xscale_is_xwayland_surface(
++				seat->wlr_seat->pointer_state.focused_surface)
++				? locachy_xscale_factor() : 1.0;
+ 			wlr_relative_pointer_manager_v1_send_relative_motion(
+ 				server.relative_pointer_manager,
+ 				seat->wlr_seat, (uint64_t)event->time_msec * 1000,
+-				rdx, rdy, rdx, rdy);
++				rdx * rscale, rdy * rscale, rdx, rdy);
+ 		}
+ 		return;
+ 	}
 @@ -1784,10 +1800,13 @@ cursor_emulate_move(struct seat *seat, struct wlr_input_device *device,
  		return;
  	}

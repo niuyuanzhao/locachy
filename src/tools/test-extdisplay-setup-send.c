@@ -34,6 +34,8 @@
 #define textsel_put test_textsel_put
 #define textsel_put_fit test_textsel_put_fit
 #define textsel_draw test_textsel_draw
+#define ui_button test_ui_button
+#define ui_button_colored test_ui_button_colored
 #define base_session_hold test_session_hold
 #define keys_fds test_keys_fds
 #include "../progs/extdisplay-setup.c"
@@ -78,6 +80,20 @@ static int millihz;
 int test_screen_mode_millihz(void) { return millihz; }
 void test_textsel_frame(void) {}
 void test_textsel_draw(uint32_t fg, uint32_t bg) { (void)fg; (void)bg; }
+int test_ui_button_colored(int col, int row, const char *label, int id, uint32_t fg, uint32_t bg)
+{
+    int n = ui_cells(label) + 2;
+    if (col + n > screen_width) { outside = 1; return col; }
+    char buf[512];
+    snprintf(buf, sizeof buf, "[%s]", label);
+    test_screen_text(col, row, buf, fg, bg);
+    ui_hit(col, row, n, 1, id);
+    return col + n + 1;
+}
+int test_ui_button(int col, int row, const char *label, int id)
+{
+    return test_ui_button_colored(col, row, label, id, FG, PANEL);
+}
 static int held = -1;
 int test_session_hold(enum base_hold hold) { held = (int)hold; return 0; }
 static int keyboards = 1; /* 0: they are in the view */
@@ -425,13 +441,14 @@ static void panel(void)
         screen_height = screens[i].rows;
         screen_width = screens[i].cols;
         CHECK(drawn("Stop sending and quit?") && also("Office shows this computer's screen. Quitting ends that.") &&
-              also("Y: yes   N: no") && !outside);
+              also("[Y: yes]") && also("[N: no]") && !outside);
     }
     const char *long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     snprintf(setup.candidates[1].name, sizeof setup.candidates[1].name, "%s", long_name);
     screen_height = 22;
     screen_width = 71;
-    CHECK(drawn(long_name) && also("shows this computer's screen. Quitting ends that.") && also("Y: yes   N: no") && !outside);
+    CHECK(drawn(long_name) && also("shows this computer's screen. Quitting ends that.") &&
+          also("[Y: yes]") && also("[N: no]") && !outside);
     snprintf(setup.candidates[1].name, sizeof setup.candidates[1].name, "Office");
     screen_height = 40;
     screen_width = 120;
@@ -449,21 +466,22 @@ static void panel(void)
         screen_height = screens[i].rows;
         screen_width = screens[i].cols;
         CHECK(drawn("> Office  network · shows this screen") && also("  Quiet  network") && also("Old  not connected") &&
-              also("Delay") && also("Also listening on the local network.") && also("Ctrl+Q quit") && !outside);
+              also("Delay") && also("Also listening on the local network.") && also("[Ctrl+Q: quit]") && !outside);
     }
-    CHECK(also("The keyboard and mouse work here.") && also("Enter to that screen"));
+    CHECK(also("The keyboard and mouse work here.") && also("[Enter: to that screen]"));
     keyboards = 0;
-    CHECK(drawn("The keyboard and mouse work there.") && also("Super+Esc at home there: back to this panel") && !also("Enter to"));
+    CHECK(drawn("The keyboard and mouse work there.") && also("Super+Esc at home there: back to this panel") &&
+          also("[P: pair]") && also("[Ctrl+Q: quit]") && !also("Enter: to"));
     keyboards = 1;
     if (e) e->locked = 1;
     CHECK(drawn("Office waits for this screen: this computer is locked."));
     setup.trust = (struct extdisplay_trust){ .kind = TRUST_CODE, .state = TRUST_CONFIRM, .slot = -1, .name = "Lab" };
-    CHECK(drawn("Pair with Lab? Enter: pair   Esc: refuse") && !also("Delay"));
+    CHECK(drawn("Pair with Lab? Enter: pair   Esc: refuse") && also("[Enter: pair]") && also("[Esc: refuse]") && !also("Delay"));
     setup.trust = (struct extdisplay_trust){ .slot = -1 };
 
     /* The picture goes to another one, whose engine tells nothing: the view is there all the same. */
     selected_host = 2;
-    CHECK(drawn("> Quiet  network") && also("Enter show it there"));
+    CHECK(drawn("> Quiet  network") && also("[Enter: show it there]"));
     CHECK(extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CHOOSE, 2) == 0 && !strcmp(request(sv[1]), "choose 2"));
     CHECK(broker_says(sv[1], "viewer-ended 1 replaced") == BROKER_REDRAW && !viewing() && held == BASE_HOLD_BACKGROUND);
     CHECK(drawn("Disconnected: The picture went to another computer."));
@@ -540,6 +558,117 @@ static void refresh_rate(void)
     }
 }
 
+/* Find a registered hit target and deliver a touch/left click through the setup input path.
+ * Returns the resolved key_action (ACT_QUIT when confirmed) or -1 if the hit is absent. */
+static int tap_hit(int hit_id, int clicks)
+{
+    int col = -1, row = -1;
+    for (int r = 0; r < screen_height && col < 0; r++)
+        for (int c = 0; c < screen_width; c++)
+            if (ui_hit_at(c, r) == hit_id) { col = c; row = r; break; }
+    if (col < 0) return -1;
+    struct pointer_event ev = { .col = col, .row = row, .button = BTN_LEFT, .pressed = 1, .clicks = clicks };
+    int key = 0, mods = 0, pressed = 0;
+    (void)setup_pointer(&ev, &key, &mods, &pressed);
+    if (pressed && auto_state.countdown.slot >= 0) {
+        selected_host = auto_state.countdown.slot;
+        auto_state.countdown_stopped = 1;
+        auto_state.countdown = (struct extdisplay_choice){ .slot = -1 };
+    }
+    int broken = setup.state == EXTDISPLAY_SETUP_BROKEN;
+    int act = broken || quit_viewer ? key_action(key, mods) : key_list_action(key, mods);
+    int plain = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR));
+    int asking = quit_viewer != NULL;
+    act = quit_action(act, key, plain);
+    if (act != ACT_QUIT) (void)setup_handle_key(key, act, plain, broken, asking);
+    return act;
+}
+
+/* Tablet / touch interaction without a keyboard: every action button, list tap,
+ * pairing/remember confirmation, and quit confirmation works by touch alone. */
+static void tablet_touch(void)
+{
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    way = &ways[1];
+    keyboards = 0;
+    diagnostics = 0;
+    quit_viewer = NULL;
+    notice = (struct session_notice){0};
+    extdisplay_setup_init(&setup, sv[0]);
+    extdisplay_auto_init(&auto_state);
+    extdisplay_views_init(&sending.views);
+    setup.lan_wired = auto_state.paired_only = 1;
+    sending.installed = 1;
+    sending.on = 0;
+    send_follow();
+    CHECK(!strcmp(request(sv[1]), "send now"));
+    CHECK(extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_LAN_START, -1) == 0 && !strcmp(request(sv[1]), "lan start wired"));
+    screen_height = 53;
+    screen_width = 66; /* narrow portrait tablet */
+
+    CHECK(broker_says(sv[1], "lan listening eth0") == BROKER_REDRAW);
+    CHECK(broker_says(sv[1], "candidate 1 lan " HOST_A " Office") == BROKER_REDRAW);
+    CHECK(broker_says(sv[1], "candidate 2 lan " HOST_B " Quiet") == BROKER_REDRAW);
+    /* Start countdown toward slot 1, then tap slot 2: stops countdown without snapping back to slot 1. */
+    auto_state.countdown = (struct extdisplay_choice){ .slot = 1, .deadline = 100 };
+    selected_host = 1;
+    CHECK(drawn("> Office") && !outside);
+    CHECK(tap_hit(HIT_LIST + 1, 1) >= 0 && auto_state.countdown.slot == -1 && auto_state.countdown_stopped &&
+          selected_host == 2 && !*request(sv[1]));
+    /* Tapping the already-selected row connects immediately without requiring double-tap or keyboard. */
+    CHECK(drawn("> Quiet") && !outside);
+    CHECK(tap_hit(HIT_LIST + 1, 1) >= 0 && !strcmp(request(sv[1]), "choose 2"));
+
+    /* Live view on a keyboardless tablet: buttons stay clickable, including Pair, Details, Quit, and Y/N. */
+    int host = viewer_line(sv[1], 2, "Quiet");
+    CHECK(host >= 0 && broker_says(sv[1], NULL) == BROKER_REDRAW && says(host, "ok Quiet") && viewing());
+    CHECK(drawn("[P: pair]") && also("[F2: details]") && also("[Ctrl+Q: quit]") && !outside);
+    CHECK(tap_hit(HIT_DETAILS, 1) >= 0 && diagnostics == 1);
+    CHECK(drawn("[F2: details]") && tap_hit(HIT_DETAILS, 1) >= 0 && diagnostics == 0);
+    CHECK(drawn("[P: pair]") && tap_hit(HIT_PAIR, 1) >= 0 && !strcmp(request(sv[1]), "pair open"));
+
+    /* Pairing confirmation and refusal by tap. */
+    setup.trust = (struct extdisplay_trust){ .kind = TRUST_CODE, .state = TRUST_CONFIRM, .slot = -1, .name = "Lab" };
+    CHECK(drawn("[Enter: pair]") && also("[Esc: refuse]") && !outside);
+    CHECK(tap_hit(HIT_ENTER, 1) >= 0 && !strcmp(request(sv[1]), "pair accept"));
+    setup.trust = (struct extdisplay_trust){ .kind = TRUST_CODE, .state = TRUST_CONFIRM, .slot = -1, .name = "Lab" };
+    CHECK(drawn("[Esc: refuse]") && tap_hit(HIT_ESC, 1) >= 0 && !strcmp(request(sv[1]), "pair decline"));
+    setup.trust = (struct extdisplay_trust){ .slot = -1 };
+
+    /* Quit confirmation by tap: Quit -> No stays, Quit -> Yes returns ACT_QUIT. */
+    CHECK(drawn("[Ctrl+Q: quit]") && tap_hit(HIT_QUIT, 1) == ACT_NONE && quit_viewer != NULL);
+    CHECK(drawn("[Y: yes]") && also("[N: no]") && !outside);
+    CHECK(tap_hit(HIT_NO, 1) == ACT_NONE && quit_viewer == NULL);
+    CHECK(drawn("[Ctrl+Q: quit]") && tap_hit(HIT_QUIT, 1) == ACT_NONE && quit_viewer != NULL);
+    CHECK(drawn("[Y: yes]") && tap_hit(HIT_YES, 1) == ACT_QUIT && quit_viewer == NULL);
+
+    /* Unpaired cable host in Send screen: tapping Remember and Confirm works without a keyboard. */
+    CHECK(broker_says(sv[1], "viewer-ended 2 peer-closed") == BROKER_REDRAW);
+    close(host);
+    CHECK(left(&sending.views, 0));
+    notice = (struct session_notice){0};
+    setup.cable_ready = 1;
+    CHECK(broker_says(sv[1], "candidate 3 cable session") == BROKER_REDRAW);
+    selected_host = 3;
+    CHECK(drawn("[R: remember]") && !outside);
+    CHECK(tap_hit(HIT_REMEMBER, 1) >= 0 && !strcmp(request(sv[1]), "remember 3"));
+    setup.trust = (struct extdisplay_trust){ .kind = TRUST_CABLE, .state = TRUST_CONFIRM, .slot = 3, .name = "Mac" };
+    CHECK(drawn("[Enter: remember]") && also("[Esc: don't]") && !outside);
+    CHECK(tap_hit(HIT_ENTER, 1) >= 0 && !strcmp(request(sv[1]), "remember accept 3"));
+    setup.trust = (struct extdisplay_trust){ .slot = -1 };
+
+    extdisplay_views_close(&sending.views);
+    free(auto_state.excluded);
+    auto_state.excluded = NULL;
+    way = ways;
+    keyboards = 1;
+    screen_height = 40;
+    screen_width = 120;
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 7 && !strcmp(argv[1], "--stream")) return engine(argv);
@@ -551,8 +680,9 @@ int main(int argc, char **argv)
     frontend();
     back_from_home();
     panel();
+    tablet_touch();
     refresh_rate();
-    printf("%s: this screen on paired computers: engines, the setup screen's option, the panel of --send, the hello's refresh rate\n",
+    printf("%s: this screen on paired computers: engines, the setup screen's option, the panel of --send, tablet touch, the hello's refresh rate\n",
            failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

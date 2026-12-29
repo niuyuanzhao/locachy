@@ -36,15 +36,20 @@
 #include <wlr/backend/session.h>
 #endif
 #include <wlr/interfaces/wlr_output.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_output_management_v1.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
 #include <wlr/util/log.h>
 #include "common/macros.h"
 #include "labwc.h"
 #include "output.h"
 #include "output-virtual.h"
+#include "view.h"
 
 #define VOUT_CLIENT_TIMEOUT_MS 1000
 #define NS_PER_S 1000000000LL
@@ -57,6 +62,8 @@ static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static struct vout {
 	struct wlr_output *output; /* NULL: a free slot */
 	bool only;
+	bool watch_pointer;  /* holder asked for pointer-lock state updates */
+	bool pointer_locked; /* last state sent to this holder */
 	int holder; /* the connection it lasts as long as; -1: until "remove" */
 	int clock_fd;
 	bool ticking; /* the clock is asking for a frame now */
@@ -66,6 +73,13 @@ static struct vout {
 	struct wl_event_source *held, *clock;
 	struct wl_listener destroy, commit, present;
 } outputs[8];
+
+static struct wl_listener pointer_focus;
+static struct {
+	bool valid;
+	const struct wlr_pointer *pointer;
+	double lx, ly;
+} locked_abs;
 
 static struct vout_client {
 	int fd;
@@ -496,14 +510,106 @@ on_vout_present(struct wl_listener *present, void *data)
 	event->refresh = 1000 * NS_PER_S / vout_refresh(vout);
 }
 
+static struct wlr_output *
+locked_constraint_output(void)
+{
+	struct seat *seat = &server.seat;
+	struct wlr_pointer_constraint_v1 *c = seat->current_constraint;
+	if (!c || c->type != WLR_POINTER_CONSTRAINT_V1_LOCKED || !seat->wlr_seat
+			|| c->surface != seat->wlr_seat->pointer_state.focused_surface) {
+		return NULL;
+	}
+	struct wlr_output *out = seat->cursor
+		? wlr_output_layout_output_at(server.output_layout, seat->cursor->x, seat->cursor->y)
+		: NULL;
+	if (out) {
+		return out;
+	}
+	if (server.active_view && server.active_view->surface == c->surface
+			&& server.active_view->output) {
+		return server.active_view->output->wlr_output;
+	}
+	if (seat->focused_layer && seat->focused_layer->surface == c->surface) {
+		return seat->focused_layer->output;
+	}
+	return NULL;
+}
+
+static void
+vout_notify_pointer_lock(struct vout *vout, bool locked)
+{
+	if (!vout->watch_pointer || vout->holder < 0 || vout->pointer_locked == locked) {
+		return;
+	}
+	const char *msg = locked ? "pointer locked" : "pointer unlocked";
+	size_t len = strlen(msg);
+	if (send(vout->holder, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len) {
+		vout->pointer_locked = locked;
+	}
+}
+
+void
+locachy_vout_pointer_lock_changed(void)
+{
+	locked_abs.valid = false;
+	struct wlr_output *locked = locked_constraint_output();
+	for (size_t i = 0; i < ARRAY_SIZE(outputs); ++i) {
+		if (outputs[i].output && outputs[i].watch_pointer) {
+			vout_notify_pointer_lock(&outputs[i], outputs[i].output == locked);
+		}
+	}
+}
+
+bool
+locachy_vout_locked_abs_delta(const struct wlr_pointer *pointer, double lx, double ly, double *dx, double *dy)
+{
+	if (!locked_abs.valid || locked_abs.pointer != pointer) {
+		locked_abs.valid = true;
+		locked_abs.pointer = pointer;
+		locked_abs.lx = lx;
+		locked_abs.ly = ly;
+		return false;
+	}
+	*dx = lx - locked_abs.lx;
+	*dy = ly - locked_abs.ly;
+	locked_abs.lx = lx;
+	locked_abs.ly = ly;
+	return *dx != 0 || *dy != 0;
+}
+
+void
+locachy_vout_locked_abs_reset(void)
+{
+	locked_abs.valid = false;
+}
+
+static void
+on_pointer_focus(struct wl_listener *focus, void *data)
+{
+	(void)focus;
+	(void)data;
+	locachy_vout_pointer_lock_changed();
+}
+
 static int
 on_vout_holder(int fd, uint32_t mask, void *data)
 {
 	struct vout *vout = data;
-	char byte;
-	ssize_t len = recv(fd, &byte, sizeof byte, MSG_DONTWAIT);
-	if (len > 0 || (len < 0 && (errno == EAGAIN || errno == EINTR)
-			&& !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)))) {
+	char request[32];
+	ssize_t len = recv(fd, request, sizeof request - 1, MSG_DONTWAIT | MSG_TRUNC);
+	if (len > 0) {
+		if ((size_t)len < sizeof request && !memchr(request, '\0', (size_t)len)) {
+			request[len] = '\0';
+			if (!strcmp(request, "watch pointer")) {
+				vout->watch_pointer = true;
+				vout->pointer_locked = false;
+				vout_notify_pointer_lock(vout, locked_constraint_output() == vout->output);
+			}
+		}
+		return 0;
+	}
+	if (len < 0 && (errno == EAGAIN || errno == EINTR)
+			&& !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
 		return 0;
 	}
 	wlr_output_destroy(vout->output);
@@ -533,6 +639,7 @@ on_vout_destroy(struct wl_listener *destroy, void *data)
 	}
 	bool only = vout->only;
 	*vout = (struct vout){ 0 };
+	locked_abs.valid = false;
 	if (only && server.backend) {
 		queue_screens_restore();
 	}
@@ -757,6 +864,10 @@ locachy_vout_init(struct wl_event_loop *loop)
 	event_loop = loop;
 	listener_source = wl_event_loop_add_fd(loop, listener, WL_EVENT_READABLE, on_vout_accept, NULL);
 	if (listener_source) {
+		if (server.seat.wlr_seat) {
+			pointer_focus.notify = on_pointer_focus;
+			wl_signal_add(&server.seat.wlr_seat->pointer_state.events.focus_change, &pointer_focus);
+		}
 #if WLR_HAS_SESSION
 		if (server.session) {
 			session_active.notify = on_session_active;
@@ -775,6 +886,11 @@ fail:
 void
 locachy_vout_finish(void)
 {
+	if (pointer_focus.notify) {
+		wl_list_remove(&pointer_focus.link);
+		pointer_focus = (struct wl_listener){ 0 };
+	}
+	locked_abs.valid = false;
 #if WLR_HAS_SESSION
 	if (session_active.notify) {
 		on_session_destroy(&session_destroy, NULL);

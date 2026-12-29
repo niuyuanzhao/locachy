@@ -20,20 +20,20 @@
  #include "menu/menu.h"
 @@ -867,6 +868,7 @@
  	server.tablet_manager = wlr_tablet_v2_create(server.wl_display);
- 
+
  	layers_init();
 +	locachy_vout_init(server.wl_event_loop);
- 
+
  	/* These get cleaned up automatically on display destroy */
  	struct wlr_xdg_foreign_registry *registry =
 @@ -928,6 +930,7 @@
  	wl_event_source_remove(server.sigchld_source);
- 
+
  	locachy_drop_finish();
 +	locachy_vout_finish();
  	locachy_clipboard_finish();
  	wl_display_destroy_clients(server.wl_display);
- 
+
 --- a/src/seat.c
 +++ b/src/seat.c
 @@ -1,6 +1,8 @@
@@ -58,16 +58,16 @@
 --- a/include/output.h
 +++ b/include/output.h
 @@ -7,6 +7,8 @@
- 
+
  #define LAB_NR_LAYERS (4)
- 
+
 +struct wlr_output_configuration_v1;
 +
  struct output {
  	struct wl_list link; /* server.outputs */
  	struct wlr_output *wlr_output;
 @@ -44,6 +46,7 @@
- 
+
  void output_init(void);
  void output_finish(void);
 +bool output_apply_configuration(struct wlr_output_configuration_v1 *config);
@@ -99,13 +99,13 @@
 +	if (!locachy_vout_frame_due(output->wlr_output)) {
 +		return;
 +	}
- 
+
  	struct wlr_scene_output *scene_output = output->scene_output;
  	struct wlr_output_state *pending = &output->pending;
 @@ -281,6 +287,8 @@
  	wlr_scene_output_send_frame_done(output->scene_output, &now);
  }
- 
+
 +static struct wlr_output_configuration_v1 *create_output_config(void);
 +
  static void
@@ -116,7 +116,7 @@
  	 */
  	output->wlr_output->data = NULL;
 +	locachy_vout_output_destroy(output->wlr_output);
- 
+
  	/*
 +	 * Its head has ended for the clients of the output management. If it was
 +	 * switched off, no layout changes with it, and they would wait for the
@@ -134,7 +134,7 @@
 @@ -633,6 +652,10 @@
  	 */
  	struct wlr_output *wlr_output = data;
- 
+
 +	if (wlr_output_is_drm(wlr_output) && !locachy_vout_master(wlr_output)) {
 +		return;
 +	}
@@ -151,11 +151,11 @@
 +	if (!locachy_vout_configure(wlr_output, auto_enable) && auto_enable) {
  		configure_new_output(output);
  	}
- 
+
 @@ -1001,14 +1025,11 @@
  	wlr_output_configuration_v1_destroy(config);
  }
- 
+
 -static void
 -handle_output_manager_apply(struct wl_listener *listener, void *data)
 +bool
@@ -171,13 +171,14 @@
  		wlr_output_configuration_v1_send_succeeded(config);
  	} else {
  		wlr_output_configuration_v1_send_failed(config);
-@@ -1023,8 +1044,15 @@
+@@ -1023,8 +1044,16 @@
  	/* Re-set cursor image in case scale changed */
  	cursor_update_focus();
  	cursor_update_image(&server.seat);
++	locachy_vout_pointer_lock_changed();
 +	return applied;
  }
- 
+
 +static void
 +handle_output_manager_apply(struct wl_listener *listener, void *data)
 +{
@@ -197,3 +198,56 @@
  			return;
  		}
  		wlr_output_state_set_enabled(&output->pending, true);
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -32,6 +32,7 @@
+ #include "locachy-clipboard.h"
+ #include "locachy-drop.h"
+ #include "layers.h"
++#include "locachy-vout.h"
+ #include "menu/menu.h"
+ #include "output.h"
+ #include "resistance.h"
+@@ -837,6 +838,7 @@
+ 		}
+ 		wl_list_init(&seat->constraint_commit.link);
+ 		seat->current_constraint = NULL;
++		locachy_vout_pointer_lock_changed();
+ 	}
+
+ 	free(constraint);
+@@ -876,13 +878,15 @@
+
+ 	if (!constraint) {
+ 		wl_list_init(&seat->constraint_commit.link);
++		locachy_vout_pointer_lock_changed();
+ 		return;
+ 	}
+
+ 	wlr_pointer_constraint_v1_send_activated(constraint);
+ 	seat->constraint_commit.notify = handle_constraint_commit;
+ 	wl_signal_add(&constraint->surface->events.commit,
+ 		&seat->constraint_commit);
++	locachy_vout_pointer_lock_changed();
+ }
+
+ static void
+@@ -1229,6 +1233,18 @@
+ 	double lx, ly;
+ 	wlr_cursor_absolute_to_layout_coords(seat->cursor,
+ 		&event->pointer->base, event->x, event->y, &lx, &ly);
++
++	if (cursor_locked(seat, event->pointer)) {
++		double rdx, rdy;
++		if (locachy_vout_locked_abs_delta(event->pointer, lx, ly, &rdx, &rdy)) {
++			wlr_relative_pointer_manager_v1_send_relative_motion(
++				server.relative_pointer_manager,
++				seat->wlr_seat, (uint64_t)event->time_msec * 1000,
++				rdx, rdy, rdx, rdy);
++		}
++		return;
++	}
++	locachy_vout_locked_abs_reset();
+
+ 	double dx = lx - seat->cursor->x;
+ 	double dy = ly - seat->cursor->y;

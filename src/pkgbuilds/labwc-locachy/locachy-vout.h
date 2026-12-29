@@ -12,6 +12,7 @@
 
 struct wl_event_loop;
 struct wlr_output;
+struct wlr_pointer;
 
 void locachy_vout_init(struct wl_event_loop *loop);
 void locachy_vout_finish(void);
@@ -32,5 +33,11 @@ bool locachy_vout_master(struct wlr_output *output);
 
 /* False before the next frame of a virtual output is due. */
 bool locachy_vout_frame_due(const struct wlr_output *output);
+
+/* Notify subscribed virtual-output holders when pointer lock state changes, and
+ * turn absolute motion into deltas while the focused surface locks the pointer. */
+void locachy_vout_pointer_lock_changed(void);
+bool locachy_vout_locked_abs_delta(const struct wlr_pointer *pointer, double lx, double ly, double *dx, double *dy);
+void locachy_vout_locked_abs_reset(void);
 
 #endif

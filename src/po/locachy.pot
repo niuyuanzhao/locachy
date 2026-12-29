@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-28 17:59+0000\n"
+"POT-Creation-Date: 2026-12-29 20:25+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -887,7 +887,8 @@ msgstr ""
 msgid "Copy line"
 msgstr ""
 
-#: base/ui-app.c progs/installer.c progs/packages.c progs/rescue.c
+#: base/ui-app.c progs/extdisplay.c progs/installer.c progs/packages.c
+#: progs/rescue.c
 msgid "F1: help"
 msgstr ""
 
@@ -903,7 +904,8 @@ msgstr ""
 #. TRANSLATORS: Esc is the key; keep it.
 #. TRANSLATORS: Esc is the Esc key; keep it.
 #. TRANSLATORS: Esc is the key; keep it.
-#: base/ui-form.c progs/archive.c progs/bar.c progs/settings.c progs/shot.c
+#: base/ui-form.c progs/archive.c progs/bar.c progs/extdisplay.c
+#: progs/settings.c progs/shot.c
 msgid "Esc: cancel"
 msgstr ""
 
@@ -5131,6 +5133,62 @@ msgstr ""
 msgid "no change on the screen"
 msgstr ""
 
+#: progs/extdisplay.c progs/files.c progs/installer.c progs/packages.c
+msgid "Ctrl+Q: quit"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter: pair"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Esc: refuse"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Esc: stop pairing"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter: remember"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Esc: don't"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter: to that screen"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter: show it there"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "R: remember"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "D: default"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "P: pair"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "F2: details"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Enter: connect"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "F5: rescan"
+msgstr ""
+
 #: progs/extdisplay.c
 msgid "Waiting until the other mode has ended here"
 msgstr ""
@@ -5166,10 +5224,6 @@ msgstr ""
 #: progs/extdisplay.c
 #, c-format
 msgid "Wrong code (%d of %d)"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Esc: stop pairing"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5429,6 +5483,10 @@ msgid "Not listening on the local network: %s"
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "Super+Esc at home there: back to this panel"
+msgstr ""
+
+#: progs/extdisplay.c
 #, c-format
 msgid "Status: %s"
 msgstr ""
@@ -5460,46 +5518,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "The broker is busy: a pairing is still active."
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Enter pair   Esc refuse   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Esc stop pairing   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Enter remember   Esc don't   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Esc don't   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Super+Esc at home there: back to this panel"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Enter to that screen   P pair by code   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Enter show it there   P pair by code   F1 help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid ""
-"Enter connect   D set or clear default   P pair by code   Esc cancel   F1 "
-"help   Ctrl+Q quit"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid ""
-"Enter connect   P pair by code   Esc cancel   F2 details   F1 help   Ctrl+Q "
-"quit"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -5541,12 +5559,6 @@ msgid "Rescan cable interfaces and listen on the network again"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid ""
-"The program that sends the picture is not installed. It comes with the "
-"desktop: Settings, Software & Updates."
-msgstr ""
-
-#: progs/extdisplay.c
 msgid "Could not save the option. Try again in Settings."
 msgstr ""
 
@@ -5564,6 +5576,12 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Could not save the default host. Try again in Settings."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"The program that sends the picture is not installed. It comes with the "
+"desktop: Settings, Software & Updates."
 msgstr ""
 
 #: progs/files.c
@@ -5939,10 +5957,6 @@ msgstr ""
 
 #: progs/files.c
 msgid "-> move"
-msgstr ""
-
-#: progs/files.c progs/installer.c progs/packages.c
-msgid "Ctrl+Q: quit"
 msgstr ""
 
 #. TRANSLATORS: Esc is the Esc key; keep it.
@@ -14911,12 +14925,12 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "cannot write %s: %s"
+msgid "Cannot render %s: %s."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Cannot render %s: %s."
+msgid "cannot write %s: %s"
 msgstr ""
 
 #: progs/settings.c

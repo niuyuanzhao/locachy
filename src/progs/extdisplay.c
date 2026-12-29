@@ -18,6 +18,7 @@
 #include "extdisplay-setup.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -70,6 +71,31 @@ static struct session_notice { const char *state, *detail; int final; } notice;
 static char message[EXTDISPLAY_SETUP_LINE + 128];
 static struct ui_notice copied;
 static const char *quit_viewer; /* live viewer named in the pending quit question, or NULL */
+
+enum {
+    HIT_LIST = 100, /* HIT_LIST + i: visible lobby or cable interface row i */
+    HIT_ACT_BASE = 200,
+    HIT_YES = HIT_ACT_BASE, HIT_NO, HIT_ENTER, HIT_ESC, HIT_PAIR, HIT_REMEMBER,
+    HIT_DEFAULT, HIT_SEND_OPT, HIT_DETAILS, HIT_RESCAN, HIT_HELP, HIT_QUIT,
+    HIT_ACT_END,
+};
+struct setup_button { const char *label; int hit, accent; };
+static const struct { int key, mods; } hit_keys[HIT_ACT_END - HIT_ACT_BASE] = {
+    [HIT_YES - HIT_ACT_BASE]      = { 'y', 0 },
+    [HIT_NO - HIT_ACT_BASE]       = { 'n', 0 },
+    [HIT_ENTER - HIT_ACT_BASE]    = { '\n', 0 },
+    [HIT_ESC - HIT_ACT_BASE]      = { 27, 0 },
+    [HIT_PAIR - HIT_ACT_BASE]     = { 'p', 0 },
+    [HIT_REMEMBER - HIT_ACT_BASE] = { 'r', 0 },
+    [HIT_DEFAULT - HIT_ACT_BASE]  = { 'd', 0 },
+    [HIT_SEND_OPT - HIT_ACT_BASE] = { 's', 0 },
+    [HIT_DETAILS - HIT_ACT_BASE]  = { K_F1 + 1, 0 },
+    [HIT_RESCAN - HIT_ACT_BASE]   = { K_F1 + 4, 0 },
+    [HIT_HELP - HIT_ACT_BASE]     = { K_F1, 0 },
+    [HIT_QUIT - HIT_ACT_BASE]     = { 'q' & 31, KEYS_CTRL },
+};
+static int hit_items[EXTDISPLAY_BROKER_SLOTS];
+static int hit_item_count, hit_item_is_iface;
 
 /* The two ways of use (tools/EXTDISPLAY.md), and all they differ in. In the first
  * the host that is chosen shows its picture on this screen. In the second (sends)
@@ -1057,6 +1083,103 @@ static int view_draw(int row, int cols)
     return row;
 }
 
+/* How many footer rows the button list needs at cols (at least 1, at most max_rows). */
+static int setup_button_rows(const struct setup_button *b, int n, int cols, int max_rows)
+{
+    if (n <= 0 || cols <= 4 || max_rows <= 1) return 1;
+    int rows = 1, x = 1;
+    for (int i = 0; i < n; i++) {
+        int w = ui_cells(_(b[i].label)) + 2;
+        if (x > 1 && x + w > cols - 1) {
+            if (rows >= max_rows) break;
+            rows++;
+            x = 1;
+        }
+        x += w + 1;
+    }
+    return rows;
+}
+
+/* Draw clickable action buttons wrapped across up to max_rows rows starting at row. */
+static void setup_buttons_draw(const struct setup_button *b, int n, int row, int max_rows, int cols)
+{
+    int r = row, x = 1;
+    for (int i = 0; i < n; i++) {
+        const char *label = _(b[i].label);
+        int w = ui_cells(label) + 2;
+        if (x > 1 && x + w > cols - 1) {
+            if (r + 1 >= row + max_rows) break;
+            r++;
+            x = 1;
+        }
+        if (x + w > cols - 1) continue;
+        x = b[i].accent ? ui_button_colored(x, r, label, b[i].hit, ON_ACCENT, ACCENT) :
+                          ui_button(x, r, label, b[i].hit);
+    }
+}
+
+/* Build the clickable footer buttons for the current state (max 8 entries). */
+static int setup_buttons_build(struct setup_button out[10], int broken, int pairing, int remembering,
+                               int shown, int listed)
+{
+    int n = 0;
+    const struct extdisplay_trust *t = &setup.trust;
+    if (quit_viewer) {
+        out[n++] = (struct setup_button){ N_("Y: yes"), HIT_YES, 1 };
+        out[n++] = (struct setup_button){ N_("N: no"), HIT_NO, 0 };
+        return n;
+    }
+    if (broken) {
+        out[n++] = (struct setup_button){ N_("F1: help"), HIT_HELP, 0 };
+        out[n++] = (struct setup_button){ N_("Ctrl+Q: quit"), HIT_QUIT, 1 };
+        return n;
+    }
+    if (pairing) {
+        if (t->state == TRUST_CONFIRM) {
+            out[n++] = (struct setup_button){ N_("Enter: pair"), HIT_ENTER, 1 };
+            out[n++] = (struct setup_button){ N_("Esc: refuse"), HIT_ESC, 0 };
+        } else {
+            out[n++] = (struct setup_button){ N_("Esc: stop pairing"), HIT_ESC, 0 };
+        }
+    } else if (remembering) {
+        if (t->state == TRUST_CONFIRM) {
+            out[n++] = (struct setup_button){ N_("Enter: remember"), HIT_ENTER, 1 };
+            out[n++] = (struct setup_button){ N_("Esc: don't"), HIT_ESC, 0 };
+        } else if (t->state == TRUST_ASKING) {
+            out[n++] = (struct setup_button){ N_("Esc: don't"), HIT_ESC, 0 };
+        }
+    } else if (shown) {
+        if (selected_host == setup.active_slot && keys_here())
+            out[n++] = (struct setup_button){ N_("Enter: to that screen"), HIT_ENTER, 1 };
+        else if (listed && selected_host >= 0 && selected_host != setup.active_slot && !unpaired(selected_host))
+            out[n++] = (struct setup_button){ N_("Enter: show it there"), HIT_ENTER, 1 };
+        else if (listed && unpaired(selected_host))
+            out[n++] = (struct setup_button){ N_("R: remember"), HIT_REMEMBER, 1 };
+        if (listed && selected_host >= 0 && !unpaired(selected_host))
+            out[n++] = (struct setup_button){ N_("D: default"), HIT_DEFAULT, 0 };
+        if (t->state == TRUST_IDLE && setup.pending_slot < 0)
+            out[n++] = (struct setup_button){ N_("P: pair"), HIT_PAIR, 0 };
+        out[n++] = (struct setup_button){ N_("F2: details"), HIT_DETAILS, 0 };
+    } else {
+        if (listed && unpaired(selected_host)) {
+            if (!way->sends) out[n++] = (struct setup_button){ N_("Enter: connect"), HIT_ENTER, 1 };
+            out[n++] = (struct setup_button){ N_("R: remember"), HIT_REMEMBER, way->sends };
+        } else if (listed || setup.wait || (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0)) {
+            out[n++] = (struct setup_button){ N_("Enter: connect"), HIT_ENTER, 1 };
+        }
+        if (listed && selected_host >= 0 && !unpaired(selected_host))
+            out[n++] = (struct setup_button){ N_("D: default"), HIT_DEFAULT, 0 };
+        if (t->state == TRUST_IDLE && setup.pending_slot < 0)
+            out[n++] = (struct setup_button){ N_("P: pair"), HIT_PAIR, 0 };
+        if (!setup.wait) out[n++] = (struct setup_button){ N_("Esc: cancel"), HIT_ESC, 0 };
+        out[n++] = (struct setup_button){ N_("F5: rescan"), HIT_RESCAN, 0 };
+        out[n++] = (struct setup_button){ N_("F2: details"), HIT_DETAILS, 0 };
+    }
+    out[n++] = (struct setup_button){ N_("F1: help"), HIT_HELP, 0 };
+    out[n++] = (struct setup_button){ N_("Ctrl+Q: quit"), HIT_QUIT, 0 };
+    return n;
+}
+
 static void setup_draw(double now)
 {
     char text[EXTDISPLAY_SETUP_LINE + 128];
@@ -1069,13 +1192,18 @@ static void setup_draw(double now)
     screen_pixels(&panel_w, &panel_h);
     screen_fill_px(0, 0, panel_w, panel_h, BG);
     textsel_frame();
+    ui_hits_clear();
+    hit_item_count = hit_item_is_iface = 0;
     screen_bar(_(way->title), NULL);
     int rows = screen_rows(), cols = screen_cols();
     if (quit_viewer) {
+        struct setup_button btns[10];
+        int nbtns = setup_buttons_build(btns, 0, 0, 0, 0, 0);
+        int btn_rows = setup_button_rows(btns, nbtns, cols, rows > 10 ? 2 : 1);
         ui_draw_fit(1, 2, _("Stop sending and quit?"), cols - 2, 0, ACCENT_TEXT, BG);
         snprintf(text, sizeof text, _("%s shows this computer's screen. Quitting ends that."), quit_viewer);
         char *p = text;
-        for (int row = 4; *p && row < rows - 1 && cols > 2; row++) {
+        for (int row = 4; *p && row < rows - btn_rows && cols > 2; row++) {
             size_t next, len = ui_wrap_cut(p, cols - 2, sizeof text - 1, &next);
             char end = p[len];
             p[len] = '\0';
@@ -1083,14 +1211,22 @@ static void setup_draw(double now)
             p[len] = end;
             p += next;
         }
-        screen_fill(0, rows - 1, cols, 1, PANEL);
-        snprintf(text, sizeof text, "%s   %s", _("Y: yes"), _("N: no"));
-        ui_draw_fit(1, rows - 1, text, cols - 2, 0, FG, PANEL);
+        screen_fill(0, rows - btn_rows, cols, btn_rows, PANEL);
+        setup_buttons_draw(btns, nbtns, rows - btn_rows, btn_rows, cols);
         screen_flush();
         return;
     }
     if (auto_state.selected >= setup.count) auto_state.selected = setup.count ? setup.count - 1 : 0;
-    int top = rows - (shown && !diagnostics ? 6 : 9), list_row = 4;
+    int slots[EXTDISPLAY_BROKER_SLOTS];
+    struct ui_list probe = {0};
+    int listed = lobby_list(slots, &probe);
+    struct setup_button btns[10];
+    int nbtns = setup_buttons_build(btns, setup.state == EXTDISPLAY_SETUP_BROKEN, pairing, remembering, shown, listed);
+    int max_btn_rows = rows > 18 ? 3 : rows > 14 ? 2 : 1;
+    int btn_rows = setup_button_rows(btns, nbtns, cols, max_btn_rows);
+    int foot_rows = 2 + btn_rows;
+    int foot = rows - foot_rows;
+    int top = foot - (shown && !diagnostics ? 3 : 6), list_row = 4;
     if (viewing()) {
         const struct extdisplay_engine *e = extdisplay_views_current(&sending.views);
         snprintf(text, sizeof text, e && e->locked ? _("%s waits for this screen: this computer is locked.") :
@@ -1101,9 +1237,8 @@ static void setup_draw(double now)
         list_row = view_draw(list_row, cols) + 1;
         screen_text(1, list_row++, _("Paired computers"), ACCENT_TEXT, BG);
     }
-    int slots[EXTDISPLAY_BROKER_SLOTS];
     struct ui_list lobby = { .area = { .col = 1, .row = list_row, .rows = top - list_row, .cols = cols - 2 } };
-    int listed = lobby_list(slots, &lobby);
+    listed = lobby_list(slots, &lobby);
     if (pairing) {
         /* The pairing window: the code to type on the host, then who typed it. */
         int row = 4;
@@ -1147,6 +1282,10 @@ static void setup_draw(double now)
             ui_fit(name, sizeof name, c->name[0] ? c->name : _("New host"), width > 1 ? width : 1, 0);
             snprintf(text, sizeof text, "%s %s  %s", i == lobby.selected ? ">" : " ", name, tag);
             screen_text(row.col, row.row, text, i == lobby.selected ? ACCENT_TEXT : FG, BG);
+            if (hit_item_count < EXTDISPLAY_BROKER_SLOTS) {
+                hit_items[hit_item_count] = slots[i];
+                ui_hit(row.col, row.row, row.cols, 1, HIT_LIST + hit_item_count++);
+            }
         }
         /* Under those that are there, the paired ones that are not. */
         int below = lobby.area.row + lobby.count;
@@ -1165,7 +1304,8 @@ static void setup_draw(double now)
                            _("Waiting for a Thunderbolt/USB4 network.");
         screen_text(1, 4, hint, DIM, BG);
     } else if (diagnostics || setup.state == EXTDISPLAY_SETUP_LIST) {
-        for (int i = 0; i < setup.count && i < 8; i++) {
+        hit_item_is_iface = !diagnostics;
+        for (int i = 0; i < setup.count && i < 8 && 4 + i < top; i++) {
             const struct extdisplay_iface *f = &setup.ifaces[i];
             if (diagnostics)
                 snprintf(text, sizeof text, "%s  %s  %s  #%d  %s", f->name, f->driver,
@@ -1175,9 +1315,14 @@ static void setup_draw(double now)
                 snprintf(text, sizeof text, "%s %s  %s", i == auto_state.selected ? ">" : " ", f->name,
                          f->carrier ? _("link ready") : _("waiting for link"));
             screen_text(1, 4 + i, text, diagnostics ? DIM : i == auto_state.selected ? ACCENT_TEXT : FG, BG);
+            if (!diagnostics && hit_item_count < EXTDISPLAY_BROKER_SLOTS) {
+                hit_items[hit_item_count] = i;
+                ui_hit(1, 4 + i, cols - 2, 1, HIT_LIST + hit_item_count++);
+            }
         }
     }
-    screen_fill(0, top, cols, rows - 5 - top, PANEL);
+    int panel_end = foot - 2;
+    if (panel_end > top) screen_fill(0, top, cols, panel_end - top, PANEL);
     static const char *const labels[] = {
         [EXTDISPLAY_SETUP_IDLE]       = N_("Idle"),
         [EXTDISPLAY_SETUP_SCANNING]   = N_("Scanning"),
@@ -1238,17 +1383,17 @@ static void setup_draw(double now)
                      setup.host_count == 1 ? _("Waiting for %s to connect automatically...") :
                      _("Waiting for one of %s to connect automatically..."), names);
         } else snprintf(text, sizeof text, "%s", _(way->nobody));
-        screen_text(1, top, text, ACCENT_TEXT, PANEL);
+        ui_draw_fit(1, top, text, cols - 2, 0, ACCENT_TEXT, PANEL);
     }
     if (diagnostics && setup.state == EXTDISPLAY_SETUP_READY) {
         snprintf(text, sizeof text, _("Interface %s   Address %s   Port %s"), setup.pairing, setup.linklocal, setup.port);
-        screen_text(1, top + 1, text, DIM, PANEL);
+        ui_draw_fit(1, top + 1, text, cols - 2, 0, DIM, PANEL);
     }
     if (diagnostics && !setup.wait && setup.lan == EXTDISPLAY_LAN_LISTENING) {
         snprintf(text, sizeof text, _("Network: %s  Port %d"), setup.lan_ifaces, EXTDISPLAY_BROKER_PORT);
-        screen_text(1, top + 2, text, DIM, PANEL);
+        ui_draw_fit(1, top + 2, text, cols - 2, 0, DIM, PANEL);
     }
-    if (sending.installed && !way->sends) {
+    if (sending.installed && !way->sends && top + 3 < panel_end) {
         const struct extdisplay_engine *viewer = extdisplay_views_current(&sending.views);
         /* TRANSLATORS: S is the S key; keep it. */
         if (viewer) snprintf(text, sizeof text, _("Shown on %s   S: end it and allow no more"), viewer->name);
@@ -1257,7 +1402,10 @@ static void setup_draw(double now)
                       _("S: allow paired computers to show this screen (on)") :
                       /* TRANSLATORS: S is the S key; keep it. */
                       _("S: allow paired computers to show this screen (off)"));
-        screen_text(1, top + 3, text, viewer ? ACCENT_TEXT : sending.option ? FG : DIM, PANEL);
+        char fit[sizeof text];
+        ui_fit(fit, sizeof fit, text, cols > 4 ? cols - 4 : 1, 0);
+        ui_button_colored(1, top + 3, fit, HIT_SEND_OPT, viewer ? ACCENT_TEXT : sending.option ? FG : DIM,
+                          theme_rgb(THEME_CONTROL, 0x304860));
     }
     static const char *const lan_status[] = {
         [EXTDISPLAY_LAN_STARTING] = N_("Starting the local network listener."),
@@ -1268,14 +1416,16 @@ static void setup_draw(double now)
     enum extdisplay_lan_state lan = setup.wait && setup.lan != EXTDISPLAY_LAN_OFF ? EXTDISPLAY_LAN_STOPPING : setup.lan;
     if (lan == EXTDISPLAY_LAN_FAILED) {
         snprintf(text, sizeof text, _("Not listening on the local network: %s"), setup.lan_error);
-        textsel_put_fit(1, rows - 4, text, cols - 2, 0, WARN, BG);
+        textsel_put_fit(1, foot - 1, text, cols - 2, 0, WARN, BG);
     } else if (lan == EXTDISPLAY_LAN_WAITING || (lan < sizeof lan_status / sizeof lan_status[0] && lan_status[lan]))
-        screen_text(1, rows - 4, _(lan == EXTDISPLAY_LAN_WAITING ? way->lan_waiting : lan_status[lan]),
-                    lan == EXTDISPLAY_LAN_REFUSED ? WARN : FG, BG);
-    if (copied.text[0]) screen_text(1, rows - 5, copied.text, theme_rgb(copied.role, 0x90A8C0), BG);
-    screen_fill(0, rows - 3, cols, 3, PANEL);
+        ui_draw_fit(1, foot - 1, _(lan == EXTDISPLAY_LAN_WAITING ? way->lan_waiting : lan_status[lan]),
+                    cols - 2, 0, lan == EXTDISPLAY_LAN_REFUSED ? WARN : FG, BG);
+    if (copied.text[0]) ui_draw_fit(1, foot - 2, copied.text, cols - 2, 0, theme_rgb(copied.role, 0x90A8C0), BG);
+    else if (shown && !keys_here())
+        ui_draw_fit(1, foot - 2, _("Super+Esc at home there: back to this panel"), cols - 2, 0, DIM, BG);
+    screen_fill(0, foot, cols, foot_rows, PANEL);
     snprintf(text, sizeof text, _("Status: %s"), status);
-    screen_text(1, rows - 3, text, ACCENT_TEXT, PANEL);
+    ui_draw_fit(1, foot, text, cols - 2, 0, ACCENT_TEXT, PANEL);
     /* The latest outcome first (a new host, then an error, then why the last
      * session ended: kept until the next session or the person's Enter or F5);
      * selectable and copied by Ctrl+C. */
@@ -1298,17 +1448,8 @@ static void setup_draw(double now)
         snprintf(message, sizeof message, "%s", _(extdisplay_setup_reason_text(setup.reason, 0)));
         message_fg = FG;
     }
-    if (message[0]) textsel_put_fit(1, rows - 2, message, cols - 2, 0, message_fg, PANEL);
-    screen_text(1, rows - 1,
-                pairing && t->state == TRUST_CONFIRM ? _("Enter pair   Esc refuse   F1 help   Ctrl+Q quit") :
-                pairing ? _("Esc stop pairing   F1 help   Ctrl+Q quit") :
-                remembering && t->state == TRUST_CONFIRM ? _("Enter remember   Esc don't   F1 help   Ctrl+Q quit") :
-                remembering && t->state == TRUST_ASKING ? _("Esc don't   F1 help   Ctrl+Q quit") :
-                shown && !keys_here() ? _("Super+Esc at home there: back to this panel") :
-                shown && selected_host == setup.active_slot ? _("Enter to that screen   P pair by code   F1 help   Ctrl+Q quit") :
-                shown ? _("Enter show it there   P pair by code   F1 help   Ctrl+Q quit") :
-                lobby.count ? _("Enter connect   D set or clear default   P pair by code   Esc cancel   F1 help   Ctrl+Q quit") :
-                _("Enter connect   P pair by code   Esc cancel   F2 details   F1 help   Ctrl+Q quit"), FG, PANEL);
+    if (message[0]) textsel_put_fit(1, foot + 1, message, cols - 2, 0, message_fg, PANEL);
+    setup_buttons_draw(btns, nbtns, foot + 2, btn_rows, cols);
     textsel_draw(ON_ACCENT, ACCENT);
     screen_flush();
 }
@@ -1339,6 +1480,149 @@ static int quit_action(int act, int key, int plain)
         viewer = NULL;
     quit_viewer = viewer;
     return ACT_NONE;
+}
+
+/* Translate a pointer or touch event on the setup screen into text selection,
+ * list navigation, or a synthetic key from the shared button table. Returns 1
+ * when the display must be redrawn. */
+static int setup_pointer(const struct pointer_event *e, int *key_out, int *mods_out, int *pressed_out)
+{
+    if (!e) return 0;
+    int hit = e->cancelled ? -1 : ui_hit_at(e->col, e->row);
+    int redraw = textsel_pointer_copy(e, !quit_viewer && hit < HIT_LIST, textsel_copy_notice, &copied) != TEXTSEL_NONE;
+    if (e->cancelled) return redraw;
+    if (e->wheel && !quit_viewer) {
+        *key_out = e->wheel > 0 ? K_UP : K_DOWN;
+        *mods_out = 0;
+        *pressed_out = 1;
+        return 1;
+    }
+    if (!e->pressed || e->button != BTN_LEFT) return redraw;
+    *pressed_out = 1;
+    if (hit >= HIT_ACT_BASE && hit < HIT_ACT_END) {
+        *key_out = hit_keys[hit - HIT_ACT_BASE].key;
+        *mods_out = hit_keys[hit - HIT_ACT_BASE].mods;
+        return 1;
+    }
+    if (!quit_viewer && hit >= HIT_LIST && hit - HIT_LIST < hit_item_count) {
+        int target = hit_items[hit - HIT_LIST];
+        if (hit_item_is_iface) {
+            int same = auto_state.selected == target;
+            extdisplay_auto_pause(&auto_state, 0);
+            auto_state.selected = target;
+            if (target >= 0 && target < setup.count) auto_state.selection = setup.ifaces[target];
+            if (same || e->clicks >= 2) { *key_out = '\n'; *mods_out = 0; }
+        } else {
+            int same = selected_host == target && auto_state.countdown.slot < 0;
+            if (auto_state.countdown.slot >= 0) {
+                auto_state.countdown_stopped = 1;
+                auto_state.countdown = (struct extdisplay_choice){ .slot = -1 };
+            }
+            selected_host = target;
+            if ((same || e->clicks >= 2) && !(viewing() && target == setup.active_slot && !keys_here())) {
+                *key_out = way->sends && unpaired(target) ? 'r' : '\n';
+                *mods_out = 0;
+            }
+        }
+        return 1;
+    }
+    return redraw;
+}
+
+/* Dispatch one translated setup key (real keyboard or pointer button).
+ * Returns 1 when handled (redraw needed), 0 when ignored. */
+static int setup_handle_key(int key, int act, int plain, int broken, int asking)
+{
+    struct ui_list list = {0};
+    int slots[EXTDISPLAY_BROKER_SLOTS];
+    struct extdisplay_trust *trust = &setup.trust;
+    int remembering = trust->kind == TRUST_CABLE && trust->state != TRUST_IDLE && lobby_open();
+    if (broken || asking || quit_viewer) return 0;
+    if (act == ACT_RENAME) { /* F2 in the shared table: here, the details view */
+        diagnostics = !diagnostics;
+    } else if ((trust->kind == TRUST_CODE && trust->state != TRUST_IDLE) ||
+               (remembering && ((plain && key == '\n') || (act == ACT_CANCEL && trust->state != TRUST_SAVING)))) {
+        /* Enter and Esc answer for the host asking. Esc before it named itself stops
+         * pairing, or shows the cable's guest without remembering it; while that is
+         * being saved, Esc still cancels waiting (below). */
+        const int cable = remembering;
+        if (trust->state == TRUST_CONFIRM && plain && key == '\n')
+            extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_ACCEPT : EXTDISPLAY_SETUP_PAIR_ACCEPT, -1);
+        else if (act == ACT_CANCEL)
+            extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_DECLINE :
+                trust->state == TRUST_CONFIRM ? EXTDISPLAY_SETUP_PAIR_DECLINE : EXTDISPLAY_SETUP_PAIR_CANCEL, -1);
+    } else if (plain && (key == 's' || key == 'S') && trust->state == TRUST_IDLE && sending.installed && !way->sends) {
+        if (rc_set("extdisplay_send", sending.option ? "0" : "1") < 0) {
+            say("extdisplay: cannot save the option (%s)", strerror(errno));
+            notice = (struct session_notice){ N_("Unavailable"), N_("Could not save the option. Try again in Settings."), 0 };
+        } else {
+            sending.option = !sending.option;
+            notice = (struct session_notice){0};
+            send_follow();
+        }
+    } else if (plain && (key == 'p' || key == 'P') && trust->state == TRUST_IDLE && setup.pending_slot < 0) {
+        /* The broker answers pair failed with the reason when the network is not listening. */
+        trust->outcome = TRUST_NO_OUTCOME;
+        notice = (struct session_notice){0};
+        extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_PAIR_OPEN, -1);
+    } else if (setup.pending_slot < 0 && trust->state == TRUST_IDLE &&
+               plain && (key == K_UP || key == K_DOWN || key == '\n' || key == 'd' || key == 'D' ||
+                         key == 'r' || key == 'R') &&
+               lobby_list(slots, &list)) {
+        if (key == K_UP || key == K_DOWN) {
+            ui_list_step(&list, &(struct ui_input){ .key = key });
+            selected_host = slots[list.selected];
+        } else if (key == '\n') {
+            notice = (struct session_notice){0};
+            /* Home is in the view: the keyboard and the mouse go to what is there. */
+            if (selected_host == setup.active_slot) control_send_fields(control_fd(), (const char *const[]){ "home", NULL });
+            else if (unpaired(selected_host))
+                notice = (struct session_notice){ N_("Unavailable"),
+                                                  N_("Only a paired computer can show this screen. R: remember this one."), 0 };
+            else extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CHOOSE, selected_host);
+        } else if (key == 'r' || key == 'R') {
+            trust->outcome = TRUST_NO_OUTCOME;
+            notice = (struct session_notice){0};
+            if (extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_REMEMBER, selected_host) < 0 &&
+                setup.state != EXTDISPLAY_SETUP_BROKEN)
+                notice = (struct session_notice){ N_("Unavailable"),
+                                                  N_("Only a new host on the cable can be remembered."), 0 };
+        } else {
+            const char *id = setup.candidates[selected_host].peer_id;
+            const char *value = strcmp(id, auto_state.default_host) ? id : "";
+            if (!strcmp(id, EXTDISPLAY_SETUP_SESSION))
+                notice = (struct session_notice){ N_("Unavailable"), N_("Only a paired host can be the default."), 0 };
+            else if (rc_set("extdisplay_default_host", value) < 0) {
+                say("extdisplay: cannot save the default host (%s)", strerror(errno));
+                notice = (struct session_notice){ N_("Unavailable"), N_("Could not save the default host. Try again in Settings."), 0 };
+            } else {
+                snprintf(auto_state.default_host, sizeof auto_state.default_host, "%s", value);
+                notice = (struct session_notice){0};
+            }
+        }
+    } else if (setup.state == EXTDISPLAY_SETUP_LIST && ((key == K_UP && auto_state.selected > 0) ||
+                                                        (key == K_DOWN && auto_state.selected + 1 < setup.count))) {
+        extdisplay_auto_pause(&auto_state, 0);
+        auto_state.selected += key == K_UP ? -1 : 1;
+        auto_state.selection = setup.ifaces[auto_state.selected];
+    } else if (act == ACT_CANCEL && !viewing()) {
+        extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_PAUSE);
+    } else if ((act == ACT_RELOAD || (plain && key == '\n'))) {
+        /* Both resume the LAN. F5 rescans without re-pairing the same
+         * cable at once; Enter pairs the selected cable. */
+        setup.error[0] = setup.reason[0] = '\0';
+        notice = (struct session_notice){0};
+        trust->outcome = TRUST_NO_OUTCOME;
+        extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_RESUME);
+        if (act == ACT_RELOAD) extdisplay_auto_pause(&auto_state, 1);
+        else if (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0 && !setup.changed) {
+            auto_state.selection = setup.ifaces[auto_state.selected];
+            auto_state.manual_pair = 1;
+        }
+    } else {
+        return 0;
+    }
+    return 1;
 }
 
 /* The end of a turn, its events taken in: the next step
@@ -1442,7 +1726,15 @@ int main(int argc, char **argv)
         if (stop || setup.state == EXTDISPLAY_SETUP_RELEASED ||
             (leaving && (setup.state == EXTDISPLAY_SETUP_BROKEN || setup.waiting))) break;
         if (leaving) continue;
-        /* Any key stops a running countdown and keeps its own meaning, for the
+        /* Pointer/touch clicks on controls map onto the same key state machine;
+         * clicks outside controls support text selection and stop countdowns. */
+        const struct pointer_event *pointer = key == K_POINTER ? pointer_last() : NULL;
+        if (pointer) {
+            int pkey = 0, pmods = 0;
+            redraw |= setup_pointer(pointer, &pkey, &pmods, &pressed);
+            if (pkey) { key = pkey; mods = pmods; }
+        }
+        /* Any key or tap stops a running countdown and keeps its own meaning, for the
          * host it counted down to (Enter shows it, R remembers a guest). */
         if (pressed && auto_state.countdown.slot >= 0) {
             selected_host = auto_state.countdown.slot;
@@ -1458,10 +1750,7 @@ int main(int argc, char **argv)
         int broken = setup.state == EXTDISPLAY_SETUP_BROKEN;
         int act = broken || quit_viewer ? key_action(key, mods) : key_list_action(key, mods);
         int plain = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR));
-        struct ui_list list = {0};
-        int slots[EXTDISPLAY_BROKER_SLOTS];
         struct extdisplay_trust *trust = &setup.trust;
-        int remembering = trust->kind == TRUST_CABLE && trust->state != TRUST_IDLE && lobby_open();
         if (!quit_viewer && act == ACT_HELP) {
             enum { OWN = sizeof way->keys / sizeof way->keys[0] };
             struct ui_help_line lines[OWN + sizeof setup_keys / sizeof setup_keys[0]];
@@ -1477,9 +1766,6 @@ int main(int argc, char **argv)
         const int asking = quit_viewer != NULL;
         act = quit_action(act, key, plain);
         redraw |= asking != (quit_viewer != NULL);
-        /* Messages and errors can be selected with the pointer and copied. */
-        const struct pointer_event *pointer = key == K_POINTER ? pointer_last() : NULL;
-        if (pointer && textsel_pointer_copy(pointer, 1, textsel_copy_notice, &copied) != TEXTSEL_NONE) redraw = 1;
         if (act == ACT_COPY) {
             char *selection = textsel_get();
             if (selection || message[0]) textsel_copy_to_notice(0, selection ? selection : message, &copied);
@@ -1491,92 +1777,7 @@ int main(int argc, char **argv)
             if (broken || setup.waiting || extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_RELEASE, -1) != 0) break;
             continue;
         }
-        int handled = 1;
-        if (broken || asking || quit_viewer) {
-            handled = 0;
-        } else if (act == ACT_RENAME) { /* F2 in the shared table: here, the details view */
-            diagnostics = !diagnostics;
-        } else if ((trust->kind == TRUST_CODE && trust->state != TRUST_IDLE) ||
-                   (remembering && ((plain && key == '\n') || (act == ACT_CANCEL && trust->state != TRUST_SAVING)))) {
-            /* Enter and Esc answer for the host asking. Esc before it named itself stops
-             * pairing, or shows the cable's guest without remembering it; while that is
-             * being saved, Esc still cancels waiting (below). */
-            const int cable = remembering;
-            if (trust->state == TRUST_CONFIRM && plain && key == '\n')
-                extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_ACCEPT : EXTDISPLAY_SETUP_PAIR_ACCEPT, -1);
-            else if (act == ACT_CANCEL)
-                extdisplay_setup_request(&setup, cable ? EXTDISPLAY_SETUP_REMEMBER_DECLINE :
-                    trust->state == TRUST_CONFIRM ? EXTDISPLAY_SETUP_PAIR_DECLINE : EXTDISPLAY_SETUP_PAIR_CANCEL, -1);
-        } else if (plain && (key == 's' || key == 'S') && trust->state == TRUST_IDLE && sending.installed && !way->sends) {
-            if (rc_set("extdisplay_send", sending.option ? "0" : "1") < 0) {
-                say("extdisplay: cannot save the option (%s)", strerror(errno));
-                notice = (struct session_notice){ N_("Unavailable"), N_("Could not save the option. Try again in Settings."), 0 };
-            } else {
-                sending.option = !sending.option;
-                notice = (struct session_notice){0};
-                send_follow();
-            }
-        } else if (plain && (key == 'p' || key == 'P') && trust->state == TRUST_IDLE && setup.pending_slot < 0) {
-            /* The broker answers pair failed with the reason when the network is not listening. */
-            trust->outcome = TRUST_NO_OUTCOME;
-            notice = (struct session_notice){0};
-            extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_PAIR_OPEN, -1);
-        } else if (setup.pending_slot < 0 && trust->state == TRUST_IDLE &&
-                   plain && (key == K_UP || key == K_DOWN || key == '\n' || key == 'd' || key == 'D' ||
-                             key == 'r' || key == 'R') &&
-                   lobby_list(slots, &list)) {
-            if (key == K_UP || key == K_DOWN) {
-                ui_list_step(&list, &(struct ui_input){ .key = key });
-                selected_host = slots[list.selected];
-            } else if (key == '\n') {
-                notice = (struct session_notice){0};
-                /* Home is in the view: the keyboard and the mouse go to what is there. */
-                if (selected_host == setup.active_slot) control_send_fields(control_fd(), (const char *const[]){ "home", NULL });
-                else if (unpaired(selected_host))
-                    notice = (struct session_notice){ N_("Unavailable"),
-                                                      N_("Only a paired computer can show this screen. R: remember this one."), 0 };
-                else extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CHOOSE, selected_host);
-            } else if (key == 'r' || key == 'R') {
-                trust->outcome = TRUST_NO_OUTCOME;
-                notice = (struct session_notice){0};
-                if (extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_REMEMBER, selected_host) < 0 &&
-                    setup.state != EXTDISPLAY_SETUP_BROKEN)
-                    notice = (struct session_notice){ N_("Unavailable"),
-                                                      N_("Only a new host on the cable can be remembered."), 0 };
-            } else {
-                const char *id = setup.candidates[selected_host].peer_id;
-                const char *value = strcmp(id, auto_state.default_host) ? id : "";
-                if (!strcmp(id, EXTDISPLAY_SETUP_SESSION))
-                    notice = (struct session_notice){ N_("Unavailable"), N_("Only a paired host can be the default."), 0 };
-                else if (rc_set("extdisplay_default_host", value) < 0) {
-                    say("extdisplay: cannot save the default host (%s)", strerror(errno));
-                    notice = (struct session_notice){ N_("Unavailable"), N_("Could not save the default host. Try again in Settings."), 0 };
-                } else {
-                    snprintf(auto_state.default_host, sizeof auto_state.default_host, "%s", value);
-                    notice = (struct session_notice){0};
-                }
-            }
-        } else if (setup.state == EXTDISPLAY_SETUP_LIST && ((key == K_UP && auto_state.selected > 0) ||
-                                                            (key == K_DOWN && auto_state.selected + 1 < setup.count))) {
-            extdisplay_auto_pause(&auto_state, 0);
-            auto_state.selected += key == K_UP ? -1 : 1;
-            auto_state.selection = setup.ifaces[auto_state.selected];
-        } else if (act == ACT_CANCEL && !viewing()) {
-            extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_PAUSE);
-        } else if ((act == ACT_RELOAD || (plain && key == '\n'))) {
-            /* Both resume the LAN. F5 rescans without re-pairing the same
-             * cable at once; Enter pairs the selected cable. */
-            setup.error[0] = setup.reason[0] = '\0';
-            notice = (struct session_notice){0};
-            trust->outcome = TRUST_NO_OUTCOME;
-            extdisplay_auto_wait(&auto_state, &setup, EXTDISPLAY_WAIT_RESUME);
-            if (act == ACT_RELOAD) extdisplay_auto_pause(&auto_state, 1);
-            else if (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0 && !setup.changed) {
-                auto_state.selection = setup.ifaces[auto_state.selected];
-                auto_state.manual_pair = 1;
-            }
-        } else handled = 0;
-        redraw |= handled;
+        redraw |= setup_handle_key(key, act, plain, broken, asking);
         now = uptime();
         stepped = !broken && turn_end(now);
         redraw |= stepped;

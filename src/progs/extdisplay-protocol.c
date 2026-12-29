@@ -84,6 +84,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_SCREEN_STATE_NAME, EXTDISPLAY_INPUT_SCREEN_STATE },
     { EXTDISPLAY_CAP_MOTION_NAME, EXTDISPLAY_INPUT_MOTION },
     { EXTDISPLAY_CAP_GAMEPAD_NAME, EXTDISPLAY_INPUT_GAMEPAD },
+    { EXTDISPLAY_CAP_POINTER_LOCK_NAME, EXTDISPLAY_INPUT_POINTER_LOCK },
 };
 
 int extdisplay_input_caps(struct json_object *o, uint32_t *caps_out)
@@ -166,6 +167,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         [EXTDISPLAY_MSG_PING] = "ping", [EXTDISPLAY_MSG_PONG] = "pong",
         [EXTDISPLAY_MSG_CLOSING] = "closing", [EXTDISPLAY_MSG_CAPS_LOCK_STATE] = "capsLockState",
         [EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE] = "capsLockToggle", [EXTDISPLAY_MSG_SCREEN_STATE] = "screenState",
+        [EXTDISPLAY_MSG_POINTER_LOCK] = EXTDISPLAY_CAP_POINTER_LOCK_NAME,
         [EXTDISPLAY_MSG_RELEASE] = "release", [EXTDISPLAY_MSG_FRAME_SHOWN] = "frameShown",
     };
     enum extdisplay_message type = EXTDISPLAY_MSG_UNKNOWN;
@@ -197,12 +199,14 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         /* Present (a JSON null too): an integer. */
         if (json_object_object_get_ex(o, "t", NULL) && jobj_int_range(o, "t", 0, INT64_MAX, &out->timestamp) < 0) goto done;
         break;
-    case EXTDISPLAY_MSG_CAPS_LOCK_STATE: case EXTDISPLAY_MSG_SCREEN_STATE: {
+    case EXTDISPLAY_MSG_CAPS_LOCK_STATE: case EXTDISPLAY_MSG_SCREEN_STATE: case EXTDISPLAY_MSG_POINTER_LOCK: {
         /* Two keys: the type and one absolute boolean. */
-        int screen = type == EXTDISPLAY_MSG_SCREEN_STATE;
-        if (!json_object_is_type(v = jobj_get(o, screen ? "on" : "caps"), json_type_boolean) ||
+        const char *field = type == EXTDISPLAY_MSG_SCREEN_STATE ? "on" :
+                            type == EXTDISPLAY_MSG_POINTER_LOCK ? "locked" : "caps";
+        if (!json_object_is_type(v = jobj_get(o, field), json_type_boolean) ||
             json_object_object_length(o) != 2) goto done;
-        *(screen ? &out->screen_on : &out->caps_lock) = json_object_get_boolean(v);
+        *(type == EXTDISPLAY_MSG_SCREEN_STATE ? &out->screen_on :
+          type == EXTDISPLAY_MSG_POINTER_LOCK ? &out->pointer_locked : &out->caps_lock) = json_object_get_boolean(v);
         break;
     }
     case EXTDISPLAY_MSG_CAPS_LOCK_TOGGLE: case EXTDISPLAY_MSG_RELEASE: case EXTDISPLAY_MSG_FRAME_SHOWN:

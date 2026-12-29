@@ -155,6 +155,7 @@ struct desktop {
     char virtual_name[LOCACHY_VOUT_NAME_MAX + 1];
     int control;      /* the virtual output lives as long as this connection to labwc-control */
     int created;      /* and labwc-control has made it */
+    int pointer_locked; /* a focused surface on this virtual output holds a Wayland pointer lock */
     int fixed;        /* the output keeps its own mode: its pictures are scaled to the stream's size */
     int syncs, capturing, failed;
     enum { WL_DOWN, WL_OUTPUT, WL_DEVICE, WL_LAYOUT, WL_READY } stage;
@@ -264,7 +265,8 @@ struct sender {
     int extend;       /* extdisplay_send_screens: the view is one more screen and loudspeaker, not the only one */
     int screen_ready; /* process 1 takes a memory screen before the compositor is ready */
     int no_screen;    /* process 1 takes no memory screen: only the shared display is shown */
-    int screen_state; /* last screenState sent to the receiver: -1 none, 0 off, 1 on */
+    int screen_state;   /* last screenState sent to the receiver: -1 none, 0 off, 1 on */
+    int pointer_locked; /* last pointerLock sent to the receiver: 0 unlocked, 1 locked */
     int hands_tried;
     /* The receiver's hello had "frameAck":true: no more than the pace's window go out
      * without its frameShown (unacked). When they were taken and sent, by the frame's
@@ -503,6 +505,21 @@ static int is_view(const struct sender *s) { return s->options.viewer && !s->opt
 static int screen_off(const struct sender *s) { return s->front == FRONT_NONE || (s->locked && s->front != FRONT_LOCK); }
 static int input_active(const struct sender *s) { return s->phase == STREAMING && !screen_off(s) && s->front > FRONT_NONE; }
 static int on_screen(const struct sender *s) { return s->front == FRONT_HOST || s->front == FRONT_LOCK; }
+
+static int pointer_lock_agreed(const struct sender *s)
+{
+    const uint32_t need = EXTDISPLAY_INPUT_MOTION | EXTDISPLAY_INPUT_POINTER_LOCK;
+    return (s->caps & need) == need;
+}
+
+static int queue_pointer_lock(struct sender *s)
+{
+    const int locked = s->wl.pointer_locked && input_active(s) && !on_screen(s);
+    if (s->pointer_locked == locked) return 0;
+    s->pointer_locked = locked;
+    return pointer_lock_agreed(s) ?
+        queue_json(s, "{\"type\":\"" EXTDISPLAY_CAP_POINTER_LOCK_NAME "\",\"locked\":%s}", locked ? "true" : "false") : 0;
+}
 
 /* ... and a locked computer without a lock on the view shows nothing, and says so. */
 static int queue_screen_state(struct sender *s)
@@ -835,16 +852,23 @@ static int read_line(int fd, char *line, size_t size)
     return n > 0 ? 1 : n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
 }
 
-/* labwc-control's answer, and later the end of the connection the output lives by. */
-static int control_event(struct desktop *w)
+/* labwc-control's answer, pointer-lock updates on the held virtual output, and EOF when it ends. */
+static int control_event(struct sender *s)
 {
+    struct desktop *w = &s->wl;
     char reply[192];
-    int r = read_line(w->control, reply, sizeof reply);
-    if (r <= 0) return r ? error("The shared display ended the virtual output") : 0;
-    if (strcmp(reply, "ok") && strncmp(reply, "ok ", 3))
-        return error("Cannot create a virtual output (%s); --output NAME takes an existing one", reply);
-    w->created = 1;
-    return 0;
+    int r;
+    while ((r = read_line(w->control, reply, sizeof reply)) > 0) {
+        if (!w->created) {
+            if (strcmp(reply, "ok") && strncmp(reply, "ok ", 3))
+                return error("Cannot create a virtual output (%s); --output NAME takes an existing one", reply);
+            w->created = 1;
+            if (pointer_lock_agreed(s))
+                (void)base_packet_send(w->control, "watch pointer", sizeof "watch pointer" - 1, NULL, 0, MSG_DONTWAIT);
+        } else if (!strcmp(reply, "pointer locked")) w->pointer_locked = 1;
+        else if (!strcmp(reply, "pointer unlocked")) w->pointer_locked = 0;
+    }
+    return r < 0 ? error("The shared display ended the virtual output") : 0;
 }
 
 /* 1 once the output and its head are there, 0 while they are still to come. */
@@ -1644,14 +1668,15 @@ static int answer(struct sender *s)
     extdisplay_encode_most(&s->config, &w, &h); /* the largest window that a picture fills pixel for pixel */
     if (s->resizable) snprintf(resizable, sizeof resizable, ",\"displayConfig\":true,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u", w, h);
     if (first && (queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s%s,"
-                             "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"%s%s%s%s%s]}", EXTDISPLAY_SENDER_VERSION,
+                             "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"%s%s%s%s%s%s]}", EXTDISPLAY_SENDER_VERSION,
                              resizable,
                              s->sound ? ",\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_TOUCH ? ",\"" EXTDISPLAY_CAP_TOUCH_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_CAPS_LOCK ? ",\"" EXTDISPLAY_CAP_CAPS_LOCK_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_SCREEN_STATE ? ",\"" EXTDISPLAY_CAP_SCREEN_STATE_NAME "\"" : "",
                              s->caps & EXTDISPLAY_INPUT_MOTION ? ",\"" EXTDISPLAY_CAP_MOTION_NAME "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_GAMEPAD ? ",\"" EXTDISPLAY_CAP_GAMEPAD_NAME "\"" : "") < 0 ||
+                             s->caps & EXTDISPLAY_INPUT_GAMEPAD ? ",\"" EXTDISPLAY_CAP_GAMEPAD_NAME "\"" : "",
+                             pointer_lock_agreed(s) ? ",\"" EXTDISPLAY_CAP_POINTER_LOCK_NAME "\"" : "") < 0 ||
                   queue_caps_lock(s) < 0)) return -1; /* a receiver takes no streamConfig before it knows Caps Lock */
     if (queue_config(s, &s->config) < 0) return -1;
     s->asked = 0;
@@ -1666,7 +1691,7 @@ static int answer(struct sender *s)
         s->last_rx = base_monotonic_ms();
         s->next_ping = s->last_rx + PING_MS;
         tell_panel(s, s->locked ? "state locked" : "state shown");
-        if (queue_screen_state(s) < 0) return -1;
+        if (queue_screen_state(s) < 0 || queue_pointer_lock(s) < 0) return -1;
         if (s->options.viewer) fprintf(stderr, TAG ": %s sees this computer: %ux%u at %u a second\n", s->options.viewer,
                                        s->config.width, s->config.height, s->config.fps);
         if (s->options.gamepad && start_gamepad(s) < 0)
@@ -2289,7 +2314,8 @@ static int session_loop(struct sender *s)
             } while (!s->closing && poll(&hold, 1, 0) > 0);
         }
         if (!s->closing && ((wl_result < 0 && error("Cannot read host Wayland events")) ||
-                            (fds[CONTROL].revents && control_event(w) < 0)) && desktop_failed(s) < 0) return -1;
+                            (fds[CONTROL].revents && control_event(s) < 0)) && desktop_failed(s) < 0) return -1;
+        if (!s->closing && s->phase == STREAMING && queue_pointer_lock(s) < 0) return -1;
         if (s->closing) break;
         if (fds[PANEL].revents) panel_event(s);
         if (fds[KEYBOARD].revents && s->hands.link[KEYBOARD_HAND].fd >= 0 && keyboard_event(s) < 0) return -1;

@@ -64,6 +64,12 @@ $cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
 $cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
 $cc -o output-state "$src/tools/test-output-state.c" $BASE_TEST_LINK || exit 1
 $cc -o test-labwc-vout "$src/tools/test-labwc-vout.c" $BASE_TEST_LINK || exit 1
+pc_xml=/usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+if [ -r "$pc_xml" ]; then
+    wayland-scanner client-header "$pc_xml" "$BASE_TEST_PROTO/pointer-constraints-unstable-v1-client-protocol.h" || exit 1
+    wayland-scanner private-code "$pc_xml" "$out/pointer-constraints-unstable-v1-protocol.c" || exit 1
+    $cc -o test-labwc-pointer-lock "$src/tools/test-labwc-pointer-lock.c" "$out/pointer-constraints-unstable-v1-protocol.c" $BASE_TEST_LINK -lm || exit 1
+fi
 # Part 6: the file names are in $out, where this runs.
 screens_part() {
     if [ "$(id -u)" != 0 ] || [ ! -S /run/locachy/power.sock ] || [ ! -e /dev/uinput ]; then
@@ -604,6 +610,10 @@ gone
 view EXTD-test extend 800 600 60000
 check "extend: beside the others" "prints \"mode ok\" && beside"
 check "and it goes with its client" gone
+if [ -x "$out/test-labwc-pointer-lock" ]; then
+    check "pointer lock on virtual output notifies holder and turns locked absolute motion into deltas" \
+        "timeout 20 $out/test-labwc-pointer-lock EXTD-lock && same"
+fi
 
 echo "== 4. locachy-bar"
 # Wait for complete matching lines in the log, after an optional line count.
