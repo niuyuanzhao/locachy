@@ -325,10 +325,50 @@ static void test_droppable_rules(void)
                               : "{\"type\":\"pointer\",\"x\":0.500000,\"y\":0.500000}") == 0);
     }
     for (int phase = EXTDISPLAY_PHASE_NONE; phase <= EXTDISPLAY_PHASE_CANCEL; phase++) {
-        CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 10, phase, EXTDISPLAY_SOURCE_FINGER) > 0 &&
+        CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 10, phase, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_NONE) > 0 &&
               op == (phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
     }
-    printf("%s: input opcodes shed only pointer motion, tablet axis, touch moves and scroll updates\n",
+    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT) > 0 &&
+          op == EXTDISPLAY_IPC_INPUT && strstr(s, "\"edge\":\"right\""));
+    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 1, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT) < 0);
+    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_WHEEL, POINTER_EDGE_RIGHT) < 0);
+    /* Gesture updates are droppable; gesture begin/end/cancel/hold/tap/press never shed. */
+    const struct pointer_raw_event g_cases[] = {
+        { .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_BEGIN, .scale = 1.0 },
+        { .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE, .scale = 1.25, .angle = -12.5, .dx = 1.5, .dy = -2.0 },
+        { .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 5, .gesture_phase = SCROLL_END, .scale = 0.7 },
+        { .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 3, .gesture_phase = SCROLL_BEGIN },
+        { .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 4, .gesture_phase = SCROLL_UPDATE, .dx = -30.0, .dy = 4.5 },
+        { .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 5, .gesture_phase = SCROLL_CANCEL },
+        { .kind = POINTER_RAW_GESTURE_HOLD,  .gesture_fingers = 1, .gesture_phase = SCROLL_BEGIN },
+        { .kind = POINTER_RAW_GESTURE_HOLD,  .gesture_fingers = 5, .gesture_phase = SCROLL_END },
+        { .kind = POINTER_RAW_GESTURE_TAP,   .gesture_fingers = 2, .gesture_count = 2 },
+        { .kind = POINTER_RAW_GESTURE_TAP,   .gesture_fingers = 4, .gesture_count = 1 },
+        { .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 3, .gesture_count = 1 },
+        { .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 5, .gesture_count = 0 },
+    };
+    for (size_t i = 0; i < sizeof g_cases / sizeof *g_cases; i++) {
+        int n = extdisplay_gesture_json(s, sizeof s, &op, &g_cases[i]);
+        int upd = (g_cases[i].kind == POINTER_RAW_GESTURE_PINCH || g_cases[i].kind == POINTER_RAW_GESTURE_SWIPE) &&
+                  g_cases[i].gesture_phase == SCROLL_UPDATE;
+        struct json_object *o = parse_json(s, n);
+        CHECK(n > 0 && o != NULL && op == (upd ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
+        if (o) json_object_put(o);
+    }
+    /* Invalid gesture shapes are rejected. */
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 1, .gesture_phase = SCROLL_BEGIN, .scale = 1.0 }) < 0);
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_BEGIN, .scale = 1.5 }) < 0);
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE, .dx = 1.0 }) < 0);
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_HOLD, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE }) < 0);
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_TAP, .gesture_fingers = 1, .gesture_count = 1 }) < 0);
+    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 2, .gesture_count = 1 }) < 0);
+    printf("%s: input opcodes shed only pointer motion, tablet axis, touch moves, scroll and gesture updates\n",
            failures ? "FAIL" : "PASS");
 }
 
@@ -494,6 +534,164 @@ static void test_raw_queue_and_subpixel(void)
     printf("%s: raw queue, sub-pixel preservation, shedding, and TUI parity\n", failures ? "FAIL" : "PASS");
 }
 
+static void tp_emit(struct tp_obs *tp, uint16_t type, uint16_t code, int32_t value, double now)
+{
+    struct input_event ev = { .type = type, .code = code, .value = value };
+    tp_obs_feed(tp, &ev, now);
+}
+
+static void tp_slot(struct tp_obs *tp, int slot, int id, int x, int y, double now)
+{
+    tp_emit(tp, EV_ABS, ABS_MT_SLOT, slot, now);
+    tp_emit(tp, EV_ABS, ABS_MT_TRACKING_ID, id, now);
+    if (id >= 0) {
+        tp_emit(tp, EV_ABS, ABS_MT_POSITION_X, x, now);
+        tp_emit(tp, EV_ABS, ABS_MT_POSITION_Y, y, now);
+    }
+}
+
+static void test_touchpad_gesture_superset(void)
+{
+    struct pointer_raw_event re;
+    struct tp_obs tp;
+    memset(&tp, 0, sizeof tp);
+    tp.fd = -1;
+    tp.min_x = 0; tp.max_x = 4000; tp.res_x = 40.0; /* 100 mm x 60 mm pad */
+    tp.min_y = 0; tp.max_y = 2400; tp.res_y = 40.0;
+    tp.tap_enabled = 1;
+
+    CHECK(pointer_raw_direct(POINTER_RAW_GESTURE) == 0);
+
+    /* 1. Right-edge 2-finger start vs center 2-finger start. */
+    tp_slot(&tp, 0, 1, 3850, 1000, 1.0);
+    tp_slot(&tp, 1, 2, 3700, 1200, 1.0);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 1.0);
+    CHECK(tp.start_edge == POINTER_EDGE_RIGHT);
+    tp_slot(&tp, 0, -1, 0, 0, 1.5);
+    tp_slot(&tp, 1, -1, 0, 0, 1.5);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 1.5);
+    CHECK(tp.start_edge == POINTER_EDGE_NONE && !pointer_raw_pending()); /* 500ms > TP_TAP_S: not a tap */
+
+    tp_slot(&tp, 0, 3, 1800, 1000, 2.0);
+    tp_slot(&tp, 1, 4, 2200, 1200, 2.0);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 2.0);
+    CHECK(tp.start_edge == POINTER_EDGE_NONE);
+    tp_slot(&tp, 0, -1, 0, 0, 2.5);
+    tp_slot(&tp, 1, -1, 0, 0, 2.5);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 2.5);
+
+    /* 2. 2-finger single tap waits for double-tap window, then emits TAP(2,1). */
+    tp_slot(&tp, 0, 5, 1800, 1000, 3.00);
+    tp_slot(&tp, 1, 6, 2200, 1000, 3.00);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 3.00);
+    tp_slot(&tp, 0, -1, 0, 0, 3.05);
+    tp_slot(&tp, 1, -1, 0, 0, 3.05);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 3.05);
+    CHECK(!pointer_raw_pending() && tp.pending_fingers == 2 && tp.pending_count == 1);
+    tp_obs_timer(&tp, 3.26);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_TAP &&
+          re.gesture_fingers == 2 && re.gesture_count == 1 && !pointer_raw_pending());
+
+    /* 3. 2-finger double-tap (Smart Zoom) emits TAP(2,2) immediately without TAP(2,1), even when tap_enabled=0. */
+    tp.tap_enabled = 0;
+    for (int k = 0; k < 2; k++) {
+        double t0 = 4.00 + k * 0.10;
+        tp_slot(&tp, 0, 10 + k * 2, 1800, 1000, t0);
+        tp_slot(&tp, 1, 11 + k * 2, 2200, 1000, t0);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, t0);
+        tp_slot(&tp, 0, -1, 0, 0, t0 + 0.04);
+        tp_slot(&tp, 1, -1, 0, 0, t0 + 0.04);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, t0 + 0.04);
+    }
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_TAP &&
+          re.gesture_fingers == 2 && re.gesture_count == 2 && !pointer_raw_pending());
+    /* With tap_enabled=0, a single 2-finger tap is suppressed on expiry. */
+    tp_slot(&tp, 0, 15, 1800, 1000, 5.00);
+    tp_slot(&tp, 1, 16, 2200, 1000, 5.00);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 5.00);
+    tp_slot(&tp, 0, -1, 0, 0, 5.04);
+    tp_slot(&tp, 1, -1, 0, 0, 5.04);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 5.04);
+    tp_obs_timer(&tp, 5.30);
+    CHECK(!pointer_raw_pending());
+    tp.tap_enabled = 1;
+
+    /* 4. 3-finger single tap -> TAP(3,1); 4- and 5-finger tap -> immediate TAP(4,1) / TAP(5,1). */
+    for (int f = 0; f < 3; f++) tp_slot(&tp, f, 20 + f, 1500 + f * 300, 1000, 6.00);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 6.00);
+    for (int f = 0; f < 3; f++) tp_slot(&tp, f, -1, 0, 0, 6.05);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 6.05);
+    tp_obs_timer(&tp, 6.30);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_TAP &&
+          re.gesture_fingers == 3 && re.gesture_count == 1 && !pointer_raw_pending());
+
+    for (int nf = 4; nf <= 5; nf++) {
+        double t0 = 7.0 + nf;
+        for (int f = 0; f < nf; f++) tp_slot(&tp, f, 30 + nf * 10 + f, 800 + f * 500, 1000, t0);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, t0);
+        for (int f = 0; f < nf; f++) tp_slot(&tp, f, -1, 0, 0, t0 + 0.05);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, t0 + 0.05);
+        CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_TAP &&
+              re.gesture_fingers == nf && re.gesture_count == 1 && !pointer_raw_pending());
+    }
+
+    /* 5. 3- and 4-finger ClickPad physical press/release -> PRESS(f, 1) / PRESS(f, 0), no tap. */
+    for (int f = 0; f < 4; f++) tp_slot(&tp, f, 100 + f, 1000 + f * 400, 1000, 15.0);
+    tp_emit(&tp, EV_KEY, BTN_LEFT, 1, 15.0);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 15.0);
+    tp_emit(&tp, EV_KEY, BTN_LEFT, 0, 15.06);
+    for (int f = 0; f < 4; f++) tp_slot(&tp, f, -1, 0, 0, 15.06);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 15.06);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_PRESS &&
+          re.gesture_fingers == 4 && re.gesture_count == 1);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_PRESS &&
+          re.gesture_fingers == 4 && re.gesture_count == 0 && !pointer_raw_pending());
+
+    /* 6. 5-finger hold -> pinch spread (cancels hold, emits pinch begin/update/end) and update coalescing. */
+    const int fx[5] = { 1600, 2000, 2400, 1800, 2200 }, fy[5] = { 1000, 800, 1000, 1400, 1400 };
+    for (int f = 0; f < 5; f++) tp_slot(&tp, f, 200 + f, fx[f], fy[f], 20.0);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 20.0);
+    tp_obs_timer(&tp, 20.20);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_HOLD &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_BEGIN);
+    /* Spread all 5 fingers outward in two frames -> HOLD cancel + PINCH begin + coalesced UPDATE + END. */
+    for (int step = 1; step <= 2; step++) {
+        double k = 1.0 + 0.25 * step;
+        for (int f = 0; f < 5; f++)
+            tp_slot(&tp, f, 200 + f, (int)(2000 + (fx[f] - 2000) * k), (int)(1120 + (fy[f] - 1120) * k), 20.2 + step * 0.01);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 20.2 + step * 0.01);
+    }
+    for (int f = 0; f < 5; f++) tp_slot(&tp, f, -1, 0, 0, 20.25);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 20.25);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_HOLD && re.gesture_phase == SCROLL_CANCEL);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_PINCH &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_BEGIN && fabs(re.scale - 1.0) < 1e-6);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_PINCH &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_UPDATE && re.scale > 1.4);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_PINCH &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_END && !pointer_raw_pending());
+
+    /* 7. 5-finger parallel swipe coalesces consecutive updates in raw_push. */
+    for (int f = 0; f < 5; f++) tp_slot(&tp, f, 300 + f, fx[f], fy[f], 25.0);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 25.0);
+    for (int step = 1; step <= 3; step++) {
+        for (int f = 0; f < 5; f++) tp_slot(&tp, f, 300 + f, fx[f] - 160 * step, fy[f], 25.0 + step * 0.01);
+        tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 25.0 + step * 0.01);
+    }
+    for (int f = 0; f < 5; f++) tp_slot(&tp, f, -1, 0, 0, 25.05);
+    tp_emit(&tp, EV_SYN, SYN_REPORT, 0, 25.05);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_SWIPE &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_BEGIN);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_SWIPE &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_UPDATE && re.dx < -100.0);
+    CHECK(pointer_raw_next(&re) && re.kind == POINTER_RAW_GESTURE_SWIPE &&
+          re.gesture_fingers == 5 && re.gesture_phase == SCROLL_END && !pointer_raw_pending());
+
+    CHECK(pointer_raw_direct(0) == POINTER_RAW_GESTURE);
+    printf("%s: touchpad gesture superset (edges, 2..5fg taps, 3..5fg presses, 5fg hold/pinch/swipe)\n",
+           failures ? "FAIL" : "PASS");
+}
+
 int main(void)
 {
     test_capabilities();
@@ -501,6 +699,7 @@ int main(void)
     test_droppable_rules();
     test_pointer_lend_match();
     test_raw_queue_and_subpixel();
-    printf("%s: extdisplay touch/tablet input unit suite\n", failures ? "FAIL" : "PASS");
+    test_touchpad_gesture_superset();
+    printf("%s: extdisplay touch/tablet/gesture input unit suite\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

@@ -1297,8 +1297,8 @@ static int input_case(struct viewer *v)
     v->acks = 1;
     if (view_start(v) < 0 || view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
     if (extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.5, 0.5, 0, 0, 0) < 0 ||
-        extdisplay_scroll_json(scroll[0], sizeof scroll[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL) < 0 ||
-        extdisplay_scroll_json(scroll[1], sizeof scroll[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) < 0)
+        extdisplay_scroll_json(scroll[0], sizeof scroll[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE) < 0 ||
+        extdisplay_scroll_json(scroll[1], sizeof scroll[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) < 0)
         return view_fail(v, "cannot format input");
     const char *const toggle = EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON;
     if (view_say(v, toggle) < 0 || view_caps(v, 1, "capsLockToggle does not turn Caps Lock on") < 0 ||
@@ -1707,8 +1707,8 @@ static int home_input_case(struct viewer *v)
     v->acks = 1;
     if (extdisplay_button_json(press, sizeof press, BTN_LEFT, 1, 0.25, 0.5) < 0 ||
         extdisplay_button_json(right, sizeof right, BTN_RIGHT, 1, 0.75, 0.75) < 0 ||
-        extdisplay_scroll_json(wheel[0], sizeof wheel[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL) < 0 ||
-        extdisplay_scroll_json(wheel[1], sizeof wheel[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) < 0)
+        extdisplay_scroll_json(wheel[0], sizeof wheel[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE) < 0 ||
+        extdisplay_scroll_json(wheel[1], sizeof wheel[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) < 0)
         return view_fail(v, "cannot format input");
     if (view_start_held(v) < 0) return -1;
     for (int i = 0; i < HAND_COUNT; i++)

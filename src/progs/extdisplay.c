@@ -352,7 +352,9 @@ static int raw_pointer_input(struct session_state *s)
     struct pointer_raw_event re;
     char text[EXTDISPLAY_IPC_TEXT];
     while (pointer_raw_next(&re)) {
-        if (!s->active || s->vw < 1 || s->vh < 1) continue;
+        if (!s->active) continue;
+        int is_gesture = re.kind >= POINTER_RAW_GESTURE_PINCH && re.kind <= POINTER_RAW_GESTURE_PRESS;
+        if (!is_gesture && re.kind != POINTER_RAW_CANCEL && (s->vw < 1 || s->vh < 1)) continue;
         double x = s->vw <= 1 ? 0 : isnan(re.x) ? re.x : fmin(1, fmax(0, (re.x - s->vx) / (double)(s->vw - 1)));
         double y = s->vh <= 1 ? 0 : isnan(re.y) ? re.y : fmin(1, fmax(0, (re.y - s->vy) / (double)(s->vh - 1)));
         s->outside_cancelled = 0;
@@ -373,6 +375,11 @@ static int raw_pointer_input(struct session_state *s)
         case POINTER_RAW_TABLET_PROXIMITY: case POINTER_RAW_TABLET_AXIS:
         case POINTER_RAW_TABLET_TIP: case POINTER_RAW_TABLET_BUTTON:
             n = extdisplay_tablet_json(text, sizeof text, &op, &re, x, y);
+            break;
+        case POINTER_RAW_GESTURE_PINCH: case POINTER_RAW_GESTURE_SWIPE:
+        case POINTER_RAW_GESTURE_HOLD: case POINTER_RAW_GESTURE_TAP:
+        case POINTER_RAW_GESTURE_PRESS:
+            n = extdisplay_gesture_json(text, sizeof text, &op, &re);
             break;
         case POINTER_RAW_CANCEL:
             s->touch_frame.count = 0;
@@ -546,7 +553,7 @@ static int worker_message(struct session_state *s, enum worker_mode mode, const 
         s->caps_offered = base_session_caps(-1) >= 0;
         s->caps_remote_state = -1;
         uint32_t offer_input = EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_SCREEN_STATE |
-                               (s->caps_offered ? EXTDISPLAY_INPUT_CAPS_LOCK : 0u);
+                               EXTDISPLAY_INPUT_GESTURE | (s->caps_offered ? EXTDISPLAY_INPUT_CAPS_LOCK : 0u);
         int n = extdisplay_hello_full(hello, sizeof hello, (uint32_t)(w > 0 ? w : 1), (uint32_t)(h > 0 ? h : 1),
                                       scale >= 0.5 && scale <= 4 ? scale : 1.0, fps, vcaps, host, model, offer_input);
         if (send_worker(s, EXTDISPLAY_IPC_HELLO, 0u, hello, n, NULL) < 0) {
@@ -565,7 +572,8 @@ static int worker_message(struct session_state *s, enum worker_mode mode, const 
             return WORKER_ENDED;
         }
         pointer_raw_direct(((s->peer_input & EXTDISPLAY_INPUT_TOUCH) ? POINTER_RAW_TOUCH : 0) |
-                           ((s->peer_input & EXTDISPLAY_INPUT_TABLET) ? POINTER_RAW_TABLET : 0));
+                           ((s->peer_input & EXTDISPLAY_INPUT_TABLET) ? POINTER_RAW_TABLET : 0) |
+                           ((s->peer_input & EXTDISPLAY_INPUT_GESTURE) ? POINTER_RAW_GESTURE : 0));
         screen_cursor(CURSOR_NONE);
         link_hold(1);
         if (base_session_fd() >= 0 && !*inhibited && base_session_input_allowed()) {
@@ -878,6 +886,7 @@ static void session_run(int transport)
                 inhibited = 0;
                 /* Flush held keys and leave exclusive capture until input is allowed again. */
                 base_raw_enable(BASE_RAW_SHARED);
+                pointer_raw_direct(0);
                 while (pointer_next()) { }
                 for (struct pointer_raw_event discard; pointer_raw_next(&discard);) { }
                 s.touch_frame.count = 0;
@@ -906,6 +915,10 @@ static void session_run(int transport)
                 if (released) break;
                 if (base_session_input_allowed()) {
                     base_raw_enable(BASE_RAW_EXCLUSIVE);
+                    if (s.active)
+                        pointer_raw_direct(((s.peer_input & EXTDISPLAY_INPUT_TOUCH) ? POINTER_RAW_TOUCH : 0) |
+                                           ((s.peer_input & EXTDISPLAY_INPUT_TABLET) ? POINTER_RAW_TABLET : 0) |
+                                           ((s.peer_input & EXTDISPLAY_INPUT_GESTURE) ? POINTER_RAW_GESTURE : 0));
                     if (s.active && base_sleep_inhibit(1) == 0) inhibited = 1;
                     if (worker < 0) break;
                     if (caps_reapply(&s) < 0) break;
@@ -955,8 +968,10 @@ static void session_run(int transport)
                 if (pe->button) n = extdisplay_button_json(text, sizeof text, (uint32_t)pe->button, pe->pressed, x, y);
                 else if (pe->scroll_dx || pe->scroll_dy || (pe->gesture == GESTURE_SCROLL && pe->scroll_source != SCROLL_TOUCH)) {
                     double kx = s.frame_w ? (double)s.frame_w / s.vw : 1, ky = s.frame_h ? (double)s.frame_h / s.vh : 1;
+                    int edge = (s.peer_input & EXTDISPLAY_INPUT_GESTURE) && pe->scroll_phase == SCROLL_BEGIN
+                               ? pe->scroll_edge : POINTER_EDGE_NONE;
                     n = extdisplay_scroll_json(text, sizeof text, &op, -pe->scroll_dx * kx, -pe->scroll_dy * ky,
-                                               pe->scroll_phase, pe->scroll_source);
+                                               pe->scroll_phase, pe->scroll_source, edge);
                 } else continue;
                 if (n >= 0 && send_worker(&s, op, 0, text, n, NULL) < 0) input_err = 1;
             }

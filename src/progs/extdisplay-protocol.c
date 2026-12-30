@@ -85,6 +85,7 @@ static const struct { const char *name; uint32_t bit; } inputs[] = {
     { EXTDISPLAY_CAP_MOTION_NAME, EXTDISPLAY_INPUT_MOTION },
     { EXTDISPLAY_CAP_GAMEPAD_NAME, EXTDISPLAY_INPUT_GAMEPAD },
     { EXTDISPLAY_CAP_POINTER_LOCK_NAME, EXTDISPLAY_INPUT_POINTER_LOCK },
+    { EXTDISPLAY_CAP_GESTURE_NAME, EXTDISPLAY_INPUT_GESTURE },
 };
 
 int extdisplay_input_caps(struct json_object *o, uint32_t *caps_out)
@@ -274,7 +275,7 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
 {
     if (extdisplay_dimensions(w, h, NULL) < 0 || !within(scale, 0.5, 4) || !fps || fps > EXTDISPLAY_FPS_MAX ||
         !video_caps) return -1;
-    char extra[192] = "", input[160] = "", vcaps[512] = "";
+    char extra[192] = "", input[192] = "", vcaps[512] = "";
     const struct { const char *key, *value; } labels[] = { { "host", host }, { "model", model } };
     size_t epos = 0;
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
@@ -338,13 +339,28 @@ int extdisplay_pointer_input_json(char *s, size_t size, enum extdisplay_ipc_op *
 }
 
 int extdisplay_scroll_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                           double dx, double dy, int phase, int source)
+                           double dx, double dy, int phase, int source, int edge)
 {
+    _Static_assert((int)EXTDISPLAY_EDGE_NONE == (int)POINTER_EDGE_NONE &&
+                   (int)EXTDISPLAY_EDGE_BOTTOM == (int)POINTER_EDGE_BOTTOM,
+                   "scroll edge enum must match base.h");
+    static const char *const edges[] = {
+        [EXTDISPLAY_EDGE_LEFT] = "left", [EXTDISPLAY_EDGE_RIGHT] = "right",
+        [EXTDISPLAY_EDGE_TOP] = "top", [EXTDISPLAY_EDGE_BOTTOM] = "bottom",
+    };
     if (!within(dx, -100000, 100000) || !within(dy, -100000, 100000) ||
-        phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL || source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH) return -1;
+        phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL ||
+        source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH ||
+        edge < EXTDISPLAY_EDGE_NONE || edge > EXTDISPLAY_EDGE_BOTTOM) return -1;
+    if (edge != EXTDISPLAY_EDGE_NONE &&
+        (phase != EXTDISPLAY_PHASE_BEGIN || source != EXTDISPLAY_SOURCE_FINGER || dx != 0 || dy != 0)) return -1;
     if (op) *op = phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
-    return format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
-                         dx, dy, phase, source);
+    double x = dx == 0 ? 0.0 : dx, y = dy == 0 ? 0.0 : dy;
+    return edge == EXTDISPLAY_EDGE_NONE
+        ? format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
+                      x, y, phase, source)
+        : format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d,\"edge\":\"%s\"}",
+                      x, y, phase, source, edges[edge]);
 }
 
 /* ---- tablet tools and multi-touch (peer capabilities "tablet" and "touch") ---- */
@@ -431,4 +447,55 @@ int extdisplay_touch_input_json(char *s, size_t size, enum extdisplay_ipc_op *op
     if (n < 0) return -1;
     if (op) *op = all_move ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
     return (int)(used + (size_t)n);
+}
+
+int extdisplay_gesture_json(char *s, size_t size, enum extdisplay_ipc_op *op,
+                            const struct pointer_raw_event *e)
+{
+    if (!s || !size || !e) return -1;
+    int f = e->gesture_fingers, p = e->gesture_phase, n = -1;
+    double dx = e->dx == 0 ? 0.0 : e->dx, dy = e->dy == 0 ? 0.0 : e->dy;
+    double angle = e->angle == 0 ? 0.0 : e->angle, scale = e->scale;
+    switch (e->kind) {
+    case POINTER_RAW_GESTURE_PINCH:
+        if (f < 2 || f > 5 || p < EXTDISPLAY_PHASE_BEGIN || p > EXTDISPLAY_PHASE_CANCEL ||
+            !within(scale, 0.01, 100.0) || !within(angle, -360.0, 360.0) ||
+            !within(dx, -16384.0, 16384.0) || !within(dy, -16384.0, 16384.0)) return -1;
+        if (p == EXTDISPLAY_PHASE_BEGIN && !(scale >= 0.999999 && scale <= 1.000001)) return -1;
+        if (p != EXTDISPLAY_PHASE_UPDATE && (angle != 0.0 || dx != 0.0 || dy != 0.0)) return -1;
+        n = format_json(s, size,
+            "{\"type\":\"gesture\",\"kind\":\"pinch\",\"fingers\":%d,\"phase\":%d,"
+            "\"scale\":%.4f,\"angle\":%.3f,\"dx\":%.4f,\"dy\":%.4f}",
+            f, p, scale, angle, dx, dy);
+        break;
+    case POINTER_RAW_GESTURE_SWIPE:
+        if (f < 3 || f > 5 || p < EXTDISPLAY_PHASE_BEGIN || p > EXTDISPLAY_PHASE_CANCEL ||
+            !within(dx, -16384.0, 16384.0) || !within(dy, -16384.0, 16384.0)) return -1;
+        if (p != EXTDISPLAY_PHASE_UPDATE && (dx != 0.0 || dy != 0.0)) return -1;
+        n = format_json(s, size,
+            "{\"type\":\"gesture\",\"kind\":\"swipe\",\"fingers\":%d,\"phase\":%d,\"dx\":%.4f,\"dy\":%.4f}",
+            f, p, dx, dy);
+        break;
+    case POINTER_RAW_GESTURE_HOLD:
+        if (f < 1 || f > 5 || (p != EXTDISPLAY_PHASE_BEGIN && p != EXTDISPLAY_PHASE_END && p != EXTDISPLAY_PHASE_CANCEL))
+            return -1;
+        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"hold\",\"fingers\":%d,\"phase\":%d}", f, p);
+        break;
+    case POINTER_RAW_GESTURE_TAP:
+        if (f < 2 || f > 5 || e->gesture_count < 1 || e->gesture_count > 3) return -1;
+        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"tap\",\"fingers\":%d,\"count\":%d}",
+                        f, e->gesture_count);
+        break;
+    case POINTER_RAW_GESTURE_PRESS:
+        if (f < 3 || f > 5 || (e->gesture_count != 0 && e->gesture_count != 1)) return -1;
+        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"press\",\"fingers\":%d,\"state\":%d}",
+                        f, e->gesture_count);
+        break;
+    default:
+        return -1;
+    }
+    if (n >= 0 && op)
+        *op = ((e->kind == POINTER_RAW_GESTURE_PINCH || e->kind == POINTER_RAW_GESTURE_SWIPE) &&
+               p == EXTDISPLAY_PHASE_UPDATE) ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
+    return n;
 }

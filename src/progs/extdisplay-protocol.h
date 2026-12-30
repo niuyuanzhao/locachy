@@ -55,6 +55,7 @@
 /* Input enums on the wire (numbers): base.h's values, fixed here. */
 enum { EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_PHASE_END, EXTDISPLAY_PHASE_CANCEL };
 enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_SOURCE_CONTINUOUS, EXTDISPLAY_SOURCE_TOUCH };
+enum { EXTDISPLAY_EDGE_NONE, EXTDISPLAY_EDGE_LEFT, EXTDISPLAY_EDGE_RIGHT, EXTDISPLAY_EDGE_TOP, EXTDISPLAY_EDGE_BOTTOM };
 /* key.modifiers bits (base.h KEYS_*): 1 Shift, 2 Ctrl, 4 Alt, 8 Meta, 16 AltGr,
  * 32 Caps Lock, 64 Num Lock. key.locks bits: 1 Caps Lock, 2 Num Lock. */
 #define EXTDISPLAY_MOD_CAPS  32u
@@ -68,6 +69,7 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_CAP_MOTION_NAME "motion" /* {"type":"motion","dx":..,"dy":..}: relative, in stream pixels */
 #define EXTDISPLAY_CAP_GAMEPAD_NAME "gamepad"
 #define EXTDISPLAY_CAP_POINTER_LOCK_NAME "pointerLock" /* {"type":"pointerLock","locked":bool}: sender -> viewer */
+#define EXTDISPLAY_CAP_GESTURE_NAME "gesture"          /* high-level touchpad gesture superset + scroll edge */
 #define EXTDISPLAY_INPUT_TOUCH        (1u << 0)
 #define EXTDISPLAY_INPUT_TABLET       (1u << 1)
 #define EXTDISPLAY_INPUT_CAPS_LOCK    (1u << 2)
@@ -75,8 +77,9 @@ enum { EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_SOURCE_FINGER
 #define EXTDISPLAY_INPUT_MOTION       (1u << 4) /* only a sender takes it: never in a receiver's offer here */
 #define EXTDISPLAY_INPUT_GAMEPAD      (1u << 5) /* viewer only */
 #define EXTDISPLAY_INPUT_POINTER_LOCK (1u << 6) /* viewer only, paired with motion */
+#define EXTDISPLAY_INPUT_GESTURE      (1u << 7)
 #define EXTDISPLAY_INPUT_ALL (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET | EXTDISPLAY_INPUT_CAPS_LOCK | \
-                              EXTDISPLAY_INPUT_SCREEN_STATE)
+                              EXTDISPLAY_INPUT_SCREEN_STATE | EXTDISPLAY_INPUT_GESTURE)
 #define EXTDISPLAY_GAMEPADS_MAX 4u
 
 /* Sizes, to a viewer only: a hello with "displayConfig":true is answered with it in
@@ -196,19 +199,21 @@ int extdisplay_button_json(char *out, size_t size, uint32_t button, int pressed,
 int extdisplay_pointer_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                                   double x, double y, int delta, double dx, double dy);
 int extdisplay_scroll_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                           double dx, double dy, int phase, int source);
+                           double dx, double dy, int phase, int source, int edge);
 /* With screenState negotiated, the sender reports its own screen after
  * streamConfig with absolute {"type":"screenState","on":BOOL}: off while its
  * displays sleep or its session is locked, on again when they are back. The
  * receiver's panel follows it; input keeps flowing to the sender either way.
  * A receiver never sends it. */
 
-/* Additive tablet and multi-touch wire formatters (used only when the peer's
- * welcome.input includes "tablet" or "touch"). Coordinates are normalized in
- * [0, 1]. Returns message length or -1 on invalid input or insufficient buffer. */
+/* Additive tablet, multi-touch and touchpad gesture wire formatters (used only
+ * when welcome.input includes "tablet", "touch" or "gesture"). Coordinates are
+ * normalized in [0, 1]. Returns message length or -1 on invalid input. */
 struct pointer_raw_event;
 int extdisplay_tablet_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                            const struct pointer_raw_event *event, double x, double y);
 int extdisplay_touch_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
                                 const struct extdisplay_touch_point *points, size_t count);
+int extdisplay_gesture_json(char *out, size_t size, enum extdisplay_ipc_op *op,
+                            const struct pointer_raw_event *event);
 #endif

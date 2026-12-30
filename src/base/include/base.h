@@ -842,13 +842,14 @@ struct pointer_event {
     int output;    /* extended output index; 0 for a mirrored canvas */
     int gesture;   /* GESTURE_PINCH, or an opted-in GESTURE_SCROLL boundary */
     double scale;  /* a pinch: the factor since its last event (above 1: apart, zoom in) */
-    int scroll_source, scroll_phase, scroll_fingers;
+    int scroll_source, scroll_phase, scroll_fingers, scroll_edge;
     double scroll_dx, scroll_dy; /* opt-in, fractional pixels: right/down; wheel step = 15 pixels */
     double dx, dy; /* relative motion delta in logical points (mouse, touchpad, TrackPoint) */
 };
 enum { GESTURE_NONE, GESTURE_PINCH, GESTURE_SCROLL, GESTURE_RAW };
 enum { SCROLL_NONE, SCROLL_WHEEL, SCROLL_FINGER, SCROLL_CONTINUOUS, SCROLL_TOUCH };
 enum { SCROLL_PHASE_NONE, SCROLL_BEGIN, SCROLL_UPDATE, SCROLL_END, SCROLL_CANCEL };
+enum { POINTER_EDGE_NONE, POINTER_EDGE_LEFT, POINTER_EDGE_RIGHT, POINTER_EDGE_TOP, POINTER_EDGE_BOTTOM };
 /* Updates keep wheel/hwheel; touch scroll_fingers is exact, a touchpad's 0
  * (libinput does not report its count). Boundaries have GESTURE_SCROLL and
  * no wheel delta, only while opted in; returns the previous setting. Enable
@@ -856,21 +857,23 @@ enum { SCROLL_PHASE_NONE, SCROLL_BEGIN, SCROLL_UPDATE, SCROLL_END, SCROLL_CANCEL
 int pointer_scroll_events(int on);
 const struct pointer_event *pointer_last(void);
 
-/* Opt-in structured touch and tablet tool events for direct-input consumers
- * (extdisplay). pointer_raw_direct(mask) takes POINTER_RAW_TOUCH and/or
- * POINTER_RAW_TABLET (0: off, the default, and then every TUI path is exactly
- * as before). A flag on sends its device's events to pointer_raw_next() instead
- * of the TUI's translations of them (touch taps and holds, pen as pointer and
- * buttons), so nothing is reported twice. Returns the previous mask; turning a
+/* Opt-in structured touch, tablet tool and touchpad gesture events for
+ * direct-input consumers (extdisplay). pointer_raw_direct(mask) takes
+ * POINTER_RAW_TOUCH, POINTER_RAW_TABLET and/or POINTER_RAW_GESTURE (0: off,
+ * the default, and then every TUI path is exactly as before). A flag on sends
+ * its events to pointer_raw_next() instead of the TUI's translations of them
+ * (touch taps and holds, pen as pointer and buttons, touchpad pinch/swipe
+ * actions), so nothing is reported twice. Returns the previous mask; turning a
  * flag off or on resets its TUI state, and discards its queued events (send a
  * cancel first). While any flag is on, pointer_next() also returns once with
  * last.gesture == GESTURE_RAW per raw event burst, so a key wait wakes for it.
  * POINTER_RAW_TOUCH_CANCEL with slot -1 ends every contact: libinput's
- * per-contact cancels carry their slot. POINTER_RAW_CANCEL ends every contact
- * and tool state (device removed, ownership lost, queue overflow on
+ * per-contact cancels carry their slot. POINTER_RAW_CANCEL ends every contact,
+ * tool and gesture state (device removed, ownership lost, queue overflow on
  * transitions): the consumer releases what it sent. */
-#define POINTER_RAW_TOUCH  1
-#define POINTER_RAW_TABLET 2
+#define POINTER_RAW_TOUCH   1
+#define POINTER_RAW_TABLET  2
+#define POINTER_RAW_GESTURE 4
 enum pointer_raw_kind {
     POINTER_RAW_NONE,
     POINTER_RAW_TOUCH_DOWN,
@@ -882,6 +885,11 @@ enum pointer_raw_kind {
     POINTER_RAW_TABLET_AXIS,
     POINTER_RAW_TABLET_TIP,
     POINTER_RAW_TABLET_BUTTON,
+    POINTER_RAW_GESTURE_PINCH,
+    POINTER_RAW_GESTURE_SWIPE,
+    POINTER_RAW_GESTURE_HOLD,
+    POINTER_RAW_GESTURE_TAP,
+    POINTER_RAW_GESTURE_PRESS,
     POINTER_RAW_CANCEL,
 };
 enum pointer_tablet_tool {
@@ -925,6 +933,11 @@ struct pointer_raw_event {
     uint32_t button;       /* evdev button code (BTN_STYLUS, ...) */
     int button_state;      /* 1 pressed, 0 released */
     uint32_t buttons;      /* held tablet buttons mask (bit 0 tip, 1 stylus, 2 stylus2, 3 stylus3) */
+    int gesture_fingers;   /* 1..5 */
+    int gesture_phase;     /* SCROLL_BEGIN..SCROLL_CANCEL (1..4) for pinch/swipe/hold */
+    int gesture_count;     /* tap count (1..3) for TAP, or state (0/1) for PRESS */
+    double dx, dy;         /* unaccelerated gesture delta (~10 units/mm) */
+    double scale, angle;   /* pinch cumulative scale, clockwise angle delta (degrees) */
 };
 int pointer_raw_direct(int on); /* returns previous setting; flushes raw queue */
 int pointer_raw_next(struct pointer_raw_event *out);

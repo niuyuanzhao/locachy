@@ -166,6 +166,8 @@ static void lift(int fd, int slot)
  * does (libinput's timers run meanwhile). */
 static struct pointer_event got[512];
 static int ngot;
+static struct pointer_raw_event raw_got[512];
+static int nraw_got;
 static void collect(int ms)
 {
     for (double end = base_monotonic() + ms / 1000.0; base_monotonic() < end;) {
@@ -175,6 +177,9 @@ static void collect(int ms)
         while (pointer_next()) {
             assert(ngot < 512);
             got[ngot++] = *pointer_last();
+        }
+        while (pointer_raw_next(&raw_got[nraw_got < 512 ? nraw_got : 511])) {
+            if (nraw_got < 512) nraw_got++;
         }
     }
 }
@@ -430,7 +435,8 @@ int main(void)
                        (const int[]){ REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES, -1 },
                        NULL, NULL, mouse_node, sizeof mouse_node);
     int pad = device("LOCachy test clickpad", BUS_I8042,
-                     (const int[]){ BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP, -1 },
+                     (const int[]){ BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP,
+                                    BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP, -1 },
                      NULL,
                      (const struct axis[]){ { ABS_X, 0, 4000, 42 }, { ABS_Y, 0, 2600, 42 }, { ABS_MT_SLOT, 0, 4, 0 },
                                             { ABS_MT_TRACKING_ID, 0, 65535, 0 }, { ABS_MT_POSITION_X, 0, 4000, 42 },
@@ -639,6 +645,177 @@ int main(void)
     assert(zoom > 1.3 && !buttons());
     pointer_release();
     puts("PASS clickpad: three fingers swipe to the next task and home, two fingers pinch");
+
+    /* The clickpad with POINTER_RAW_GESTURE on: full superset via real libinput + passive observer. */
+    take(pad_node);
+    pointer_scroll_events(1);
+    pointer_scroll_precision(1);
+    pointer_raw_direct(POINTER_RAW_GESTURE);
+    nasked = 0;
+
+    /* Right-edge 2-finger scroll carries POINTER_EDGE_RIGHT on SCROLL_BEGIN, emits no tap. */
+    ngot = nraw_got = 0;
+    touch(pad, 0, 3860, 1000, 1); touch(pad, 1, 3720, 1200, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 1);
+    emit(pad, EV_ABS, ABS_X, 3860); emit(pad, EV_ABS, ABS_Y, 1000); syn(pad);
+    collect(20);
+    for (int i = 1; i <= 15; i++) {
+        touch(pad, 0, 3860 - 40 * i, 1000, 0); touch(pad, 1, 3720 - 40 * i, 1200, 0);
+        emit(pad, EV_ABS, ABS_X, 3860 - 40 * i); syn(pad);
+        collect(10);
+    }
+    lift(pad, 0); lift(pad, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 0); syn(pad);
+    collect(300);
+    int saw_edge = 0, saw_tap = 0;
+    for (int i = 0; i < ngot; i++)
+        if (got[i].gesture == GESTURE_SCROLL && got[i].scroll_phase == SCROLL_BEGIN &&
+            got[i].scroll_edge == POINTER_EDGE_RIGHT) saw_edge = 1;
+    for (int i = 0; i < nraw_got; i++) if (raw_got[i].kind == POINTER_RAW_GESTURE_TAP) saw_tap = 1;
+    assert(saw_edge && !saw_tap && !buttons());
+
+    /* 2-finger pinch forwards raw BEGIN/UPDATE/END with scale > 1.2. */
+    ngot = nraw_got = 0;
+    touch(pad, 0, 1800, 1300, 1); touch(pad, 1, 2200, 1300, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 1); syn(pad);
+    collect(20);
+    for (int i = 1; i <= 16; i++) {
+        touch(pad, 0, 1800 - 35 * i, 1300, 0); touch(pad, 1, 2200 + 35 * i, 1300, 0);
+        syn(pad); collect(10);
+    }
+    lift(pad, 0); lift(pad, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 0); syn(pad);
+    collect(300);
+    int p_beg = 0, p_upd = 0, p_end = 0;
+    double p_max = 0;
+    for (int i = 0; i < nraw_got; i++) {
+        if (raw_got[i].kind != POINTER_RAW_GESTURE_PINCH || raw_got[i].gesture_fingers != 2) continue;
+        p_beg += raw_got[i].gesture_phase == SCROLL_BEGIN;
+        p_upd += raw_got[i].gesture_phase == SCROLL_UPDATE;
+        p_end += raw_got[i].gesture_phase == SCROLL_END;
+        if (raw_got[i].scale > p_max) p_max = raw_got[i].scale;
+    }
+    assert(p_beg == 1 && p_upd >= 1 && p_end == 1 && p_max > 1.2 && !buttons());
+
+    /* 3-finger swipe forwards raw BEGIN/UPDATE/END and suppresses local process-1 switch. */
+    ngot = nraw_got = 0;
+    for (int f = 0; f < 3; f++) touch(pad, f, 1500 + 500 * f, 1500, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 1); syn(pad);
+    collect(20);
+    for (int i = 1; i <= 16; i++) {
+        for (int f = 0; f < 3; f++) touch(pad, f, 1500 + 500 * f - 45 * i, 1500, 0);
+        syn(pad); collect(10);
+    }
+    for (int f = 0; f < 3; f++) lift(pad, f);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 0); syn(pad);
+    collect(300);
+    int s_beg = 0, s_upd = 0, s_end = 0;
+    double s_dx = 0;
+    for (int i = 0; i < nraw_got; i++) {
+        if (raw_got[i].kind != POINTER_RAW_GESTURE_SWIPE || raw_got[i].gesture_fingers != 3) continue;
+        s_beg += raw_got[i].gesture_phase == SCROLL_BEGIN;
+        s_upd += raw_got[i].gesture_phase == SCROLL_UPDATE;
+        s_end += raw_got[i].gesture_phase == SCROLL_END;
+        s_dx += raw_got[i].dx;
+    }
+    assert(s_beg == 1 && s_upd >= 1 && s_end == 1 && s_dx < -50.0 && nasked == 0 && !buttons());
+
+    /* 2-finger double-tap -> TAP(2,2) with no synthetic BTN_RIGHT leak. */
+    ngot = nraw_got = 0;
+    for (int k = 0; k < 2; k++) {
+        touch(pad, 0, 1800, 1300, 1); touch(pad, 1, 2200, 1300, 1);
+        emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 1); syn(pad);
+        collect(30);
+        lift(pad, 0); lift(pad, 1);
+        emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_DOUBLETAP, 0); syn(pad);
+        collect(60);
+    }
+    collect(250);
+    int taps22 = 0;
+    for (int i = 0; i < nraw_got; i++)
+        taps22 += raw_got[i].kind == POINTER_RAW_GESTURE_TAP && raw_got[i].gesture_fingers == 2 && raw_got[i].gesture_count == 2;
+    assert(taps22 == 1 && !buttons());
+
+    /* 3-finger tap -> TAP(3,1) and 4-finger tap -> TAP(4,1) with no BTN_MIDDLE leak. */
+    ngot = nraw_got = 0;
+    for (int f = 0; f < 3; f++) touch(pad, f, 1500 + 500 * f, 1300, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 1); syn(pad);
+    collect(30);
+    for (int f = 0; f < 3; f++) lift(pad, f);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 0); syn(pad);
+    collect(280);
+    int taps31 = 0;
+    for (int i = 0; i < nraw_got; i++)
+        taps31 += raw_got[i].kind == POINTER_RAW_GESTURE_TAP && raw_got[i].gesture_fingers == 3 && raw_got[i].gesture_count == 1;
+    assert(taps31 == 1 && !buttons());
+
+    ngot = nraw_got = 0;
+    for (int f = 0; f < 4; f++) touch(pad, f, 1200 + 500 * f, 1300, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_QUADTAP, 1); syn(pad);
+    collect(30);
+    for (int f = 0; f < 4; f++) lift(pad, f);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_QUADTAP, 0); syn(pad);
+    collect(100);
+    int taps41 = 0;
+    for (int i = 0; i < nraw_got; i++)
+        taps41 += raw_got[i].kind == POINTER_RAW_GESTURE_TAP && raw_got[i].gesture_fingers == 4 && raw_got[i].gesture_count == 1;
+    assert(taps41 == 1 && !buttons());
+
+    /* 3-finger physical ClickPad press -> PRESS(3,1)/(3,0) with no BTN_MIDDLE leak. */
+    ngot = nraw_got = 0;
+    for (int f = 0; f < 3; f++) touch(pad, f, 1500 + 500 * f, 1300, 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 1);
+    emit(pad, EV_KEY, BTN_LEFT, 1); syn(pad);
+    collect(40);
+    emit(pad, EV_KEY, BTN_LEFT, 0); syn(pad);
+    collect(30);
+    for (int f = 0; f < 3; f++) lift(pad, f);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_TRIPLETAP, 0); syn(pad);
+    collect(120);
+    int pr3_down = 0, pr3_up = 0;
+    for (int i = 0; i < nraw_got; i++) {
+        if (raw_got[i].kind == POINTER_RAW_GESTURE_PRESS && raw_got[i].gesture_fingers == 3) {
+            pr3_down += raw_got[i].gesture_count == 1;
+            pr3_up += raw_got[i].gesture_count == 0;
+        }
+    }
+    assert(pr3_down == 1 && pr3_up == 1 && !buttons());
+
+    /* 5-finger pinch spread -> PINCH(5, BEGIN/UPDATE/END) with scale > 1.3. */
+    ngot = nraw_got = 0;
+    const int fx5[5] = { 1600, 2000, 2400, 1800, 2200 }, fy5[5] = { 1000, 800, 1000, 1500, 1500 };
+    for (int f = 0; f < 5; f++) touch(pad, f, fx5[f], fy5[f], 1);
+    emit(pad, EV_KEY, BTN_TOUCH, 1); emit(pad, EV_KEY, BTN_TOOL_QUINTTAP, 1); syn(pad);
+    collect(20);
+    for (int step = 1; step <= 8; step++) {
+        double k = 1.0 + 0.08 * step;
+        for (int f = 0; f < 5; f++)
+            touch(pad, f, (int)(2000 + (fx5[f] - 2000) * k), (int)(1160 + (fy5[f] - 1160) * k), 0);
+        syn(pad); collect(10);
+    }
+    for (int f = 0; f < 5; f++) lift(pad, f);
+    emit(pad, EV_KEY, BTN_TOUCH, 0); emit(pad, EV_KEY, BTN_TOOL_QUINTTAP, 0); syn(pad);
+    collect(150);
+    int p5_beg = 0, p5_upd = 0, p5_end = 0;
+    double p5_max = 0;
+    for (int i = 0; i < nraw_got; i++) {
+        if (raw_got[i].kind != POINTER_RAW_GESTURE_PINCH || raw_got[i].gesture_fingers != 5) continue;
+        p5_beg += raw_got[i].gesture_phase == SCROLL_BEGIN;
+        p5_upd += raw_got[i].gesture_phase == SCROLL_UPDATE;
+        p5_end += raw_got[i].gesture_phase == SCROLL_END;
+        if (raw_got[i].scale > p5_max) p5_max = raw_got[i].scale;
+    }
+    assert(p5_beg == 1 && p5_upd >= 1 && p5_end == 1 && p5_max > 1.3 && !buttons());
+
+    /* Zero idle wakeups once fingers lift and timers settle. */
+    struct pollfd idle_p = { .fd = pointer_fd(), .events = POLLIN };
+    assert(poll(&idle_p, 1, 150) == 0);
+
+    pointer_raw_direct(0);
+    pointer_scroll_events(0);
+    pointer_scroll_precision(0);
+    pointer_release();
+    puts("PASS clickpad gesture superset: right-edge scroll, 2fg pinch, 3fg swipe, 2..4fg tap, 3fg press, 5fg pinch, 0 idle wakeups");
 
     /* The screen's pen: hovering points, the tip is the left button, the
      * barrel button the right. */

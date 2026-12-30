@@ -152,8 +152,10 @@ static void protocol(void)
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 1.5, 0) < 0);
     CHECK(extdisplay_pointer_input_json(s, sizeof s, NULL, 0, 1, 0, 0, 0) > 0 &&
           extdisplay_pointer_input_json(s, sizeof s, NULL, -0.1, 0, 0, 0, 0) < 0);
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER) > 0 && strstr(s, "\"dx\":-7.5000"));
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, 5, 1) < 0 && extdisplay_scroll_json(s, sizeof s, NULL, 1e9, 0, 2, 1) < 0);
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) > 0 && strstr(s, "\"dx\":-7.5000"));
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT) > 0 && strstr(s, "\"edge\":\"right\""));
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, 5, 1, 0) < 0 && extdisplay_scroll_json(s, sizeof s, NULL, 1e9, 0, 2, 1, 0) < 0);
+    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT) < 0);
     CHECK(strcmp(EXTDISPLAY_CANCEL_JSON, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
     /* capsLock is offered in hello.input (and only then), and the offer reads back exactly. */
     uint32_t offered = 0;
@@ -163,10 +165,10 @@ static void protocol(void)
           offered == EXTDISPLAY_INPUT_CAPS_LOCK);
     CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, "h", "m", 0) > 0 &&
           !strstr(s, "capsLock") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 && offered == 0);
-    /* screenState is offered the same way, after capsLock. */
+    /* screenState and gesture are offered the same way, after capsLock. */
     CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, 60, EXTDISPLAY_VCAP_H264, "h", "m",
                                 EXTDISPLAY_INPUT_ALL) > 0 &&
-          strstr(s, "\"capsLock\",\"screenState\"]}") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 &&
+          strstr(s, "\"capsLock\",\"screenState\",\"gesture\"]}") && extdisplay_hello_input_caps(s, strlen(s), &offered) == 0 &&
           offered == EXTDISPLAY_INPUT_ALL);
     CHECK(extdisplay_hello_input_caps("{\"type\":\"welcome\",\"input\":[\"key\"]}",
                                       sizeof "{\"type\":\"welcome\",\"input\":[\"key\"]}" - 1, &offered) < 0);

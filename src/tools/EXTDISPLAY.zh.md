@@ -15,7 +15,7 @@
 |---|---|
 | `progs/extdisplay.c` | 两种用法共用的前端：等待界面与信息面板、屏幕输出（非阻塞 DRM 翻页 + 多 plane dma-buf）、键盘、指针、多点触控与手写笔转发、会话生命周期。 |
 | `progs/extdisplay-worker.c` | 沙箱 worker（`nobody`、Landlock、seccomp）：封包解析、JSON 与视频解码。 |
-| `progs/extdisplay-protocol.[ch]` | 封包、能力协商（`h264`/`hevc420`/`hevc444`/`hevc`、`touch`/`tablet`）与控制／输入消息。 |
+| `progs/extdisplay-protocol.[ch]` | 封包、能力协商（`h264`/`hevc420`/`hevc444`/`hevc`、`touch`/`tablet`/`gesture`）与控制／输入消息。 |
 | `progs/extdisplay-decode.[ch]` | FFmpeg（`libavcodec`、`libavutil`、`libswscale`）H.264/HEVC 解码、VA-API 硬件能力探测与多 plane VPP dma-buf 导出。 |
 | `progs/extdisplay-ipc.h`、`progs/extdisplay-client.c` | `SOCK_SEQPACKET` 进程间通信与只读 memfd 帧传递。 |
 | `progs/extdisplay-setup.[ch]` | 前端用来与 broker 通信的客户端：处理配对与链路状态，并为每个正在显示这台电脑屏幕的连接启动一个发送进程，读取它报告的数据。 |
@@ -51,7 +51,7 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 
 1. `extdisplay-broker` 将已验证的 `thunderbolt-net` 接口移入独立网络命名空间，配置 IPv6 链路本地地址，并启动 `extdisplay-advertise` 只在这条链路上发布 `_locachy-ext._tcp.local.` 服务。等待期间屏幕会写明谁可以连进来：已配对的主机按配对时的名字列出（`locachy-pair`），链路仍提供当次配对码时（`extdisplay_paired_only="0"`）另加“新的主机”；没有已配对主机时只写“主机”。
 2. macOS 后台服务在雷电链路上发现接收端，按下文规则优先用已保存的配对凭据连接，否则使用本次广播里的连接码。
-3. 选定要显示哪台主机的画面后，接收端在已认证的 `hello` 中上报其面板物理像素尺寸（`pixelsWide × pixelsHigh`）、缩放系数、面板刷新率（`displayMaxFrameRate`，发送端每秒发送的画面不超过这个数）、脱敏后的 `host` 与 `model` 机器标识、精确硬件解码能力（`h264`、`hevc420`、`hevc444`、`hevc`）及输入能力（在 5 项基础输入之外协商 `"touch"`、`"tablet"`、`"capsLock"` 与 `"screenState"`）。
+3. 选定要显示哪台主机的画面后，接收端在已认证的 `hello` 中上报其面板物理像素尺寸（`pixelsWide × pixelsHigh`）、缩放系数、面板刷新率（`displayMaxFrameRate`，发送端每秒发送的画面不超过这个数）、脱敏后的 `host` 与 `model` 机器标识、精确硬件解码能力（`h264`、`hevc420`、`hevc444`、`hevc`）及输入能力（在 5 项基础输入之外协商 `"touch"`、`"tablet"`、`"capsLock"`、`"screenState"` 与 `"gesture"`）。协商出 `"gesture"` 后，LOCachy 会把触摸板的高级手势超集（2–5 指含缩放与旋转的 `pinch`、3–5 指 `swipe`、1–5 指 `hold`、2–5 指含双指／三指双轻点的 `tap`、3–5 指实体按压 `press` 及双指 `scroll` 的起手边缘）直接发给发送端，并在连线期间停止本地三指切页，由各系统发送端按本机规则翻译成原生手势事件。
 4. 发送端根据上报面板尺寸自动推导适用于任意主流分辨率和纵横比的 5 档 HiDPI 缩放比例与对应物理尺寸提示（涵盖“更大文字 ↔ 更多空间”及 `1:1` HiDPI／原生档），并按 `(host, model, pixelsWide × pixelsHigh)` 记入 `~/Library/Application Support/LOCachy/display-modes.json` 供重连自动恢复。处于 `1:1` 档位时零缩放直出；其余缩放档位通过 Apple `MetalPerformanceShaders`（`MPSImageLanczosScale`）采样至面板物理像素后编码传输。
 
 ### TLS v2 与设备发现
