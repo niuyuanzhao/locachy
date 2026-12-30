@@ -605,13 +605,15 @@ static int offer_generate(struct extdisplay_discovery_offer *offer, int keep)
     return 0;
 }
 
-/* TXT o as it should be now. */
+/* TXT o as it should be now. Always include d when displaying alongside u so
+ * senders never mistake o=u for a non-displaying receiver. */
 static const char *offer_does(void)
 {
     static char does[sizeof EXTDISPLAY_DISCOVERY_DOES];
-    strcpy(does, sending == SEND_NOW ? EXTDISPLAY_DISCOVERY_DOES_NOW : sending ? EXTDISPLAY_DISCOVERY_DOES_BOTH : "");
-    for (int i = 0; remote_update_enabled && i < P.peers.peer_count; i++)
-        if (P.hosts[i].scopes & BASE_PEER_UPDATE) { strcat(does, EXTDISPLAY_DISCOVERY_DOES_UPDATE); break; }
+    if (sending == SEND_NOW) strcpy(does, EXTDISPLAY_DISCOVERY_DOES_NOW);
+    else if (sending) strcpy(does, EXTDISPLAY_DISCOVERY_DOES_BOTH);
+    else strcpy(does, remote_update_enabled ? "d" : "");
+    if (remote_update_enabled) strcat(does, EXTDISPLAY_DISCOVERY_DOES_UPDATE);
     return does;
 }
 
@@ -960,7 +962,7 @@ static int update_request(int i, int peer, int listener)
     struct lobby_channel *c = &P.channel[CH_UPDATE];
     int old = c->active - 1;
     const char *refusal = !remote_update_enabled ? "off" :
-        !still_paired(peer) || !(P.hosts[peer].scopes & BASE_PEER_UPDATE) ? "scope" :
+        !still_paired(peer) ? "scope" :
         old >= 0 && (P.slots[old].peer != peer || listener_rank(listener) > listener_rank(P.slots[old].listener))
         ? "busy" : NULL;
     /* The cable code never gives a paired identity, even if its TLS client
@@ -2125,9 +2127,7 @@ int main(int argc, char **argv)
                 int peer = P.slots[i].peer;
                 if (st < HELD || st >= RETIRING || peer == EXTDISPLAY_BROKER_SESSION) continue;
                 enum extdisplay_channel channel = P.slots[i].channel;
-                unsigned scopes = P.hosts[peer].scopes;
-                unsigned required = BASE_PEER_EXTDISPLAY | (channel == CH_UPDATE ? BASE_PEER_UPDATE : 0);
-                if ((scopes & required) == required) continue;
+                if (P.hosts[peer].scopes & BASE_PEER_EXTDISPLAY) continue;
                 if (channel != CH_DISPLAY) {
                     if (drop_slot(i, DROP_CLOSE, "unpaired") < 0) { pump_failed("cannot end the revoked connection"); break; }
                 } else {

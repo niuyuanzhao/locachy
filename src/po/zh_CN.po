@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-30 16:39+0000\n"
+"POT-Creation-Date: 2026-12-30 17:47+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -5110,7 +5110,7 @@ msgstr "解码通道已结束。"
 msgid "The authoritative Caps Lock state could not be updated."
 msgstr "无法更新权威大写锁定状态。"
 
-#: progs/extdisplay.c progs/settings.c
+#: progs/extdisplay.c
 msgid "Unavailable"
 msgstr "不可用"
 
@@ -16563,29 +16563,13 @@ msgid "Paired host list is too large."
 msgstr "已配对的主机太多，无法全部列出。"
 
 #: progs/settings.c
-#, c-format
-msgid "Cannot list paired hosts: %.255s"
-msgstr "无法列出已配对的主机：%.255s"
-
-#: progs/settings.c
 msgid "command failed"
 msgstr "命令执行失败"
 
 #: progs/settings.c
-msgid " — allowed"
-msgstr " — 已允许"
-
-#: progs/settings.c
-msgid " — not allowed"
-msgstr " — 未允许"
-
-#: progs/settings.c
-msgid "No paired computers."
-msgstr "没有已配对的电脑。"
-
-#: progs/settings.c
-msgid "Computers allowed to update"
-msgstr "允许发起更新的电脑"
+#, c-format
+msgid "Cannot list paired hosts: %s"
+msgstr "无法列出已配对的主机：%s"
 
 #: progs/settings.c
 msgid "Extended display default host"
@@ -16595,31 +16579,6 @@ msgstr "扩展屏默认主机"
 #, c-format
 msgid "Saved to %s."
 msgstr "已保存至 %s。"
-
-#: progs/settings.c
-#, c-format
-msgid "Stop allowing %s (%s) to run updates?"
-msgstr "停止允许 %s（%s）运行更新？"
-
-#: progs/settings.c
-#, c-format
-msgid "Allow %s (%s) to run updates?"
-msgstr "允许 %s（%s）运行更新？"
-
-#: progs/settings.c
-#, c-format
-msgid "Cannot change update permission: %s"
-msgstr "无法更改更新权限：%s"
-
-#: progs/settings.c
-#, c-format
-msgid "%s is allowed to run updates."
-msgstr "已允许 %s 运行更新。"
-
-#: progs/settings.c
-#, c-format
-msgid "%s is no longer allowed to run updates."
-msgstr "已停止允许 %s 运行更新。"
 
 #: progs/settings.c
 msgid "Service status"
@@ -18947,13 +18906,14 @@ msgid "Allow paired computers to run updates"
 msgstr "允许已配对的电脑运行更新"
 
 #: progs/settings.c
-msgid ""
-"Only paired computers approved below can request updates when this is on."
-msgstr "开启后，只有下方授权的已配对电脑才能发起更新。"
+msgid "Paired computers cannot request updates."
+msgstr "已配对的电脑不能发起更新。"
 
 #: progs/settings.c
-msgid "Enter: choose a paired computer to grant or revoke update permission."
-msgstr "按 Enter 选择已配对的电脑以授予或撤销更新权限。"
+msgid ""
+"While Extended display is open, paired computers may check, run updates and "
+"reload the connection."
+msgstr "扩展屏打开期间，已配对的电脑可以检查更新、运行更新并原地重载连接。"
 
 #: progs/settings.c
 msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
@@ -19571,12 +19531,6 @@ msgstr "linux-enable-ir-emitter 未安装"
 #: progs/settings.c
 msgid "(off while full-system Tor is on)"
 msgstr "（全系统 Tor 开启时停用）"
-
-#: progs/settings.c
-#, c-format
-msgid "%d computer"
-msgid_plural "%d computers"
-msgstr[0] "%d 台电脑"
 
 #: progs/settings.c
 #, c-format
@@ -22326,6 +22280,51 @@ msgstr "已导出至 %.200s。"
 #, c-format
 msgid "Cannot write %.200s: %s."
 msgstr "无法写入 %.200s：%s。"
+
+#~ msgid " — allowed"
+#~ msgstr " — 已允许"
+
+#~ msgid " — not allowed"
+#~ msgstr " — 未允许"
+
+#~ msgid "No paired computers."
+#~ msgstr "没有已配对的电脑。"
+
+#~ msgid "Computers allowed to update"
+#~ msgstr "允许发起更新的电脑"
+
+#, c-format
+#~ msgid "Stop allowing %s (%s) to run updates?"
+#~ msgstr "停止允许 %s（%s）运行更新？"
+
+#, c-format
+#~ msgid "Allow %s (%s) to run updates?"
+#~ msgstr "允许 %s（%s）运行更新？"
+
+#, c-format
+#~ msgid "Cannot change update permission: %s"
+#~ msgstr "无法更改更新权限：%s"
+
+#, c-format
+#~ msgid "%s is allowed to run updates."
+#~ msgstr "已允许 %s 运行更新。"
+
+#, c-format
+#~ msgid "%s is no longer allowed to run updates."
+#~ msgstr "已停止允许 %s 运行更新。"
+
+#~ msgid ""
+#~ "Only paired computers approved below can request updates when this is on."
+#~ msgstr "开启后，只有下方授权的已配对电脑才能发起更新。"
+
+#~ msgid ""
+#~ "Enter: choose a paired computer to grant or revoke update permission."
+#~ msgstr "按 Enter 选择已配对的电脑以授予或撤销更新权限。"
+
+#, c-format
+#~ msgid "%d computer"
+#~ msgid_plural "%d computers"
+#~ msgstr[0] "%d 台电脑"
 
 #~ msgctxt "update"
 #~ msgid "services waiting"

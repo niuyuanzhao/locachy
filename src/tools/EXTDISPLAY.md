@@ -201,7 +201,7 @@ Open **Send screen** on home. Opening it is the command to send: the picture goe
 | `rc.conf` key | Default | What it controls |
 |---|---|---|
 | `extdisplay_send` | `"0"` | `"1"` allows paired computers to show this computer's screen while Extended display is open. |
-| `extdisplay_remote_update` | `"0"` | `"1"` allows paired computers that also hold the `update` scope (granted in Settings → Software & Updates → Software Update or via `locachy-pair`) to trigger software updates and in-place `extdisplay` reloads over a separate `u` TLS role while `extdisplay` is open (see [UPDATES.md](UPDATES.md#remote-updates-from-a-paired-computer)). |
+| `extdisplay_remote_update` | `"0"` | `"1"` allows paired computers (never a cable one-time session code) to trigger software updates and in-place `extdisplay` reloads over a separate `u` TLS role while `extdisplay` is open (see [UPDATES.md](UPDATES.md#when-updates-take-effect)). |
 | `extdisplay_send_screens` | `"only"` | What the shared desktop and the sound have beside the view, in both ways (**Screens while it is shown elsewhere**). `"only"`: nothing. The view is the desktop's only screen, so all its windows are there, this computer's own screens show the panel, and its speakers are silent. `"extend"`: the desktop keeps this computer's screens and the view is one more beside them, as a monitor plugged in would be; the speakers play too. The panel is on these screens while the desktop is not in front, and stays there while they show another computer's picture. Screens and sound are as before when the view ends, however it ends. |
 
 ### Statistics

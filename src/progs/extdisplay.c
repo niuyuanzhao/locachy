@@ -786,6 +786,10 @@ static int drain_broker(struct pollfd q, int streaming)
             updater_close();
             int stream = setup.stream;
             setup.stream = -1;
+            if (!remote_update_enabled) {
+                on_rc_load();
+                link_hold(sending.in_session);
+            }
             if (control_fd() < 0 || !remote_update_enabled) base_close(stream);
             else {
                 updater.slot = setup.updater_slot;

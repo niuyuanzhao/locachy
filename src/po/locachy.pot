@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-30 16:39+0000\n"
+"POT-Creation-Date: 2026-12-30 17:47+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -5043,7 +5043,7 @@ msgstr ""
 msgid "The authoritative Caps Lock state could not be updated."
 msgstr ""
 
-#: progs/extdisplay.c progs/settings.c
+#: progs/extdisplay.c
 msgid "Unavailable"
 msgstr ""
 
@@ -16470,28 +16470,12 @@ msgid "Paired host list is too large."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Cannot list paired hosts: %.255s"
-msgstr ""
-
-#: progs/settings.c
 msgid "command failed"
 msgstr ""
 
 #: progs/settings.c
-msgid " — allowed"
-msgstr ""
-
-#: progs/settings.c
-msgid " — not allowed"
-msgstr ""
-
-#: progs/settings.c
-msgid "No paired computers."
-msgstr ""
-
-#: progs/settings.c
-msgid "Computers allowed to update"
+#, c-format
+msgid "Cannot list paired hosts: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -16501,31 +16485,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Saved to %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Stop allowing %s (%s) to run updates?"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Allow %s (%s) to run updates?"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Cannot change update permission: %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s is allowed to run updates."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s is no longer allowed to run updates."
 msgstr ""
 
 #: progs/settings.c
@@ -18829,12 +18788,13 @@ msgid "Allow paired computers to run updates"
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Only paired computers approved below can request updates when this is on."
+msgid "Paired computers cannot request updates."
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: choose a paired computer to grant or revoke update permission."
+msgid ""
+"While Extended display is open, paired computers may check, run updates and "
+"reload the connection."
 msgstr ""
 
 #: progs/settings.c
@@ -19456,13 +19416,6 @@ msgstr ""
 #: progs/settings.c
 msgid "(off while full-system Tor is on)"
 msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%d computer"
-msgid_plural "%d computers"
-msgstr[0] ""
-msgstr[1] ""
 
 #: progs/settings.c
 #, c-format

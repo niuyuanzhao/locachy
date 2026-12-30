@@ -47,7 +47,6 @@
 #include "monitor-layout.h"
 #include "monitor-profile.h"
 #include "osk.h"
-#include "peers.h"
 #include "periph.h"
 #include "theme.h"
 #include "tty-backend.h"
@@ -359,8 +358,7 @@ static char storage_what[32];
 #ifndef LOCACHY_PAIR
 #define LOCACHY_PAIR "/usr/local/bin/locachy-pair"
 #endif
-enum { PAIR_REFRESH, PAIR_DEFAULT_HOST, PAIR_UPDATE_PEERS };
-static int paired_peers_count = -1, paired_update_count = -1;
+static int paired_peers_count = -1;
 /* Maintenance Windows (locachy-winmaint): preferred size, status summary, and active job tracking. */
 #ifndef LOCACHY_WINMAINT
 #define LOCACHY_WINMAINT "/usr/local/bin/locachy-winmaint"
@@ -2761,7 +2759,7 @@ enum setting_id {
     SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_XWAYLAND_SCALE, SR_RULE, SR_VOLUME_FEEDBACK,
     SR_BOOT_SESSION, SR_POWER_BUTTON, SR_GAMEPAD_NAV,
     SR_PERIPH_SVC, SR_PERIPH_HID, SR_PERIPH_CAM, SR_PERIPH_MANAGE, SR_UPDATE_APPLY, SR_KERNEL_SWAP,
-    SR_REMOTE_UPDATE, SR_REMOTE_UPDATE_PEERS, SR_COUNT
+    SR_REMOTE_UPDATE, SR_COUNT
 };
 
 /* The cloud service's status (rclone-client): name, path, state, last success, reason. */
@@ -3877,81 +3875,61 @@ static void drm_card_label(const char *selector, char *out, size_t size)
     else snprintf(out, size, "%.16s", drm_cards[idx].name);
 }
 
-static void paired_hosts(int action)
+static void paired_hosts(int choose)
 {
     read_rc_policy(RC_EXTD_LOBBY, RC_POLICY_LAYERED); /* extdisplay's D and S keys may have changed them */
-    int update = action == PAIR_UPDATE_PEERS, def = action == PAIR_DEFAULT_HOST;
-    char buf[8192] = "", err[256] = "", detail[320] = "";
-    char *const argv[] = { LOCACHY_PAIR, "list", "--machine", def ? "--scope" : NULL, "extdisplay", NULL };
+    char buf[8192] = "", err[256] = "", labels[sizeof buf], *label = labels;
+    char *const argv[] = { LOCACHY_PAIR, "list", "--machine", choose ? "--scope" : NULL, "extdisplay", NULL };
+    /* Output and diagnostics share buf; only exact five-field TSV rows are hosts. */
     errno = 0;
     int rc = access(LOCACHY_PAIR, X_OK) < 0 ? -1 : settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 1500, RUN_MERGED);
     if (!rc && strlen(buf) == sizeof buf - 1) {
         rc = -1;
-        snprintf(detail, sizeof detail, "%s", _("Paired host list is too large."));
+        base_copy_z(err, sizeof err, _("Paired host list is too large."));
     } else if (rc) {
         int error = errno;
         const char *last = trim_capture(buf);
-        snprintf(detail, sizeof detail, _("Cannot list paired hosts: %.255s"),
-                 *last ? last : rc < 0 && error ? strerror(error) : _("command failed"));
+        base_copy_z(err, sizeof err, *last ? last : rc < 0 && error ? strerror(error) : _("command failed"));
     }
-    if (!def) paired_peers_count = paired_update_count = rc ? -1 : 0;
-    extd_hosts_checked = !rc;
-    extd_default_name[0] = '\0';
 
-    /* A TSV peer has at least a 16-byte ID, a name, a scope, four tabs and a newline. */
-    struct { char *id, *name; int update; } peers[sizeof buf / 23 + 1] = { { "", "", 0 } };
-    char labels[sizeof peers / sizeof *peers][128];
-    const char *items[sizeof peers / sizeof *peers] = { _("None") };
-    int count = def, current = def && !extd_default_host[0] ? 0 : -1;
+    /* Each accepted TSV row is longer than its label and has a 16+ byte ID. */
+    const char *items[sizeof buf / 16 + 1] = { _("None") };
+    const char *ids[sizeof items / sizeof *items] = { "" }, *names[sizeof items / sizeof *items] = { "" };
+    int count = 1, current = extd_default_host[0] ? -1 : 0;
+    if (!choose) paired_peers_count = rc == 0 ? 0 : -1;
+    extd_hosts_checked = rc == 0;
+    extd_default_name[0] = '\0';
     char *cur = buf, *f[6];
     for (int n; !rc && (n = base_tsv_next(&cur, f, 6)) > 0;) {
-        if (n != 5 || !base_peer_id_valid(f[0]) || !f[1][0] || !f[2][0] || strlen(f[1]) >= sizeof extd_default_name) continue;
-        int display = 0, may_update = 0;
-        for (char *scopes = f[2], *scope; (scope = strsep(&scopes, ","));) {
-            display |= !strcmp(scope, "extdisplay");
-            may_update |= !strcmp(scope, "update");
-        }
-        if (!def) { paired_peers_count++; paired_update_count += may_update; }
-        if (display && !strcmp(extd_default_host, f[0])) {
-            if (def) current = count;
+        if (n != 5) continue;
+        if (!choose) paired_peers_count++;
+        size_t len = strlen(f[0]);
+        if (len < 16 || len >= EXTDISPLAY_SETUP_PEER_ID || strspn(f[0], "0123456789abcdef") != len ||
+            !f[1][0] || strlen(f[1]) >= sizeof extd_default_name) continue;
+        char *scope, *scopes = f[2];
+        do { scope = strsep(&scopes, ","); } while (scope && strcmp(scope, "extdisplay"));
+        if (!scope) continue;
+        if (!strcmp(extd_default_host, f[0])) {
+            current = count;
             base_copy_z(extd_default_name, sizeof extd_default_name, f[1]);
         }
-        if (action == PAIR_REFRESH || (def && !display)) continue;
-        peers[count].id = f[0]; peers[count].name = f[1]; peers[count].update = may_update;
-        snprintf(labels[count], sizeof labels[count], "%.64s (%.32s)%s", f[1], f[0],
-                 update ? (may_update ? _(" — allowed") : _(" — not allowed")) : "");
-        items[count] = labels[count];
-        count++;
+        if (!choose) continue;
+        ids[count] = f[0];
+        names[count] = f[1];
+        items[count++] = label;
+        label += snprintf(label, sizeof labels - (size_t)(label - labels), "%s (%s)", f[1], f[0]) + 1;
     }
-    if (action == PAIR_REFRESH) return;
-    if (update && !count) { set_notice(rc ? detail : _("No paired computers.")); return; }
+    if (!choose) return;
+
+    char detail[320] = "";
+    if (rc != 0) snprintf(detail, sizeof detail, _("Cannot list paired hosts: %s"), err);
     int picked = settings_pick_list((struct ui_pick){ .filterable = 1, .subtitle = rc ? detail : NULL },
-                                    update ? _("Computers allowed to update") : _("Extended display default host"),
-                                    items, count, current);
-    if (picked < 0) { if (rc) set_notice(detail); return; }
-    char *id = peers[picked].id, *name = peers[picked].name;
-    if (def) {
-        if (rc_save_notice(extd_host_key, id) == 0) {
-            base_copy_z(extd_default_host, sizeof extd_default_host, id);
-            base_copy_z(extd_default_name, sizeof extd_default_name, name);
-            noticef(_("Saved to %s."), RC_CONF);
-        }
-        return;
-    }
-    int remove = peers[picked].update;
-    snprintf(detail, sizeof detail, remove ? _("Stop allowing %s (%s) to run updates?") :
-             _("Allow %s (%s) to run updates?"), name, id);
-    if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = detail,
-            .modal = { .parent = &settings_ui, .quit_flag = &closing } }) != 1) return;
-    char *const change[] = { LOCACHY_PAIR, "scopes", id, remove ? "--remove" : "--add", "update", "--yes", NULL };
-    errno = 0;
-    rc = settings_run(change, NULL, err, sizeof err, NULL, 0, 5000, RUN_MERGED);
-    if (rc) {
-        int error = errno;
-        const char *last = trim_capture(err);
-        noticef(_("Cannot change update permission: %s"), *last ? last : error ? strerror(error) : _("command failed"));
-    } else noticef(remove ? _("%s is no longer allowed to run updates.") : _("%s is allowed to run updates."), name);
-    paired_hosts(PAIR_REFRESH);
+                                    _("Extended display default host"), items, count, current);
+    if (picked >= 0 && rc_save_notice(extd_host_key, ids[picked]) == 0) {
+        base_copy_z(extd_default_host, sizeof extd_default_host, ids[picked]);
+        base_copy_z(extd_default_name, sizeof extd_default_name, names[picked]);
+        noticef(_("Saved to %s."), RC_CONF);
+    } else if (picked < 0 && rc) set_notice(detail);
 }
 
 static int periph_manage_event(struct ui_app *app, enum ui_app_event event, int id, int key,
@@ -5280,7 +5258,7 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_EXTD_PAIRED_ONLY, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display paired only"), .rc = &rc_bindings[RB_EXTD_PAIRED_ONLY], .changed = { N_("Extended display allows one-time pairing codes; applies on next session."), N_("Extended display accepts paired devices only; applies on next session.") } },
     { .id = SR_EXTD_LAN, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Extended display over the network"), .rc = &rc_bindings[RB_EXTD_LAN], .changed = { N_("Extended display listens on the cable only."), N_("Extended display also listens on the local network while it is open (not while full-system Tor is on).") } },
     { .id = SR_EXTD_CHOOSE_SECONDS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display countdown (s)"), .step = 1, .format = "%d", .saved = N_("Extended display countdown saved: %d s."), .rc = &rc_bindings[RB_EXTD_CHOOSE_SECONDS] },
-    { .id = SR_EXTD_DEFAULT_HOST, .enter_arg = paired_hosts, .arg = PAIR_DEFAULT_HOST, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .hint = N_("Enter: choose a paired host or None.") },
+    { .id = SR_EXTD_DEFAULT_HOST, .enter_arg = paired_hosts, .arg = 1, .section = SS_DISPLAY, .kind = SK_FORM_OPEN, .label = N_("Extended display default host"), .hint = N_("Enter: choose a paired host or None.") },
     { .id = SR_EXTD_SEND, .section = SS_DISPLAY, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Allow paired computers to show this screen"), .rc = &rc_bindings[RB_EXTD_SEND], .changed = { N_("Paired computers cannot show this computer's screen."), N_("While Extended display is open, paired computers may show this computer's screen and use it.") } },
     { .id = SR_EXTD_SEND_SCREENS, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Screens while it is shown elsewhere"), .rc = &rc_bindings[RB_EXTD_SEND_SCREENS], .flags = SF_IND },
     { .id = SR_TABLET_MODE, .available_flag = &tablet_capable, .missing_hint = N_("This machine has no tablet mode."), .unavailable_text = N_("This machine has no tablet mode"), .section = SS_TABLET, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Tablet mode"), .target = &tablet_on },
@@ -5426,8 +5404,7 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_CPU_OPT, .section = SS_UPDATE, .kind = SK_PICKER, .view = SV_CHOICE, .label = N_("CPU build optimization"), .rc = &rc_bindings[RB_CPU_OPT] },
     { .id = SR_UPDATE_APPLY, .section = SS_UPDATE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Updates take effect"), .rc = &rc_bindings[RB_UPDATE_APPLY], .flags = SF_HUP, .hint = N_("Left/Right: what restarts by itself after an update; what is still pending shows on the top bar and home.") },
     { .id = SR_KERNEL_SWAP, .section = SS_UPDATE, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("System restart for updates"), .rc = &rc_bindings[RB_KERNEL_SWAP], .flags = SF_HUP, .hint = N_("Left/Right: how the system restarts for a new kernel or message bus, once nothing of yours is open.") },
-    { .id = SR_REMOTE_UPDATE, .section = SS_UPDATE, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Allow paired computers to run updates"), .rc = &rc_bindings[RB_EXTD_REMOTE_UPDATE], .hint = N_("Only paired computers approved below can request updates when this is on.") },
-    { .id = SR_REMOTE_UPDATE_PEERS, .section = SS_UPDATE, .kind = SK_FORM_OPEN, .flags = SF_IND, .label = N_("Computers allowed to update"), .enter_arg = paired_hosts, .arg = PAIR_UPDATE_PEERS, .hint = N_("Enter: choose a paired computer to grant or revoke update permission.") },
+    { .id = SR_REMOTE_UPDATE, .section = SS_UPDATE, .kind = SK_BOOL_RC, .view = SV_SWITCH, .label = N_("Allow paired computers to run updates"), .rc = &rc_bindings[RB_EXTD_REMOTE_UPDATE], .changed = { N_("Paired computers cannot request updates."), N_("While Extended display is open, paired computers may check, run updates and reload the connection.") } },
     { .id = SR_REPO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_REPO },
     { .id = SR_MIRRORS, .section = SS_REPOS, .kind = SK_ACTION, .label = N_("Mirrors"), .job_kind = "repos-rank", .job_slot = &repos_job, .job_failure = repos_submit_failed, .hint = N_("Enter: rank the mirrors from here again (reflector, rate-mirrors)."), .job_queued = N_("Ranking the mirrors (reflector, rate-mirrors)...") },
     { .id = SR_RANK_AUTO, .section = SS_REPOS, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Rank mirrors automatically"), .presets = rank_choices, .npresets = NRANK_CHOICES, .flags = SF_DECIMAL, .rc = &rc_bindings[RB_RANK_AUTO] },
@@ -5973,11 +5950,6 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
     case SR_LANG: snprintf(vbuf, vsize, "%.60s", settings_language_step(0, NULL)); break;
     case SR_EXTD_LAN:
         if (extd_lan && tor_on) snprintf(v->note, sizeof v->note, "  %s", _("(off while full-system Tor is on)"));
-        break;
-    case SR_REMOTE_UPDATE_PEERS:
-        if (paired_update_count > 0)
-            snprintf(vbuf, vsize, P_("%d computer", "%d computers", paired_update_count), paired_update_count);
-        else base_copy_z(vbuf, vsize, paired_update_count == 0 ? _("None") : _("Unavailable"));
         break;
     case SR_EXTD_DEFAULT_HOST:
         if (extd_default_name[0]) snprintf(vbuf, vsize, "%s (%s)", extd_default_name, extd_default_host);
@@ -7320,7 +7292,7 @@ static void refresh_visible_settings(enum settings_refresh shown)
         rule_labels_dirty = opt_cache_dirty = 1;
         load_aur_providers();
         load_nets(); load_kernel_state(); load_drm_cards();
-        paired_hosts(PAIR_REFRESH); ssh_load_keys(NULL, 0); ssh_host_key(0);
+        paired_hosts(0); ssh_load_keys(NULL, 0); ssh_host_key(0);
         load_storage_status();
         refresh_indexed_settings();
     }

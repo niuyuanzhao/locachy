@@ -311,7 +311,7 @@ written in rc.conf with their defaults:
 |---|---|---|
 | Updates take effect | `update_apply="all"` | `all`: all of the above by itself; `services`: only services restart by themselves, process 1 and a new kernel wait for a restart by hand; `off`: nothing restarts by itself |
 | System restart for updates | `kernel_swap="kexec"` | `kexec`: a fast switch where the machine allows it; `reboot`: always a full restart through the firmware |
-| Allow paired computers to run updates | `extdisplay_remote_update="0"` | Off by default. When on, paired computers also granted the `update` scope (**Computers allowed to update**, or `locachy-pair scopes ID --add update`) may check, trigger updates, view update state and fast-reload Extended display over the authenticated link. Normal Extended display pairing never grants update permission; source signing keys and AUR dependency choices remain local `sudo` decisions on the host, and host restarts continue to follow `update_apply` and `kernel_swap` when idle. |
+| Allow paired computers to run updates | `extdisplay_remote_update="0"` | Off by default. When on, any paired computer (never a cable one-time session code) may check, trigger updates, view update state and fast-reload Extended display over the authenticated link while Extended display is open. Source signing keys and AUR dependency choices remain local `sudo` decisions on the host, and host restarts continue to follow `update_apply` and `kernel_swap` when idle. |
 
 What is still pending is shown whatever the setting. The top bar has an
 **Update** block while something waits (how many things it waits for,

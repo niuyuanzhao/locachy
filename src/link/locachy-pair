@@ -65,34 +65,15 @@ def public_peers(args):
     elif revoking:
         records = [peers.revoke_peer(args.peer, args.dir)]
     else:
-        add_scopes = (args.add,) if changing and args.add else ()
-        remove_scopes = (args.remove,) if changing and args.remove else ()
-        pos_scopes = list(args.scopes) if changing else []
-        if changing:
-            if pos_scopes and (add_scopes or remove_scopes):
-                raise peers.PeerStoreError("pass either replacement scopes or --add/--remove, not both")
-            if not pos_scopes and not add_scopes and not remove_scopes:
-                raise peers.PeerStoreError("specify scopes or --add/--remove")
-        scopes = peers.normalize_scopes(pos_scopes) if pos_scopes else None
+        scopes = peers.normalize_scopes(args.scopes) if changing else None
         rec = peers.get_peer(args.peer, args.dir)
-        if rec is None or (changing and peers.PEER_ID_RE.fullmatch(args.peer) and rec["peer_id"] != args.peer):
+        if rec is None:
             raise peers.PeerStoreError(f"peer not found: {args.peer}")
-        if changing:
-            if add_scopes or remove_scopes:
-                ops = [*(f"add {s}" for s in add_scopes), *(f"remove {s}" for s in remove_scopes)]
-                question = f"Update scopes for '{rec['name']}' ({rec['peer_id']}): {', '.join(ops)}?"
-            else:
-                question = (f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
-                            f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?")
-            if not confirm(args.yes, "change scopes", question):
-                print("Scopes unchanged.", file=sys.stderr)
-                return 1
-            if add_scopes or remove_scopes:
-                records = [peers.change_peer_scopes(rec["peer_id"], add=add_scopes, remove=remove_scopes, base=args.dir)]
-            else:
-                records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir)]
-        else:
-            records = [rec]
+        if scopes and not confirm(args.yes, "change scopes", f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
+                                   f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
+            print("Scopes unchanged.", file=sys.stderr)
+            return 1
+        records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir) if scopes else rec]
     items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
     if listing:
         data = items
@@ -122,10 +103,8 @@ def main() -> int:
         "show": {"help": "Show non-secret metadata for one peer", "json": True, "func": public_peers, "args": (("peer",),)},
         **{name: {"help": "Revoke and remove a paired peer", "json": True, "func": public_peers, "args": (("peer",),)}
            for name in ("revoke", "remove", "rm")},
-        "scopes": {"help": "Replace or update the scopes of a paired peer", "json": True, "func": public_peers, "args": (
-            ("peer",), ("scopes", {"nargs": "*", "metavar": "scope", "help": ", ".join(peers.VALID_SCOPES)}),
-            ("--add", {"choices": peers.VALID_SCOPES, "help": "Atomically add one scope to the peer"}),
-            ("--remove", {"choices": peers.VALID_SCOPES, "help": "Atomically remove one scope from the peer"}),
+        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "func": public_peers, "args": (
+            ("peer",), ("scopes", {"nargs": "+", "metavar": "scope", "help": ", ".join(peers.VALID_SCOPES)}),
             ("--yes", {"action": "store_true", "help": "Confirm the change without the terminal question"}),
         )},
         "add": {"help": "Add a once-forever paired peer", "func": pair_or_export, "args": (

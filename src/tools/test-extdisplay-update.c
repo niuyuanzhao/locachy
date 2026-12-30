@@ -91,7 +91,7 @@ static void wire_state(void)
     free(s);
 }
 
-static int peer_file(const char *id, unsigned char key, int scope)
+static int peer_file(const char *id, unsigned char key)
 {
     char path[sizeof BROKER_PEERS_DIR + BASE_PEER_ID_SIZE + 16], text[640], hex[2 * BASE_PEER_PSK_SIZE + 1];
     uint8_t psk[BASE_PEER_PSK_SIZE] = { key };
@@ -99,7 +99,7 @@ static int peer_file(const char *id, unsigned char key, int scope)
     snprintf(path, sizeof path, "%s/peers/%s.json", BROKER_PEERS_DIR, id);
     int n = snprintf(text, sizeof text, "{\"version\":1,\"peer_id\":\"%s\",\"name\":\"Fixture\","
                      "\"extdisplay_identity\":\"locachy-peer-%s\",\"extdisplay_psk_hex\":\"%s\","
-                     "\"scopes\":[\"extdisplay\"%s]}", id, id, hex, scope ? ",\"update\"" : "");
+                     "\"scopes\":[\"extdisplay\"]}", id, id, hex);
     return n > 0 && (size_t)n < sizeof text && conf_write_atomic(path, text, (size_t)n, 0600) == 0;
 }
 
@@ -124,7 +124,7 @@ static void broker_policy(void)
 {
     static const char *const ids[] = { "0011223344556677", "1122334455667788" };
     int pump[2], front[2];
-    int ok = peer_file(ids[0], 1, 1) && peer_file(ids[1], 2, 1) &&
+    int ok = peer_file(ids[0], 1) && peer_file(ids[1], 2) &&
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pump) == 0 &&
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, front) == 0;
     check(ok, "real peer records and broker channels are available");
@@ -136,15 +136,21 @@ static void broker_policy(void)
     P.acked = 1;
     load_peers();
     int peer = P.peers.peer_count == 2 && strcmp(ids[0], P.hosts[0].id) ? 1 : 0;
-    check(P.peers.peer_count == 2, "load both paired PSKs and scopes");
+    check(P.peers.peer_count == 2, "load both paired PSKs");
     if (P.peers.peer_count != 2) return;
-    char reply[64];
+    char reply[64], rm_path[sizeof BROKER_PEERS_DIR + BASE_PEER_ID_SIZE + 16];
     snprintf(reply, sizeof reply, "update 10 %d 0", peer);
     check(pump_reports(reply) && packet_is(pump[1], "drop 10 refused off", 0) && !*offer_does(), "disabled policy refuses update slot 10 and hides TXT u");
     remote_update_enabled = 1;
     check(pump_reports("update 11 -2 0") && packet_is(pump[1], "drop 11 refused scope", 0), "a cable session credential cannot request update");
     snprintf(reply, sizeof reply, "update 12 %d 0", peer);
-    check(pump_reports(reply) && packet_is(pump[1], "activate 12", 1) && !strcmp(offer_does(), "u"), "an update-scoped peer activates and exposes TXT u");
+    check(pump_reports(reply) && packet_is(pump[1], "activate 12", 1) && !strcmp(offer_does(), "du"),
+          "any paired peer activates and display-only mode exposes TXT du (keeping d)");
+    sending = SEND_ON;
+    check(!strcmp(offer_does(), "dsu"), "send-on mode exposes TXT dsu");
+    sending = SEND_NOW;
+    check(!strcmp(offer_does(), "snu"), "send-now mode exposes TXT snu");
+    sending = SEND_OFF;
     snprintf(reply, sizeof reply, "updater 12 cable %s Fixture", ids[0]);
     check(pump_reports("active 12") && packet_is(front[1], reply, 1), "updating acknowledgement passes exactly one stream to the frontend");
     check(pump_reports("reloading 12") && packet_is(front[1], "updater-flushed 12", 0), "TLS flush forwards the reload acknowledgement");
@@ -154,10 +160,10 @@ static void broker_policy(void)
     check(pump_reports(reply) && packet_is(pump[1], "drop 12 closing", 0) &&
           packet_is(front[1], "updater-ended 12 replaced", 0) && packet_is(pump[1], "activate 14", 1),
           "a newer link from the same peer replaces only its update stream");
-    check(peer_file(ids[0], 1, 0) && still_paired(peer) && !(P.hosts[peer].scopes & BASE_PEER_UPDATE) &&
-          peer_file(ids[1], 2, 0) && still_paired(!peer) && !*offer_does(), "live scope removal is read from the authoritative records and withdraws TXT u");
+    snprintf(rm_path, sizeof rm_path, "%s/peers/%s.json", BROKER_PEERS_DIR, ids[0]);
+    check(unlink(rm_path) == 0 && !still_paired(peer), "live peer revocation is read from the authoritative records");
     snprintf(reply, sizeof reply, "update 15 %d 0", peer);
-    check(pump_reports(reply) && packet_is(pump[1], "drop 15 refused scope", 0), "a live-revoked paired identity is refused scope");
+    check(pump_reports(reply) && packet_is(pump[1], "drop 15 refused scope", 0), "a live-revoked paired identity is refused");
     pump_stop();
     close(pump[1]); close(front[0]); close(front[1]);
     base_close(peers_watch); base_close(peer_records);

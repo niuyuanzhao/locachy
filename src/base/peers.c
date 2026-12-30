@@ -99,7 +99,6 @@ int base_peer_record_read(int dir, const char *file, const char *id,
     static const struct { const char *name; unsigned bit; } known_scopes[] = {
         { "extdisplay", BASE_PEER_EXTDISPLAY }, { "hid", BASE_PEER_HID },
         { "camera", BASE_PEER_CAMERA }, { "compute", BASE_PEER_COMPUTE },
-        { "update", BASE_PEER_UPDATE },
     };
     static const char *const fields[] = { [BASE_PEER_PSK] = "extdisplay_psk_hex",
         [BASE_PEER_CLIENT_PIN] = "client_cert_sha256", [BASE_PEER_HOST_PIN] = "host_cert_sha256" };

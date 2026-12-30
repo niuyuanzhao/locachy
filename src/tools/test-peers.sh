@@ -287,89 +287,14 @@ result = pair("scopes", a["peer_id"], "camera", "--yes")
 assert result.returncode and "no valid pinned client certificate" in result.stderr
 assert peers.get_peer(a["peer_id"]) == a
 print("PASS: scope CLI requires confirmation and refuses mTLS scopes without a valid certificate")
-
-assert "update" in peers.VALID_SCOPES and peers._MTLS_SCOPES == ("compute", "hid", "camera")
-assert not a["client_cert_sha256"] and not a["client_cert_pem"]
-pid = a["peer_id"]
-assert show("scopes", pid, "extdisplay,update", "--yes")["scopes"] == ["extdisplay", "update"]
-assert peers.get_peer(pid) == {**a, "scopes": ["extdisplay", "update"]}
-assert [p["peer_id"] for p in show("list", "--scope", "update")] == [pid]
-invalid = pair("scopes", pid, "extdisplay,invalid", "--yes")
-assert invalid.returncode == 1 and "unknown scope 'invalid'" in invalid.stderr
-assert peers.get_peer(pid) == {**a, "scopes": ["extdisplay", "update"]}
-assert show("scopes", pid, "--remove", "update", "--yes")["scopes"] == ["extdisplay"]
-assert peers.get_peer(pid) == a
-refused = pair("scopes", pid, "--add", "update")
-assert refused.returncode == 1 and "without --yes" in refused.stderr and peers.get_peer(pid) == a
-assert show("scopes", pid, "--add", "update", "--yes")["scopes"] == ["extdisplay", "update"]
-assert show("scopes", pid, "--add", "update", "--yes")["scopes"] == ["extdisplay", "update"]
-assert show("scopes", pid, "--remove", "update", "--yes")["scopes"] == ["extdisplay"]
-assert peers.get_peer(pid) == a
-print("PASS: update is opt-in and explicit scope changes preserve PSK credentials without a client certificate")
 for peer in (hid, camera, a):
     peers.revoke_peer(peer["peer_id"])
-alias, _ = peers.add_peer(pid, ("extdisplay",))
-try:
-    peers.change_peer_scopes(pid, add=("update",))
-except peers.PeerStoreError:
-    pass
-else:
-    raise AssertionError("scope delta used a revoked ID as a different peer's name")
-assert pair("scopes", pid, "--add", "update", "--yes").returncode == 1
-assert peers.get_peer(alias["peer_id"]) == alias
-peers.revoke_peer(alias["peer_id"])
-print("PASS: update permission never falls through from a revoked ID to a peer name")
 PYEOF
 then
     :
 else
     note FAIL "peers: peripheral scope checks failed"
 fi
-
-. "$src/tools/base-library.sh"
-base_for_tests "$out/base-lib"
-cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
-
-# Exercise the actual JSON reader with a CLI-generated PSK-only record.
-update_peer=0000000000000001
-python3 "$src/link/locachy-pair" add --yes --name "Update test" --scope extdisplay,update \
-    --no-client-cert --peer-id "$update_peer" >/dev/null
-cat >"$out/read-peer.c" <<'EOF'
-#include <errno.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include "peers.h"
-
-int main(int argc, char **argv)
-{
-    if (argc != 4 || !base_peer_id_valid(argv[2])) return 2;
-    char file[BASE_PEER_ID_SIZE + sizeof ".json"];
-    snprintf(file, sizeof file, "%s.json", argv[2]);
-    int dir = base_peer_records_open(argv[1]);
-    if (dir < 0) { perror("open peer store"); return 2; }
-    struct base_peer_record record;
-    uint8_t psk[BASE_PEER_PSK_SIZE];
-    int ok = base_peer_record_read(dir, file, argv[2], BASE_PEER_PSK, &record, psk, sizeof psk);
-    int error = errno;
-    close(dir);
-    if (!strcmp(argv[3], "reject")) return !(ok < 0 && error == EINVAL);
-    return ok != 0 || record.scopes != (BASE_PEER_EXTDISPLAY | BASE_PEER_UPDATE);
-}
-EOF
-gcc $cflags -o "$out/read-peer" "$out/read-peer.c" $BASE_TEST_LINK
-if "$out/read-peer" "$peers_dir" "$update_peer" accept; then
-    note PASS "peers: C PSK reader preserves extdisplay and update scope bits without a client certificate"
-else
-    note FAIL "peers: C PSK reader did not preserve extdisplay and update scope bits"
-fi
-python3 "$src/link/locachy-pair" scopes "$update_peer" update --yes >/dev/null
-if "$out/read-peer" "$peers_dir" "$update_peer" reject; then
-    note PASS "peers: update scope alone does not authorize a PSK record"
-else
-    note FAIL "peers: C PSK reader accepted a peer missing extdisplay scope"
-fi
-python3 "$src/link/locachy-pair" revoke "$update_peer" >/dev/null
 
 # 2. Broker persistent PSK identity + shared-netns Thunderbolt decoupling test
 if ! python3 -I -c 'import ssl, sys; sys.exit(0 if hasattr(ssl.SSLContext, "set_psk_client_callback") else 1)' 2>/dev/null; then
@@ -382,6 +307,9 @@ else
     # As tools/test-extdisplay-broker.sh builds them: with the flags make.sh
     # gives them, linking the base library (tools/base-library.sh), and json-c
     # for the store.
+    . "$src/tools/base-library.sh"
+    base_for_tests "$out/base-lib"
+    cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
     broker_src="$src/progs/extdisplay-broker.c $src/progs/extdisplay-broker-net.c $src/progs/extdisplay-broker-pump.c $src/progs/extdisplay-broker-tls.c $src/progs/extdisplay-discovery.c $src/progs/extdisplay-pair.c $src/progs/extdisplay-protocol.c"
     lw="$out/broker-shared"
     mkdir -p "$lw"
