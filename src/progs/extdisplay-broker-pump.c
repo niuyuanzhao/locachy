@@ -40,7 +40,12 @@
 #include <ifaddrs.h>
 #endif
 
-enum { PUMP_STATUS = 3, FIRST_LISTENER = 4, PLACEHOLDER = FIRST_LISTENER + BROKER_LISTENERS };
+enum { PUMP_STATUS = 3, FIRST_LISTENER = 4, PLACEHOLDER = FIRST_LISTENER + BROKER_LISTENERS,
+       /* stdio + status + listeners + placeholder + TCP slots + active plain
+        * streams + one SCM_RIGHTS command; two more for sandbox probes. */
+       PUMP_NOFILE = 32 };
+_Static_assert(PLACEHOLDER + 1 + EXTDISPLAY_BROKER_SLOTS + CH_COUNT + 1 <= PUMP_NOFILE,
+               "pump descriptor budget");
 
 static void __attribute__((noreturn)) fail(const char *what)
 {
@@ -82,11 +87,9 @@ static int sandbox(void)
         SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid, SYS_setresuid, SYS_setresgid,
         SYS_setgroups, SYS_capset, SYS_sendmsg, SYS_sendmmsg, SYS_recvmmsg,
     };
-    /* Stdio, status, five listener slots, one placeholder, eight peers,
-     * two active streams and room for a received fd (a stream or the peers
-     * table) or an excess accept. Botan's locked-memory pool was mapped
-     * when the broker loaded it: nothing here mlocks (RLIMIT_MEMLOCK 0). */
-    const struct base_sandbox_limits lim = { .as = 256ul << 20, .nofile = 22 };
+    /* Botan's locked-memory pool was mapped before sandboxing; nothing here
+     * mlocks (RLIMIT_MEMLOCK 0). */
+    const struct base_sandbox_limits lim = { .as = 256ul << 20, .nofile = PUMP_NOFILE };
     if (base_sandbox_harden(&lim, filter, sizeof filter / sizeof *filter) < 0) return -1;
     return base_seccomp_deny_syscalls(denied, sizeof denied / sizeof *denied, EPERM);
 }
@@ -139,14 +142,13 @@ enum pair_step { PAIR_SHARE, PAIR_CONFIRM, PAIR_PERSON, PAIR_LAST };
 /* A held cable session-code guest asked to be remembered: the frame is
  * queued, then written, answered by remember-name, then remembered queued. */
 enum remember { REMEMBER_NONE, REMEMBER_ASK, REMEMBER_ASKED, REMEMBER_NAMED, REMEMBER_SAVED };
-enum staged { STAGED_NONE, STAGED_HELD, STAGED_REMEMBER, STAGED_CREDENTIAL, STAGED_VIEWING };
+enum staged { STAGED_NONE, STAGED_HELD, STAGED_REMEMBER, STAGED_CREDENTIAL, STAGED_ACTIVE };
 enum { RATE_SOURCES = 64, RATE_WINDOW_MS = 60000, RATE_MAX_CONCURRENT = 2, CLOSE_MS = 250,
        LEFT_MS = 5000 /* what an engine that ended has left goes out in this time, or its viewer reads no more */ };
 enum read_retry { READ_NORMAL, READ_LOBBY, READ_ACTIVE };
 static const char request[] = EXTDISPLAY_REQUEST_JSON;
 #define PAIR_FRAME_SIZE (sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1) /* with the NUL vsnprintf adds */
 #define LIVE(s) ((s)->state >= PEEK && (s)->state < DRAINING)
-#define VIEW(s) ((s)->match.kind == EXTDISPLAY_BROKER_IDENTITY_VIEW)
 
 struct rate {
     struct in6_addr address;
@@ -187,6 +189,15 @@ struct slot {
 /* Bytes relayed as they come. The next read waits until the last one is
  * written, so a slow side stops the other. In a view frame_used and frame_size
  * (as in frame_take, with the length in head) follow the frames passing. */
+static enum extdisplay_channel slot_ch(const struct slot *s)
+{
+    switch (s->match.kind) {
+    case EXTDISPLAY_BROKER_IDENTITY_VIEW: return CH_VIEW;
+    case EXTDISPLAY_BROKER_IDENTITY_UPDATE: return CH_UPDATE;
+    default: return CH_DISPLAY;
+    }
+}
+
 struct stream {
     size_t size, sent;
     struct base_be_framer frame;
@@ -196,11 +207,11 @@ struct stream {
 struct pump {
     struct slot slots[EXTDISPLAY_BROKER_SLOTS];
     struct rate sources[RATE_SOURCES];
-    /* One display session ([0]) and one view ([1]) are active at once. down goes
+    /* At most one stream per channel is active. down goes
      * to the plain stream; pictures is a view's other direction, where one
      * frame can be EXTDISPLAY_WIRE_MAX long. */
-    struct stream down[2], pictures;
-    int active[2];
+    struct stream down[CH_COUNT], pictures;
+    int active[CH_COUNT];
     struct { int installed, ifindex; } listeners[BROKER_LISTENERS];
     struct extdisplay_broker_key *cable, *lan;
     SSL_CTX *cable_ctx, *lan_ctx;
@@ -254,9 +265,9 @@ static void unplug(struct pump *p, struct slot *s)
     if (s->plain < 0) return;
     close(s->plain);
     s->plain = -1;
-    p->active[VIEW(s)] = 0;
-    memset(&p->down[VIEW(s)], 0, offsetof(struct stream, head));
-    if (VIEW(s)) memset(&p->pictures, 0, offsetof(struct stream, head));
+    p->active[slot_ch(s)] = 0;
+    memset(&p->down[slot_ch(s)], 0, offsetof(struct stream, head));
+    if (slot_ch(s) == CH_VIEW) memset(&p->pictures, 0, offsetof(struct stream, head));
 }
 
 static void end_slot(struct pump *p, struct slot *s, const char *reason, enum slot_end how, long long now)
@@ -389,9 +400,9 @@ static int stage_lobby(struct slot *s)
     if (s->notice) {
         n = extdisplay_pair_frame(s->up, sizeof s->up, "%s", s->notice);
         s->notice = NULL;
-        s->staged = s->state == ACTIVE ? STAGED_VIEWING : STAGED_HELD;
+        s->staged = s->state == ACTIVE ? STAGED_ACTIVE : STAGED_HELD;
     } else if (s->lobby_type) {
-        if (VIEW(s) && !s->lobby_name[0]) /* a viewer is told who has the picture only if somebody has */
+        if (slot_ch(s) == CH_VIEW && !s->lobby_name[0]) /* a viewer is told who has the picture only if somebody has */
             n = extdisplay_pair_frame(s->up, sizeof s->up, "{\"type\":\"%s\"}", s->lobby_type);
         else if (extdisplay_pair_quote(s->lobby_name, text, sizeof text) == 0)
             n = extdisplay_pair_frame(s->up, sizeof s->up, "{\"type\":\"%s\",\"%s\":%s}", s->lobby_type,
@@ -698,10 +709,10 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
     if (!strcmp(line, "pair-close") && !fds) { pair_close(p, now); return 0; }
     if (!strncmp(line, "pair-open ", 10) && !fds) return pair_open(p, line + 10);
     char *id = strchr(line, ' ');
-    if (!id || id[1] < '0' || id[1] >= '0' + EXTDISPLAY_BROKER_SLOTS || (id[2] && id[2] != ' ')) return -1;
-    int i = id[1] - '0';
+    const char *arg;
+    int i = id ? lobby_id(id + 1, &arg) : -1;
+    if (i < 0) return -1;
     struct slot *s = &p->slots[i];
-    const char *arg = id[2] ? id + 3 : NULL;
     enum { UNKNOWN, LISTEN, UNLISTEN, FORGET, ACTIVATE, PAIR_DONE, PAIR_DECLINE,
            REMEMBER, REMEMBERED, HOLD, DROP };
     static const char *const commands[] = {
@@ -720,7 +731,7 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
         return 0;
     }
     if (s->state == RETIRED || s->state == DRAINING) return 0; /* crossed the terminal event */
-    if (fds == 1 && !arg && cmd == ACTIVATE && !p->active[VIEW(s)] &&
+    if (fds == 1 && !arg && cmd == ACTIVATE && !p->active[slot_ch(s)] &&
         (s->state == AUTHENTICATED || s->state == HELD) && base_socket_is(*fd, AF_UNIX, SOCK_STREAM)) {
         /* Finish only a frame that has actually started, and a remembered
          * credential; otherwise hello can be the first frame. Never change
@@ -736,9 +747,9 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
         s->state = ACTIVE;
         s->plain = *fd;
         *fd = -1;
-        p->active[VIEW(s)] = 1;
-        if (!VIEW(s)) return base_packet_printf(p->status, -1, MSG_DONTWAIT, "active %d", i);
-        s->notice = EXTDISPLAY_VIEWING_JSON; /* active is reported once it is out */
+        p->active[slot_ch(s)] = 1;
+        if (slot_ch(s) == CH_DISPLAY) return base_packet_printf(p->status, -1, MSG_DONTWAIT, "active %d", i);
+        s->notice = slot_ch(s) == CH_VIEW ? EXTDISPLAY_VIEWING_JSON : EXTDISPLAY_UPDATING_JSON;
         s->due = 0;                          /* until its engine ends (LEFT_MS) */
         return 0;
     }
@@ -770,14 +781,24 @@ static int run_command(struct pump *p, char *line, int *fd, size_t fds, long lon
         end_slot(p, s, "released", 1, now);
         return 0;
     }
-    if (VIEW(s)) {
+    if (slot_ch(s) != CH_DISPLAY) {
         static const struct { const char *why, *frame; } last[] = {
             { "closing", "{\"type\":\"closing\"}" },
             { "refused off", EXTDISPLAY_REFUSED_JSON("off") }, { "refused busy", EXTDISPLAY_REFUSED_JSON("busy") },
+            { "refused scope", EXTDISPLAY_REFUSED_JSON("scope") },
         };
         s->notice = s->lobby_type = NULL;
         for (size_t k = 0; k < sizeof last / sizeof *last; k++) if (!strcmp(arg, last[k].why)) s->notice = last[k].frame;
-        s->state = REPLACING; /* its plain stream stays until a started picture is out */
+        /* No further commands may reach an update agent after revocation.
+         * A started outbound control frame remains in up[] for TLS to finish. */
+        if (slot_ch(s) == CH_UPDATE) {
+            unplug(p, s);
+            if (!s->up_sent && !s->write_want) {
+                s->up_frame = (struct base_be_framer){0};
+                s->staged = STAGED_NONE;
+            }
+        }
+        s->state = REPLACING; /* a view keeps its stream until a started picture is out */
         s->due = now + CLOSE_MS;
         return s->notice ? 0 : -1;
     }
@@ -818,7 +839,7 @@ static int pump_command(struct pump *p, long long now)
  * the view ends). 0: what it sent is not written yet. */
 static size_t plain_want(const struct pump *p, const struct slot *s)
 {
-    if (!VIEW(s)) return base_be_frame_want(&s->up_frame);
+    if (slot_ch(s) != CH_VIEW) return base_be_frame_want(&s->up_frame);
     size_t want = base_be_frame_want(&p->pictures.frame);
     return p->pictures.size ? 0 : s->state == ACTIVE || want > sizeof p->pictures.bytes ? sizeof p->pictures.bytes : want;
 }
@@ -827,7 +848,7 @@ static size_t plain_want(const struct pump *p, const struct slot *s)
  * up, else a view's pictures. */
 static size_t tls_ready(const struct pump *p, const struct slot *s, const unsigned char **from)
 {
-    if (s->up_frame.size || s->plain < 0 || !VIEW(s)) {
+    if (s->up_frame.size || s->plain < 0 || slot_ch(s) != CH_VIEW) {
         *from = s->up + s->up_sent;
         return s->up_frame.used == s->up_frame.size ? s->up_frame.size - s->up_sent : 0;
     }
@@ -839,22 +860,22 @@ static size_t tls_ready(const struct pump *p, const struct slot *s, const unsign
  * frames are read one at a time, a view's pictures as they come. */
 static const char *relay_plain(struct pump *p, struct slot *s, short events)
 {
-    struct stream *down = &p->down[VIEW(s)];
+    struct stream *down = &p->down[slot_ch(s)];
     if (down->size && (events & (POLLOUT | POLLHUP | POLLERR))) {
         ssize_t n = send(s->plain, down->bytes + down->sent, down->size - down->sent, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n > 0) {
             down->sent += (size_t)n;
             if (down->sent == down->size) down->size = down->sent = 0;
-        } else if (n < 0 && VIEW(s) && (errno == EPIPE || errno == ECONNRESET)) {
+        } else if (n < 0 && slot_ch(s) == CH_VIEW && (errno == EPIPE || errno == ECONNRESET)) {
             down->size = down->sent = 0; /* its engine has ended: what it said last still goes out */
         } else if (n == 0 || errno == EPIPE || errno == ECONNRESET) return "peer-closed";
         else if (errno != EAGAIN && errno != EINTR) return "error writing to worker";
     }
     size_t want = plain_want(p, s);
     if (want && (events & (POLLIN | POLLHUP | POLLERR))) {
-        ssize_t n = recv(s->plain, VIEW(s) ? p->pictures.bytes : s->up + s->up_frame.used, want, MSG_DONTWAIT);
+        ssize_t n = recv(s->plain, slot_ch(s) == CH_VIEW ? p->pictures.bytes : s->up + s->up_frame.used, want, MSG_DONTWAIT);
         if (n > 0) {
-            if ((VIEW(s) ? stream_take(&p->pictures, (size_t)n, EXTDISPLAY_WIRE_MAX)
+            if ((slot_ch(s) == CH_VIEW ? stream_take(&p->pictures, (size_t)n, EXTDISPLAY_WIRE_MAX)
                          : base_be_frame_take(&s->up_frame, s->up, (size_t)n, 1, EXTDISPLAY_CONTROL_MAX)) < 0)
                 return "error invalid worker frame size";
         } else if (n == 0 || errno == ECONNRESET) return "peer-closed";
@@ -869,7 +890,7 @@ static const char *relay_plain(struct pump *p, struct slot *s, short events)
 static const char *relay_tls(struct pump *p, struct slot *s, int i, short events)
 {
     int lobby_read = s->state == HELD || s->in_frame.used || s->read_want == READ_LOBBY;
-    struct stream *down = &p->down[VIEW(s)];
+    struct stream *down = &p->down[slot_ch(s)];
     const unsigned char *from = NULL;
     size_t left = s->read_want ? 0 : tls_ready(p, s, &from);
     if (left && (events & ((s->write_want ? s->write_want : POLLOUT) | POLLERR | POLLHUP))) {
@@ -885,10 +906,15 @@ static const char *relay_tls(struct pump *p, struct slot *s, int i, short events
                 /* A sent remember question can now be answered. */
                 if (s->staged == STAGED_REMEMBER) s->remember = REMEMBER_ASKED;
                 if (s->staged == STAGED_CREDENTIAL) OPENSSL_cleanse(s->up, s->up_frame.size);
-                int viewing = s->staged == STAGED_VIEWING;
+                int activated = s->staged == STAGED_ACTIVE;
+                static const char reloading[] = EXTDISPLAY_RELOADING_JSON;
+                int reload = slot_ch(s) == CH_UPDATE && s->state == ACTIVE &&
+                    s->up_frame.size == sizeof(uint32_t) + sizeof reloading - 1 &&
+                    !memcmp(s->up + sizeof(uint32_t), reloading, sizeof reloading - 1);
                 s->staged = STAGED_NONE;
                 s->up_sent = s->up_frame.size = s->up_frame.used = 0;
-                if (viewing && base_packet_printf(p->status, -1, MSG_DONTWAIT, "active %d", i) < 0) return "error reporting the view";
+                if ((activated || reload) && base_packet_printf(p->status, -1, MSG_DONTWAIT,
+                       "%s %d", activated ? "active" : "reloading", i) < 0) return "error reporting sent control";
             }
         } else if (sent != BASE_IO_AGAIN)
             return sent == BASE_IO_EOF || sent == BASE_IO_LOST ? "peer-closed" : "error writing TLS";
@@ -906,9 +932,10 @@ static const char *relay_tls(struct pump *p, struct slot *s, int i, short events
     if (!lobby_read) {
         down->size = n;
         /* A viewer sends control frames only. */
-        if (VIEW(s) && stream_take(down, n, EXTDISPLAY_CONTROL_MAX) < 0) return "invalid viewer frame length";
-    } else if (VIEW(s)) {
-        return "spoke before viewing";
+        if (slot_ch(s) != CH_DISPLAY && stream_take(down, n, EXTDISPLAY_CONTROL_MAX) < 0)
+            return slot_ch(s) == CH_VIEW ? "invalid viewer frame length" : "invalid update frame length";
+    } else if (slot_ch(s) != CH_DISPLAY) {
+        return slot_ch(s) == CH_VIEW ? "spoke before viewing" : "spoke before updating";
     } else {
         /* Only the exact request, unless remember is out (then remember-name too). */
         size_t min = s->remember == REMEMBER_ASKED ? 1 : sizeof request - 1;
@@ -926,9 +953,10 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
     struct pump p = { .cable = cable_key, .lan = lan_key, .cable_ctx = cable, .lan_ctx = lan, .status = status };
     int stopping = 0, result = 0;
     while (result == 0) {
-        enum { CONTROL, PLAIN, VIEW_PLAIN, LISTENER, FIRST_SLOT = LISTENER + BROKER_LISTENERS };
+        enum { CONTROL, PLAIN, VIEW_PLAIN, UPDATE_PLAIN, LISTENER, FIRST_SLOT = LISTENER + BROKER_LISTENERS };
         struct pollfd fds[FIRST_SLOT + EXTDISPLAY_BROKER_SLOTS] = {
             [CONTROL] = { stopping ? -1 : status, POLLIN, 0 }, [PLAIN] = { -1, 0, 0 }, [VIEW_PLAIN] = { -1, 0, 0 },
+            [UPDATE_PLAIN] = { -1, 0, 0 },
         };
         for (int i = 0; i < BROKER_LISTENERS; i++)
             fds[LISTENER + i] = (struct pollfd){ !stopping && p.listeners[i].installed ? FIRST_LISTENER + i : -1, POLLIN, 0 };
@@ -940,13 +968,13 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
             if (s->state == PEEK) events = POLLIN;
             else if (s->state == HANDSHAKE) events = s->handshake_events;
             else if (s->state == PAIRING) events = s->up_frame.size ? POLLOUT : POLLIN | (s->step == PAIR_PERSON ? POLLRDHUP : 0);
-            else if (s->state == AUTHENTICATED) events = POLLRDHUP | (VIEW(s) ? POLLIN : 0);
+            else if (s->state == AUTHENTICATED) events = POLLRDHUP | (slot_ch(s) != CH_DISPLAY ? POLLIN : 0);
             else if (s->state == DRAINING) events = POLLIN;
             else if (s->state == HELD || s->state == ACTIVE || s->state == REPLACING) {
-                const struct stream *down = &p.down[VIEW(s)];
+                const struct stream *down = &p.down[slot_ch(s)];
                 const unsigned char *from;
                 /* A view that ends: its last picture is complete, closing can follow. */
-                if (s->state == REPLACING && s->plain >= 0 && !p.pictures.size && !p.pictures.frame.used) unplug(&p, s);
+                if (s->state == REPLACING && slot_ch(s) == CH_VIEW && s->plain >= 0 && !p.pictures.size && !p.pictures.frame.used) unplug(&p, s);
                 if (!s->up_frame.used && ((s->notice && (s->state == ACTIVE || s->plain < 0)) || s->lobby_type ||
                                    (s->state == HELD && s->remember == REMEMBER_ASK) ||
                                    (s->state != REPLACING && s->credential.psk[0])) && stage_lobby(s) < 0) {
@@ -965,15 +993,15 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                     if (s->plain >= 0) {
                         short plain = (down->size ? POLLOUT : 0) | (plain_want(&p, s) ? POLLIN : 0);
                         /* Without events for its end alone, which is noticed once. */
-                        if (plain || (VIEW(s) && s->state == ACTIVE && !s->due))
-                            fds[PLAIN + VIEW(s)] = (struct pollfd){ s->plain, plain, 0 };
+                        if (plain || (slot_ch(s) == CH_VIEW && s->state == ACTIVE && !s->due))
+                            fds[PLAIN + slot_ch(s)] = (struct pollfd){ s->plain, plain, 0 };
                     }
                 }
             }
             fds[FIRST_SLOT + i] = (struct pollfd){ events ? s->tcp : -1, events, 0 };
             if (LIVE(s) || s->state == DRAINING) live = 1;
             if ((s->state == PEEK || s->state == HANDSHAKE || (s->state == PAIRING && s->step != PAIR_PERSON) ||
-                 s->state == REPLACING || s->state == DRAINING || (s->state == ACTIVE && VIEW(s) && s->due)) &&
+                 s->state == REPLACING || s->state == DRAINING || (s->state == ACTIVE && slot_ch(s) == CH_VIEW && s->due)) &&
                 (!due || s->due < due))
                 due = s->due;
         }
@@ -1001,14 +1029,17 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                 else {
                     release_source(s);
                     s->state = AUTHENTICATED;
-                    result = base_packet_printf(status, -1, MSG_DONTWAIT, "%s %d %d %d", VIEW(s) ? "view" : "auth", i, s->match.peer, s->listener);
+                    static const char *const auth[CH_COUNT] = { "auth", "view", "update" };
+                    result = base_packet_printf(status, -1, MSG_DONTWAIT, "%s %d %d %d",
+                                                auth[slot_ch(s)], i, s->match.peer, s->listener);
                 }
             } else if (s->state == PAIRING && (ev || (s->step != PAIR_PERSON && now >= s->due))) {
                 if (s->step == PAIR_PERSON || now < s->due) result = pair_io(&p, s, i, ev, now);
                 else end_slot(&p, s, s->attempt ? "pairing timed out after pair-verify" : "pairing timed out",
                               END_ABORTIVE, now);
             } else if (s->state == AUTHENTICATED && ev) {
-                end_slot(&p, s, VIEW(s) ? "closed or spoke before viewing" : "peer-closed", 1, now);
+                end_slot(&p, s, slot_ch(s) == CH_VIEW ? "closed or spoke before viewing" :
+                          slot_ch(s) == CH_UPDATE ? "closed or spoke before updating" : "peer-closed", 1, now);
             } else if (s->state == DRAINING) {
                 unsigned char discard[4096];
                 if (now < s->due && !(ev & (POLLIN | POLLHUP | POLLERR))) continue;
@@ -1028,14 +1059,14 @@ static int pump_loop(struct extdisplay_broker_key *cable_key, struct extdisplay_
                  * its worker. Otherwise takeover could lose its replaced frame. */
                 if (s->state == ACTIVE && fds[CONTROL].revents) continue;
                 const char *why = NULL;
-                if (s->state == ACTIVE && VIEW(s)) {
+                if (s->state == ACTIVE && slot_ch(s) == CH_VIEW) {
                     if (!s->due && (fds[VIEW_PLAIN].revents & POLLHUP)) s->due = now + LEFT_MS;
                     else if (s->due && now >= s->due) {
                         end_slot(&p, s, "the viewer stopped reading", END_ABORTIVE, now);
                         continue;
                     }
                 }
-                if (s->plain >= 0) why = relay_plain(&p, s, fds[PLAIN + VIEW(s)].revents);
+                if (s->plain >= 0) why = relay_plain(&p, s, fds[PLAIN + slot_ch(s)].revents);
                 if (!why && !(s->state == REPLACING && now >= s->due)) why = relay_tls(&p, s, i, ev);
                 if (!why && s->in_frame.size && s->in_frame.used == s->in_frame.size) result = lobby_heard(&p, s, i, &why);
                 if (s->state == REPLACING && (why || now >= s->due ||

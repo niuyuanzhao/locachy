@@ -103,7 +103,8 @@ int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, co
     *kind = 0;
     if (!key || !identity) return EXTDISPLAY_BROKER_NO_MATCH;
     if (key->set && !strcmp(identity, EXTDISPLAY_BROKER_SESSION_IDENTITY)) return EXTDISPLAY_BROKER_SESSION;
-    if ((*identity != EXTDISPLAY_BROKER_IDENTITY_DISPLAY && *identity != EXTDISPLAY_BROKER_IDENTITY_VIEW) ||
+    if ((*identity != EXTDISPLAY_BROKER_IDENTITY_DISPLAY && *identity != EXTDISPLAY_BROKER_IDENTITY_VIEW &&
+         *identity != EXTDISPLAY_BROKER_IDENTITY_UPDATE) ||
         key->peer_count < 0 ||
         key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS) return EXTDISPLAY_BROKER_NO_MATCH;
     unsigned char decoded[2 * EXTDISPLAY_BROKER_NONCE_BYTES], mac[EXTDISPLAY_BROKER_NONCE_BYTES];

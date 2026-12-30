@@ -330,7 +330,7 @@ esac
 if pkg-config --exists $EXTDISPLAY_PKGS; then
     build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -o "$lib/extdisplay-worker" "$src/progs/extdisplay-worker.c" \
         "$src/progs/extdisplay-protocol.c" "$b/extdisplay-decode.o" $LIB $(pkg-config --libs $EXTDISPLAY_PKGS) $VA_LIBS
-    build $CC -o "$bin/extdisplay" "$src/progs/extdisplay.c" "$src/progs/extdisplay-setup.c" \
+    build $CC -o "$bin/extdisplay" "$src/progs/extdisplay.c" "$src/progs/extdisplay-setup.c" "$src/progs/extdisplay-update.c" \
         "$src/progs/extdisplay-client.c" "$src/progs/extdisplay-protocol.c" \
         $HOOK_THEME $HOOK_BASE $HOOK_BAR -Wl,-u,base_raw_emit $LIB
 else

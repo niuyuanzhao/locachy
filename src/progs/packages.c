@@ -551,39 +551,6 @@ static void submit_job(const char *kind, char *const args[], int continued)
     else say_notice(0, _("%s: running; it goes on if you leave."), label);
 }
 
-/* Which of them a person has trusted since: locachy-build --trust-key takes
- * each one it trusts out of UNTRUSTED_KEYS. Without that file none is taken
- * as trusted. Read every line dynamically so fingerprints past 8 KiB are never
- * truncated into false "trusted now" status. */
-static int wanted_keys_refresh(void)
-{
-    if (pause_state.nkeys <= 0) return 0;
-    int changed = 0;
-    unsigned char *still_untrusted = calloc((size_t)pause_state.nkeys, 1);
-    FILE *f = still_untrusted ? fopen(UNTRUSTED_KEYS, "re") : NULL;
-    char *line = NULL;
-    size_t cap = 0;
-    while (f && getline(&line, &cap, f) > 0) {
-        line[strcspn(line, "\r\n")] = '\0';
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
-        char *fpr = line + len;
-        while (fpr > line && fpr[-1] != ' ' && fpr[-1] != '\t') fpr--;
-        for (int i = 0; i < pause_state.nkeys; i++)
-            if (!strcmp(fpr, pause_state.keys[i].fpr)) still_untrusted[i] = 1;
-    }
-    int ok = f && !ferror(f) && feof(f);
-    free(line);
-    if (f) fclose(f);
-    for (int i = 0; i < pause_state.nkeys; i++) {
-        int trusted = ok && !still_untrusted[i];
-        changed |= trusted != pause_state.keys[i].trusted;
-        pause_state.keys[i].trusted = trusted;
-    }
-    free(still_untrusted);
-    return changed;
-}
-
 static char board_key_owner[200]; /* of BOARD_KERNEL's key, as the job's output names it */
 
 /* Where a key comes from: the validpgpkeys of the recipe it was named in,
@@ -623,7 +590,7 @@ static void key_sources(void)
  * Returns 1 if job/key state changed and the screen should redraw. */
 static int check_job(int force, int startup)
 {
-    int changed = !startup && !job_tracker.watch.id && pause_state.nkeys ? wanted_keys_refresh() : 0;
+    int changed = !startup && !job_tracker.watch.id && pause_state.nkeys ? aur_keys_refresh_untrusted(pause_state.keys, pause_state.nkeys, UNTRUSTED_KEYS) : 0;
     if (!startup && !job_tracker.watch.id && pause_state.providers.count) changed |= aur_prov_refresh(&pause_state.providers, AUR_PROVIDERS_FILE);
     char previous_state[sizeof job_tracker.row.state];
     base_copy_z(previous_state, sizeof previous_state, job_tracker.row.state);
@@ -705,7 +672,7 @@ static int check_job(int force, int startup)
     } else if (read_keys && pause_state.nkeys) {
         if (!live_end) job_result = show_log = 1;
         else pause_state.providers.count = prov_auto_open = 0;
-        wanted_keys_refresh();
+        aur_keys_refresh_untrusted(pause_state.keys, pause_state.nkeys, UNTRUSTED_KEYS);
         say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."), job_label);
     } else if (!live_end) return changed;
     else if (job_result == 2)
@@ -2096,13 +2063,11 @@ static char *pkg_copy_source(int all, void *arg)
 {
     (void)arg;
     if (!all) {
-        char *command = NULL;
         if (!job_tracker.watch.id && pause_state.nkeys) {
-            wanted_keys_refresh();
-            if (aur_key_command(pause_state.keys, pause_state.nkeys, BUILD_TOOL, 1, &command) < 0) {
-                say_notice(1, _("Cannot format the trust command: %s"), strerror(errno));
-                return NULL;
-            }
+            char *command = NULL, error[256];
+            aur_keys_refresh_untrusted(pause_state.keys, pause_state.nkeys, UNTRUSTED_KEYS);
+            struct ui_aur_pause pause = pkg_key_pause(&command, error, sizeof error);
+            if (pause.ready == error) { say_notice(1, "%s", error); return NULL; }
             if (command) return command;
         }
         return ui_aur_pause_copy_text(job_tracker.watch.id || pause_state.nkeys ? NULL : &pause_state.providers, BUILD_TOOL, NULL, said);
@@ -2114,7 +2079,7 @@ static char *pkg_copy_source(int all, void *arg)
         if (job_tracker.watch.id || show_log) {
             if (!job_tracker.watch.id && pause_state.nkeys) {
                 char *command = NULL, line[600];
-                wanted_keys_refresh();
+                aur_keys_refresh_untrusted(pause_state.keys, pause_state.nkeys, UNTRUSTED_KEYS);
                 struct ui_aur_pause pause = pkg_key_pause(&command, line, sizeof line);
                 ui_aur_pause_draw(&pause, (struct ui_rect){0}, 0, out);
                 free(command);
@@ -2330,7 +2295,7 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
         load_all();
         if (pause_state.nkeys) {
             key_sources();
-            wanted_keys_refresh();
+            aur_keys_refresh_untrusted(pause_state.keys, pause_state.nkeys, UNTRUSTED_KEYS);
         }
         return UI_APP_REDRAW;
     case UI_APP_EV_TAB:

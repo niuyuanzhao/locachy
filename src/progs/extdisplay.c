@@ -16,8 +16,10 @@
 #include "extdisplay-ipc.h"
 #include "extdisplay-protocol.h"
 #include "extdisplay-setup.h"
+#include "extdisplay-update.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/close_range.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
@@ -29,6 +31,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -143,6 +146,25 @@ static struct {
     double ask_at;         /* the engine's next stats are asked for */
 } sending = { .views = { .fd = -1 }, .rc = -1 };
 
+static int remote_update_enabled, reloading, need_pointer_open;
+static struct {
+    pid_t pid;
+    int fd, slot, requested, flushed;
+} updater = { .fd = -1, .slot = -1 };
+
+static void updater_close(void)
+{
+    base_close(updater.fd);
+    if (updater.pid > 0) {
+        /* EOF requests a clean exit; the grace bounds a stuck local helper. */
+        if (base_child_wait(updater.pid, 200, 0, NULL) < 0 && errno == ETIMEDOUT)
+            (void)base_child_wait(updater.pid, 0, 0, NULL);
+    }
+    updater.pid = 0;
+    updater.fd = updater.slot = -1;
+    updater.requested = updater.flushed = 0;
+}
+
 static void on_rc_load(void)
 {
     char mode[16] = "", seconds[32] = "", host[EXTDISPLAY_SETUP_PEER_ID + 1] = "";
@@ -153,10 +175,11 @@ static void on_rc_load(void)
         { "extdisplay_choose_seconds", seconds, sizeof seconds, 0 },
         { "extdisplay_default_host", host, sizeof host, 0 },
         { "extdisplay_send", &sending.option, CONF_FIELD_BOOL, 0 },
+        { "extdisplay_remote_update", &remote_update_enabled, CONF_FIELD_BOOL, 0 },
     };
     snprintf(decode_mode, sizeof decode_mode, "auto");
     extdisplay_card_cfg[0] = display_card_cfg[0] = '\0';
-    sending.option = 0;
+    sending.option = remote_update_enabled = 0;
     rc_read_fields(fields, sizeof fields / sizeof fields[0]);
     char *end;
     long delay = strtol(seconds, &end, 10);
@@ -182,7 +205,7 @@ static void ending(int sig)
 static void link_hold(int session)
 {
     sending.in_session = session;
-    (void)base_session_hold(session ? BASE_HOLD_LINK : sending.on ? BASE_HOLD_BACKGROUND : BASE_HOLD_NONE);
+    (void)base_session_hold(session ? BASE_HOLD_LINK : (sending.on || remote_update_enabled) ? BASE_HOLD_BACKGROUND : BASE_HOLD_NONE);
 }
 
 /* This computer's keyboards: with this program, or in the view, where process 1
@@ -204,13 +227,14 @@ static void send_follow(void)
     link_hold(sending.in_session);
 }
 
-enum { SEND_ENGINES, SEND_RC, SEND_FDS };
+enum { SEND_ENGINES, SEND_RC, UPDATE_NOTIFY, SEND_FDS };
 
 /* Insert the optional sender watchers after the caller's own descriptors. */
 static int poll_display(struct pollfd *p, int own, int timeout)
 {
     p[own + SEND_ENGINES] = (struct pollfd){ sending.views.fd, POLLIN, 0 };
     p[own + SEND_RC] = (struct pollfd){ sending.rc, POLLIN, 0 };
+    p[own + UPDATE_NOTIFY] = (struct pollfd){ updater.fd, POLLIN, 0 };
     int key = key_poll_many(p, own + SEND_FDS, timeout);
     if (key) (void)poll(p, (nfds_t)(own + SEND_FDS), 0); /* queued input must not starve the channels */
     return key;
@@ -228,8 +252,18 @@ static int send_events(const struct pollfd p[SEND_FDS])
     int changed = p[SEND_RC].revents && base_inotify_name_changed(sending.rc, base_path_name(RC_CONF));
     if (changed) {
         on_rc_load();
+        if (!remote_update_enabled) updater_close();
         send_follow();
+        link_hold(sending.in_session);
     }
+    if (p[UPDATE_NOTIFY].fd == updater.fd && p[UPDATE_NOTIFY].revents) {
+        char verb[sizeof EXTDISPLAY_UPDATE_RELOAD];
+        ssize_t n = recv(updater.fd, verb, sizeof verb, MSG_DONTWAIT);
+        if (n == (ssize_t)sizeof verb - 1 && !memcmp(verb, EXTDISPLAY_UPDATE_RELOAD, sizeof verb - 1))
+            updater.requested = 1;
+        else if (n >= 0 || (errno != EAGAIN && errno != EINTR)) updater_close();
+    }
+    if (updater.requested && updater.flushed) { reloading = 1; stop = 1; }
     return p[SEND_ENGINES].revents || changed;
 }
 
@@ -313,6 +347,7 @@ static void viewport(struct session_state *s)
 /* New CPU pictures need an ACK; redraws of the same mapping do not. */
 static int draw(struct session_state *s, enum flip_kind kind)
 {
+    if (!screen_output_count()) return 0;
     viewport(s);
     if (s->panel_dark) return 0;
     if (s->frame && s->frame_w && s->frame_h) {
@@ -747,6 +782,28 @@ static int drain_broker(struct pollfd q, int streaming)
     for (; q.revents && setup.state < EXTDISPLAY_SETUP_RELEASED && (!streaming || setup.lobby == LOBBY_PAIRED);
          q.revents = 0, (void)poll(&q, 1, 0)) {
         enum extdisplay_setup_event ev = extdisplay_setup_read(&setup);
+        if (ev == EXTDISPLAY_SETUP_EV_UPDATER) {
+            updater_close();
+            int stream = setup.stream;
+            setup.stream = -1;
+            if (control_fd() < 0 || !remote_update_enabled) base_close(stream);
+            else {
+                updater.slot = setup.updater_slot;
+                updater.pid = extdisplay_update_spawn(stream, &updater.fd);
+                if (updater.pid < 0) say("extdisplay: cannot start the remote update agent (%s)", strerror(errno));
+            }
+            continue;
+        }
+        if (ev == EXTDISPLAY_SETUP_EV_UPDATER_ENDED || ev == EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED) {
+            if (updater.slot == setup.updater_slot) {
+                if (ev == EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED || updater.requested) {
+                    updater.flushed = 1;
+                    if (updater.requested) { reloading = 1; stop = 1; break; }
+                } else updater_close();
+            }
+            continue;
+        }
+        if (ev == EXTDISPLAY_SETUP_EV_BROKEN) updater_close();
         if (ev == EXTDISPLAY_SETUP_EV_VIEWER || ev == EXTDISPLAY_SETUP_EV_VIEWER_ENDED) {
             /* Beside the lobby and a session, neither of which it changes. */
             view_event(ev, streaming);
@@ -865,8 +922,9 @@ static void session_run(int transport)
         redraw |= r > 0;
         if (released) break;
         read_after_close = (drain_broker(p[2], 1) & BROKER_PEER_CLOSED) != 0;
-        if (setup.lobby != LOBBY_PAIRED || setup.state == EXTDISPLAY_SETUP_BROKEN || r < 0) break;
+        if (stop || setup.lobby != LOBBY_PAIRED || setup.state == EXTDISPLAY_SETUP_BROKEN || r < 0) break;
         (void)send_events(p + OWN_FDS);
+        if (stop) break;
         extdisplay_auto_step(&auto_state, &setup, uptime());
         if (setup.state == EXTDISPLAY_SETUP_BROKEN) {
             disconnected(N_("The pairing helper stopped"), "extdisplay: broker command failed (%s)", strerror(errno));
@@ -981,6 +1039,10 @@ static void session_run(int transport)
             disconnected(N_("Remote input could not be delivered."), "extdisplay: input delivery failed (%s)",
                          strerror(errno));
             break;
+        }
+        if (key == K_SHOWN && need_pointer_open) {
+            pointer_open();
+            need_pointer_open = 0;
         }
         /* A new lease lights its outputs; a dark panel stays dark. */
         if (key == K_SHOWN && s.panel_dark) {
@@ -1197,6 +1259,7 @@ static int setup_buttons_build(struct setup_button out[10], int broken, int pair
 
 static void setup_draw(double now)
 {
+    if (!screen_output_count()) return;
     char text[EXTDISPLAY_SETUP_LINE + 128];
     const struct extdisplay_trust *t = &setup.trust;
     int panel_w, panel_h;
@@ -1695,20 +1758,27 @@ int main(int argc, char **argv)
         setenv("LOCACHY_DRM_CARD", extdisplay_card_cfg, 1) == 0)
         temp_card_env = 1;
     screen_direct_only();
-    int opened = screen_open(BASE_FONT);
+    const char *reload_env = getenv("LOCACHY_RELOADED");
+    int reloaded = reload_env && !strcmp(reload_env, "1");
+    unsetenv("LOCACHY_RELOADED");
+    int opened = reloaded ? screen_open_deferred(BASE_FONT) : screen_open(BASE_FONT);
     if (temp_card_env) unsetenv("LOCACHY_DRM_CARD");
     if (!opened) return 1;
-    keys_open();
+    if (!reloaded) keys_open(); /* keys_reload, keys_take and deferred pointer_open run on the first take. */
+    else need_pointer_open = 1;
     base_raw_enable(BASE_RAW_SHARED);
     pointer_scroll_events(1);
     pointer_scroll_precision(1);
     base_session_fd();
     extdisplay_views_init(&sending.views);
     sending.installed = access(EXTDISPLAY_SEND_PROGRAM, X_OK) == 0;
+    if (reloaded || remote_update_enabled) link_hold(0);
     int control = -1;
     pid_t broker = extdisplay_setup_spawn_broker(EXTDISPLAY_BROKER_PATH, &control);
     extdisplay_setup_init(&setup, control);
     if (broker < 0) setup.state = EXTDISPLAY_SETUP_BROKEN;
+    if (reloaded && control_send_fields(control_fd(), (const char *const[]){ "reloaded", NULL }) < 0)
+        say("extdisplay: cannot acknowledge reload to process 1 (%s)", strerror(errno));
     setup.lan_wired = auto_state.paired_only = way->sends;
     if (way->sends && !sending.installed)
         notice = (struct session_notice){ N_("Unavailable"), N_("The program that sends the picture is not installed. It comes with the desktop: Settings, Software & Updates."), 1 };
@@ -1735,7 +1805,7 @@ int main(int argc, char **argv)
         if (key && key != K_POINTER && key != K_RAW_KEY && key != K_SHOWN && key != K_REPAINT &&
             !key_action_is_system(key)) pressed = 1;
         int redraw = send_events(p + OWN_FDS);
-        int broker_events = drain_broker(p[0], 0);
+        int broker_events = stop ? 0 : drain_broker(p[0], 0);
         redraw |= (broker_events & BROKER_REDRAW) != 0;
         if (broker_events & BROKER_STREAM) key = pressed = 0; /* a pre-session key no longer applies */
         if (stop || setup.state == EXTDISPLAY_SETUP_RELEASED ||
@@ -1759,6 +1829,10 @@ int main(int argc, char **argv)
         if (pressed && copied.text[0]) {
             copied.text[0] = '\0';
             redraw = 1;
+        }
+        if (key == K_SHOWN && need_pointer_open) {
+            pointer_open();
+            need_pointer_open = 0;
         }
         redraw |= key == K_SHOWN || key == K_REPAINT || keys_here() != had_keys;
         had_keys = keys_here();
@@ -1802,12 +1876,27 @@ int main(int argc, char **argv)
         shown_seconds = seconds;
         if (redraw) setup_draw(now);
     }
+    updater_close();
+    extdisplay_views_close(&sending.views);
     base_close(setup.fd);
     free(auto_state.excluded);
     extdisplay_setup_reap_broker(broker);
-    extdisplay_views_close(&sending.views);
     base_raw_enable(BASE_RAW_OFF);
     pointer_scroll_events(0);
     pointer_scroll_precision(0);
+    if (reloading) {
+        int fd = control_fd();
+        char number[32];
+        snprintf(number, sizeof number, "%d", fd);
+        screen_release();
+        keys_release();
+        pointer_release();
+        if (fd >= 3 && syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) == 0 &&
+            control_send_fields(fd, (const char *const[]){ "reload", NULL }) == 0 && fcntl(fd, F_SETFD, 0) == 0 &&
+            setenv("LOCACHY_CONTROL", number, 1) == 0 && setenv("LOCACHY_RELOADED", "1", 1) == 0)
+            execv("/usr/local/bin/extdisplay", argv);
+        say("extdisplay: cannot reload in place (%s)", strerror(errno));
+        return 1;
+    }
     return 0;
 }

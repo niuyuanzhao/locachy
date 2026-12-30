@@ -80,6 +80,24 @@ if [ "$(uname -s)" = Linux ]; then
     $cc $cflags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay-setup-send.c" "$src/progs/extdisplay-client.c" \
         "$src/progs/extdisplay-protocol.c" $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay-setup-send"
     "$out/test-extdisplay-setup-send"
+    # Authenticated remote update channel: state/command wire contract and broker scope policy.
+    if pkg-config --exists openssl json-c botan-3; then
+        mkdir -p -m 0700 "$out/upd-peers" "$out/upd-peers/peers"
+        $cc $cflags -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" \
+            -DEXTDISPLAY_BROKER_TEST_HOME_NETNS=\"/nonexistent/home\" \
+            -DEXTDISPLAY_BROKER_TEST_STATE_DIR=\"$out/upd-state\" \
+            -DEXTDISPLAY_BROKER_TEST_PEERS_DIR=\"$out/upd-peers\" \
+            -DEXTDISPLAY_BROKER_TEST_RC_CONF=\"$out/upd-rc.conf\" \
+            $(pkg-config --cflags openssl json-c botan-3) \
+            "$src/tools/test-extdisplay-update.c" \
+            "$src/progs/extdisplay-broker-net.c" "$src/progs/extdisplay-broker-pump.c" \
+            "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-discovery.c" \
+            "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-protocol.c" \
+            $link $(pkg-config --libs openssl json-c botan-3) -o "$out/test-extdisplay-update"
+        "$out/test-extdisplay-update"
+    else
+        echo "SKIP: test-extdisplay-update needs openssl, json-c and botan-3"
+    fi
     # Without its two channels the worker must refuse to run (exit 78), never decode.
     rc=0
     "$out/extdisplay-worker" 3<&- 4<&- </dev/null >/dev/null 2>&1 || rc=$?

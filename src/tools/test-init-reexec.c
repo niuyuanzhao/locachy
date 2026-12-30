@@ -16,6 +16,7 @@
 #endif
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -533,6 +534,9 @@ static void blockers_test(void)
     tasks[3].f[0].pid = 4444;
     tasks[3].f[0].shared_display = 1;
     snprintf(tasks[3].f[0].name, sizeof tasks[3].f[0].name, "locachy-seat labwc");
+    tasks[4].depth = 1;
+    snprintf(tasks[4].f[0].name, sizeof tasks[4].f[0].name, "extdisplay --send");
+    display_holds = 1;
     static const char *const dirs[] = {
         CGROUP, CGROUP SSH_PARENT, CGROUP SSH_SESSIONS, CGROUP COMPUTE_PARENT, CGROUP COMPUTE_PARENT "/env-a",
         CGROUP COMPUTE_PARENT "/env-b", CGROUP COMPUTE_PARENT "/vm-c", CGROUP COMPUTE_PARENT "/other",
@@ -548,7 +552,10 @@ static void blockers_test(void)
     update_blockers(&b, 1);
     CHECK(strstr(b.text, "job:") && strstr(b.text, "program:term") && strstr(b.text, "ssh:sessions") &&
           strstr(b.text, "compute:env-a") && strstr(b.text, "compute:vm-c"));
-    CHECK(!strstr(b.text, "env-b") && !strstr(b.text, "other") && !strstr(b.text, "labwc") && !strstr(b.text, "home"));
+    CHECK(!strstr(b.text, "env-b") && !strstr(b.text, "other") && !strstr(b.text, "labwc") &&
+          !strstr(b.text, "home") && !strstr(b.text, "extdisplay"));
+    display_holds = 0;
+    tasks[4].depth = 0;
     put(JOBS_CGROUP "/job-7/cgroup.events", "populated 0\nfrozen 0\n");
     unlink(CGROUP SSH_SESSIONS "/cgroup.events"); /* no sessions/: none */
     rmdir(CGROUP SSH_SESSIONS);
@@ -773,6 +780,73 @@ static void previous_test(void)
     verdict(before, "previous: a system started from another image than the installed one stays on it until the next update");
 }
 
+static void reload_test(void)
+{
+    int before = failed;
+    memset(tasks, 0, sizeof tasks);
+    struct frame *f = &tasks[2].f[0];
+    tasks[2].depth = 1;
+    *f = (struct frame){ .name = "extdisplay", .pid = 4242, .ctl = sv[0], .cgroup = CGROUP "/p2",
+                         .holding = BASE_HOLD_LINK, .caps_owned = 1, .release_deadline = 1, .release_freeze = 1 };
+    places[0].task = &tasks[2];
+    locked = LOCK_RENDERED;
+    const struct frame was_lock = locker, was_view = view_locker;
+    struct frame_packet p = { .text = "reload", .len = sizeof "reload" - 1 };
+    handoff_draining = 1;
+    CHECK(control_send(sv[1], p.text, (size_t)p.len, NULL, 0) == 0);
+    CHECK(message(f) == 1 && !f->release_deadline && !f->release_freeze && arrange_pending);
+    handoff_draining = 0;
+    CHECK(!f->caps_owned && f->holding == BASE_HOLD_BACKGROUND && !f->frozen && f->ctl == sv[0] && f->pid == 4242 &&
+          !strcmp(f->cgroup, CGROUP "/p2") && places[0].task == &tasks[2] && locked == LOCK_RENDERED);
+    CHECK(!memcmp(&locker, &was_lock, sizeof locker) && !memcmp(&view_locker, &was_view, sizeof view_locker));
+    p = (struct frame_packet){ .text = "reloaded", .len = sizeof "reloaded" - 1 };
+    upd.scan_due = upd.dirty = 0;
+    dispatch(&home, &p, DISPATCH_NORMAL);
+    CHECK(!upd.scan_due && !upd.dirty);
+    dispatch(f, &p, DISPATCH_NORMAL);
+    CHECK(upd.scan_due && upd.dirty);
+    verdict(before, "reload: releases an in-flight handoff without replacing the frame or disturbing either lock; only a link frame can report reload");
+}
+
+/* Run before any other call to control_fd(), which caches its inherited fd. */
+static void deferred_screen_test(void)
+{
+    int before = failed;
+    const unsigned char font[4 + 256] = { 0x36, 0x04, 0, 1 }; /* bare PSF1 */
+    int fontfd = open("font.psf", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(fontfd >= 0 && write(fontfd, font, sizeof font) == (ssize_t)sizeof font);
+    base_close(fontfd);
+    int channel[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel) < 0) { CHECK(0); return; }
+    char ctl[16];
+    snprintf(ctl, sizeof ctl, "%d", channel[0]);
+    CHECK(setenv("LOCACHY_CONTROL", ctl, 1) == 0 && setenv("LOCACHY_BACKEND", "direct", 1) == 0);
+    screen_direct_only();
+    CHECK(screen_open_deferred("font.psf") && control_fd() == channel[0] && screen_output_count() == 0);
+    enum { W = 320, H = 120, SIZE = VIEW_SCREEN_PIXELS + W * H * 4 };
+    const struct view_screen_header head = { .magic = VIEW_SCREEN_MAGIC, .width = W, .height = H, .stride = W * 4 };
+    int fds[] = { base_memfd_sealed("deferred-view", SIZE, NULL), eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+    char packet[64];
+    ssize_t len = base_packet_pack(packet, sizeof packet, (const char *const[]){ "take-view", "320", "120", "1000", "VIEW", NULL });
+    if (fds[0] >= 0 && fds[1] >= 0 && len > 0 && pwrite(fds[0], &head, sizeof head, 0) == (ssize_t)sizeof head &&
+        control_send(channel[1], packet, (size_t)len, fds, 2) == 0) {
+        CHECK(key_poll_timeout(-1, 0) == K_SHOWN && screen_output_count() == 1);
+        screen_fill_px(W / 2, H / 2, 1, 1, 0x135792);
+        screen_flush();
+        uint32_t pixel = 0;
+        eventfd_t event;
+        CHECK(eventfd_read(fds[1], &event) == 0 && pread(fds[0], &pixel, sizeof pixel,
+              VIEW_SCREEN_PIXELS + (H / 2 * W + W / 2) * 4) == (ssize_t)sizeof pixel && (pixel & 0xffffff) == 0x135792);
+    } else CHECK(0);
+    screen_release();
+    base_close(fds[0]);
+    base_close(fds[1]);
+    close(channel[0]);
+    close(channel[1]);
+    unsetenv("LOCACHY_BACKEND");
+    verdict(before, "screen: deferred open returns without an output; take through the key loop yields K_SHOWN and a working framebuffer");
+}
+
 static void same_file_test(void)
 {
     int before = failed;
@@ -801,6 +875,7 @@ int main(int argc, char **argv)
         return 1;
     }
     sigemptyset(&handled);
+    deferred_screen_test();
     record_test();
     view_record_test();
     refusal_test();
@@ -812,6 +887,7 @@ int main(int argc, char **argv)
     scan_test();
     method_test();
     previous_test();
+    reload_test();
     same_file_test();
     return failed;
 }

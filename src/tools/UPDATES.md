@@ -283,13 +283,16 @@ looks for what still runs from files the update replaced, and acts on it:
   (restarting one cuts every program's connection); rc.conf declares them
   with `live_restart_session_bus="0"` and `live_restart_system_bus="0"`. The
   restart waits until nothing of yours is open: programs and containers, SSH
-  sessions, compute environments, system jobs. Then it switches to the new
-  kernel directly (kexec: a fast switch, without the firmware), or restarts
-  fully through the firmware when the setting below asks for that, when kexec
-  could not keep the disk's automatic unlock (the TPM sealed to PCR 11 with
-  your own Secure Boot keys), when the boot image carries a DeviceTree, which
-  kexec does not replace ([ARCHITECTURES.md](ARCHITECTURES.md)), or when kexec
-  fails. Until then the running kernel keeps working, its modules included.
+  sessions, compute environments, system jobs. Extended display (`extdisplay` /
+  `extdisplay --send`) does not block this idle restart, so a machine serving
+  only as a display or remote screen link still restarts on its own once idle.
+  Then it switches to the new kernel directly (kexec: a fast switch, without the
+  firmware), or restarts fully through the firmware when the setting below asks
+  for that, when kexec could not keep the disk's automatic unlock (the TPM sealed
+  to PCR 11 with your own Secure Boot keys), when the boot image carries a
+  DeviceTree, which kexec does not replace ([ARCHITECTURES.md](ARCHITECTURES.md)),
+  or when kexec fails. Until then the running kernel keeps working, its modules
+  included.
 - **Your programs** still on old files are not closed: they use the new
   version from their next start, and are named until then.
 
@@ -308,6 +311,7 @@ written in rc.conf with their defaults:
 |---|---|---|
 | Updates take effect | `update_apply="all"` | `all`: all of the above by itself; `services`: only services restart by themselves, process 1 and a new kernel wait for a restart by hand; `off`: nothing restarts by itself |
 | System restart for updates | `kernel_swap="kexec"` | `kexec`: a fast switch where the machine allows it; `reboot`: always a full restart through the firmware |
+| Allow paired computers to run updates | `extdisplay_remote_update="0"` | Off by default. When on, paired computers also granted the `update` scope (**Computers allowed to update**, or `locachy-pair scopes ID --add update`) may check, trigger updates, view update state and fast-reload Extended display over the authenticated link. Normal Extended display pairing never grants update permission; source signing keys and AUR dependency choices remain local `sudo` decisions on the host, and host restarts continue to follow `update_apply` and `kernel_swap` when idle. |
 
 What is still pending is shown whatever the setting. The top bar has an
 **Update** block while something waits (how many things it waits for,

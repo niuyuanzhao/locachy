@@ -22,7 +22,8 @@ int base_peer_file_id(const char *file, char id[BASE_PEER_ID_SIZE]);
 
 enum base_peer_scope {
     BASE_PEER_EXTDISPLAY = 1u << 0, BASE_PEER_HID = 1u << 1,
-    BASE_PEER_CAMERA = 1u << 2, BASE_PEER_COMPUTE = 1u << 3
+    BASE_PEER_CAMERA = 1u << 2, BASE_PEER_COMPUTE = 1u << 3,
+    BASE_PEER_UPDATE = 1u << 4
 };
 enum base_peer_credential { BASE_PEER_PSK, BASE_PEER_CLIENT_PIN, BASE_PEER_HOST_PIN };
 struct base_peer_record {

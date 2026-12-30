@@ -500,7 +500,8 @@ read_transport:
             transport_ended = 1;
         }
         if (transport_ended || (p[1].revents & POLLIN)) {
-            for (int reads = 0; reads < 8; reads++) {
+            uint64_t received_before = session.seq.received;
+            for (int reads = 0; reads < 32; reads++) {
                 unsigned char data[65536];
                 ssize_t n = recv(EXTDISPLAY_TRANSPORT_FD, data, sizeof data, MSG_DONTWAIT);
                 if (n < 0 && errno == EINTR) continue;
@@ -511,6 +512,15 @@ read_transport:
                 int parsed = extdisplay_parser_feed(&session.parser, data, (size_t)n, receive, NULL);
                 if (parsed < 0) goto ended;
                 if (parsed > 0) goto notify_release;
+                /* Flush frameShown/pong right away and yield back to poll() once a
+                 * video message has been decoded so frontend FRAME_ACK and input are
+                 * never delayed behind further queued video packets. */
+                if (!transport_ended && session.tx.head && flush() < 0) {
+                    if (errno != EPIPE && errno != ECONNRESET) goto ended;
+                    transport_ended = 1;
+                    break;
+                }
+                if (session.seq.received != received_before) break;
             }
         }
         if (transport_ended) continue;

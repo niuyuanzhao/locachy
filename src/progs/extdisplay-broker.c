@@ -114,11 +114,12 @@ enum lan_state {
 /* WAITING, ASKING and VIEWING are a view's: held until the frontend chooses it,
  * until the pump has written viewing, and from then on, when the frontend has
  * its stream. */
-enum lobby_phase { UNOCCUPIED, HELD, ACTIVATING, ACTIVE, WAITING, ASKING, VIEWING, RETIRING };
+enum lobby_phase { UNOCCUPIED, HELD, ACTIVATING, ACTIVE, WAITING, ASKING, VIEWING, UPDATE_OPENING, UPDATE_ACTIVE, RETIRING };
 /* A cable session guest's remember, which a connection answers once. */
 enum remember_step { NOT_ASKED, ASKED, NAMED, ANSWERED };
 struct lobby_slot {
     enum lobby_phase state;
+    enum extdisplay_channel channel;
     int peer, listener, announced, requested;
     enum remember_step remember;
     char guest[EXTDISPLAY_BROKER_HOST_NAME]; /* the name it gave to remember */
@@ -130,7 +131,7 @@ struct lobby_slot {
 #define PAIR_SAVE_MS 20000 /* locachy-pair add; its first run also makes the host certificate */
 
 static int control = -1, home_ns = -1, nl_home = -1, home_monitor = -1, lock_fd = -1, log_fd = 2;
-static int subscribed, shared_netns_mode, paired_only_mode;
+static int subscribed, shared_netns_mode, paired_only_mode, remote_update_enabled;
 static enum { SEND_OFF, SEND_ON, SEND_NOW } sending; /* the frontend's send off, on or now */
 static unsigned char opening[EXTDISPLAY_DISCOVERY_INSTANCE_BYTES]; /* the instance of every offer with send now */
 static int peers_watch = -1, peer_records = -1, peers_changed;
@@ -219,9 +220,9 @@ static struct lan_source {
     char failure[360]; /* why the last LAN start failed */
 } N = { .monitor = -1, .watch = -1, .discovery = { .pid = -1, .status = -1 } };
 
-enum lobby_kind { LOBBY_DISPLAY, LOBBY_VIEW };
-static const struct lobby_phases { enum lobby_phase held, opening, live; } lobby_phases[] = {
-    [LOBBY_DISPLAY] = { HELD, ACTIVATING, ACTIVE }, [LOBBY_VIEW] = { WAITING, ASKING, VIEWING },
+static const struct lobby_phases { enum lobby_phase held, opening, live; } lobby_phases[CH_COUNT] = {
+    [CH_DISPLAY] = { HELD, ACTIVATING, ACTIVE }, [CH_VIEW] = { WAITING, ASKING, VIEWING },
+    [CH_UPDATE] = { UNOCCUPIED, UPDATE_OPENING, UPDATE_ACTIVE },
 };
 
 static struct lobby {
@@ -231,7 +232,7 @@ static struct lobby {
         int active; /* slot + 1; includes a view that is opening */
         int front;  /* fd + 1, pending the pump's activation acknowledgement */
         int relayed; /* slot + 1 until the view's stream has closed in the pump */
-    } channel[2];
+    } channel[CH_COUNT];
     unsigned acked, removed, ignore_ack[BROKER_LISTENERS];
     int lan_hosts;
     struct lobby_slot slots[EXTDISPLAY_BROKER_SLOTS];
@@ -253,7 +254,7 @@ static struct pairing {
     char guest[EXTDISPLAY_BROKER_HOST_NAME];
 } W;
 
-static int send_holds(int only, enum lobby_kind kind);
+static int send_holds(int only, enum extdisplay_channel kind);
 static void pump_failed(const char *reason);
 static int pair_close(const char *line, int republish);
 static int pair_offer(void);
@@ -385,15 +386,15 @@ static int retire_slot(int i, const char *reason, int report)
     enum lobby_phase state = slot->state;
     if (state < HELD || state >= RETIRING) return 0;
     slot->state = RETIRING;
-    enum lobby_kind kind = state >= WAITING ? LOBBY_VIEW : LOBBY_DISPLAY;
+    enum extdisplay_channel kind = slot->channel;
     struct lobby_channel *c = &P.channel[kind];
     const struct lobby_phases *phases = &lobby_phases[kind];
     if (c->active == i + 1) c->active = 0;
     if (state == phases->opening) { base_close(c->front - 1); c->front = 0; }
-    if (state == phases->live && kind == LOBBY_VIEW) {
-        /* Said whatever report is: the frontend has an engine at the stream. */
-        base_packet_printf(control, -1, 0, "viewer-ended %d %s", i, reason);
-        return P.status >= 0 ? send_holds(-1, kind) : 0;
+    if (state == phases->live && kind != CH_DISPLAY) {
+        int rc = base_packet_printf(control, -1, 0, "%s-ended %d %s",
+                                    kind == CH_VIEW ? "viewer" : "updater", i, reason);
+        return rc < 0 || kind == CH_UPDATE || P.status < 0 ? rc : send_holds(-1, kind);
     }
     if (!report || !slot->announced) return 0;
     return state == phases->live ? base_packet_printf(control, -1, 0, "session-ended %d %s", i, reason)
@@ -407,12 +408,12 @@ static int remove_listener(int id, int *fd, int report)
     if (P.status >= 0 && !(P.acked & (1u << id))) P.ignore_ack[id]++;
     P.acked &= ~(1u << id);
     P.removed |= 1u << id;
-    int old_showing = P.channel[LOBBY_DISPLAY].active;
+    int old_showing = P.channel[CH_DISPLAY].active;
     for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++)
         if (P.slots[i].listener == id && retire_slot(i, "peer-closed", report) < 0) rc = -1;
     close(*fd - 1);
     *fd = 0;
-    if (report && P.status >= 0 && old_showing != P.channel[LOBBY_DISPLAY].active && send_holds(-1, LOBBY_DISPLAY) < 0) rc = -1;
+    if (report && P.status >= 0 && old_showing != P.channel[CH_DISPLAY].active && send_holds(-1, CH_DISPLAY) < 0) rc = -1;
     lobby_idle_update();
     return rc;
 }
@@ -551,9 +552,12 @@ static int still_paired(int peer)
     int watched = watch_peer_records();
     /* Subscribe before the authority check. If the path moved during watch
      * installation, leave a recheck queued without trusting its old fd. */
-    if (watched < 0 || (watched > 0 && watch_peer_records() != 0)) return 0;
-    return base_peer_verify_record(peer_records, P.hosts[peer].id, BASE_PEER_PSK,
-                                   P.peers.peers[peer], sizeof P.peers.peers[peer], NULL) == 0;
+    struct base_peer_record fresh;
+    int valid = watched >= 0 && (!watched || watch_peer_records() == 0) &&
+        base_peer_verify_record(peer_records, P.hosts[peer].id, BASE_PEER_PSK,
+                               P.peers.peers[peer], sizeof P.peers.peers[peer], &fresh) == 0;
+    P.hosts[peer].scopes = valid ? fresh.scopes : 0;
+    return valid;
 }
 
 static const char *pump_start(void)
@@ -604,7 +608,11 @@ static int offer_generate(struct extdisplay_discovery_offer *offer, int keep)
 /* TXT o as it should be now. */
 static const char *offer_does(void)
 {
-    return sending == SEND_NOW ? EXTDISPLAY_DISCOVERY_DOES_NOW : sending ? EXTDISPLAY_DISCOVERY_DOES_BOTH : "";
+    static char does[sizeof EXTDISPLAY_DISCOVERY_DOES];
+    strcpy(does, sending == SEND_NOW ? EXTDISPLAY_DISCOVERY_DOES_NOW : sending ? EXTDISPLAY_DISCOVERY_DOES_BOTH : "");
+    for (int i = 0; remote_update_enabled && i < P.peers.peer_count; i++)
+        if (P.hosts[i].scopes & BASE_PEER_UPDATE) { strcat(does, EXTDISPLAY_DISCOVERY_DOES_UPDATE); break; }
+    return does;
 }
 
 /* Publish the cable offer, or publish it again with the same instance, nonce and
@@ -685,10 +693,14 @@ static int announce_slots(int only)
 {
     for (int id = 0; id < EXTDISPLAY_BROKER_SLOTS; id++) {
         struct lobby_slot *slot = &P.slots[id];
-        if ((only >= 0 && id != only) || (slot->listener ? N.state != LAN_LISTENING : L.state != READY)) continue;
-        if (slot->state == ASKING && !P.channel[LOBBY_VIEW].relayed) {
-            P.channel[LOBBY_VIEW].relayed = id + 1;
-            if (stream_open(id, &P.channel[LOBBY_VIEW].front) < 0) return -1;
+        if ((only >= 0 && id != only) || (slot->listener ?
+            (N.state != LAN_LISTENING && !(slot->channel == CH_UPDATE && N.state == LAN_REPUBLISHING)) :
+            L.state != READY)) continue;
+        if (slot->state == UPDATE_OPENING && !P.channel[CH_UPDATE].front &&
+            stream_open(id, &P.channel[CH_UPDATE].front) < 0) return -1;
+        if (slot->state == ASKING && !P.channel[CH_VIEW].relayed) {
+            P.channel[CH_VIEW].relayed = id + 1;
+            if (stream_open(id, &P.channel[CH_VIEW].front) < 0) return -1;
         }
         int peer = slot->peer, offers = slot->state == HELD && (sending != SEND_NOW || peer == EXTDISPLAY_BROKER_SESSION);
         if ((!offers && slot->state != WAITING) || slot->announced) continue;
@@ -711,7 +723,7 @@ static int announce_hosts(void)
 
 /* Tells the hosts that wait, HELD to be shown here or WAITING for this screen,
  * which one has that now, if any. */
-static int send_holds(int only, enum lobby_kind kind)
+static int send_holds(int only, enum extdisplay_channel kind)
 {
     const struct lobby_phases *phases = &lobby_phases[kind];
     int active = P.channel[kind].active;
@@ -873,13 +885,6 @@ static int candidates(struct candidate *out)
 
 /* Commands and terminal replies all carry a single slot digit. An optional
  * trailing field starts at exactly one space and may itself contain spaces. */
-static int lobby_id(const char *text, const char **arg)
-{
-    if (*text < '0' || *text >= '0' + EXTDISPLAY_BROKER_SLOTS || (text[1] && text[1] != ' ')) return -1;
-    *arg = text[1] ? text + 2 : NULL;
-    return *text - '0';
-}
-
 /* The pump either closes without a frame, lets a view finish its current
  * frame, or tells the display session which host replaced it. */
 enum slot_drop { DROP_RELEASE, DROP_CLOSE, DROP_REPLACE };
@@ -891,21 +896,21 @@ static int drop_slot(int i, enum slot_drop how, const char *detail)
                                  : base_packet_printf(P.status, -1, 0, "drop %d %s", i, wire);
     if (rc < 0 || retire_slot(i, how == DROP_CLOSE ? detail : wire, 1) < 0) return -1;
     lobby_idle_update();
-    return how == DROP_RELEASE && (state == ACTIVATING || state == ACTIVE) ? send_holds(-1, LOBBY_DISPLAY) : 0;
+    return how == DROP_RELEASE && (state == ACTIVATING || state == ACTIVE) ? send_holds(-1, CH_DISPLAY) : 0;
 }
 
 static int choose_slot(int slot, int automatic)
 {
     enum lobby_phase state = P.slots[slot].state;
-    enum lobby_kind kind = state == WAITING ? LOBBY_VIEW : LOBBY_DISPLAY;
+    enum extdisplay_channel kind = P.slots[slot].channel;
     const struct lobby_phases *phases = &lobby_phases[kind];
     struct lobby_channel *c = &P.channel[kind];
     if (state != phases->held || (!automatic && !P.slots[slot].announced) ||
-        (kind == LOBBY_DISPLAY && (c->front || sending == SEND_NOW))) return 0;
+        (kind == CH_DISPLAY && (c->front || sending == SEND_NOW))) return 0;
     P.slots[slot].state = phases->opening;
-    if (c->active && drop_slot(c->active - 1, kind == LOBBY_VIEW ? DROP_CLOSE : DROP_REPLACE,
-                               kind == LOBBY_VIEW ? "replaced" : slot_name(slot)) < 0) return -1;
-    if (kind == LOBBY_DISPLAY) return stream_open(slot, &c->front);
+    if (c->active && drop_slot(c->active - 1, kind == CH_VIEW ? DROP_CLOSE : DROP_REPLACE,
+                               kind == CH_VIEW ? "replaced" : slot_name(slot)) < 0) return -1;
+    if (kind == CH_DISPLAY) return stream_open(slot, &c->front);
     c->active = slot + 1;
     lobby_idle_update();
     return announce_slots(slot);
@@ -920,7 +925,7 @@ static int choose_slot(int slot, int automatic)
 static int hold_slot(int i)
 {
     const struct lobby_slot *slot = &P.slots[i];
-    enum lobby_kind kind = slot->state == WAITING ? LOBBY_VIEW : LOBBY_DISPLAY;
+    enum extdisplay_channel kind = slot->channel;
     const struct lobby_phases *phases = &lobby_phases[kind];
     enum link_rank rank = listener_rank(slot->listener);
     for (int other = 0; slot->peer >= 0 && other < EXTDISPLAY_BROKER_SLOTS; other++) {
@@ -942,12 +947,31 @@ static int view_request(int i, int peer, int listener)
 {
     /* A forgotten host's connection closes without an answer, as its handshake
      * will fail once the pump starts again without its key. */
-    int active = P.channel[LOBBY_VIEW].active;
+    int active = P.channel[CH_VIEW].active;
     const char *refusal = !sending ? "refused off" : !still_paired(peer) ? "released" :
                           sending == SEND_ON && active && P.slots[active - 1].peer != peer ? "refused busy" : NULL;
-    P.slots[i] = (struct lobby_slot){ .state = refusal ? RETIRING : WAITING, .peer = peer, .listener = listener };
+    P.slots[i] = (struct lobby_slot){ .state = refusal ? RETIRING : WAITING, .channel = CH_VIEW, .peer = peer, .listener = listener };
     if (refusal) return base_packet_printf(P.status, -1, 0, "drop %d %s", i, refusal);
     return sending == SEND_NOW ? hold_slot(i) : choose_slot(i, 1);
+}
+
+static int update_request(int i, int peer, int listener)
+{
+    struct lobby_channel *c = &P.channel[CH_UPDATE];
+    int old = c->active - 1;
+    const char *refusal = !remote_update_enabled ? "off" :
+        !still_paired(peer) || !(P.hosts[peer].scopes & BASE_PEER_UPDATE) ? "scope" :
+        old >= 0 && (P.slots[old].peer != peer || listener_rank(listener) > listener_rank(P.slots[old].listener))
+        ? "busy" : NULL;
+    /* The cable code never gives a paired identity, even if its TLS client
+     * tries to request this role. still_paired rejects that sentinel. */
+    P.slots[i] = (struct lobby_slot){ .state = refusal ? RETIRING : UPDATE_OPENING,
+                                     .channel = CH_UPDATE, .peer = peer, .listener = listener };
+    if (refusal) return base_packet_printf(P.status, -1, 0, "drop %d refused %s", i, refusal);
+    if (old >= 0 && drop_slot(old, DROP_CLOSE, "replaced") < 0) return -1;
+    c->active = i + 1;
+    lobby_idle_update();
+    return announce_slots(i);
 }
 
 static int pump_reply(char *line)
@@ -961,8 +985,8 @@ static int pump_reply(char *line)
     if (!strncmp(line, "pair-", 5) || !strcmp(line, "remember-name")) return pairing_reply(line, i, arg);
     struct lobby_slot *slot = &P.slots[i];
     enum lobby_phase state = slot->state;
-    int view = !strcmp(line, "view");
-    if ((view || !strcmp(line, "auth")) && arg && state == UNOCCUPIED) {
+    int view = !strcmp(line, "view"), update = !strcmp(line, "update");
+    if ((view || update || !strcmp(line, "auth")) && arg && state == UNOCCUPIED) {
         char *end;
         long peer = strtol(arg, &end, 10);
         const char *rest = NULL;
@@ -974,6 +998,7 @@ static int pump_reply(char *line)
         if (!(P.acked & bit)) return P.removed & bit ? 0 : -1; /* crossed unlisten */
         if (peer == EXTDISPLAY_BROKER_SESSION && !L.code_accepted) return -1;
         if (view) return view_request(i, (int)peer, listener);
+        if (update) return update_request(i, (int)peer, listener);
         if (peer != EXTDISPLAY_BROKER_SESSION && !still_paired((int)peer)) {
             *slot = (struct lobby_slot){ .state = RETIRING, .peer = (int)peer, .listener = listener };
             return base_packet_printf(P.status, -1, 0, "drop %d released", i);
@@ -986,34 +1011,38 @@ static int pump_reply(char *line)
         if (state == HELD) slot->requested = 1;
         return 0; /* can cross choose or unlisten */
     }
+    if (!strcmp(line, "reloading") && !arg)
+        return state == UPDATE_ACTIVE ? base_packet_printf(control, -1, 0, "updater-flushed %d", i) :
+               state == RETIRING ? 0 : -1;
     if (!strcmp(line, "active") && !arg) {
         if (state == RETIRING) return 0;
-        enum lobby_kind kind = state == ASKING ? LOBBY_VIEW : LOBBY_DISPLAY;
+        enum extdisplay_channel kind = slot->channel;
         struct lobby_channel *c = &P.channel[kind];
         const struct lobby_phases *phases = &lobby_phases[kind];
         if (state != phases->opening || !c->front) return -1;
-        int rc = kind == LOBBY_VIEW ?
-            base_packet_printf(control, c->front - 1, 0, "viewer %d %s %s %s", i, rank_links[listener_rank(slot->listener)],
+        int rc = kind != CH_DISPLAY ?
+            base_packet_printf(control, c->front - 1, 0, "%s %d %s %s %s",
+                        kind == CH_VIEW ? "viewer" : "updater", i, rank_links[listener_rank(slot->listener)],
                         P.hosts[slot->peer].id, P.hosts[slot->peer].name) : base_packet_printf(control, c->front - 1, 0, "paired");
-        if (rc < 0 && kind == LOBBY_DISPLAY) return -1;
+        if (rc < 0 && kind == CH_DISPLAY) return -1;
         close(c->front - 1);
         c->front = 0;
         slot->state = phases->live;
         c->active = i + 1;
-        return rc < 0 ? rc : send_holds(-1, kind);
+        return rc < 0 || kind == CH_UPDATE ? rc : send_holds(-1, kind);
     }
     if (!arg || (strcmp(line, "gone") && strcmp(line, "closed"))) return -1;
     broker_log("pump slot %d %s: %s", i, line, arg);
-    int old_showing = P.channel[LOBBY_DISPLAY].active;
+    int old_showing = P.channel[CH_DISPLAY].active;
     if (retire_slot(i, !strcmp(arg, "peer-closed") ? "peer-closed" : "error", 1) < 0) return -1;
     *slot = (struct lobby_slot){ 0 };
     lobby_idle_update();
     if (base_packet_printf(P.status, -1, 0, "forget %d", i) < 0) return -1;
-    if (P.channel[LOBBY_VIEW].relayed == i + 1) {
-        P.channel[LOBBY_VIEW].relayed = 0;
+    if (P.channel[CH_VIEW].relayed == i + 1) {
+        P.channel[CH_VIEW].relayed = 0;
         if (announce_slots(-1) < 0) return -1; /* the view that waited for it */
     }
-    return (old_showing != P.channel[LOBBY_DISPLAY].active || state == ACTIVATING) ? send_holds(-1, LOBBY_DISPLAY) : 0;
+    return (old_showing != P.channel[CH_DISPLAY].active || state == ACTIVATING) ? send_holds(-1, CH_DISPLAY) : 0;
 }
 
 /* A helper (nft, locachy-pair) in the broker's already validated locachy-net
@@ -1212,12 +1241,6 @@ static void lan_reconcile(int force, int refresh)
 {
     if (!N.wanted) return;
     if (N.monitor < 0) N.monitor = base_net_route_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-    if (N.watch < 0) {
-        char parent[sizeof BROKER_RC_CONF];
-        if (base_path_parent(BROKER_RC_CONF, parent, sizeof parent) == 0)
-            N.watch = base_inotify_open(&(struct base_watch_spec){ parent,
-                IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF }, 1, NULL);
-    }
     if (N.monitor < 0 || N.watch < 0) {
         lan_failed("cannot watch LAN interfaces or configuration: %s", strerror(errno));
         return;
@@ -1282,6 +1305,23 @@ static void lan_reconcile(int force, int refresh)
     lan_open_advertiser(); /* removal-only changes may already be acknowledged */
 }
 
+static void config_watch_open(void)
+{
+    char parent[sizeof BROKER_RC_CONF];
+    if (base_path_parent(BROKER_RC_CONF, parent, sizeof parent) == 0)
+        N.watch = base_inotify_open(&(struct base_watch_spec){ parent,
+            IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF }, 1, NULL);
+    if (N.watch < 0) broker_log("cannot watch the settings: %s", strerror(errno));
+}
+
+static void update_policy_read(void)
+{
+    int enabled = 0;
+    struct conf_field field = { "extdisplay_remote_update", &enabled, CONF_FIELD_BOOL, 0 };
+    /* No update while the authority cannot be watched. */
+    remote_update_enabled = N.watch >= 0 && broker_read_fields(&field, 1) >= 0 && enabled;
+}
+
 enum config_watch { WATCH_UNCHANGED, WATCH_CHANGED, WATCH_LOST };
 
 static void lan_config_event(const struct inotify_event *e, void *arg)
@@ -1295,9 +1335,8 @@ static void lan_config_event(const struct inotify_event *e, void *arg)
 static void lan_stop(int report)
 {
     N.wanted = LAN_NONE;
-    if (N.watch >= 0) close(N.watch);
-    if (N.monitor >= 0) close(N.monitor);
-    N.watch = N.monitor = -1;
+    base_close(N.monitor);
+    N.monitor = -1;
     lan_finish(LAN_OFF, NULL, report ? 1 : -1);
 }
 
@@ -1371,6 +1410,12 @@ static void source_republish(enum source_kind source, int renew)
     end_attempt("error");
 }
 
+static void offers_refresh(int renew)
+{
+    if (renew || strcmp(L.offer.does, offer_does())) source_republish(SOURCE_CABLE, renew);
+    if (renew || strcmp(N.offer.does, offer_does())) source_republish(SOURCE_LAN, renew);
+}
+
 /* send off|on|now: who may stay, then what the advertisements say. The open view
  * ends only with off. Without now no view waits: each is taken or refused as if
  * its host had just asked. With now a session that is shown ends, and the hosts
@@ -1380,7 +1425,7 @@ static void offer_change(int to)
     int now = to == SEND_NOW, failed = 0;
     if (now && sending != SEND_NOW) arc4random_buf(opening, sizeof opening);
     sending = to;
-    if (!to && P.channel[LOBBY_VIEW].active) failed = drop_slot(P.channel[LOBBY_VIEW].active - 1, DROP_CLOSE, "off") < 0;
+    if (!to && P.channel[CH_VIEW].active) failed = drop_slot(P.channel[CH_VIEW].active - 1, DROP_CLOSE, "off") < 0;
     for (int i = 0; !failed && i < EXTDISPLAY_BROKER_SLOTS; i++) {
         struct lobby_slot *slot = &P.slots[i];
         if (now && (slot->state == ACTIVATING || slot->state == ACTIVE)) failed = drop_slot(i, DROP_RELEASE, NULL) < 0;
@@ -1390,8 +1435,7 @@ static void offer_change(int to)
         if (!now) failed = view_request(i, slot->peer, slot->listener) < 0;
     }
     if (failed || announce_slots(-1) < 0) pump_failed("cannot tell the pump who may stay");
-    if (strcmp(L.offer.does, offer_does())) source_republish(SOURCE_CABLE, now);
-    if (strcmp(N.offer.does, offer_does())) source_republish(SOURCE_LAN, now);
+    offers_refresh(now);
 }
 
 /* The registration record for the current LAN nonce (Argon2id: this blocks
@@ -1533,10 +1577,7 @@ static int peers_pass(void)
 {
     int before = P.peers.peer_count;
     load_peers();
-    if (P.peers.peer_count == before) {
-        broker_log("the saved host is not loaded: at most %d paired hosts are used", EXTDISPLAY_BROKER_MAX_PEERS);
-        return 0;
-    }
+    if (P.peers.peer_count == before) return 0;
     int fd = base_memfd_sealed("extdisplay-peers", (size_t)P.peers.peer_count * EXTDISPLAY_BROKER_KEY_BYTES, P.peers.peers);
     int rc = fd < 0 ? -1 : base_packet_printf(P.status, fd, 0, "peers");
     if (fd >= 0) close(fd);
@@ -2004,6 +2045,8 @@ int main(int argc, char **argv)
     SSL_CTX_free(ctx);
     stale_check();
     (void)watch_peer_records();
+    config_watch_open();
+    update_policy_read();
 
     previous_count = candidates(previous);
     int released = 0;
@@ -2054,8 +2097,15 @@ int main(int argc, char **argv)
         if (p[CONFIG].revents) {
             enum config_watch watch = WATCH_UNCHANGED;
             if (base_inotify_drain(N.watch, 0, lan_config_event, &watch) < 0) watch = WATCH_LOST;
-            if (watch == WATCH_LOST) { close(N.watch); N.watch = -1; }
-            if (watch != WATCH_UNCHANGED) lan_reconcile(0, 0);
+            if (watch == WATCH_LOST) { close(N.watch); N.watch = -1; config_watch_open(); }
+            if (watch != WATCH_UNCHANGED) {
+                update_policy_read();
+                int active = P.channel[CH_UPDATE].active;
+                if (!remote_update_enabled && active && drop_slot(active - 1, DROP_CLOSE, "off") < 0)
+                    pump_failed("cannot end the update connection");
+                lan_reconcile(0, 0);
+                offers_refresh(0);
+            }
             continue;
         }
         if (peers_changed || p[PEERS].revents) {
@@ -2067,17 +2117,24 @@ int main(int argc, char **argv)
             }
             (void)watch_peer_records();
             peers_changed = 0;
+            for (int i = 0; i < P.peers.peer_count; i++) (void)still_paired(i);
+            int before = P.peers.peer_count;
+            if (P.pump > 0 && peers_pass() < 0) { pump_failed("cannot update the pump's peer table"); continue; }
             for (int i = 0; i < EXTDISPLAY_BROKER_SLOTS; i++) {
                 enum lobby_phase st = P.slots[i].state;
                 int peer = P.slots[i].peer;
                 if (st < HELD || st >= RETIRING || peer == EXTDISPLAY_BROKER_SESSION) continue;
-                if (still_paired(peer)) continue;
-                if (st >= WAITING && st <= VIEWING) {
-                    if (drop_slot(i, DROP_CLOSE, "unpaired") < 0) { pump_failed("cannot end the view"); break; }
+                enum extdisplay_channel channel = P.slots[i].channel;
+                unsigned scopes = P.hosts[peer].scopes;
+                unsigned required = BASE_PEER_EXTDISPLAY | (channel == CH_UPDATE ? BASE_PEER_UPDATE : 0);
+                if ((scopes & required) == required) continue;
+                if (channel != CH_DISPLAY) {
+                    if (drop_slot(i, DROP_CLOSE, "unpaired") < 0) { pump_failed("cannot end the revoked connection"); break; }
                 } else {
                     if (drop_slot(i, DROP_RELEASE, NULL) < 0) { pump_failed("cannot end the revoked host's session"); break; }
                 }
             }
+            offers_refresh(before != P.peers.peer_count);
             continue;
         }
         if (p[LAN_NET].revents && nl_drain_events(N.monitor, 0, NL_EV_LINK | NL_EV_ADDRESS) != 0) {
@@ -2127,6 +2184,7 @@ int main(int argc, char **argv)
     lan_stop(0);
     if (released) end_attempt("released");
     else lease_release(NULL);
+    base_close(N.watch);
     base_close(peers_watch);
     base_close(peer_records);
     return 0;

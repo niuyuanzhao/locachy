@@ -158,8 +158,7 @@ int main(int argc, char **argv)
     /* A pairing offer is the LAN's (never with a code) and names the receiver. */
     if (offer.pair > 1 || offer.name[sizeof offer.name - 1] || (offer.pair && offer.code[0]) ||
         !offer.pair != !offer.name[0]) return 78;
-    if (offer.does[sizeof offer.does - 1] || (offer.does[0] && strcmp(offer.does, EXTDISPLAY_DISCOVERY_DOES_BOTH) &&
-                                              strcmp(offer.does, EXTDISPLAY_DISCOVERY_DOES_NOW))) return 78;
+    if (!extdisplay_discovery_does_valid(&offer)) return 78;
     for (size_t i = 0; offer.name[i]; i++)
         if (offer.name[i] < 0x20 || offer.name[i] > 0x7e) return 78;
     for (size_t i = 0; offer.code[0] && i < sizeof offer.code - 1; i++) {

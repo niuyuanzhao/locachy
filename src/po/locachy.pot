@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-29 20:25+0000\n"
+"POT-Creation-Date: 2026-12-30 16:39+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -4876,6 +4876,86 @@ msgstr ""
 msgid "The shared desktop has ended or cannot start."
 msgstr ""
 
+#: progs/extdisplay-update.c
+msgid "Cannot read the cached update plan"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Missing, incomplete or invalid plan; check again."
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Cannot read update state"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Ready to check for updates"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Update job queued"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Checking for updates"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Running the update"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Dependency providers need a local choice"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Source signing keys need a local decision"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "The job did not report usable details. Check its log on this computer."
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Update did not complete"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Waiting for the system to check what can take effect"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Reconnect to use the new Extended Display"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Restart required"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Updates applied"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Updates available"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Up to date"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Update request failed"
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Extended Display cannot reload while an update job is running."
+msgstr ""
+
+#: progs/extdisplay-update.c
+msgid "Cannot watch update state"
+msgstr ""
+
 #: progs/extdisplay.c
 msgid "Extended display keys"
 msgstr ""
@@ -4963,7 +5043,7 @@ msgstr ""
 msgid "The authoritative Caps Lock state could not be updated."
 msgstr ""
 
-#: progs/extdisplay.c
+#: progs/extdisplay.c progs/settings.c
 msgid "Unavailable"
 msgstr ""
 
@@ -16390,12 +16470,28 @@ msgid "Paired host list is too large."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "Cannot list paired hosts: %.255s"
+msgstr ""
+
+#: progs/settings.c
 msgid "command failed"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Cannot list paired hosts: %s"
+msgid " — allowed"
+msgstr ""
+
+#: progs/settings.c
+msgid " — not allowed"
+msgstr ""
+
+#: progs/settings.c
+msgid "No paired computers."
+msgstr ""
+
+#: progs/settings.c
+msgid "Computers allowed to update"
 msgstr ""
 
 #: progs/settings.c
@@ -16405,6 +16501,31 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Saved to %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Stop allowing %s (%s) to run updates?"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Allow %s (%s) to run updates?"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot change update permission: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s is allowed to run updates."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s is no longer allowed to run updates."
 msgstr ""
 
 #: progs/settings.c
@@ -18704,6 +18825,19 @@ msgid "System restart for updates"
 msgstr ""
 
 #: progs/settings.c
+msgid "Allow paired computers to run updates"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Only paired computers approved below can request updates when this is on."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: choose a paired computer to grant or revoke update permission."
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
 msgstr ""
 
@@ -19322,6 +19456,13 @@ msgstr ""
 #: progs/settings.c
 msgid "(off while full-system Tor is on)"
 msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%d computer"
+msgid_plural "%d computers"
+msgstr[0] ""
+msgstr[1] ""
 
 #: progs/settings.c
 #, c-format

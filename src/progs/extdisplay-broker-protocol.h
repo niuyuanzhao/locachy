@@ -4,6 +4,7 @@
 #define LOCACHY_EXTDISPLAY_BROKER_PROTOCOL_H
 
 #include <stddef.h>
+#include <stdlib.h>
 
 /* Same-version frontend → broker, one ASCII line per SOCK_SEQPACKET:
  *   snapshot (subscribes), pair NAME INDEX ADDRESS, choose SLOT,
@@ -38,6 +39,8 @@
  *   viewer-ended SLOT peer-closed|released|replaced|off|unpaired|error (once per
  *   viewer: replaced by a newer view of the same host or by the one chosen, off
  *   by send off, unpaired when its pairing is gone);
+ *   updater SLOT LINK PEERID NAME (one SCM_RIGHTS stream), updater-ended SLOT REASON,
+ *   updater-flushed SLOT (the reloading control frame left the TLS pump);
  *   ended REASON (cable only), error TEXT, error retry TEXT;
  *   pair code DIGITS SECONDS (the window is open: its 8 digits and the whole
  *   seconds left; sent again when a sender waiting for the person leaves),
@@ -50,8 +53,22 @@
  * the end of a window or of their slot are ignored, like choose and viewer-drop. */
 #define EXTDISPLAY_BROKER_LINE_MAX 512
 #define EXTDISPLAY_BROKER_SCAN_MAX 16
-#define EXTDISPLAY_BROKER_SLOTS 8
+#define EXTDISPLAY_BROKER_SLOTS 16
 #define EXTDISPLAY_BROKER_LAN_MAX 4
+
+enum extdisplay_channel { CH_DISPLAY, CH_VIEW, CH_UPDATE, CH_COUNT };
+
+/* Decimal identifier followed by an optional space and argument. */
+static inline int lobby_id(const char *text, const char **arg)
+{
+    char *end;
+    if (*text < '0' || *text > '9' || (*text == '0' && text[1] >= '0' && text[1] <= '9')) return -1;
+    long id = strtol(text, &end, 10);
+    if (id >= EXTDISPLAY_BROKER_SLOTS || (*end && *end != ' ')) return -1;
+    *arg = *end ? end + 1 : NULL;
+    return (int)id;
+}
+
 
 /* A refusal is "error TEXT". Its class comes first: a refusal the frontend
  * may retry on its own (a lease still settling, a link not ready yet) is
@@ -79,9 +96,10 @@
  * knows it from the handshake, before it does anything with the connection. */
 #define EXTDISPLAY_BROKER_IDENTITY_DISPLAY 'p'
 #define EXTDISPLAY_BROKER_IDENTITY_VIEW 'v'
+#define EXTDISPLAY_BROKER_IDENTITY_UPDATE 'u'
 #define EXTDISPLAY_BROKER_TAG_LABEL "locachy-extdisplay-tag"
 #define EXTDISPLAY_BROKER_NONCE_BYTES 16
-#define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p or v + 32 nonce hex + 32 HMAC hex */
+#define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p, v or u + 32 nonce hex + 32 HMAC hex */
 #define EXTDISPLAY_BROKER_TAG_HEX_LEN 16
 #define EXTDISPLAY_BROKER_TAG_BYTES (EXTDISPLAY_BROKER_TAG_HEX_LEN / 2)
 #define EXTDISPLAY_DISCOVERY_SERVICE "_locachy-ext._tcp"
@@ -90,10 +108,12 @@
  * never on the cable. A sender ranks one receiver's endpoints cable, then
  * wired, then wireless. */
 #define EXTDISPLAY_DISCOVERY_WIRELESS "w=1"
-/* What the receiver does, in TXT o: display (d) and send its own screen (s).
+/* What the receiver does, in TXT o: display (d), send its screen (s), update (u).
  * Absent: display only. n: it wants to be shown now. */
 #define EXTDISPLAY_DISCOVERY_DOES_BOTH "ds"
 #define EXTDISPLAY_DISCOVERY_DOES_NOW "sn"
+#define EXTDISPLAY_DISCOVERY_DOES "dsnu"
+#define EXTDISPLAY_DISCOVERY_DOES_UPDATE "u"
 #define EXTDISPLAY_DISCOVERY_TAGS_PER_KEY 15
 #define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 

@@ -47,6 +47,9 @@
  * its TLS identity (extdisplay-broker-protocol.h) and is the display from then on:
  * its hello comes once viewing has gone out. refused ends the connection. */
 #define EXTDISPLAY_VIEWING_JSON "{\"type\":\"viewing\"}"
+#define EXTDISPLAY_UPDATING_JSON "{\"type\":\"updating\"}"
+#define EXTDISPLAY_RELOADING_JSON "{\"type\":\"reloading\"}"
+/* reason: off, busy or scope. */
 #define EXTDISPLAY_REFUSED_JSON(reason) "{\"type\":\"refused\",\"reason\":\"" reason "\"}"
 #define EXTDISPLAY_CANCEL_JSON "{\"type\":\"cancel\",\"scope\":\"all\"}"
 /* Negotiated in hello/welcome: only the receiver sends capsLockToggle. */

@@ -31,7 +31,7 @@ import locachy_sys as lsys
 DEFAULT_PEERS_DIR = "/etc/locachy/peers"
 DEFAULT_SCOPES = ("extdisplay", "compute")
 _MTLS_SCOPES = ("compute", "hid", "camera")
-VALID_SCOPES = ("extdisplay", *_MTLS_SCOPES)
+VALID_SCOPES = ("extdisplay", *_MTLS_SCOPES, "update")
 PEER_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -218,21 +218,26 @@ def add_peer(name: str, scopes: Iterable[str] = DEFAULT_SCOPES, *, peer_id: str 
 
 
 def _mutate_peer(target: str, base: str | os.PathLike[str] | None, *,
-                 scopes: Iterable[str] | None = None) -> dict[str, Any]:
+                 scopes: Iterable[str] | None = None, add: tuple[str, ...] = (),
+                 remove: tuple[str, ...] = ()) -> dict[str, Any]:
     clean_scopes = normalize_scopes(scopes) if scopes is not None else None
     root = _store_path(base)
     locachy_config.ensure_private_dir(root, err_cls=PeerStoreError)
     with locachy_config.file_lock(root / ".lock"):
         rec = get_peer(target, root)
-        if rec is None:
+        if rec is None or ((add or remove) and rec["peer_id"] != target):
             raise PeerStoreError(f"paired peer not found: {target}")
         path = root / "peers" / f"{rec['peer_id']}.json"
+        if add or remove:
+            clean_scopes = normalize_scopes((*[s for s in rec["scopes"] if s not in remove], *add))
+            if clean_scopes == rec["scopes"]:
+                return rec
         if clean_scopes is None:
             if path.exists():
                 path.unlink()
                 lsys.sync_directory(path.parent)
             return rec
-        if any(scope in _MTLS_SCOPES for scope in clean_scopes):
+        if any(scope in _MTLS_SCOPES for scope in (clean_scopes if scopes is not None else add)):
             pem, fp = rec.get("client_cert_pem"), rec.get("client_cert_sha256")
             try:
                 valid = bool(isinstance(pem, str) and pem and fp and cert_fingerprint_sha256(pem) == fp)
@@ -248,6 +253,16 @@ def _mutate_peer(target: str, base: str | os.PathLike[str] | None, *,
 
 set_peer_scopes = lambda target, scopes, base=None: _mutate_peer(target, base, scopes=scopes)
 revoke_peer = lambda peer_id_or_name, base=None: _mutate_peer(peer_id_or_name, base)
+
+
+def change_peer_scopes(target: str, *, add: tuple[str, ...] = (), remove: tuple[str, ...] = (),
+                       base: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Apply a scope delta to the exact peer ID under the peer store lock."""
+    if not PEER_ID_RE.fullmatch(target):
+        raise PeerStoreError("expected a peer ID for a scope change")
+    if not (add or remove) or any(s not in VALID_SCOPES for s in (*add, *remove)):
+        raise PeerStoreError("expected valid scopes to add or remove")
+    return _mutate_peer(target, base, add=add, remove=remove)
 
 
 def _extdisplay_code(psk_hex):

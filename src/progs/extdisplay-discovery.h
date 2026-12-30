@@ -6,6 +6,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/types.h>
+#include <string.h>
 
 #include "extdisplay-broker-protocol.h"
 
@@ -30,8 +31,17 @@ struct extdisplay_discovery_offer {
     unsigned char pair; /* LAN only: 1 while a pairing window is open (TXT pair=1) */
     char code[EXTDISPLAY_BROKER_CODE_TEXT]; /* empty when no session key is accepted */
     char name[EXTDISPLAY_BROKER_HOST_NAME]; /* the receiver's name with pair, else empty */
-    char does[sizeof EXTDISPLAY_DISCOVERY_DOES_BOTH]; /* TXT o: an EXTDISPLAY_DISCOVERY_DOES_* or empty */
+    char does[sizeof EXTDISPLAY_DISCOVERY_DOES]; /* TXT o: a subset of EXTDISPLAY_DISCOVERY_DOES */
 };
+
+/* Reject duplicates, unknown letters and unterminated offers. */
+static inline int extdisplay_discovery_does_valid(const struct extdisplay_discovery_offer *offer)
+{
+    if (offer->does[sizeof offer->does - 1]) return 0;
+    for (const char *o = offer->does; *o; o++)
+        if (!strchr(EXTDISPLAY_DISCOVERY_DOES, *o) || strchr(o + 1, *o)) return 0;
+    return 1;
+}
 
 /* Publish the same offer on each selected interface in netns; a wireless
  * endpoint's publication adds EXTDISPLAY_DISCOVERY_WIRELESS. */

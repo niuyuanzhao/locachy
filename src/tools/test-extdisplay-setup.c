@@ -893,7 +893,7 @@ static void lobby_flow(void)
 static void bad_lobby_lines(void)
 {
     static const char *const bad[] = {
-        "candidate", "candidate -1 cable session", "candidate 8 cable session", "candidate 00 cable session",
+        "candidate", "candidate -1 cable session", "candidate 16 cable session", "candidate 00 cable session",
         "candidate 1 bogus " HOST_A " Host", "candidate 1 cable session Name", "candidate 1 cable " HOST_A,
         "candidate 1 cable " HOST_A " ", "candidate 1 cable 123456789abcdef TooShort",
         "candidate 1 cable A123456789abcdef Uppercase", "candidate 1 cable " HOST_A "0123456789abcdef0 TooLong",
@@ -1701,7 +1701,7 @@ static void bad_view_lines(void)
         { "viewer 5 lan nothex0123456789 Lab Host", 1 },
         { "viewer 5 cable " HOST_B " Lab Host", 1 },       /* the cable is not ready */
         { "viewer 5 cable session", 1 },                   /* the session code never views */
-        { "viewer 8 lan " HOST_B " Lab Host", 1 },
+        { "viewer 16 lan " HOST_B " Lab Host", 1 },
         { "viewer 0 lan " HOST_B " Lab Host", 1 },         /* a display candidate's slot */
         { "viewer 3 lan " HOST_B " Lab Host", 1 },         /* a view is open there */
         { "candidate 3 lan " HOST_B " Lab Host", 0 },

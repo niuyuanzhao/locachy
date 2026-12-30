@@ -758,23 +758,55 @@ void aur_prov_command(const struct aur_prov_list *list, const char *tool, char *
     snprintf(out, size, "%s --set-provider %s PACKAGE", tool, cap);
 }
 
+static int aur_key_parse(const char *line, struct aur_key *key)
+{
+    char more;
+    uint8_t decoded[32];
+    if (sscanf(line, "%63s%*[ \t]%64s %c", key->name, key->fpr, &more) != 2 || !aur_valid_name(key->name)) return 0;
+    size_t len = strlen(key->fpr);
+    if ((len != 40 && len != 64) || base_hex_decode(key->fpr, decoded, len / 2) < 0) return 0;
+    for (size_t i = 0; i < len; i++) key->fpr[i] = (char)toupper((unsigned char)key->fpr[i]);
+    return 1;
+}
+
 int aur_key_feed(struct aur_key **keys, int *count, int *capacity, const char *line)
 {
     static const char prefix[] = "Source key to trust: ";
-    if (strncmp(line, prefix, sizeof prefix - 1)) return 0;
     struct aur_key key = {0};
-    char more;
-    uint8_t decoded[32];
-    if (sscanf(line + sizeof prefix - 1, "%63s%*[ \t]%64s %c", key.name, key.fpr, &more) != 2 ||
-        !aur_valid_name(key.name)) return 0;
-    size_t len = strlen(key.fpr);
-    if ((len != 40 && len != 64) || base_hex_decode(key.fpr, decoded, len / 2) < 0) return 0;
-    for (size_t i = 0; i < len; i++) key.fpr[i] = (char)toupper((unsigned char)key.fpr[i]);
+    if (strncmp(line, prefix, sizeof prefix - 1) || !aur_key_parse(line + sizeof prefix - 1, &key)) return 0;
     for (int i = 0; i < *count; i++)
         if (!strcmp((*keys)[i].name, key.name) && !strcmp((*keys)[i].fpr, key.fpr)) return 0;
     if (!base_grow(keys, capacity, (size_t)*count + 1, sizeof **keys)) return -1;
     (*keys)[(*count)++] = key;
     return 1;
+}
+
+int aur_keys_refresh_untrusted(struct aur_key *keys, int count, const char *path)
+{
+    if (count <= 0) return 0;
+    unsigned char *pending = calloc((size_t)count, 1);
+    FILE *f = pending && path ? fopen(path, "re") : NULL;
+    char *line = NULL;
+    size_t cap = 0;
+    /* Read through EOF: an incomplete or malformed snapshot cannot establish trust. */
+    int valid = 1;
+    for (ssize_t n; f && (n = getline(&line, &cap, f)) >= 0;) {
+        if (memchr(line, '\0', (size_t)n)) { valid = 0; break; }
+        if (strspn(line, " \t\r\n") == (size_t)n) continue;
+        struct aur_key key;
+        if (!aur_key_parse(line, &key)) { valid = 0; break; }
+        for (int i = 0; i < count; i++) pending[i] |= !strcmp(key.fpr, keys[i].fpr);
+    }
+    int ok = valid && f && feof(f) && !ferror(f), changed = 0;
+    if (f && fclose(f) < 0) ok = 0;
+    for (int i = 0; i < count; i++) {
+        int trusted = ok && !pending[i];
+        changed |= keys[i].trusted != trusted;
+        keys[i].trusted = trusted;
+    }
+    free(line);
+    free(pending);
+    return changed;
 }
 
 int aur_key_command(const struct aur_key *keys, int count, const char *tool, int sorted, char **command)

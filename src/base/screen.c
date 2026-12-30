@@ -1688,7 +1688,7 @@ static int probe_direct(enum direct_probe policy)
     return 0;
 }
 
-int screen_open(const char *font_path)
+static int screen_open_mode(const char *font_path, int wait_take)
 {
     drawing_surface->bar.valid = 0;
     if (theme_reload) theme_reload();
@@ -1737,11 +1737,25 @@ int screen_open(const char *font_path)
 #endif
 
     if (control_fd() >= 0) {
-        control_wait_take(); /* screen_take does the rest */
-        return drawing_surface->pixels != NULL;
+        if (wait_take) {
+            control_wait_take(); /* screen_take does the rest */
+            return drawing_surface->pixels != NULL;
+        }
+        /* Set up the font without a canvas. The first take adds pixels and
+         * configures the actual scale; before that there is no output. */
+        const char *why = scaled_font(drawing_surface, 1.0);
+        if (why) say("screen: %s; no font until an output is taken", why);
+        else {
+            drawing_surface->scale = 1.0;
+            layout(drawing_surface);
+        }
+        return 1;
     }
     return probe_direct(DIRECT_BOOT);
 }
+
+int screen_open(const char *font_path) { return screen_open_mode(font_path, 1); }
+int screen_open_deferred(const char *font_path) { return screen_open_mode(font_path, 0); }
 
 /* A program that ends leaves its picture for the next one (drop_fb), as one
  * that gives the screen back does; not a child it forked. */

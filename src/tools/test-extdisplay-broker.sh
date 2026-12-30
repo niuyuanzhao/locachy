@@ -895,13 +895,13 @@ def scenario_lobby():
                 b.send(f"drop {slot} released")
         with contextlib.ExitStack() as stack:
             slots = set()
-            for _ in range(8):
+            for _ in range(16):
                 peer = stack.enter_context(tls_connect(addr, port, decode_code(code)))
                 slots.add(int(b.expect("< candidate ").split()[2]))
                 assert json.loads(read_frame(peer))["type"] == "held"
-            check("all eight slots can be held", len(slots) == 8)
+            check("all sixteen slots can be held", len(slots) == 16)
             with raw_connect(addr, port) as extra:
-                check("the ninth connection is immediately closed", tls_closed(extra))
+                check("the seventeenth connection is immediately closed", tls_closed(extra))
             check("capacity refusal leaves discovery up", discovery_code(addr, port) == code)
             finish(b, "extdisplay0")
 

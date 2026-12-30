@@ -400,6 +400,7 @@ static struct update {
     int scan_due, dirty, jobs_running, watch;
     int carried;            /* restarted came across a re-exec */
     int checked;            /* a check has run or failed: the state file says checked facts only */
+    char kexec_failed[256]; /* failure reason for the current UKI, cleared on a new scan/UKI */
     enum update_child child_kind;
     struct base_child child;
     char child_out[16384];
@@ -2391,7 +2392,7 @@ static int message(struct frame *f)
     if (p.len < 0 && (errno == EAGAIN || errno == EINTR)) return -1;
     int releasing = f->release_deadline > 0;
     if (p.len > 0 && !dispatch(f, &p, releasing ? DISPATCH_RELEASE : DISPATCH_NORMAL)) return 0;
-    if (releasing) release_complete(f, p.len > 0);
+    if (releasing && f->release_deadline > 0) release_complete(f, p.len > 0);
     if (p.len <= 0 && !handoff_draining) {
         if (f == &view_locker && f->stop_deadline > 0 && !f->reaped) {
             /* The stopped peer has closed its screen channel. Wait for SIGCHLD
@@ -4641,7 +4642,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     enum { NO_FDS = 1, EXACT = 2, NO_TRAILING_NUL = 4, RELEASE_HOME = 8 };
     enum { RELEASED, DESKTOP_OPEN, DESKTOP_CLOSE, CALL, OPEN, OPEN_ON, KILL, TASKS, APPS, APP, WINDOW,
            POINTER, LEAVE, PRESS, TAKE_FAILED, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK, INPUT_ACTIVITY,
-           UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, CAPS, TABLET, AWAKE, SLEEP, REBOOT, POWEROFF };
+           UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, RELOAD, RELOADED, CAPS, TABLET, AWAKE, SLEEP, REBOOT, POWEROFF };
     static const struct { const char *verb; unsigned char min, max; unsigned short role; unsigned char phase, flags; } route[] = {
         [RELEASED] = { "released", 1, 1, 0, DISPATCH_RELEASE, NO_FDS | EXACT },         [DESKTOP_OPEN] = { "desktop-open", 1, 1, HOME, BOTH, NO_FDS | EXACT | RELEASE_HOME },
         [DESKTOP_CLOSE] = { "desktop-close", 2, 2, SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL }, [CALL] = { "call", 2, ANY, 0, DISPATCH_NORMAL, 0 },
@@ -4659,6 +4660,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         [UNBLANK] = { "idle-unblanked", 1, 1, SHARED, DISPATCH_NORMAL, 0 }, [POWER_LOST] = { "idle-power-lost", 1, 1, FRONT, DISPATCH_NORMAL, 0 },
         [LOCKED] = { "locked", 1, ANY, LOCKER, DISPATCH_NORMAL, 0 },       [SWITCH] = { "switch", 2, 2, SCREENS, DISPATCH_NORMAL, 0 },
         [HOLD] = { "hold", 2, 2, LINK, DISPATCH_NORMAL, 0 },               [CAPS] = { "caps", 2, 2, LINK, DISPATCH_NORMAL, 0 },
+        [RELOAD] = { "reload", 1, 1, LINK, BOTH, NO_FDS | EXACT },         [RELOADED] = { "reloaded", 1, 1, LINK, BOTH, NO_FDS | EXACT },
         [TABLET] = { "tablet", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL },
         [AWAKE] = { "keep-awake", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL, NO_FDS | NO_TRAILING_NUL },
         [SLEEP] = { "sleep", 1, 1, HOME | SEAT, DISPATCH_NORMAL, NO_FDS | EXACT },
@@ -4888,6 +4890,17 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         if (!link) lock_when_unheld();
         break;
     }
+    case RELOAD:
+        /* Reload also acknowledges a racing release without replacing the frame or disturbing the lock. */
+        reclaim(f);
+        f->holding = BASE_HOLD_BACKGROUND;
+        f->caps_owned = 0;
+        update_caps_owner();
+        if (!locked || phase == DISPATCH_RELEASE) arrange_pending |= HANDOFF_ARRANGE;
+        return 1;
+    case RELOADED:
+        upd.scan_due = upd.dirty = 1;
+        break;
     case CAPS:
         if (!strcmp(fields[1], "off")) f->caps_owned = 0;
         else if (!strcmp(fields[1], "0") || !strcmp(fields[1], "1")) { f->caps_owned = 1; keys_set_caps(fields[1][0] == '1'); }
@@ -6700,6 +6713,7 @@ static void update_method(void)
     int read = strcmp(kernel_swap, "reboot") ? conf_kv_read(LOCACHY_BOOT_TARGET, boot_target_line, &t) : 0;
     char *why = upd.method_reason;
     size_t size = sizeof upd.method_reason;
+    if (strcmp(upd.uki, t.uki)) upd.kexec_failed[0] = '\0';
     base_copy_z(upd.uki, sizeof upd.uki, t.uki);
     base_copy_z(upd.cmdline, sizeof upd.cmdline, t.cmdline);
     if (!strcmp(kernel_swap, "reboot")) snprintf(why, size, "kernel_swap is reboot");
@@ -6712,7 +6726,7 @@ static void update_method(void)
     else if (access(KEXEC, X_OK) != 0) {
         if (errno == ENOENT) snprintf(why, size, KEXEC " is not installed");
         else snprintf(why, size, "cannot run " KEXEC ": %s", strerror(errno));
-    } else why[0] = '\0';
+    } else base_copy_z(why, size, upd.kexec_failed);
 }
 
 static void update_scan_done(int ok, const char *status, double now)
@@ -6720,7 +6734,7 @@ static void update_scan_done(int ok, const char *status, double now)
     int kernel = 0, init_stale = 0, ended = 0;
     upd.nprograms = 0;
     upd.written[0] = '\0'; /* always refresh UPDATE_STATE mtime after a completed scan */
-    upd.kernel[0] = upd.restart_why[0] = upd.error[0] = upd.method_reason[0] = '\0';
+    upd.kernel[0] = upd.restart_why[0] = upd.error[0] = upd.method_reason[0] = upd.kexec_failed[0] = '\0';
     if (!upd.carried) upd.restarted[0] = '\0';
     upd.carried = 0;
     for (char *line = upd.child_out, *next; line && *line; line = next) {
@@ -6837,9 +6851,9 @@ static void update_blockers(struct blockers *b, int restart)
     }
     if (restart) {
         for (int i = 0; i < MAX_TASKS; i++)
-            if (tasks[i].depth > 0 && !tasks[i].f[0].shared_display) blocker(b, "program", tasks[i].f[0].name);
+            if (tasks[i].depth > 0 && !tasks[i].f[0].shared_display && !link_program(&tasks[i].f[0]))
+                blocker(b, "program", tasks[i].f[0].name);
         apps_open_each(blocker, b);
-        if (display_holds) blocker(b, "program", "extdisplay"); /* a person elsewhere uses this desktop */
         if (cgroup_populated(CGROUP SSH_SESSIONS "/cgroup.events")) blocker(b, "ssh", "sessions");
         compute_cgroups(b, -1);
         return;
@@ -7007,19 +7021,22 @@ static int update_child_step(double now, const struct pollfd *fds, size_t n)
                         min, max, version);
         else if (update_blockers(&b, 0), !b.n) update_reexec();
     } else if (kind == UPDATE_CHILD_KEXEC) {
-        if (ok && (update_blockers(&b, 1), b.n)) {
+        if (!ok) {
+            snprintf(upd.kexec_failed, sizeof upd.kexec_failed, "kexec could not load %.110s: %.110s", upd.uki,
+                     *said ? said : why);
+            base_copy_z(upd.method_reason, sizeof upd.method_reason, upd.kexec_failed);
+            say("init: update: %s", upd.method_reason);
+        }
+        update_blockers(&b, 1);
+        if (b.n) {
             say("init: update: %s opened meanwhile; the restart waits", b.text);
             upd.state = UPDATE_WAITING_RESTART;
             update_watch_sync();
-        } else if (ok) {
-            say("init: update: %s loaded; restarting by kexec", upd.uki);
-            shutdown_request(RB_KEXEC, 0, -1);
+            update_publish(&b);
         } else {
-            snprintf(upd.method_reason, sizeof upd.method_reason, "kexec could not load %s: %s", upd.uki,
-                     *said ? said : why);
-            say("init: update: %s; restarting through the firmware", upd.method_reason);
+            say("init: update: restarting %s", ok ? "by kexec" : "through the firmware");
             update_publish(NULL);
-            shutdown_request(RB_AUTOBOOT, 0, -1);
+            shutdown_request(ok ? RB_KEXEC : RB_AUTOBOOT, 0, -1);
         }
     }
     return 1;

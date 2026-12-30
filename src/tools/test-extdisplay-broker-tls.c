@@ -573,13 +573,14 @@ static int heard(int status, const char *verb, char *rest, size_t size)
     size_t len = strlen(verb);
     ssize_t n = recv(status, line, sizeof line - 1, 0);
     line[n > 0 ? n : 0] = '\0';
-    if (strncmp(line, verb, len) || line[len] != ' ' || line[len + 1] < '0' || line[len + 1] >= '0' + EXTDISPLAY_BROKER_SLOTS ||
-        (line[len + 2] && line[len + 2] != ' ')) {
+    const char *arg = NULL;
+    int slot = !strncmp(line, verb, len) && line[len] == ' ' ? lobby_id(line + len + 1, &arg) : -1;
+    if (slot < 0) {
         fprintf(stderr, "pair: the pump said \"%s\", not %s\n", line, verb);
         return -1;
     }
-    if (rest) snprintf(rest, size, "%s", line[len + 2] ? line + len + 3 : "");
-    return line[len + 1] - '0';
+    if (rest) snprintf(rest, size, "%s", arg ? arg : "");
+    return slot;
 }
 
 /* One command line. It returns once the pump has read the line (nothing left

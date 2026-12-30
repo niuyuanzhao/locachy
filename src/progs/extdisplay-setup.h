@@ -87,6 +87,9 @@ enum extdisplay_setup_event {
     EXTDISPLAY_SETUP_EV_SESSION_ENDED, /* session_reason[] and ended_host */
     EXTDISPLAY_SETUP_EV_ENDED,   /* cable reason[], or the broker released the channel */
     EXTDISPLAY_SETUP_EV_TRUST,   /* the pairing window or the remembering of a guest changed: trust */
+    EXTDISPLAY_SETUP_EV_UPDATER, /* authenticated update stream now owned by the caller */
+    EXTDISPLAY_SETUP_EV_UPDATER_ENDED,
+    EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED, /* reloading frame has left the TLS pump */
     EXTDISPLAY_SETUP_EV_VIEWER,  /* viewer at viewer_slot opened a view: stream is its plaintext stream, now the caller's */
     EXTDISPLAY_SETUP_EV_VIEWER_ENDED, /* the view at viewer_slot is over: session_reason[] */
     EXTDISPLAY_SETUP_EV_BROKEN,  /* the channel is unusable */
@@ -180,6 +183,7 @@ struct extdisplay_setup {
     unsigned views;
     int viewer_slot;
     struct extdisplay_candidate viewer;
+    int updater_slot; /* slot for the last updater event */
 };
 
 void extdisplay_setup_init(struct extdisplay_setup *s, int fd);

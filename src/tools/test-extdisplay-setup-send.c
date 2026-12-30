@@ -39,6 +39,7 @@
 #define base_session_hold test_session_hold
 #define keys_fds test_keys_fds
 #include "../progs/extdisplay-setup.c"
+#include "../progs/extdisplay-update.c"
 #define main extdisplay_main
 #include "../progs/extdisplay.c"
 #undef main
@@ -322,7 +323,7 @@ static void frontend(void)
     CHECK(quit_action(ACT_NONE, 0, 1) == ACT_QUIT && !quit_viewer);
     close(host);
     CHECK(readable(sending.views.fd, 10000));
-    struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 } };
+    struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 }, { updater.fd, POLLIN, 0 } };
     CHECK(poll(p, SEND_FDS, 0) == 1 && p[SEND_ENGINES].revents && send_events(p) == 1);
     link_hold(0);
     CHECK(held == BASE_HOLD_BACKGROUND);
@@ -512,7 +513,7 @@ static void panel(void)
     CHECK(broken_view >= 0 && broker_says(sv[1], NULL) == BROKER_REDRAW && says(broken_view, "ok Broken"));
     CHECK(broker_says(sv[1], "viewer-ended 4 peer-closed") == BROKER_REDRAW && drawn("The other computer closed the window"));
     while (sending.views.engines[0].pid > 0) {
-        struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 } };
+        struct pollfd p[SEND_FDS] = { { sending.views.fd, POLLIN, 0 }, { sending.rc, POLLIN, 0 }, { updater.fd, POLLIN, 0 } };
         if (poll(p, SEND_FDS, 10000) != 1 || !send_events(p)) break;
     }
     CHECK(!sending.views.engines[0].pid && drawn("The connection ended, or the program that sends the picture stopped."));

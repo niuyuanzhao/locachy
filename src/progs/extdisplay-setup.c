@@ -112,7 +112,7 @@ void extdisplay_setup_init(struct extdisplay_setup *s, int fd)
 {
     memset(s, 0, sizeof *s);
     s->fd = fd;
-    s->stream = s->ended_slot = s->viewer_slot = -1;
+    s->stream = s->ended_slot = s->viewer_slot = s->updater_slot = -1;
     lobby_reset(s);
     s->state = EXTDISPLAY_SETUP_IDLE;
 }
@@ -267,7 +267,8 @@ enum { REPLY_ERROR, REPLY_HOST, REPLY_LAN_FAILED, REPLY_PAIRED, REPLY_CHANGED, R
        REPLY_END, REPLY_READY, REPLY_ENDED, REPLY_LAN, REPLY_PAIR, REPLY_WAITING,
        /* From here on with a slot. */
        REPLY_CANDIDATE, REPLY_CANDIDATE_REQUEST,
-       REPLY_CANDIDATE_GONE, REPLY_SESSION_ENDED, REPLY_REMEMBER, REPLY_VIEWER, REPLY_VIEWER_ENDED };
+       REPLY_CANDIDATE_GONE, REPLY_SESSION_ENDED, REPLY_REMEMBER, REPLY_VIEWER, REPLY_VIEWER_ENDED,
+       REPLY_UPDATER, REPLY_UPDATER_ENDED, REPLY_UPDATER_FLUSHED };
 enum reply_flag { REPLY_IN_LOBBY = 1, REPLY_SCAN = 2 };
 static const struct reply_spec {
     const char *verb;
@@ -295,12 +296,15 @@ static const struct reply_spec {
     [REPLY_REMEMBER] = { "remember", ~0u, 3, -1, 0, 2, REPLY_IN_LOBBY },
     [REPLY_VIEWER]   = { "viewer", ~0u, 5, 5, 1, 1, 0 },
     [REPLY_VIEWER_ENDED] = { "viewer-ended", ~0u, 3, 3, 0, 1, 0 },
+    [REPLY_UPDATER] = { "updater", ~0u, 5, 5, 1, 1, 0 },
+    [REPLY_UPDATER_ENDED] = { "updater-ended", ~0u, 3, 3, 0, 1, 0 },
+    [REPLY_UPDATER_FLUSHED] = { "updater-flushed", ~0u, 2, 2, 0, 1, 0 },
 };
 /* Lines whose last value, from token at on, is the rest of the line: a name or a reason. */
 static const struct { size_t cmd; const char *what; int at; } rest_values[] = {
     { REPLY_CANDIDATE, NULL, 4 }, { REPLY_PAIR, "name", 2 }, { REPLY_PAIR, "failed", 2 }, { REPLY_PAIR, "saved", 3 },
     { REPLY_REMEMBER, "name", 3 }, { REPLY_REMEMBER, "failed", 3 }, { REPLY_REMEMBER, "saved", 4 },
-    { REPLY_VIEWER, NULL, 4 },
+    { REPLY_VIEWER, NULL, 4 }, { REPLY_UPDATER, NULL, 4 },
 };
 
 enum { REASON_RELEASED, REASON_CANCELLED };
@@ -392,9 +396,9 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         ((spec->flags & REPLY_IN_LOBBY) && s->lobby == LOBBY_CLOSED)) return broken(s, fds, nfds);
     int slot = -1;
     if (spec->slot_at) {
-        const char *at = tok[spec->slot_at];
-        slot = at[0] - '0';
-        if (at[1] || (unsigned)slot >= EXTDISPLAY_BROKER_SLOTS) return broken(s, fds, nfds);
+        const char *arg;
+        slot = lobby_id(tok[spec->slot_at], &arg);
+        if (slot < 0 || arg) return broken(s, fds, nfds);
     }
 
     s->implicit_end = s->waiting = 0;
@@ -514,6 +518,19 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         } else return broken(s, fds, nfds);
         return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_TRUST;
     }
+    case REPLY_UPDATER: {
+        struct extdisplay_candidate host;
+        if (!base_socket_is(fds[0], AF_UNIX, SOCK_STREAM) || host_parse(s, tok, arity, &host) < 0)
+            return broken(s, fds, nfds);
+        if (releasing) { close(fds[0]); return EXTDISPLAY_SETUP_EV_NONE; }
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        s->stream = fds[0];
+        s->updater_slot = slot;
+        return EXTDISPLAY_SETUP_EV_UPDATER;
+    }
+    case REPLY_UPDATER_ENDED: case REPLY_UPDATER_FLUSHED:
+        s->updater_slot = slot;
+        return cmd == REPLY_UPDATER_ENDED ? EXTDISPLAY_SETUP_EV_UPDATER_ENDED : EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED;
     case REPLY_VIEWER: case REPLY_PAIRED: {
         /* After "send now" the chosen viewer belongs to the lobby; otherwise
          * it opens independently. A report can cross its source's stop. */

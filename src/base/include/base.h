@@ -297,6 +297,9 @@ int monitor_internal(const char *name);
  * logs why. BASE_FONT is Terminus 16 bold (the initramfs has only that). */
 #define BASE_FONT "/usr/local/share/locachy/font.psf"
 int screen_open(const char *font_path);
+/* Under process 1, return success without waiting for a screen; no output
+ * until the normal control path delivers a take and reports K_SHOWN. */
+int screen_open_deferred(const char *font_path);
 /* Switch a Linux VT to graphics with its keyboard off. Return 0 and save
  * the keyboard mode on success, -1 if not a VT or if the transition fails. */
 int base_console_take(int fd, int *keyboard_mode);

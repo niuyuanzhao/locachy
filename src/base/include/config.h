@@ -158,6 +158,10 @@ struct aur_key {
  * The caller owns keys and initializes keys/count/capacity to NULL/0/0.
  * Returns 1 on append, 0 for unrelated/invalid/duplicate lines, -1 on error. */
 int aur_key_feed(struct aur_key **keys, int *count, int *capacity, const char *line);
+/* Refresh trust flags in place from the builder's untrusted-keys file.
+ * Missing, unreadable or malformed data leaves every key untrusted.
+ * Return 1 if any flag changed, 0 otherwise. Does not import any key. */
+int aur_keys_refresh_untrusted(struct aur_key *keys, int count, const char *path);
 /* Format only: unique, untrusted fingerprints from aur_key_feed, sorted if
  * requested, otherwise in input order. The tool is a trusted caller-supplied
  * command prefix. Return 1 with a malloc-owned command, 0 if no keys remain,
