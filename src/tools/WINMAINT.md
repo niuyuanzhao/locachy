@@ -408,7 +408,8 @@ makes Windows start first on every restart until it is switched back:
   or `---` underlines; a block's identifier is its first line ending in a `{GUID}`,
   with `{fwbootmgr}` recognized both by that name and by its canonical GUID
   `{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}`; `{fwbootmgr}`'s `displayorder` is the
-  first key after its identifier, and the indented GUID lines after it are its
+  first key after its identifier whose value is a `{GUID}` (skipping any non-GUID
+  lines before it), and the indented GUID lines after it are its
   entries; and an entry is identified by a value that equals exactly one of the
   ASCII descriptions `LOCachy`, `LOCachy Maintenance Windows`, or
   `LOCachy Maintenance Windows (default)`, which `locachy-efi` writes into NVRAM
@@ -421,10 +422,12 @@ makes Windows start first on every restart until it is switched back:
   LOCachy.lnk`, so it remains searchable from Start even when desktop icons are
   hidden or cleared)—runs `locachy-return.ps1`, which elevates itself (UAC),
   finds the entry described as `LOCachy`, runs `bcdedit /set {fwbootmgr}
-  displayorder <id> /addfirst`, takes any `(default)` entry out of the display
+  displayorder <id> /addfirst`, takes any `(default)` and Maintenance Windows
+  entries out of the display
   order (`bcdedit /set {fwbootmgr} displayorder <id> /remove`), runs the guard
   once (it is armed again), reports whether LOCachy was already first or has
-  been restored, and offers to restart (`shutdown.exe /r /t 0`).
+  been restored, and offers to restart with Enter defaulting to yes
+  (`Restart now? [Y/n]`, running `shutdown.exe /r /t 0` on empty Enter or `y`/`yes`).
   Microsoft documents this form of the command in
   [BCD System Store Settings for UEFI](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/bcd-system-store-settings-for-uefi)
   (`Bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst`), and the
@@ -436,11 +439,27 @@ makes Windows start first on every restart until it is switched back:
   `boot-guard` sees the release and clears the mode. On Windows Home (where
   `gpupdate.exe` / Local Group Policy is absent), `locachy-register.ps1` logs
   the skipped policy refresh and still installs the startup task, both
-  shortcuts, and the initial boot/storage repair. The shortcuts and scripts are
-  written by the seed's `locachy-postinstall.cmd` during first logon; to install
-  or refresh them on a Maintenance Windows that was installed earlier, boot the
-  VM with `locachy-winmaint vm --seed` and run `locachy-postinstall.cmd` from
-  the attached removable `WINSEED` drive as Administrator.
+  shortcuts, and the initial boot/storage repair.
+- **Direct Linux-side injection onto `LOCACHY_WIN_C`.** Whenever `boot-default
+  windows` or `boot-once` arms a Windows boot (and on demand via `sudo
+  locachy-winmaint inject-return`), LOCachy mounts `LOCACHY_WIN_C` read-write
+  with the kernel `ntfs3` driver inside a private mount namespace (with
+  `noatime,nosuid,nodev,noexec,uid=0,gid=0`, never `force`), verifies the
+  partition is not already mounted or attached, resolves existing Windows
+  directories case-insensitively while refusing symlinks, writes the four CRLF
+  PowerShell scripts under `Windows\System32\LOCachy\`, writes `[MS-SHLLINK]`
+  `Return to LOCachy.lnk` shortcuts (`RunAsUser` UAC flag, targeting
+  `C:\Windows\System32\cmd.exe` / `%SystemRoot%\System32\cmd.exe` to launch
+  `locachy-return.ps1` via PowerShell) to `Users\Public\Desktop\` and
+  `ProgramData\Microsoft\Windows\Start Menu\Programs\`, and applies a
+  self-relative `[MS-DTYP]` NTFS security descriptor via `system.ntfs_security`
+  (`SYSTEM` and `Administrators` Full Control, `Users` Read & Execute) before
+  atomic replacement. If `LOCACHY_WIN_C` cannot be mounted cleanly read-write
+  (for example, NTFS is dirty or hibernated after Fast Startup), `boot-default
+  windows` and `boot-once` print a warning without forcing the mount or blocking
+  the switch, while `inject-return` exits 1 with the reason. First-logon
+  installation from `seed.img` (`locachy-postinstall.cmd`) remains available as
+  well.
 - **Settings → Compute & VMs → Maintenance Windows**, after "Boot Windows once":
   "Start in Windows by default (until switched back)" shows the mode
   (`[OFF] LOCachy starts first`, `[ON] Windows from the next restart`,
@@ -503,8 +522,10 @@ The `rc.conf` key for the Settings row, and the default of `create` without
   LOCachy** before restarting.
 - **Not verified (UNVERIFIED):** OMEN bare-metal NVMe boot and firmware behavior,
   operation on physical battery power, mounting a `virtiofs` share from
-  Windows, Windows boot under the default `std` GPU, and real-host OVMF
-  descriptor discovery. The automated suite also does not exercise the LUKS2
+  Windows, Windows boot under the default `std` GPU, real-host OVMF
+  descriptor discovery, and clicking/elevating the Linux-injected `Return to
+  LOCachy.lnk` shortcut or enforcing `system.ntfs_security` ACLs on real
+  Windows desktop/Start Menu. The automated suite also does not exercise the LUKS2
   JSON payload-offset query, dynamic LUKS mapper-name discovery, `--gpu
   virtio-vga` refusal when QEMU lacks the device, or `reclaim --force-no-efi`
   (all UNVERIFIED).

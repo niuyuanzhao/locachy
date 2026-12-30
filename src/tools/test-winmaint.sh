@@ -1590,6 +1590,7 @@ class WinmaintTests(unittest.TestCase):
                        "if ($val -ceq 'LOCachy') {",
                        "} elseif ($val -ceq 'LOCachy Maintenance Windows (default)') {",
                        "bcdedit /set '{fwbootmgr}' displayorder $fw.LOCachy /addfirst\n",
+                       "foreach ($id in @($fw.WinFirst) + @($fw.WinMaint)) {",
                        "bcdedit /set '{fwbootmgr}' displayorder $id /remove | Out-Null",
                        "Join-Path $env:PUBLIC 'Desktop\\Return to LOCachy.lnk'",
                        "Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs\\Return to LOCachy.lnk'",
@@ -1601,7 +1602,8 @@ class WinmaintTests(unittest.TestCase):
                        "$alreadyFirst = ($fw.Order.Count -gt 0 -and $fw.Order[0] -eq $fw.LOCachy -and -not (Test-LOCachyWindowsFirst $fw))",
                        "Write-Host 'LOCachy is already first in the firmware boot order.'",
                        "Write-Host 'LOCachy starts first again.'",
-                       "$answer = Read-Host 'Restart now? [y/N]'",
+                       "$answer = Read-Host 'Restart now? [Y/n]'",
+                       "if ($null -ne $answer -and $answer -match '^\\s*(|y|yes)\\s*$') {",
                        "shutdown.exe /r /t 0"):
             self.assertIn(needle, ret)
         self.assertLess(ret.index("/addfirst"), ret.index("/remove"))  # LOCachy first, then the guard re-armed
@@ -1650,8 +1652,6 @@ class WinmaintTests(unittest.TestCase):
                         if m:
                             fw["Order"].append(m.group(1).lower())
                             order_state = 1
-                        else:
-                            order_state = 2
                         continue
                     if order_state == 1:
                         m = rx_ord1.search(line)
@@ -1802,6 +1802,29 @@ Bezeichner {wf_id}
         self.assertEqual(fw_mw["LOCachy"], loc_id)
         self.assertEqual(fw_mw["WinFirst"], [wf_id])
         self.assertFalse(win_first(fw_mw))
+
+        # A non-GUID line before displayorder (e.g. timeout) must not abort displayorder parsing.
+        timeout_before_order = f"""
+Firmware Boot Manager
+---------------------
+identifier              {{fwbootmgr}}
+timeout                 2
+displayorder            {wf_id}
+                        {loc_id}
+
+Firmware Application (101fffff)
+-------------------------------
+identifier              {loc_id}
+description             LOCachy
+
+Firmware Application (101fffff)
+-------------------------------
+identifier              {wf_id}
+description             LOCachy Maintenance Windows (default)
+"""
+        fw_tbo = parse_fw(timeout_before_order)
+        self.assertEqual(fw_tbo["Order"], [wf_id, loc_id])
+        self.assertTrue(win_first(fw_tbo))
 
         self.assertIn('for %%s in (locachy-win-shutdown locachy-storage locachy-return locachy-register)', cmd)
         self.assertIn(r'copy /Y "%SEED%\%%s.ps1" "%LOCACHY%\%%s.ps1" >nul || exit /b 1', cmd)
@@ -3101,6 +3124,265 @@ Bezeichner {wf_id}
              mock.patch.object(wm.locachy_vm, "_qemu_help_lines", return_value=["Available netdev backend types:", "user"]):
             self.assertEqual(wm.locachy_vm.choose_netdev(), "user")
         print("PASS status --json reports tools_ready and windows_installed (True/False/None); choose_netdev checks stream netdev")
+
+    def test_43_linux_ntfs_return_shortcut_injection(self):
+        import errno as _errno
+        import shutil
+        import struct
+        import uuid as _uuid
+
+        # 1. Validate [MS-SHLLINK] binary structure and file(1) recognition.
+        lnk = wm.build_windows_return_lnk()
+        hdr_size, clsid, flags, attrs, _ct, _at, _wt, fsize, icon_idx, show_cmd, hotkey, r1, r2, r3 = struct.unpack_from(
+            "<I16sIIQQQIiIHHII", lnk, 0)
+        self.assertEqual(hdr_size, 0x4C)
+        self.assertEqual(clsid, bytes.fromhex("0114020000000000c000000000000046"))
+        expected_flags = 0x00000001 | 0x00000004 | 0x00000020 | 0x00000040 | 0x00000080 | 0x00000100 | 0x00000200 | 0x00002000 | 0x00004000
+        self.assertEqual(flags, expected_flags)
+        self.assertEqual((attrs, fsize, icon_idx, show_cmd, hotkey, r1, r2, r3), (0x20, 0, 0, 1, 0, 0, 0, 0))
+
+        pos = 0x4C
+        idlist_size = struct.unpack_from("<H", lnk, pos)[0]
+        pos += 2
+        idlist_end = pos + idlist_size
+        items = []
+        while pos < idlist_end:
+            sz = struct.unpack_from("<H", lnk, pos)[0]
+            if sz == 0:
+                pos += 2
+                break
+            items.append(lnk[pos + 2:pos + sz])
+            pos += sz
+        self.assertEqual(pos, idlist_end)
+        self.assertEqual(len(items), 5)
+        self.assertEqual(items[0][:2], b"\x1f\x50")
+        self.assertEqual(_uuid.UUID(bytes_le=items[0][2:18]), _uuid.UUID("20D04FE0-3AEA-1069-A2D8-08002B30309D"))
+        self.assertEqual(items[1][:4], b"\x2fC:\\")
+        self.assertEqual(items[2][0], 0x31)
+        self.assertEqual(items[2][12:].rstrip(b"\x00"), b"Windows")
+        self.assertEqual(items[3][0], 0x31)
+        self.assertEqual(items[3][12:].rstrip(b"\x00"), b"System32")
+        self.assertEqual(items[4][0], 0x32)
+        self.assertEqual(items[4][12:].rstrip(b"\x00"), b"cmd.exe")
+
+        def read_ustr(buf, off):
+            n = struct.unpack_from("<H", buf, off)[0]
+            off += 2
+            return buf[off:off + 2 * n].decode("utf-16le"), off + 2 * n
+
+        desc, pos = read_ustr(lnk, pos)
+        args_str, pos = read_ustr(lnk, pos)
+        icon_str, pos = read_ustr(lnk, pos)
+        self.assertEqual(desc, wm.WINDOWS_RETURN_LNK_DESC)
+        self.assertEqual(args_str, wm.WINDOWS_RETURN_LNK_ARGS)
+        self.assertEqual(icon_str, wm.WINDOWS_RETURN_LNK_ICON_ENV)
+
+        blocks = {}
+        while pos + 4 <= len(lnk):
+            bsz = struct.unpack_from("<I", lnk, pos)[0]
+            if bsz < 4:
+                pos += 4
+                break
+            sig = struct.unpack_from("<I", lnk, pos + 4)[0]
+            ansi = lnk[pos + 8:pos + 268].split(b"\x00", 1)[0].decode("ascii")
+            uni = lnk[pos + 268:pos + 788].decode("utf-16le").split("\x00", 1)[0]
+            blocks[sig] = (bsz, ansi, uni)
+            pos += bsz
+        self.assertEqual(pos, len(lnk))
+        self.assertEqual(blocks[0xA0000001], (0x314, wm.WINDOWS_RETURN_LNK_TARGET_ENV, wm.WINDOWS_RETURN_LNK_TARGET_ENV))
+        self.assertEqual(blocks[0xA0000007], (0x314, wm.WINDOWS_RETURN_LNK_ICON_ENV, wm.WINDOWS_RETURN_LNK_ICON_ENV))
+
+        if shutil.which("file"):
+            lnk_path = TMP / "r43-return.lnk"
+            lnk_path.write_bytes(lnk)
+            magic = subprocess.run(["file", str(lnk_path)], capture_output=True, text=True, check=True).stdout
+            for needle in ("MS Windows shortcut", "Item id list present", "RunAsUser",
+                           'HasEnvironment "%SystemRoot%\\System32\\cmd.exe"', 'Volume "C:\\"'):
+                self.assertIn(needle, magic, magic)
+
+        # 2. Validate [MS-DTYP] self-relative SECURITY_DESCRIPTOR against ntfs3 is_sd_valid rules.
+        for is_dir in (False, True):
+            sd = wm.build_ntfs_security_descriptor(is_dir=is_dir)
+            self.assertEqual(len(sd) % 4, 0)
+            rev, sbz1, ctrl, off_own, off_grp, off_sacl, off_dacl = struct.unpack_from("<BBHIIII", sd, 0)
+            self.assertEqual((rev, sbz1, ctrl, off_sacl, off_dacl), (1, 0, 0x9004, 0, 20))
+            for off in (off_own, off_grp, off_dacl):
+                self.assertEqual(off % 4, 0)
+                self.assertLess(off, len(sd))
+            def read_sid(off):
+                srev, cnt = sd[off], sd[off + 1]
+                self.assertEqual(srev, 1)
+                self.assertLessEqual(cnt, 15)
+                auth = int.from_bytes(sd[off + 2:off + 8], "big")
+                subs = struct.unpack_from(f"<{cnt}I", sd, off + 8)
+                self.assertLessEqual(off + 8 + 4 * cnt, len(sd))
+                return (auth, subs)
+            self.assertEqual(read_sid(off_own), (5, (32, 544)))   # BUILTIN\Administrators
+            self.assertEqual(read_sid(off_grp), (5, (18,)))       # NT AUTHORITY\SYSTEM
+            acl_rev, _, acl_sz, ace_cnt, _ = struct.unpack_from("<BBHHH", sd, off_dacl)
+            self.assertEqual((acl_rev, ace_cnt), (2, 3))
+            self.assertEqual(acl_sz % 4, 0)
+            self.assertLessEqual(off_dacl + acl_sz, len(sd))
+            apos = off_dacl + 8
+            aces = []
+            for _ in range(ace_cnt):
+                atype, aflags, asz, amask = struct.unpack_from("<BBHI", sd, apos)
+                self.assertEqual(atype, 0)
+                self.assertEqual(aflags, 0x03 if is_dir else 0x00)
+                aces.append((amask, read_sid(apos + 8)))
+                apos += asz
+            self.assertEqual(apos, off_dacl + acl_sz)
+            self.assertEqual(aces, [
+                (0x001F01FF, (5, (18,))),
+                (0x001F01FF, (5, (32, 544))),
+                (0x001200A9, (5, (32, 545))),
+            ])
+
+        # 3. Case-insensitive tree injection, in-place case replacement, symlink refusal, and ACL fail-closed.
+        base = TMP / "r43"
+        win_root = base / "win_c"
+        (win_root / "WINDOWS" / "system32").mkdir(parents=True)
+        (win_root / "USERS" / "public" / "DESKTOP").mkdir(parents=True)
+        (win_root / "programdata" / "Microsoft" / "Windows" / "Start Menu" / "Programs").mkdir(parents=True)
+        # Pre-existing differently cased shortcut must be replaced in place (no duplicate by case).
+        old_lnk = win_root / "USERS" / "public" / "DESKTOP" / "return to locachy.lnk"
+        old_lnk.write_bytes(b"stale")
+        seen_sds = {}
+        res = wm.inject_windows_return_tree(
+            win_root, apply_security=lambda p, sd: seen_sds.__setitem__(Path(p).name, sd))
+        self.assertEqual(len(res["scripts"]), 4)
+        self.assertEqual(len(res["shortcuts"]), 2)
+        self.assertEqual([p.name for p in (win_root / "USERS" / "public" / "DESKTOP").iterdir()],
+                         ["return to locachy.lnk"])
+        self.assertEqual(old_lnk.read_bytes(), lnk)
+        sm_lnk = win_root / "programdata" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Return to LOCachy.lnk"
+        self.assertEqual(sm_lnk.read_bytes(), lnk)
+        ret_ps1 = win_root / "WINDOWS" / "system32" / "LOCachy" / "locachy-return.ps1"
+        self.assertEqual(ret_ps1.read_bytes(), wm.RETURN_PS1.replace("\n", "\r\n").encode("ascii"))
+        self.assertEqual(seen_sds["LOCachy"], wm.build_ntfs_security_descriptor(is_dir=True))
+        # All temp files received the file security descriptor before atomic os.replace.
+        self.assertTrue(any(k.startswith(".locachy-") and v == wm.build_ntfs_security_descriptor(is_dir=False)
+                            for k, v in seen_sds.items()))
+
+        # Missing Windows\System32 fails closed without creating directories.
+        empty_root = base / "empty_c"
+        empty_root.mkdir()
+        with self.assertRaises(wm.WinMaintError):
+            wm.inject_windows_return_tree(empty_root, apply_security=lambda _p, _sd: None)
+        self.assertEqual(list(empty_root.iterdir()), [])
+
+        # Symlink directory and symlink target file are both refused.
+        sym_root = base / "sym_c"
+        (sym_root / "Windows").mkdir(parents=True)
+        os.symlink("/tmp", sym_root / "Windows" / "System32")
+        with self.assertRaises(wm.WinMaintError):
+            wm.inject_windows_return_tree(sym_root, apply_security=lambda _p, _sd: None)
+        sym_file_root = base / "sym_file_c"
+        (sym_file_root / "Windows" / "System32" / "LOCachy").mkdir(parents=True)
+        (sym_file_root / "Users" / "Public" / "Desktop").mkdir(parents=True)
+        os.symlink("/etc/passwd", sym_file_root / "Windows" / "System32" / "LOCachy" / "locachy-return.ps1")
+        with self.assertRaises(wm.WinMaintError):
+            wm.inject_windows_return_tree(sym_file_root, apply_security=lambda _p, _sd: None)
+
+        # Failed xattr write aborts cleanly and leaves no temp file or stale replacement.
+        def fail_xattr(_p, _sd):
+            raise OSError(_errno.EOPNOTSUPP, "no xattr")
+        old_ret_bytes = ret_ps1.read_bytes()
+        with self.assertRaises(OSError):
+            wm.inject_windows_return_tree(win_root, apply_security=fail_xattr)
+        self.assertEqual(ret_ps1.read_bytes(), old_ret_bytes)
+        self.assertFalse(any(p.name.startswith(".locachy-") for p in (win_root / "WINDOWS" / "system32" / "LOCachy").iterdir()))
+
+        # 4. Non-block-device and busy-partition refusals in inject_windows_return.
+        disk = self.make_phys_disk("r43-disk.img", size_gib=64, root_gib=8)
+        gpt, triplet = wm.append_tail_triplet_sfdisk(disk, 48, is_image=True)
+        wm.format_winmaint_esp_and_msr(disk, triplet)
+        with self.assertRaises(wm.WinMaintError):
+            wm.inject_windows_return(str(disk), triplet, (str(disk), str(disk), str(disk)))
+        with mock.patch.object(wm, "_is_block_device_path", return_value=True), \
+             mock.patch.object(wm, "_verify_kernel_partitions_for_attach",
+                               return_value={"259:4": "/dev/nvme0n1p4", "259:5": "/dev/nvme0n1p5", "259:6": "/dev/nvme0n1p6"}), \
+             mock.patch.object(wm, "_require_idle_partitions", side_effect=wm.WinMaintError("/dev/nvme0n1p6 is in use")):
+            with self.assertRaisesRegex(wm.WinMaintError, "in use"):
+                wm.inject_windows_return("/dev/nvme0n1", triplet, ("/dev/nvme0n1p4", "/dev/nvme0n1p5", "/dev/nvme0n1p6"))
+
+        # 5. CLI wiring: boot-default windows / boot-once warn non-fatally on dirty NTFS; inject-return fails hard.
+        state_file = base / "state.json"
+        wm.save_state(wm.state_from_gpt(gpt, disk, on_root_disk=False), state_file)
+        esp = base / "esp"
+        (esp / "EFI/locachy").mkdir(parents=True)
+        (esp / "EFI/locachy/locachy.efi").write_bytes(b"UKI")
+        efi_path = str(base / "fake-efi")
+        (base / "fake-efi").write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(efi_path, 0o755)
+        boot_id = base / "boot_id"
+        boot_id.write_text("boot-43\n")
+
+        def run_cli(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = wm.main(argv)
+            return rc, out.getvalue(), err.getvalue()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"))
+            stack.enter_context(mock.patch.object(wm, "STATE_FILE", state_file))
+            stack.enter_context(mock.patch.object(wm, "BOOT_ID_PATH", boot_id))
+            stack.enter_context(mock.patch.object(wm, "efi_helper_path", return_value=Path(efi_path)))
+            stack.enter_context(mock.patch.object(wm, "vm_attached", return_value=False))
+            stack.enter_context(mock.patch.object(wm, "is_root", return_value=True))
+            stack.enter_context(mock.patch.object(wm, "esp_boot_files",
+                                                  return_value={"bootmgfw_present": True, "removed": []}))
+            stack.enter_context(mock.patch.object(wm, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")))
+
+            # Successful injection on boot-default windows and inject-return.
+            injected = []
+            def fake_inject(d, t, devs):
+                injected.append((str(d), devs[2]))
+                return {"scripts": ["Windows/System32/LOCachy/locachy-return.ps1"],
+                        "shortcuts": ["Users/Public/Desktop/Return to LOCachy.lnk"]}
+            with mock.patch.object(wm, "inject_windows_return", side_effect=fake_inject):
+                rc, out, err = run_cli(["boot-default", "windows", "--esp", str(esp), "--state-file", str(state_file)])
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn("updated Windows return scripts and shortcuts", out)
+                self.assertEqual(len(injected), 1)
+                rc, out, err = run_cli(["inject-return", "--state-file", str(state_file)])
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn("wrote Windows return scripts and shortcuts", out)
+                self.assertEqual(len(injected), 2)
+
+            # Dirty/hibernated NTFS: boot-default windows & boot-once succeed with clear warning; inject-return exits 1.
+            wm.save_state(wm.state_from_gpt(gpt, disk, on_root_disk=False), state_file)
+            with mock.patch.object(wm, "inject_windows_return",
+                                   side_effect=wm.WinMaintError("Volume is dirty; never forced")):
+                rc, out, err = run_cli(["boot-once", "--esp", str(esp), "--state-file", str(state_file)])
+                self.assertEqual(rc, 0)
+                self.assertIn("warning: could not write Return to LOCachy shortcut", err)
+                self.assertIn("never forced", err)
+                rc, out, err = run_cli(["boot-default", "windows", "--esp", str(esp), "--state-file", str(state_file)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(wm.load_state(state_file)["boot_default"], "windows")
+                self.assertIn("warning: could not write Return to LOCachy shortcut", err)
+                rc, out, err = run_cli(["inject-return", "--state-file", str(state_file)])
+                self.assertEqual(rc, 1)
+                self.assertIn("never forced", err)
+
+            # inject-return refuses non-root and refuses while VM is attached.
+            with mock.patch.object(wm, "is_root", return_value=False):
+                rc, _, err = run_cli(["inject-return", "--state-file", str(state_file)])
+                self.assertEqual(rc, 1)
+                self.assertIn("must run as root", err)
+            with mock.patch.object(wm, "vm_attached", return_value=True):
+                rc, _, err = run_cli(["inject-return", "--state-file", str(state_file)])
+                self.assertEqual(rc, 1)
+                self.assertIn("attached", err.lower())
+
+        # Verify _with_ntfs_mount never includes 'force' in its mount options.
+        winmaint_src = (SRC / "link/locachy-winmaint").read_text(encoding="ascii")
+        self.assertIn('"rw,noatime,nosuid,nodev,noexec,uid=0,gid=0"', winmaint_src)
+        self.assertNotIn("ntfs3 -o force", winmaint_src)
+        self.assertNotIn(",force", winmaint_src)
+        print("PASS Linux NTFS injection: MS-SHLLINK .lnk (file(1) verified), MS-DTYP ACL, case-insensitive/symlink/xattr checks, and boot-default/boot-once/inject-return wiring")
 
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)

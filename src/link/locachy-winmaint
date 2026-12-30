@@ -12,10 +12,12 @@ virtiofsd run inside `vm` as the VM's uid, as every other VM app does.
 """
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 from functools import partial
 from gettext import bindtextdomain, textdomain, gettext as _
+import json
 import os
 from pathlib import Path
 import re
@@ -1324,14 +1326,14 @@ FIRMWARE_PS_FUNCTIONS = r"""function Get-LOCachyFirmware {
             continue
         }
         if ($isFwMgr) {
-            # The first key line after the identifier is displayorder (its first entry is on that
-            # line); indented GUID lines continue it; any other key line (bootsequence, timeout) ends it.
+            # The first key line after the identifier whose value is a {GUID} is displayorder
+            # (its first entry is on that line); indented GUID lines continue it; any other key
+            # line after displayorder (bootsequence, timeout) ends it. Non-GUID lines before
+            # displayorder (for example a firmware timeout line) are skipped.
             if ($orderState -eq 0) {
                 if ($line -match '^\s*\S.*?\s+(\{(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|[a-zA-Z0-9_-]+)\})\s*$') {
                     $fw.Order += $Matches[1].ToLowerInvariant()
                     $orderState = 1
-                } else {
-                    $orderState = 2
                 }
                 continue
             }
@@ -1463,9 +1465,9 @@ if ($LASTEXITCODE -ne 0) {
     Read-Host 'Press Enter to close' | Out-Null
     exit 1
 }
-# Re-arm the guard: with the Windows-first entry out of the display order the shutdown
-# guard keeps LOCachy first again; it runs once now.
-foreach ($id in @($fw.WinFirst)) {
+# Re-arm the guard: with the Maintenance Windows entries out of the display order the
+# shutdown/startup guard keeps LOCachy first again; it runs once now.
+foreach ($id in @($fw.WinFirst) + @($fw.WinMaint)) {
     if ($id) {
         bcdedit /set '{fwbootmgr}' displayorder $id /remove | Out-Null
     }
@@ -1477,8 +1479,8 @@ if ($alreadyFirst) {
 } else {
     Write-Host 'LOCachy starts first again.'
 }
-$answer = Read-Host 'Restart now? [y/N]'
-if ($answer -match '^\s*(y|yes)\s*$') {
+$answer = Read-Host 'Restart now? [Y/n]'
+if ($null -ne $answer -and $answer -match '^\s*(|y|yes)\s*$') {
     shutdown.exe /r /t 0
 }
 """.replace("@@FIRMWARE_PS_FUNCTIONS@@", FIRMWARE_PS_FUNCTIONS)
@@ -1502,6 +1504,261 @@ foreach ($svc in @('stornvme', 'viostor')) {
     }
 }
 """
+
+
+WINDOWS_SCRIPTS = {
+    "locachy-win-shutdown.ps1": SHUTDOWN_PS1,
+    "locachy-storage.ps1": STORAGE_PS1,
+    "locachy-return.ps1": RETURN_PS1,
+    "locachy-register.ps1": REGISTER_PS1,
+}
+WINDOWS_SHORTCUT_NAME = "Return to LOCachy.lnk"
+WINDOWS_SHORTCUT_TARGETS = (
+    (("Users", "Public"), ("Desktop",)),
+    (("ProgramData",), ("Microsoft", "Windows", "Start Menu", "Programs")),
+)
+WINDOWS_RETURN_LNK_TARGET_ENV = r"%SystemRoot%\System32\cmd.exe"
+WINDOWS_RETURN_LNK_ICON_ENV = r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+WINDOWS_RETURN_LNK_DESC = "Start LOCachy first again"
+WINDOWS_RETURN_LNK_ARGS = (
+    r'/c ""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" '
+    r'-NoProfile -ExecutionPolicy Bypass -File "%SystemRoot%\System32\LOCachy\locachy-return.ps1""'
+)
+NTFS_SECURITY_XATTR = "system.ntfs_security"
+
+
+def build_windows_return_lnk():
+    """Build a spec-compliant [MS-SHLLINK] Return to LOCachy.lnk binary.
+
+    Targets strict-8.3 C:\\Windows\\System32\\cmd.exe in both LinkTargetIDList
+    (requiring no undocumented extension blocks) and EnvironmentVariableDataBlock,
+    with RunAsUser (UAC) and the PowerShell icon via IconEnvironmentDataBlock.
+    """
+    clsid = bytes.fromhex("0114020000000000c000000000000046")
+    # HasLinkTargetIDList | HasName | HasArguments | HasIconLocation | IsUnicode
+    # | ForceNoLinkInfo | HasExpString | RunAsUser | HasExpIcon
+    flags = 0x00000001 | 0x00000004 | 0x00000020 | 0x00000040 | 0x00000080 | 0x00000100 | 0x00000200 | 0x00002000 | 0x00004000
+    parts = [struct.pack("<I16sIIQQQIiIHHII", 0x4C, clsid, flags, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)]
+    item_payloads = [
+        b"\x1f\x50" + uuid.UUID("20D04FE0-3AEA-1069-A2D8-08002B30309D").bytes_le,
+        b"\x2f" + b"C:\\" + b"\x00" * 19,
+    ]
+    for kind, attrs, name in ((0x31, 0x10, "Windows"), (0x31, 0x10, "System32"), (0x32, 0x20, "cmd.exe")):
+        raw = name.encode("ascii") + b"\x00"
+        if len(raw) % 2:
+            raw += b"\x00"
+        item_payloads.append(struct.pack("<BBIHHH", kind, 0, 0, 0, 0, attrs) + raw)
+    items = b"".join(struct.pack("<H", len(p) + 2) + p for p in item_payloads) + b"\x00\x00"
+    parts.append(struct.pack("<H", len(items)) + items)
+    for text in (WINDOWS_RETURN_LNK_DESC, WINDOWS_RETURN_LNK_ARGS, WINDOWS_RETURN_LNK_ICON_ENV):
+        parts.append(struct.pack("<H", len(text)) + text.encode("utf-16le"))
+    for signature, text in ((0xA0000001, WINDOWS_RETURN_LNK_TARGET_ENV), (0xA0000007, WINDOWS_RETURN_LNK_ICON_ENV)):
+        ansi, uni = text.encode("ascii"), text.encode("utf-16le")
+        if len(ansi) >= 260 or len(uni) >= 520:
+            raise ValueError(f"Environment block string too long: {text!r}")
+        parts.append(struct.pack("<II260s520s", 0x314, signature, ansi, uni))
+    parts.append(struct.pack("<I", 0))
+    return b"".join(parts)
+
+
+def build_ntfs_security_descriptor(*, is_dir=False):
+    """Build a self-relative [MS-DTYP] SECURITY_DESCRIPTOR for system.ntfs_security.
+
+    Owner: Administrators (S-1-5-32-544), Group: SYSTEM (S-1-5-18), protected DACL:
+    SYSTEM and Administrators Full Control (0x001F01FF), Users Read & Execute
+    (0x001200A9), preventing non-admin tampering with SYSTEM/elevated files.
+    """
+    ace_flags = 0x03 if is_dir else 0x00  # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    sids = []
+    ace_chunks = []
+    for mask, subs in ((0x001F01FF, (18,)), (0x001F01FF, (32, 544)), (0x001200A9, (32, 545))):
+        raw_sid = struct.pack(f"<BB6s{len(subs)}I", 1, len(subs), b"\x00\x00\x00\x00\x00\x05", *subs)
+        sids.append(raw_sid)
+        ace_chunks.append(struct.pack("<BBHI", 0x00, ace_flags, 8 + len(raw_sid), mask) + raw_sid)
+    sid_system, sid_admins = sids[0], sids[1]
+    aces = b"".join(ace_chunks)
+    dacl = struct.pack("<BBHHH", 2, 0, 8 + len(aces), len(ace_chunks), 0) + aces
+    off_dacl = 20
+    off_owner = off_dacl + len(dacl)
+    off_group = off_owner + len(sid_admins)
+    # SE_SELF_RELATIVE (0x8000) | SE_DACL_PROTECTED (0x1000) | SE_DACL_PRESENT (0x0004)
+    return struct.pack("<BBHIIII", 1, 0, 0x9004, off_owner, off_group, 0, off_dacl) + dacl + sid_admins + sid_system
+
+
+def _resolve_ci_dir(base, parts, *, create=False, dir_sd=None, apply_security=None):
+    """Resolve parts case-insensitively under base, refusing symlinks/reparse points."""
+    cur = Path(base)
+    for part in parts:
+        match = None
+        with os.scandir(cur) as it:
+            for entry in it:
+                if entry.name.casefold() == part.casefold():
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        raise WinMaintError(f"Refusing non-directory or symlink on Windows volume: {entry.path}")
+                    match = Path(entry.path)
+                    break
+        if match is not None:
+            cur = match
+            continue
+        if not create:
+            return None
+        target = cur / part
+        os.mkdir(target, 0o755)
+        try:
+            if apply_security is None:
+                os.setxattr(target, NTFS_SECURITY_XATTR, dir_sd)
+            else:
+                apply_security(target, dir_sd)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.rmdir(target)
+            raise
+        with locachy_sys.owned_fd(os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as dfd:
+            os.fsync(dfd)
+        cur = target
+    return cur
+
+
+def _write_ntfs_file(directory, name, data, file_sd, apply_security=None):
+    """Atomically write data to directory/name (case-matched), applying NTFS ACL before publish."""
+    dest = Path(directory) / name
+    with os.scandir(directory) as it:
+        for entry in it:
+            if entry.name.casefold() == name.casefold():
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    raise WinMaintError(f"Refusing non-file or symlink on Windows volume: {entry.path}")
+                dest = Path(entry.path)
+                break
+    fd, tmp_name = tempfile.mkstemp(prefix=".locachy-", suffix=".tmp", dir=str(directory))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if apply_security is None:
+            os.setxattr(tmp_path, NTFS_SECURITY_XATTR, file_sd)
+        else:
+            apply_security(tmp_path, file_sd)
+        os.replace(tmp_path, dest)
+        with locachy_sys.owned_fd(os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as dfd:
+            os.fsync(dfd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return dest
+
+
+def inject_windows_return_tree(root, *, apply_security=None):
+    """Write Maintenance Windows scripts and Return to LOCachy.lnk into a mounted C: tree."""
+    root_path = Path(root)
+    sys32 = _resolve_ci_dir(root_path, ("Windows", "System32"), create=False, apply_security=apply_security)
+    if sys32 is None:
+        raise WinMaintError("Windows\\System32 not found on LOCACHY_WIN_C; install Windows first")
+    dir_sd = build_ntfs_security_descriptor(is_dir=True)
+    file_sd = build_ntfs_security_descriptor(is_dir=False)
+    locachy_dir = _resolve_ci_dir(sys32, ("LOCachy",), create=True, dir_sd=dir_sd, apply_security=apply_security)
+    scripts = []
+    for name, text in WINDOWS_SCRIPTS.items():
+        dest = _write_ntfs_file(locachy_dir, name, text.replace("\n", "\r\n").encode("ascii"), file_sd, apply_security)
+        scripts.append(str(dest.relative_to(root_path)))
+    lnk_bytes = build_windows_return_lnk()
+    shortcuts = []
+    for existing_prefix, create_suffix in WINDOWS_SHORTCUT_TARGETS:
+        base_dir = _resolve_ci_dir(root_path, existing_prefix, create=False, apply_security=apply_security)
+        if base_dir is None:
+            continue
+        target_dir = _resolve_ci_dir(base_dir, create_suffix, create=True, dir_sd=dir_sd, apply_security=apply_security)
+        dest = _write_ntfs_file(target_dir, WINDOWS_SHORTCUT_NAME, lnk_bytes, file_sd, apply_security)
+        shortcuts.append(str(dest.relative_to(root_path)))
+    if not shortcuts:
+        raise WinMaintError("Neither Users\\Public nor ProgramData was found on LOCACHY_WIN_C")
+    return {"scripts": scripts, "shortcuts": shortcuts}
+
+
+def inject_windows_return(disk, triplet, devs, *, apply_security=None):
+    """Mount LOCACHY_WIN_C cleanly with ntfs3 (private mount ns, never force) and inject return files."""
+    c_dev = devs[2]
+    if not _is_block_device_path(disk):
+        raise WinMaintError(f"{c_dev} is not a kernel block device; cannot mount LOCACHY_WIN_C")
+    nodes = _verify_kernel_partitions_for_attach(disk, triplet, devs)
+    c_nodes = {num: dev for num, dev in nodes.items() if dev == c_dev}
+    if not c_nodes:
+        raise WinMaintError(f"Could not verify kernel partition identity for {c_dev}")
+    _require_idle_partitions(c_nodes)
+    mount_base = RUN_DIR.parent if RUN_DIR.parent.is_dir() else Path(tempfile.gettempdir())
+    mnt = tempfile.mkdtemp(prefix="winmaint-c-", dir=str(mount_base))
+    os.chmod(mnt, 0o700)
+    r_fd, w_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = -1
+    try:
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            mounted = False
+            try:
+                if locachy_storage._libc.unshare(os.CLONE_NEWNS) != 0:
+                    raise WinMaintError(f"unshare(CLONE_NEWNS) failed: {os.strerror(ctypes.get_errno())}")
+                locachy_storage._syscall_mount(
+                    None, "/", None, locachy_storage.MS_REC | locachy_storage.MS_PRIVATE, None)
+                res = run_cmd([
+                    "mount", "-t", "ntfs3", "-o", "rw,noatime,nosuid,nodev,noexec,uid=0,gid=0",
+                    "--", str(c_dev), mnt,
+                ], check=False)
+                if res.returncode != 0:
+                    raise WinMaintError(
+                        f"Could not mount {c_dev} read-write with ntfs3 (volume may be dirty, hibernated, "
+                        f"or not NTFS; never forced): {locachy_sys.command_detail(res)}")
+                mounted = True
+                result = inject_windows_return_tree(mnt, apply_security=apply_security)
+                mounted = False
+                locachy_storage._syscall_umount2(mnt, locachy_storage.UMOUNT_NOFOLLOW)
+                payload = {"ok": True, "result": result}
+            except BaseException as exc:
+                if mounted:
+                    with contextlib.suppress(Exception):
+                        locachy_storage._syscall_umount2(mnt, locachy_storage.UMOUNT_NOFOLLOW)
+                payload = {"ok": False, "error": str(exc)}
+            raw = json.dumps(payload).encode("utf-8")
+            with contextlib.suppress(OSError):
+                view = memoryview(raw)
+                while view:
+                    view = view[os.write(w_fd, view):]
+                os.close(w_fd)
+            os._exit(0 if payload["ok"] else 1)
+        os.close(w_fd)
+        w_fd = -1
+        chunks = []
+        while chunk := os.read(r_fd, 4096):
+            chunks.append(chunk)
+        os.close(r_fd)
+        r_fd = -1
+        _, status = os.waitpid(pid, 0)
+        pid = -1
+        if not chunks:
+            raise WinMaintError(f"NTFS mount helper exited unexpectedly (wait status {status})")
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+        if not payload.get("ok"):
+            raise WinMaintError(payload.get("error") or f"NTFS injection failed on {c_dev}")
+        return payload["result"]
+    finally:
+        if r_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(r_fd)
+        if w_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(w_fd)
+        if pid > 0:
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, 0)
+        with contextlib.suppress(OSError):
+            os.rmdir(mnt)
 
 
 def regular_file(path, what):
@@ -1529,9 +1786,7 @@ def build_seed_image(output_path, virtio_iso=None, virtio_os="w11", *, drivers_o
     files = {}
     if not drivers_only:
         ET.fromstring(AUTOUNATTEND_XML)  # self-validate XML
-        scripts = {"locachy-postinstall.cmd": POSTINSTALL_CMD, "locachy-register.ps1": REGISTER_PS1,
-                   "locachy-win-shutdown.ps1": SHUTDOWN_PS1, "locachy-storage.ps1": STORAGE_PS1,
-                   "locachy-return.ps1": RETURN_PS1}
+        scripts = {"locachy-postinstall.cmd": POSTINSTALL_CMD, **WINDOWS_SCRIPTS}
         files = {"autounattend.xml": AUTOUNATTEND_XML,
                  **{name: script.replace("\n", "\r\n") for name, script in scripts.items()}}
     out = Path(output_path)
@@ -2256,9 +2511,9 @@ def _clear_windows_first(state, state_file=None, *, explicit=False):
 
 
 def cmd_boot_guard(args):
-    """Sanitize the ESP, maintain BootOrder, or transition to/from Windows boot."""
+    """Sanitize the ESP, maintain BootOrder, inject Windows return shortcut, or transition boot."""
     cmd = args.cmd
-    sanitize, transition = cmd == "sanitize-esp", cmd in ("boot-once", "boot-default")
+    sanitize, inject, transition = cmd == "sanitize-esp", cmd == "inject-return", cmd in ("boot-once", "boot-default")
     if sanitize and args.image:
         image = Path(regular_file(args.image, "--image")).resolve()
         with winmaint_lock(image.with_name(image.name + ".winmaint.lock")), image.open("r+b") as disk:
@@ -2276,7 +2531,8 @@ def cmd_boot_guard(args):
     denial = None if transition and args.allow_unprivileged_test else (
         f"locachy-winmaint {cmd} must run as root" + (" on block devices" if sanitize else ""))
     guard, errors = cmd == "boot-guard", []
-    with _with_root_lock(denial, nonblocking=cmd != "heal-boot", detached=cmd if sanitize or transition else None):
+    with _with_root_lock(denial, nonblocking=cmd != "heal-boot",
+                         detached=cmd if sanitize or inject or transition else None):
         if sanitize:
             if args.part and (args.part.startswith("-") or "@@" in args.part):
                 raise WinMaintError(f"refusing unsafe --part path: {args.part!r}")
@@ -2287,6 +2543,14 @@ def cmd_boot_guard(args):
             if removed := esp_boot_files(part, strip_fallback=True)["removed"]:
                 print(f"locachy-winmaint: removed {', '.join(removed)} from {part}")
             return 0
+        if inject:
+            if not (state := load_state(args.state_file)):
+                raise RuntimeError("Maintenance Windows is not configured")
+            disk, _gpt, triplet, devs = _resolved_state(state)
+            written = inject_windows_return(disk, triplet, devs)
+            print("locachy-winmaint: wrote Windows return scripts and shortcuts onto LOCACHY_WIN_C ("
+                  + ", ".join(written["shortcuts"]) + ")")
+            return 0
         if transition:
             action = "once" if cmd == "boot-once" else args.mode
             if not (state := load_state(args.state_file)):
@@ -2294,7 +2558,8 @@ def cmd_boot_guard(args):
             if action == "once" and state.get("boot_default") == "windows":
                 print("locachy-winmaint: Windows already starts first (boot-default windows); nothing to arm")
             else:
-                disk, _gpt, triplet, (esp_dev, *_devs) = _resolved_state(state)
+                disk, _gpt, triplet, devs = _resolved_state(state)
+                esp_dev = devs[0]
                 esp, efi = triplet["esp"], str(efi_helper_path())
                 if action == "locachy":
                     run_cmd([efi, "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp["part_guid"]])
@@ -2314,6 +2579,16 @@ def cmd_boot_guard(args):
                         save_state(state, args.state_file)
                         print("locachy-winmaint: Windows starts first until switched back (boot-default locachy here, "
                               "or Return to LOCachy on the Windows desktop); LOCachy stays second in BootOrder")
+                    if not args.skip_esp_check:
+                        try:
+                            written = inject_windows_return(disk, triplet, devs)
+                            print("locachy-winmaint: updated Windows return scripts and shortcuts on LOCACHY_WIN_C ("
+                                  + ", ".join(written["shortcuts"]) + ")")
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                            print("locachy-winmaint: warning: could not write Return to LOCachy shortcut onto "
+                                  f"LOCACHY_WIN_C ({exc}); shut Windows down cleanly and run "
+                                  "sudo locachy-winmaint inject-return, or pick LOCachy in the firmware boot menu",
+                                  file=sys.stderr)
             if args.reboot:
                 # Process 1 holds the reboot until the active system job finishes.
                 reboot = Path("/usr/local/bin/reboot")
@@ -2422,6 +2697,9 @@ def main(argv=None):
         "boot-default": dict(func=cmd_boot_guard,
             help="start Windows first until switched back, or LOCachy first again",
             args=(("mode", dict(choices=BOOT_DEFAULTS)), *boot_args)),
+        "inject-return": dict(func=cmd_boot_guard,
+            help="write Return to LOCachy scripts and shortcuts directly onto Maintenance Windows C:",
+            args=(("--state-file",),)),
         "sanitize-esp": dict(func=cmd_boot_guard, help="strip \\EFI\\BOOT\\BOOTX64.EFI from Maintenance Windows ESP",
             args=(("--part",), ("--image",))),
         "heal-boot": dict(func=cmd_boot_guard, help="ensure LOCachy stays first in UEFI BootOrder", args=(esp,)),
