@@ -187,18 +187,25 @@ locachy_netns_run() {
 
 layer_policy() { python3 "${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}" "$@"; }
 
+# Compatibility for earlier Tor/Clash daemons running during an update window.
+idle_setup() {
+    idle_open=0
+    locachy_idle_fd "$POLICY_STATE/.$layer-idle" 8 && idle_open=1
+}
+
 # fd 9 stays open in the daemon for its whole lifetime. The short Python
 # policy lock is never held while a daemon is started or stopped.
-layer_claim() { # LAYER EXIT_HANDLER
+layer_claim() { # LAYER [EXIT_HANDLER]
     layer=$1
     export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
     POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
     mkdir -p "$POLICY_STATE" && exec 9>"$POLICY_STATE/$layer.lifecycle.lock" &&
         flock -x 9 && TOKEN=$(layer_policy daemon claim "$layer") || return 1
     idle_open=0
+    [ "${#}" -lt 2 ] && return 0
     trap "$2" EXIT
     trap 'exit 0' TERM INT
-    locachy_idle_fd "$POLICY_STATE/.$layer-idle" 8 && idle_open=1
+    idle_setup
 }
 
 layer_stop_child() {
@@ -273,6 +280,34 @@ locachy_bind_devices() { # TARGET_DIR [EXTRA_DEV...]
         [ -e "/dev/$d" ] || continue
         locachy_bind_file "/dev/$d" "$dest/$d" || return
     done
+}
+
+# Compatibility for earlier locachy-app/locachy-build scripts that pass only
+# `declare -f locachy_mount_dev` into an isolated namespace before make.sh runs.
+locachy_mount_dev() { # [--full] [--allow-dev] ROOT [EXTRA_DEV...]
+    local full=0 opts="mode=0755,nosuid,nodev" root d
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --full) full=1; shift ;;
+        --allow-dev) opts="mode=0755,nosuid"; shift ;;
+        *) break ;;
+        esac
+    done
+    root=$1; shift
+    mount -t tmpfs dev "$root/dev" -o "$opts" || return
+    for d in null zero full random urandom tty "$@"; do
+        [ -e "/dev/$d" ] || continue
+        touch "$root/dev/$d" && mount --bind "/dev/$d" "$root/dev/$d" || return
+    done
+    [ "$full" = 1 ] || return 0
+    mkdir -p "$root/dev/pts" "$root/dev/shm" || return
+    mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666 || return
+    mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev || return
+    ln -sf pts/ptmx "$root/dev/ptmx" &&
+        ln -sf /proc/self/fd "$root/dev/fd" &&
+        ln -sf /proc/self/fd/0 "$root/dev/stdin" &&
+        ln -sf /proc/self/fd/1 "$root/dev/stdout" &&
+        ln -sf /proc/self/fd/2 "$root/dev/stderr"
 }
 
 # Private API filesystems: build roots bind sysfs recursively read-only;

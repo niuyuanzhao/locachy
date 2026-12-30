@@ -784,9 +784,10 @@ write_json_record = partial(_write_json, mode=0o600)
 
 def _cli(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    # the last release's tools, until the rebuild: --path FILE set -- KEY VALUE..., get --path FILE OPTIONS KEY
-    if argv[:1] == ["--path"]:
-        argv = ["change", argv[1], *map("=".join, zip(argv[4::2], argv[5::2], strict=True))]
+    # Compatibility for earlier tools until make.sh runs: --path FILE set [--] KEY VALUE..., get --path FILE OPTIONS KEY
+    if argv[:1] == ["--path"] and argv[2:3] == ["set"]:
+        pairs = argv[4:] if argv[3:4] == ["--"] else argv[3:]
+        argv = ["change", argv[1], *map("=".join, zip(pairs[0::2], pairs[1::2], strict=True))]
     elif argv[:2] == ["get", "--path"]:
         argv = ["get", argv[2], argv[-1]]
     parser = argparse.ArgumentParser(prog="locachy_config", description="Read or atomically update LOCachy config files.")

@@ -18,8 +18,10 @@ for fdpath in /proc/self/fd/*; do
     fi
 done
 
+_lib=/usr/local/lib/locachy
+[ ! -e "$_lib/source-unbuilt" ] || [ ! -d /usr/local/src/locachy/link ] || _lib=/usr/local/src/locachy/link
 _rc_sh=$(dirname "$0")/locachy_rc.sh
-[ -r "$_rc_sh" ] || _rc_sh=/usr/local/lib/locachy/locachy_rc.sh
+[ -r "$_rc_sh" ] || _rc_sh=$_lib/locachy_rc.sh
 . "$_rc_sh"
 
 die() { locachy_die locachy-build "$*"; }
@@ -143,7 +145,7 @@ check_keys() {
         fi
     done
 }
-tx_verifier=/usr/local/lib/locachy/locachy_transaction.py
+tx_verifier=$_lib/locachy_transaction.py
 tx_helper=${0%/*}/locachy_transaction.py
 [ -f "$tx_helper" ] || tx_helper=$tx_verifier
 tx_run() {
@@ -154,7 +156,7 @@ tx_run() {
 }
 # Source check on the installer can run the checked-out tool before installation.
 aur_helper=${0%/*}/locachy_aur.py
-[ -f "$aur_helper" ] || aur_helper=/usr/local/lib/locachy/locachy_aur.py
+[ -f "$aur_helper" ] || aur_helper=$_lib/locachy_aur.py
 # What LOCachy makes itself after package reconciliation (its own initramfs) is
 # not installed. Arch's recipes name only x86_64: elsewhere the tracked ones are
 # built for this machine all the same.

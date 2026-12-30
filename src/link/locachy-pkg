@@ -41,9 +41,14 @@ sys.dont_write_bytecode = True
 MANIFEST = "/etc/locachy/packages"
 LOCAL_DB = "/var/lib/pacman/local"
 # LOCachy's helper modules (locachy_*.py) are one importable package: beside
-# this tool in the source tree, else /usr/local/lib/locachy (also on every
-# python3's path through install-pkg-tools' locachy.pth).
-sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+# this tool in the source tree, from SRC/link while source-unbuilt is pending
+# (keeping /usr/local/lib/locachy untouched for un-rebuilt tools), else
+# /usr/local/lib/locachy (also on every python3's path via locachy.pth).
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),
+                            *(("/usr/local/src/locachy/link",)
+                              if os.path.exists("/usr/local/lib/locachy/source-unbuilt") and os.path.isdir("/usr/local/src/locachy/link")
+                              else ()),
+                            "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_apps  # noqa: E402
 import locachy_aur  # noqa: E402
@@ -1258,9 +1263,17 @@ def source_state():
     """Local source transition: setup, rebuild, finalize, or ready."""
     if source_setup_pending():
         return "setup"
+    jpath = SOURCE_PENDING_FILE + ".journal.json"
+    if os.path.exists(jpath):
+        try:
+            journal = source_journal()
+        except (OSError, ValueError, RuntimeError):
+            return "finalize"
+        if journal is not None and journal["phase"] == "publishing":
+            return "setup"
     if os.path.exists(SOURCE_UNBUILT_FILE):
         return "rebuild"
-    if _read_commit(SOURCE_PENDING_FILE) or os.path.exists(SOURCE_PENDING_FILE + ".journal.json"):
+    if _read_commit(SOURCE_PENDING_FILE) or os.path.exists(jpath):
         return "finalize"
     return "ready"
 
@@ -2191,8 +2204,10 @@ def cmd_source_update(args):
                     else f"(WARNING: commit signature check skipped -- no {TRUSTED_SIGNERS} configured)")
         follow = "===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)"
         before, recorded = source_state(), recorded_source_commit()
+        journal = source_journal()
+        publishing = journal is not None and journal["phase"] == "publishing"
         already = commit == recorded and before == "ready" and os.path.isdir(SRC)
-        if already or extract_commit_src(commit):
+        if not publishing and (already or extract_commit_src(commit)):
             if install_source_first(None, pending=before == "setup"):
                 ready = already or source_state() == "ready"
                 if ready and recorded != commit:
@@ -2396,9 +2411,12 @@ def cmd_apply(targets, after_source=False):
     network, rebuilt_at = {}, 0.0
     system_targets = [t for t in order if t in ("apps", "host")]
     container_targets = [t for t in order if t not in ("apps", "host", "locachy")]
+    host_containers = [t for t in container_targets if read_conf(os.path.join(CONF_DIR, t + ".conf")).get("host") == "1"]
+    isolated_containers = [t for t in container_targets if t not in host_containers]
     # The host transactions below (keyring, host, GPU packages, host AUR
-    # updates, host containers) each run the rebuild hook; it defers, and
-    # LOCachy's programs are built once, last, against all of them.
+    # updates, host="1" containers) each run the rebuild hook; it defers so
+    # LOCachy's programs and scripts (including locachy-app) are rebuilt once
+    # against the final host before isolated containers build with them.
     os.environ[REBUILD_DEFER_ENV] = "1"
     finished = False
     try:
@@ -2417,8 +2435,8 @@ def cmd_apply(targets, after_source=False):
             blocking_host_aur = _blocking_host_aur(host_rows, getattr(rows, "prepared", None))
             optional_host_aur = [r[2] for r in host_rows if r[1] == "aur" and r[2] not in blocking_host_aur]
             status = max(status, apply_optional_host_aur(optional_host_aur, failed))
-        if not host_failed and container_targets:
-            status = max(status, apply_container_targets(container_targets, rows, failed))
+        if not host_failed and host_containers:
+            status = max(status, apply_container_targets(host_containers, rows, failed))
         finished = True
     finally:
         # Also after a failure: a deferred rebuild is never dropped, and one
@@ -2431,22 +2449,46 @@ def cmd_apply(targets, after_source=False):
             network, rebuilt_at = locachy_network.nm_state() if on_host_root() else {}, time.time()
             status = max(status, apply_step(
                 "locachy", lambda: apply_target("locachy", rows) if planned else int(not rebuild_locachy()), failed))
+    if not host_failed and "locachy" in failed and isolated_containers:
+        print("===> stopping: isolated containers depend on the rebuilt LOCachy tools", flush=True)
     print_update_state(started)
     system_failed = [t for t in failed if t in ("host", "locachy")]
     if system_failed:
         print("===> not done: " + " ".join(failed), flush=True)
         return status or 1
+    def record_left(completed):
+        left = [r for r in rows if r[0] not in completed or r[0] in failed or r[1] == "state" or (r[1] == "aur" and r[2] in failed)]
+        try:
+            save_plan(settle_source_update(Plan(left, plan_inputs(), None if "host" in completed else rows.prepared, rows.checked)))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"locachy-pkg: could not record what is left of the update: {e}", file=sys.stderr, flush=True)
+    # Wait once after a rebuild if service_network may be restarting, before
+    # isolated containers download packages or the closing online check runs.
+    net_waited, net_why, net_stopped = False, "", False
+    if isolated_containers:
+        if rebuilt_at and network:
+            record_left(done - set(isolated_containers))
+            try:
+                net_why = locachy_network.wait_restored(network, UPDATE_STATE, rebuilt_at)
+                net_waited = True
+            except KeyboardInterrupt:
+                net_waited = net_stopped = True
+                failed.extend(isolated_containers)
+                status = max(status, 1)
+            if net_why:
+                print(f"===> network not restored before container builds: {net_why}", flush=True)
+        if not net_stopped:
+            status = max(status, apply_container_targets(isolated_containers, rows, failed))
     # What is left of that check, from what is known here: it holds whatever comes of the next one.
-    left = [r for r in rows if r[0] not in done or r[0] in failed or r[1] == "state" or (r[1] == "aur" and r[2] in failed)]
-    try:
-        save_plan(settle_source_update(Plan(left, plan_inputs(), None if "host" in done else rows.prepared, rows.checked)))
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"locachy-pkg: could not record what is left of the update: {e}", file=sys.stderr, flush=True)
+    record_left(done - (set(isolated_containers) if net_stopped else set()))
     # Process 1 restarts the network service when this install replaced its files: that check waits for it.
     print(f"===> {'the rest of ' if failed else ''}the update is complete; one more check follows, online, "
           "as soon as the network is there", flush=True)
     try:
-        if why := locachy_network.wait_restored(network, UPDATE_STATE, rebuilt_at):
+        if net_stopped:
+            raise KeyboardInterrupt
+        why = net_why if net_waited else locachy_network.wait_restored(network, UPDATE_STATE, rebuilt_at)
+        if why:
             print(f"===> not checked once more: {why}. Check does it at any time", flush=True)
         else:
             save_plan(settle_source_update(plan()))

@@ -742,8 +742,10 @@ class LocalPackages(unittest.TestCase):
                 pkg.main()
             self.assertEqual((ended.exception.code, len(built)), (0, rebuilds))
         rows = [("host", "repo", "base", "1", "2"), ("host", "aur", "tool", "1", "2"),
+                ("hostbox", "rebuild", "base", "", ""),
                 ("locachy", "rebuild", "its programs, against the updated host (make.sh --boot)", "", ""),
                 ("box", "rebuild", "base", "", "")]
+        (self.conf / "hostbox.conf").write_text('package="base"\nhost="1"\n')
         (self.conf / "box.conf").write_text('package="base"\n')
         events = []
 
@@ -757,17 +759,27 @@ class LocalPackages(unittest.TestCase):
         self.patch("apply_optional_host_aur",
                    lambda names, failed: events.append(("aur", os.environ.get(pkg.REBUILD_DEFER_ENV))) or 0)
         self.patch("apply_container_targets",
-                   lambda order, r, failed: events.append(("box", os.environ.get(pkg.REBUILD_DEFER_ENV))) or 0)
+                   lambda order, r, failed: events.append((tuple(order), os.environ.get(pkg.REBUILD_DEFER_ENV))) or 0)
         self.patch("check_aur_keys", lambda *args: 0)
         self.patch("plan", lambda: [])
         self.patch("save_plan", lambda r: None)
         self.patch("prune_caches", lambda: events.append(("clean", None)))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pkg.cmd_apply([]), 0)
-        # The caches are cleaned once everything is installed, never before.
-        self.assertEqual(events, [("host", "1"), ("aur", "1"), ("box", "1"), ("locachy", None), ("clean", None)])
+        # Host-mode apps run before make.sh --boot; isolated containers run after it
+        # so they always use the newly installed locachy-app and shared libraries.
+        self.assertEqual(events, [
+            ("host", "1"), ("aur", "1"), (("hostbox",), "1"), ("locachy", None), (("box",), None), ("clean", None),
+        ])
         self.assertNotIn(pkg.REBUILD_DEFER_ENV, os.environ)
         self.assertIn("===> locachy: done", out.getvalue())
+        # A failed locachy rebuild stops before isolated containers so stale locachy-app never runs.
+        events.clear()
+        self.patch("apply_target", lambda target, r: events.append((target, os.environ.get(pkg.REBUILD_DEFER_ENV))) or (1 if target == "locachy" else 0))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pkg.cmd_apply([]), 1)
+        self.assertEqual(events, [("host", "1"), ("aur", "1"), (("hostbox",), "1"), ("locachy", None)])
+        self.assertIn("isolated containers depend on the rebuilt LOCachy tools", out.getvalue())
         # A host target that dies on the way still gets the rebuild it deferred.
         rebuilt = []
         self.built_host.write_text("host-current\n")
@@ -1169,6 +1181,7 @@ class LocalPackages(unittest.TestCase):
                 ("alpha", "state", "closed", "", ""), ("alpha", "repo", "a", "1", "2"),
                 ("beta", "state", "closed", "", ""), ("beta", "repo", "b", "1", "2"), ("gamma", "repo", "c", "1", "2")]
         left = [r for r in rows if r[1] == "state" or r[0] in ("beta", "gamma")]
+        before_containers = [r for r in rows if r[1] == "state" or r[0] in ("alpha", "beta", "gamma")]
         newer = [("host", "repo", "base", "2", "3")]
         network = {"owner": ":1.5", "State": 70, "Connectivity": 4, "Startup": False}
         self.patch("apply_target", lambda target, r: 0)
@@ -1180,7 +1193,7 @@ class LocalPackages(unittest.TestCase):
                 ("", newer, newer, "one more check follows"),
                 ("", offline, left, "this check failed: Could not resolve host: github.com"),
                 ("the network did not come back", None, left, "not checked once more: the network did not come back"),
-                (KeyboardInterrupt(), None, left, "not checked once more: stopped")):
+                (KeyboardInterrupt(), None, before_containers, "not checked once more: stopped")):
             with self.subTest(restored=restored, found=found):
                 self.source_commit.write_text(c1 + "\n")
                 Path(pkg.SOURCE_PENDING_FILE).write_text(c2 + "\n")
@@ -1191,7 +1204,9 @@ class LocalPackages(unittest.TestCase):
                     order.append("wait")
                     self.assertEqual((before, state_file), (network, pkg.UPDATE_STATE))
                     recorded, checked = pkg.read_plan(pkg.PLAN_FILE, validate=True)
-                    self.assertEqual((recorded, checked), (left, "2026-01-02 03:04"))  # when it was really checked
+                    # Host and locachy are already settled before waiting for the network
+                    # ahead of isolated container builds and the closing online check.
+                    self.assertEqual((recorded, checked), (before_containers, "2026-01-02 03:04"))
                     self.assertEqual(self.source_commit.read_text(), c2 + "\n")
                     if isinstance(restored, BaseException):
                         raise restored
@@ -1213,7 +1228,8 @@ class LocalPackages(unittest.TestCase):
                 self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
                 self.assertIn("the rest of the update is complete", output.getvalue())
                 self.assertIn(said, output.getvalue())
-                self.assertIn("===> not done: beta", output.getvalue())
+                want_not_done = "===> not done: alpha beta" if isinstance(restored, KeyboardInterrupt) else "===> not done: beta"
+                self.assertIn(want_not_done, output.getvalue())
 
     def test_github_source_and_recipe_update_and_trusted_signers(self):
         self.record()
@@ -1366,6 +1382,16 @@ class LocalPackages(unittest.TestCase):
         self.assertIn("already installed", settled.getvalue())
         self.assertEqual(pkg.source_state(), "ready")
         self.assertFalse(Path(pkg.SOURCE_UNBUILT_FILE).exists())
+
+        # An interrupted publishing journal without source-unbuilt still reports setup, not finalize.
+        work = Path(os.path.dirname(os.path.abspath(pkg.SRC))) / ".locachy-source-test"
+        (work / "new").mkdir(parents=True)
+        jpath = Path(pkg.SOURCE_PENDING_FILE + ".journal.json")
+        pkg.state.write_json(jpath, {"schema": 1, "source": os.path.abspath(pkg.SRC), "work": str(work),
+                                     "commit": c2, "tree": pkg.source_tree_digest(pkg.SRC), "phase": "publishing"})
+        self.assertEqual(pkg.source_state(), "setup")
+        jpath.unlink()
+        shutil.rmtree(work)
 
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pkg.cmd_source_update(["--now"]), 2)  # no options: one fixed job

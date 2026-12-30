@@ -29,8 +29,13 @@ import time
 
 sys.dont_write_bytecode = True
 # LOCachy's helper modules (locachy_*.py): beside this tool in the source tree
-# (make-root.sh runs it from there), else /usr/local/lib/locachy.
-sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+# (make-root.sh runs it from there), from SRC/link while source-unbuilt is
+# pending, else /usr/local/lib/locachy.
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),
+                            *(("/usr/local/src/locachy/link",)
+                              if os.path.exists("/usr/local/lib/locachy/source-unbuilt") and os.path.isdir("/usr/local/src/locachy/link")
+                              else ()),
+                            "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402

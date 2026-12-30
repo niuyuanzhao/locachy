@@ -267,24 +267,33 @@ def place_db_with_sig(source_db, target_db):
         place_file(sig_src, sig_dst)
 
 
-def published_mismatch(sync, config, record_path=RECORD):
-    """None when each repository database of config in sync is the one LOCachy
-    published (or nothing is recorded yet), else what differs. Fails closed if
-    the check errors."""
+def _published_mismatch_for(sync, repos, record_path=RECORD):
     try:
         data = locachy_config.read_json(record_path, locachy_config.RAISE_IF_MISSING)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
         return f"the record of published repository databases is unreadable ({e})"
+    for name in (repo + ".db" for repo in repos):
+        db = os.path.join(sync, name)
+        if os.path.isfile(db) and data.get(name) != locachy_config.sha256_file(db):
+            return f"{name} is not the database LOCachy published"
+    return None
+
+
+def published_mismatch(sync, config, record_path=RECORD):
+    """None when each repository database of config in sync is the one LOCachy
+    published (or nothing is recorded yet), else what differs. Fails closed if
+    the check errors."""
     try:
-        for name in (repo + ".db" for repo in repositories(config)):
-            db = os.path.join(sync, name)
-            if os.path.isfile(db) and data.get(name) != locachy_config.sha256_file(db):
-                return f"{name} is not the database LOCachy published"
+        return _published_mismatch_for(sync, repositories(config), record_path)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return f"the published repository databases cannot be checked ({e})"
-    return None
+
+
+def check(sync, repos, path=RECORD):
+    """Compatibility wrapper for earlier callers passing an explicit repo list."""
+    return _published_mismatch_for(sync, repos, path)
 
 
 def entries(db, tree):
@@ -430,8 +439,9 @@ def _fingerprints(directory):
 
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                  disable_sandbox_filesystem=False, repos=None,
-                 local_db=None, gpgdir=None, show_output=False):
+                 local_db=None, gpgdir=None, show_output=False, epoch_date=None):
     """Refresh private raw databases in a fresh staging directory, then merge."""
+    del epoch_date  # accepted for compatibility with earlier callers; no longer used
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
     target, local = os.path.join(dbpath, "sync"), os.path.join(dbpath, "local")

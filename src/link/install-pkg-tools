@@ -3,17 +3,27 @@
 # installing its hooks. Used by make.sh and the fresh-root bootstrap alike.
 # install_file preserves the inode and ctime of unchanged helpers.
 set -eu
-src=${1:?usage: install-pkg-tools SOURCE}
+all=0
+if [ "${1:-}" = --all ]; then
+    all=1
+    shift
+fi
+src=${1:?usage: install-pkg-tools [--all] SOURCE}
 . "$src/tools/base-library.sh"
 lib=/usr/local/lib/locachy
 install -d /etc/locachy
-# The modules before the tools that import them, and those that other modules
-# need first: cut short anywhere, what is there works together, and Apply
-# tries again. (The loop finds the first three unchanged again.)
-for module in "$src"/link/locachy_sys.py "$src"/link/locachy_config.py "$src"/link/locachy_stack.py \
-    "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
-    install_file 644 "$module" "$lib/${module##*/}"
-done
+# During a live source-first update (before make.sh --boot passes --all), leave
+# the installed shared modules untouched so older un-rebuilt tools stay matched
+# to their own libraries; the updater tools below load from SRC/link instead.
+if [ "$all" = 1 ] || [ "$src" != /usr/local/src/locachy ] || [ ! -e "$lib/source-unbuilt" ] || [ ! -e "$lib/locachy_sys.py" ]; then
+    # The modules before the tools that import them, and those that other modules
+    # need first: cut short anywhere, what is there works together, and Apply
+    # tries again. (The loop finds the first three unchanged again.)
+    for module in "$src"/link/locachy_sys.py "$src"/link/locachy_config.py "$src"/link/locachy_stack.py \
+        "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
+        install_file 644 "$module" "$lib/${module##*/}"
+    done
+fi
 # The key locachy_board.py offers a person, beside it; one that is offered no more goes.
 install -d "$lib/board-keys"
 for key in "$lib"/board-keys/*.rsa.pub "$src"/link/board-keys/*.rsa.pub; do

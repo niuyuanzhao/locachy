@@ -1273,9 +1273,10 @@ class UpdateTransaction(unittest.TestCase):
             ["pacman", "-Su", "--noconfirm", *OWN],
             [pkg.BUILD_TOOL, "-i", "-r", "bad-aur"],
             [pkg.BUILD_TOOL, "-i", "-r", "good-aur"],
-            ["/usr/local/bin/locachy-app", "build", "alpha"],
-            # LOCachy's programs: built once, after every transaction of the Apply.
+            # LOCachy's programs and scripts rebuild once against the final host
+            # before isolated containers build with the updated locachy-app.
             "make.sh",
+            ["/usr/local/bin/locachy-app", "build", "alpha"],
             *END,
         ])
         self.assertIn("===> host: done", out)
@@ -2290,8 +2291,9 @@ class ContainerParallelApply(unittest.TestCase):
         barrier = threading.Barrier(2, timeout=5)
         lock = threading.Lock()
         active = 0
-        completed_isolated = set()
+        completed_hosts = set()
         host_observations = []
+        iso_observations = []
 
         def fake_run(cmd, **kwargs):
             nonlocal active
@@ -2300,27 +2302,27 @@ class ContainerParallelApply(unittest.TestCase):
             with lock:
                 active += 1
                 cur = active
-                iso_done = set(completed_isolated)
+                hosts_done = set(completed_hosts)
             try:
                 if name in ("alpha", "beta"):
                     barrier.wait()
+                    with lock:
+                        iso_observations.append((name, hosts_done))
                 else:
-                    # host="1" target must see no concurrent build and all isolated builds finished.
-                    host_observations.append((name, cur, iso_done))
+                    # host="1" targets stay serialized and finish before rebuild/isolated containers.
+                    host_observations.append((name, cur))
                 return subprocess.CompletedProcess(cmd, 0)
             finally:
                 with lock:
-                    if name in ("alpha", "beta"):
-                        completed_isolated.add(name)
+                    if name in ("host1", "host2"):
+                        completed_hosts.add(name)
                     active -= 1
 
         status, out, saved = self.run_apply(rows, fake_run, env={"LOCACHY_CONTAINER_WORKERS": "4"})
         self.assertEqual(status, 0, out)
         self.assertEqual(len(saved), 2)
-        self.assertEqual(host_observations, [
-            ("host1", 1, {"alpha", "beta"}),
-            ("host2", 1, {"alpha", "beta"}),
-        ])
+        self.assertEqual(host_observations, [("host1", 1), ("host2", 1)])
+        self.assertEqual(dict(iso_observations), {"alpha": {"host1", "host2"}, "beta": {"host1", "host2"}})
 
     def test_providers_needed_propagates_through_build_batch_and_prepare(self):
         """Exit 4 (PROVIDERS_NEEDED) from parallel local, serial local retry, or

@@ -134,9 +134,9 @@ def route_domain(jobs, request, *, path=DOMAIN_LOCK, lock=True, force_inline=Fal
 
 
 file_hash = locachy_config.sha256_file
-
-
 host_hash = lsys.host_hash
+sync_directory = lsys.sync_directory
+record_published = locachy_stack.record
 
 
 KEYS_REFUSED = 3
@@ -303,6 +303,12 @@ tree_hash = partial(locachy_upstream.tree_digest, format="transaction", error=Tr
 write_json = partial(locachy_config.write_json_record, locked=False, indent=None, parent_mode=0o700)
 read_transaction_record = partial(locachy_config.read_json_record, expect_dict=True,
                                   policy=locachy_config.RecordPolicy(MAX_RECORD_BYTES))
+
+
+def read_json(path, *, dirfd=None, owner=None):
+    """Compatibility wrapper for earlier transaction-record readers."""
+    policy = locachy_config.RecordPolicy(MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0)
+    return read_transaction_record(path, dir_fd=dirfd, policy=policy)
 
 
 def read_plan(path):
@@ -1570,7 +1576,7 @@ def _missing_pkg_deps(built_dir, names, extra=()):
     import locachy_aur
     built = package_outputs([built_dir], newest=True, strict=False)
     available = package_outputs([*extra, built_dir], newest=True, strict=False)
-    needed = _built_closure(built, names)
+    needed = _built_closure(built, names) if names else set(built)
     missing = []
     for _, info in (entry for name, entry in built.items() if name in needed):
         for dep in info.get("depend", ()):
@@ -1859,6 +1865,12 @@ def _check_coinstall_deps(root):
 
 
 def _cli(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Compatibility for earlier locachy-build invocations: `missing-pkg-deps BUILT_DIR [EXTRA_DIR...]`.
+    if (raw_argv[:1] == ["missing-pkg-deps"] and "--extra" not in raw_argv and "--" not in raw_argv
+            and len(raw_argv) >= 2 and (len(raw_argv) == 2 or all(os.path.isdir(a) for a in raw_argv[2:]))):
+        return lsys.run_cli("locachy-build", _missing_pkg_deps, raw_argv[1], (), raw_argv[2:],
+                            exc_types=(OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError))
     parser = argparse.ArgumentParser(prog="locachy_transaction.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
     kind = ("kind", {"choices": ("local", "aur")})
@@ -1899,11 +1911,12 @@ def _cli(argv=None):
         "local-deps": (_local_deps, "root", ("names", {"nargs": "*"})),
         "check-coinstall-deps": (_check_coinstall_deps, "root"),
         "check-pkg-elfs": (_check_pkg_elfs, "root", "pkg", ("builds_json", {"nargs": "?"})),
+        "check-aur-elfs": (_check_pkg_elfs, "root", "pkg", ("builds_json", {"nargs": "?"})),
     }
     specs = {name: dict(func=func, args=tuple((field,) if isinstance(field, str) else field for field in fields))
              for name, (func, *fields) in commands.items()}
     lsys.add_subcommands(sub, specs)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     values = (getattr(args, flags[0].lstrip("-").replace("-", "_")) for flags in specs[args.cmd]["args"])
     return lsys.run_cli("locachy-build", args.func, *values,
                         exc_types=(OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError))

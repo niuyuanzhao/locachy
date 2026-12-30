@@ -21,7 +21,12 @@ import tempfile
 
 sys.dont_write_bytecode = True
 _HERE = Path(__file__).resolve().parent
-sys.path[:0] = [d for d in (str(_HERE), "/usr/local/lib/locachy") if d not in sys.path]
+sys.path[:0] = [d for d in (str(_HERE),
+                            *(("/usr/local/src/locachy/link",)
+                              if os.path.exists("/usr/local/lib/locachy/source-unbuilt") and os.path.isdir("/usr/local/src/locachy/link")
+                              else ()),
+                            "/usr/local/lib/locachy")
+                if d not in sys.path]
 import locachy_config as cfg  # noqa: E402
 import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402

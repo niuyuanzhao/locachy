@@ -595,8 +595,8 @@ for script in "$src"/link/*; do
     fi
 done
 # The Python modules, and the package, input method and kernel module hooks with their scripts. Before the programs:
-# the new modules take the last release's calls, the old ones not this release's.
-sh "$src/link/install-pkg-tools" "$src"
+# --all replaces the installed shared modules alongside the rebuilt scripts below.
+sh "$src/link/install-pkg-tools" --all "$src"
 # Scripts installed into $lib (same basename) and /usr/local/bin (same basename).
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \

@@ -244,7 +244,7 @@ Apply 结束时，先按本机已知的结果记下做完了什么、还剩什�
   locachy-pkg source-update
   ```
 
-该操作作为固定系统任务 `locachy-source` 运行（持有 `/run/locachy/pkg.lock`），只拉取 `update_repo` 的 `update_branch`（配置了 `trusted-signers` 时照常校验签名），复用与正常应用相同的源码发布日志原子更新 `/usr/local/src/locachy`，并运行 `install-pkg-tools` 与 `declare-packages`，不碰 pacman 数据库、本地配方、AUR、宿主包或容器。原有旧计划会被 `plan_inputs()` 自动作废，`source-unbuilt` 保持到下次按 `c` 检查、`a` 应用更新宿主并重编程序为止。
+该操作作为固定系统任务 `locachy-source` 运行（持有 `/run/locachy/pkg.lock`），只拉取 `update_repo` 的 `update_branch`（配置了 `trusted-signers` 时照常校验签名），复用与正常应用相同的源码发布日志原子更新 `/usr/local/src/locachy`，并运行 `install-pkg-tools` 与 `declare-packages`，不碰 pacman 数据库、本地配方、AUR、宿主包或容器。在 `source-unbuilt` 尚未完成重建前，`install-pkg-tools` 不覆写 `/usr/local/lib/locachy/` 下旧程序正在使用的共享模块，新版更新工具直接从 `/usr/local/src/locachy/link/` 加载自身配套模块；下一次应用更新时，`make.sh --boot` 会在隔离容器构建之前一次性把共享模块、脚本与程序全部换齐。原有旧计划会被 `plan_inputs()` 自动作废，`source-unbuilt` 保持到下次按 `c` 检查、`a` 应用更新宿主并重编程序为止。
 
 如果更早期的旧更新器还没有 `source-update`，或更新器本身已损坏无法执行，可在终端里用 `sudo` 以 root 身份热替换脚本，不必重装或重启：
 
