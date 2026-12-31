@@ -476,6 +476,8 @@ run init-apps "$out/init-apps"
 # Process 1 replacing itself: the sealed re-exec record, the update state file and blockers.
 build init-reexec -DAPP_CONF="\"$out/init-reexec-fixtures/no-containers\"" "$src/tools/test-init-reexec.c" "$src/init/apps.c"
 run init-reexec "$out/init-reexec" "$out/init-reexec-fixtures"
+build compute-activity "$src/tools/test-compute-activity.c"
+run compute-activity "$out/compute-activity" "$out/compute-activity-fixtures"
 # Which running programs use replaced files (a fake /proc; the fixture is not on tmpfs).
 build stale "$src/tools/test-stale.c"
 run stale "$out/stale" "$out/stale-fixtures"

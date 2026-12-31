@@ -73,6 +73,7 @@ static char root[1024], tablet_state_path[1200], iio_dir[1200], runtime_dir[1200
 #define TABLET_STATE_TEST_ALLOW 1
 #define IIO_DEVICES_DIR iio_dir
 #define MONITOR_RUNTIME_DIR runtime_dir
+#define COMPUTE_CGROUP_ROOT "no-compute"
 #define base_input_event_each fixture_event_each
 #define base_write_file fixture_write_file
 #define open fixture_open

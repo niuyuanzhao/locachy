@@ -195,15 +195,24 @@ pacman 正在运行（持有数据库锁）或有构建正在进行时，对应�
   这些一结束就立即换上。
 - **新内核**，或者某个不能在你使用时重启的服务有了变化，就需要重启整个系统。两条消息总线就属于这种服务
   （重启其中一条会断开所有程序的连接）；rc.conf 用 `live_restart_session_bus="0"` 和
-  `live_restart_system_bus="0"` 标明它们。系统重启会等到你打开的东西都关掉：程序和容器、SSH 会话、
-  计算环境、系统任务。扩展显示程序本身（`extdisplay` / `extdisplay --send`）不阻塞这次空闲重启，
+  `live_restart_system_bus="0"` 标明它们。系统会等打开的程序和应用容器关闭、宿主机上的 SSH 会话退出、
+  计算环境不再忙碌（见下文）、系统任务结束，再重启。扩展显示程序本身（`extdisplay` / `extdisplay --send`）不会推迟这次重启，
   因此只跑着连接程序的机器在空闲时仍会自动切入新内核。然后直接切到新内核（kexec：快速切换，不经过固件）；
   如果下面的设置要求完整重启、kexec 会让磁盘无法自动解锁（用自己的安全启动密钥并把 TPM 绑定到 PCR 11 时）、
   启动镜像里带有设备树（kexec 不会换掉它，见 [ARCHITECTURES.zh.md](ARCHITECTURES.zh.md)），或者 kexec 失败，
   就经过固件完整重启。在此之前，正在运行的内核照常工作，包括它的模块。
 - **你的程序**如果还在用旧文件，不会被关掉：下次启动时就用上新版本，在那之前会列出它们的名字。
 
-为了让更新生效，不会停止或强行结束任何东西。
+空闲的 systemd 计算容器不会推迟重启。判断时，容器里不能有 SSH 会话、退出登录后仍在运行的后台会话、
+`user@*.service/init.scope` 以外的用户服务、本地维护终端、仍打开的 GPU 或计算加速器文件描述符，
+也不能有客体通过 `systemd-inhibit` 为 `shutdown` 持有的 `block` 或 `block-weak` 锁。只阻止 `sleep` 的锁不影响重启。
+如果 systemd 容器仍在忙碌，或有非 systemd 容器、微型虚拟机仍在运行，系统就会继续等待。
+`/run/locachy/update-state` 中的 `blockers=` 一行会写明正在等什么。对于 systemd 容器，还会附上活动摘要，例如
+`compute:env-NAME (1 SSH; GPU active)` 或 `compute:env-NAME (4 detached)`。进程 1 通过内核的
+`inotify` 监听 cgroup 和客体的 `/run/systemd/inhibit`；如果容器里仍有进程打开 GPU 设备，但没有其他任务活动，
+也会监听设备关闭的事件。收到通知后会重新判断。见[如何判断计算环境是否空闲](COMPUTE.zh.md#如何判断计算环境是否空闲)。
+
+系统不会为了等到空闲而停止或强行结束正在运行的任务。
 
 如果系统是用另一个启动映像启动的，而不是已安装的那个，比如你在固件菜单里选了 `LOCachy (Previous)`
 （见 [EFI.zh.md](EFI.zh.md)），它就一直用这个映像运行：不会自己切到新内核，也不会自己换上新的进程 1，

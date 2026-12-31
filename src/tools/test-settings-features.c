@@ -1352,6 +1352,20 @@ int main(void)
         assert(strstr(line, "train1") && strstr(line, "RUNNING") && !strstr(line, "connection") &&
                strstr(line, "pid 4242 since 2026-11-29T10:00:00Z") && strstr(line, "dev=/dev/net/tun:/dev/net/tun"));
         assert(strstr(mctx.info[2], "1/1 envs"));
+
+        /* Column 13 carries structured activity summary when reported. */
+        compute_parse_status_tsv(
+            "meta\tservice_enabled\t1\nmeta\tdaemon_running\t1\nmeta\tport\t27184\n"
+            "env\ttrain1\tpytorch-cu12\t1\tnone\t\t\t16G\t\t/root\t1\t4242\t2026-11-29T10:00:00Z\t"
+            "1 SSH; GPU active\t/dev/net/tun:/dev/net/tun\t1\t\t/sbin/init\n");
+        assert(strcmp(compute_snap.envs[0].activity, "1 SSH; GPU active") == 0);
+        compute_mgr_rebuild(&mctx);
+        compute_mgr_format(0, line, sizeof line, &mctx);
+        assert(strstr(line, "RUNNING (1 SSH; GPU active)"));
+        compute_mgr_format(mgr_env, line, sizeof line, &mctx);
+        assert(strstr(line, "RUNNING (1 SSH; GPU active)") && strstr(line, "pid 4242 since 2026-11-29T10:00:00Z"));
+        fake_compute_status = status_running;
+        load_compute_status();
     }
 
     /* s on a running env asks first, then env stop. */

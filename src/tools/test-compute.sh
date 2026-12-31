@@ -817,6 +817,35 @@ def t_podman_client_cgroup(mod, fixture):
               for rel in ("service", "vm-x", "env-x/podman"))
           and sorted(p.name for p in served.iterdir()) == ["podman"], repr(replies))
 
+    # Control socket "activity" op delegates to locachy-config compute activity and parses TSV cleanly.
+    fake_cfg = fixture / "fake-locachy-config"
+    fake_cfg.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = compute ] && [ \"$2\" = activity ]; then\n"
+        "  printf 'env-train\\t1\\t1\\t1\\t1\\t1\\t2\\t0\\t0\\t1\\t0\\t0\\t0\\t1 SSH; 2 detached; GPU active\\n'\n"
+        "  printf 'env-idle\\t1\\t1\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\tidle\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    fake_cfg.chmod(0o755)
+    with patch.dict(os.environ, LOCACHY_CONFIG_TOOL=str(fake_cfg)):
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with ours:
+            ours.send(json.dumps({"op": "activity"}).encode())
+            mod._control_listen(None, theirs)
+            act_reply = json.loads(ours.recv(65536))
+    entries = act_reply.get("entries") if isinstance(act_reply, dict) else {}
+    check("compute activity: control socket returns parsed activity entries from locachy-config",
+          act_reply.get("ok") is True and isinstance(entries, dict)
+          and entries.get("env-train", {}).get("busy") is True
+          and entries.get("env-train", {}).get("gpu_active") is True
+          and entries.get("env-train", {}).get("summary") == "1 SSH; 2 detached; GPU active"
+          and entries.get("env-idle", {}).get("busy") is False
+          and entries.get("env-idle", {}).get("summary") == "idle",
+          repr(act_reply))
+
 
 def t_store_paths(ra, op, compute, renv, root_cli):
     """Real root in the operator's store: images/ and envs/ belong to uid 1000, so

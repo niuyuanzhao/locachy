@@ -6,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "compute-activity.h"
 #include "config.h"
 #include "monitor-profile.h"
 
@@ -28,13 +30,29 @@
 #ifndef CONFIG_DRM_SYSFS
 #define CONFIG_DRM_SYSFS "/sys/class/drm"
 #endif
+#ifndef CONFIG_COMPUTE_CGROUP
+#define CONFIG_COMPUTE_CGROUP COMPUTE_CGROUP_DEFAULT
+#endif
+#ifndef CONFIG_PROC_ROOT
+#define CONFIG_PROC_ROOT "/proc"
+#endif
+#ifndef CONFIG_DEV_ROOT
+#define CONFIG_DEV_ROOT "/dev"
+#endif
+#ifndef CONFIG_CDI_ETC
+#define CONFIG_CDI_ETC "/etc/cdi"
+#endif
+#ifndef CONFIG_CDI_RUN
+#define CONFIG_CDI_RUN "/var/run/cdi"
+#endif
 
 static int usage(void)
 {
     fprintf(stderr, "usage: locachy-config rc (set NAME VALUE | unset NAME) ...\n"
                     "       locachy-config rc get [--default VALUE] NAME...\n"
                     "       locachy-config container NAME (set NAME VALUE | unset NAME) ...\n"
-                    "       locachy-config monitor panel [CONNECTOR]\n");
+                    "       locachy-config monitor panel [CONNECTOR]\n"
+                    "       locachy-config compute activity [ENTRY]\n");
     return 2;
 }
 
@@ -127,6 +145,48 @@ static int monitor_panel_cmd(int argc, char **argv)
     return 0;
 }
 
+/* compute activity [ENTRY]: TSV rows from base/compute-activity.c for every
+ * env-* / vm-* directory under CONFIG_COMPUTE_CGROUP (or one named ENTRY). */
+static void print_compute_activity(const struct compute_probe_paths *paths, const char *entry)
+{
+    struct compute_activity act;
+    if (compute_activity_probe(paths, entry, &act) < 0) return;
+    char summary[96];
+    compute_activity_summary(&act, 0, summary, sizeof summary);
+    printf("%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n",
+           entry, act.populated, act.structured, act.busy_restart, act.busy_sleep,
+           act.ssh_sessions, act.detached, act.user_services, act.local_exec,
+           act.gpu_procs, act.gpu_unreadable, act.inhibit_shutdown, act.inhibit_sleep, summary);
+}
+
+static int compute_activity_cmd(int argc, char **argv)
+{
+    if (argc > 1) return usage();
+    const struct compute_probe_paths paths = {
+        .cgroup_root = CONFIG_COMPUTE_CGROUP,
+        .proc_root = CONFIG_PROC_ROOT,
+        .dev_root = CONFIG_DEV_ROOT,
+        .cdi_dirs = { CONFIG_CDI_ETC, CONFIG_CDI_RUN },
+    };
+    if (argc == 1) {
+        if (!compute_env_entry(argv[0])) {
+            fprintf(stderr, "locachy-config: invalid compute entry: %s\n", argv[0]);
+            return 2;
+        }
+        print_compute_activity(&paths, argv[0]);
+    } else {
+        DIR *d = opendir(paths.cgroup_root);
+        for (struct dirent *e; d && (e = readdir(d)) != NULL;)
+            if (compute_env_entry(e->d_name)) print_compute_activity(&paths, e->d_name);
+        if (d) closedir(d);
+    }
+    if (fflush(stdout) != 0) {
+        perror("locachy-config");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *path = NULL;
@@ -137,6 +197,9 @@ int main(int argc, char **argv)
     }
     if (argc >= 3 && !strcmp(argv[1], "monitor") && !strcmp(argv[2], "panel")) {
         return monitor_panel_cmd(argc - 3, argv + 3);
+    }
+    if (argc >= 3 && !strcmp(argv[1], "compute") && !strcmp(argv[2], "activity")) {
+        return compute_activity_cmd(argc - 3, argv + 3);
     }
     if (argc < 4 || !strcmp(argv[1], "--help")) return usage();
     if (!strcmp(argv[1], "rc")) {

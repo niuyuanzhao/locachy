@@ -282,10 +282,11 @@ looks for what still runs from files the update replaced, and acts on it:
   work, needs a system restart. The two message buses are such services
   (restarting one cuts every program's connection); rc.conf declares them
   with `live_restart_session_bus="0"` and `live_restart_system_bus="0"`. The
-  restart waits until nothing of yours is open: programs and containers, SSH
-  sessions, compute environments, system jobs. Extended display (`extdisplay` /
-  `extdisplay --send`) does not block this idle restart, so a machine serving
-  only as a display or remote screen link still restarts on its own once idle.
+  restart waits for open programs and app containers, host SSH sessions, active
+  compute environments (see below), and system jobs. Extended display
+  (`extdisplay` / `extdisplay --send`) does not block this idle restart, so a
+  machine serving only as a display or remote screen link still restarts on its
+  own once idle.
   Then it switches to the new kernel directly (kexec: a fast switch, without the
   firmware), or restarts fully through the firmware when the setting below asks
   for that, when kexec could not keep the disk's automatic unlock (the TPM sealed
@@ -296,7 +297,22 @@ looks for what still runs from files the update replaced, and acts on it:
 - **Your programs** still on old files are not closed: they use the new
   version from their next start, and are named until then.
 
-Nothing is stopped or killed to make an update take effect.
+An idle systemd compute container does not hold back a restart. It is idle for
+this purpose when it has no SSH sessions, detached background sessions, user
+services outside `user@*.service/init.scope`, local maintenance shells, open
+GPU or accelerator file descriptors, or guest `systemd-inhibit` `block` or
+`block-weak` locks for `shutdown`. A lock for `sleep` alone does not delay a
+restart. Active systemd containers, containers running without the systemd
+cgroup layout, and running micro-VMs do hold it back. The `blockers=` line in
+`/run/locachy/update-state` identifies what the system is waiting for. For a
+systemd container it includes the activity summary, for example
+`compute:env-NAME (1 SSH; GPU active)` or `compute:env-NAME (4 detached)`.
+Process 1 rechecks on kernel `inotify` events from cgroups and the guest's
+`/run/systemd/inhibit`, or on GPU device closes when a device is open but no
+other workload is detected. See
+[Activity and idle detection](COMPUTE.md#activity-and-idle-detection).
+
+No running work is stopped or killed to make the system idle.
 
 A system that was started from another boot image than the installed one, for
 example from `LOCachy (Previous)` in the firmware's menu ([EFI.md](EFI.md)), stays

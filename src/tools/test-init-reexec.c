@@ -25,6 +25,9 @@
 static char state_path[4096], mark_path[4096];
 #define CGROUP "cg"
 #define PROC_ROOT "proc"
+#define COMPUTE_DEV_ROOT "dev"
+#define COMPUTE_CDI_ETC "cdi-etc"
+#define COMPUTE_CDI_RUN "cdi-run"
 #define UPDATE_STATE state_path
 #define KERNEL_SWAP_MARK mark_path
 #define LOCACHY_BOOT_TARGET "boot-target"
@@ -540,6 +543,21 @@ static void blockers_test(void)
     static const char *const dirs[] = {
         CGROUP, CGROUP SSH_PARENT, CGROUP SSH_SESSIONS, CGROUP COMPUTE_PARENT, CGROUP COMPUTE_PARENT "/env-a",
         CGROUP COMPUTE_PARENT "/env-b", CGROUP COMPUTE_PARENT "/vm-c", CGROUP COMPUTE_PARENT "/other",
+        CGROUP COMPUTE_PARENT "/env-idle", CGROUP COMPUTE_PARENT "/env-idle/podman",
+        CGROUP COMPUTE_PARENT "/env-idle/podman/launcher",
+        CGROUP COMPUTE_PARENT "/env-idle/podman/libpod-1",
+        CGROUP COMPUTE_PARENT "/env-idle/podman/libpod-1/init.scope",
+        CGROUP COMPUTE_PARENT "/env-idle/podman/libpod-1/system.slice",
+        CGROUP COMPUTE_PARENT "/env-idle/podman/libpod-1/user.slice",
+        CGROUP COMPUTE_PARENT "/env-active", CGROUP COMPUTE_PARENT "/env-active/podman",
+        CGROUP COMPUTE_PARENT "/env-active/podman/launcher",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/init.scope",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/system.slice",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/user-1000.slice",
+        CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope",
+        PROC_ROOT, PROC_ROOT "/9101", PROC_ROOT "/9102", PROC_ROOT "/9102/fd",
         JOBS_CGROUP, JOBS_CGROUP "/job-7", JOBS_DIR,
     };
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) mkdir(dirs[i], 0755);
@@ -548,12 +566,37 @@ static void blockers_test(void)
     put(CGROUP COMPUTE_PARENT "/env-b/cgroup.events", "populated 0\nfrozen 0\n");
     put(CGROUP COMPUTE_PARENT "/vm-c/cgroup.events", "populated 1\nfrozen 0\n");
     put(CGROUP COMPUTE_PARENT "/other/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-idle/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-idle/podman/libpod-1/user.slice/cgroup.events", "populated 0\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-active/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/user-1000.slice/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope/cgroup.events", "populated 1\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-active/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope/cgroup.procs", "9101\n9102\n");
+    put(PROC_ROOT "/9101/comm", "sshd-session\n");
+    put(PROC_ROOT "/9102/comm", "python3\n");
+    (void)symlink("/dev/dri/renderD128", PROC_ROOT "/9102/fd/3");
     put(JOBS_CGROUP "/job-7/cgroup.events", "populated 1\nfrozen 0\n");
     update_blockers(&b, 1);
     CHECK(strstr(b.text, "job:") && strstr(b.text, "program:term") && strstr(b.text, "ssh:sessions") &&
-          strstr(b.text, "compute:env-a") && strstr(b.text, "compute:vm-c"));
-    CHECK(!strstr(b.text, "env-b") && !strstr(b.text, "other") && !strstr(b.text, "labwc") &&
-          !strstr(b.text, "home") && !strstr(b.text, "extdisplay"));
+          strstr(b.text, "compute:env-a") && strstr(b.text, "compute:vm-c") &&
+          strstr(b.text, "compute:env-active (1 SSH; GPU active)"));
+    CHECK(!strstr(b.text, "env-b") && !strstr(b.text, "env-idle") && !strstr(b.text, "other") &&
+          !strstr(b.text, "labwc") && !strstr(b.text, "home") && !strstr(b.text, "extdisplay"));
+    /* Active compute blocker formats cleanly into human words without splitting on ';'. */
+    upd.state = UPDATE_WAITING_RESTART;
+    snprintf(upd.restart_why, sizeof upd.restart_why, "kernel");
+    update_publish(&b);
+    struct update_state parsed;
+    char rendered[1200];
+    CHECK(base_update_state(UPDATE_STATE, &parsed) == 1 && parsed.nblockers == b.n);
+    base_update_line(&parsed, rendered, sizeof rendered);
+    CHECK(strstr(rendered, "compute environment env-active (1 SSH; GPU active)") != NULL);
+    upd.state = UPDATE_IDLE;
+    upd.restart_why[0] = '\0';
+    unlink(PROC_ROOT "/9102/fd/3");
+    put(CGROUP COMPUTE_PARENT "/env-active/cgroup.events", "populated 0\nfrozen 0\n");
+    put(CGROUP COMPUTE_PARENT "/env-idle/cgroup.events", "populated 0\nfrozen 0\n");
     display_holds = 0;
     tasks[4].depth = 0;
     put(JOBS_CGROUP "/job-7/cgroup.events", "populated 0\nfrozen 0\n");

@@ -93,6 +93,7 @@
 #include "osk.h"
 #include "reexec.h"
 #include "config.h"
+#include "compute-activity.h"
 #include "control-center.h" /* KEEP_AWAKE_STATE */
 #include "stale.h"        /* LOCACHY_BOOT_TARGET */
 #include "update-state.h" /* UPDATE_STATE_FILE, enum update_step */
@@ -139,6 +140,21 @@
 #define SSH_PARENT "/locachy-tailnet-ssh"
 #define SSH_SESSIONS SSH_PARENT "/sessions"
 #define COMPUTE_PARENT "/locachy-compute"
+#ifndef COMPUTE_CGROUP_ROOT
+#define COMPUTE_CGROUP_ROOT CGROUP COMPUTE_PARENT
+#endif
+#ifndef COMPUTE_PROC_ROOT
+#define COMPUTE_PROC_ROOT PROC_ROOT
+#endif
+#ifndef COMPUTE_DEV_ROOT
+#define COMPUTE_DEV_ROOT "/dev"
+#endif
+#ifndef COMPUTE_CDI_ETC
+#define COMPUTE_CDI_ETC "/etc/cdi"
+#endif
+#ifndef COMPUTE_CDI_RUN
+#define COMPUTE_CDI_RUN "/var/run/cdi"
+#endif
 #define MIB (1024.0 * 1024.0)
 
 struct frame {
@@ -5606,6 +5622,46 @@ static void power_accept(void)
     close(fd);
 }
 
+static struct compute_probe_paths compute_paths(void)
+{
+    return (struct compute_probe_paths){
+        .cgroup_root = COMPUTE_CGROUP_ROOT,
+        .proc_root = COMPUTE_PROC_ROOT,
+        .dev_root = COMPUTE_DEV_ROOT,
+        .cdi_dirs = { COMPUTE_CDI_ETC, COMPUTE_CDI_RUN },
+    };
+}
+
+static int compute_sleep_inhibited(char *who, size_t size)
+{
+    const struct compute_probe_paths p = compute_paths();
+    DIR *d = opendir(p.cgroup_root);
+    if (!d) return 0;
+    int busy = 0;
+    for (struct dirent *e; !busy && (e = readdir(d)) != NULL;) {
+        struct compute_activity act;
+        if (!compute_env_entry(e->d_name) || compute_activity_probe(&p, e->d_name, &act) < 0 || !act.busy_sleep)
+            continue;
+        busy = 1;
+        if (who && size) {
+            char detail[96];
+            compute_activity_summary(&act, 1, detail, sizeof detail);
+            if (act.structured && detail[0]) snprintf(who, size, "%s (%s)", e->d_name, detail);
+            else base_copy_z(who, size, e->d_name);
+        }
+    }
+    closedir(d);
+    return busy;
+}
+
+static const char *sleep_inhibited_why(char *who, size_t size)
+{
+    if (who && size) who[0] = '\0';
+    if (apps_sleep_inhibited()) return "inhibited by active session";
+    if (compute_sleep_inhibited(who, size)) return "inhibited by active compute environment";
+    return NULL;
+}
+
 static void power_command(int i)
 {
     enum { SUBSCRIBE, SCAN, HOLD, VIEW_HOLD, ACTIVE, IDLE, STATUS, SUSPEND, RESTART, OFF };
@@ -5652,7 +5708,7 @@ static void power_command(int i)
         char states[64];
         int can_sleep = base_read_line("/sys/power/state", states, sizeof states) >= 0 && token_in_list(states, "mem");
         snprintf(reply, sizeof reply, "ok locked=%d jobs=%d sleep_inhibited=%d can_sleep=%d", !!locked,
-                 jobs_running_cgroups_at(JOBS_CGROUP, -1, NULL) != 0, !!apps_sleep_inhibited(), can_sleep);
+                 jobs_running_cgroups_at(JOBS_CGROUP, -1, NULL) != 0, !!sleep_inhibited_why(NULL, 0), can_sleep);
     } else if (action == SUSPEND) {
         char why[64];
         if (request_sleep("power.sock", why, sizeof why) < 0) snprintf(reply, sizeof reply, "error %s", why);
@@ -5827,7 +5883,9 @@ static int pending_sleep_step(double now, enum pending_sleep_kind request)
     pending_lock_deadline = -1;
     if (shutdown_how >= 0) { say("init: sleep cancelled: shutdown in progress"); return 1; }
     if (kind == SLEEP_REQUEST) {
-        if (apps_sleep_inhibited()) say("init: sleep cancelled: inhibited by active session");
+        char who[160];
+        const char *inhibit = sleep_inhibited_why(who, sizeof who);
+        if (inhibit) say("init: sleep cancelled: %s%s%s", inhibit, who[0] ? ": " : "", who);
         else suspend(0);
         return 1;
     }
@@ -5841,10 +5899,13 @@ static int pending_sleep_step(double now, enum pending_sleep_kind request)
         return 1;
     }
     if (!switch_active(pfd, npfd, SW_LID) || tablet_derive(&tablet).ignore_lid_now || docked()) return 1;
-    /* A session that keeps the machine awake (apps.c) holds a closed lid's
-     * sleep, not its lock: looked at again, as the session may end. */
-    if (apps_sleep_inhibited()) {
-        say("init: the lid is closed; a session keeps the machine awake%s", locked ? " (it is locked)" : "");
+    /* A session or active compute workload holds a closed lid's sleep, not its
+     * lock: looked at again, as the session or workload may end. */
+    char who[160];
+    const char *inhibit = sleep_inhibited_why(who, sizeof who);
+    if (inhibit) {
+        say("init: the lid is closed; %s%s%s keeps the machine awake%s", inhibit,
+            who[0] ? ": " : "", who, locked ? " (it is locked)" : "");
         lid_check_at = base_monotonic_ms() + 5000;
         return 1;
     }
@@ -5868,9 +5929,11 @@ static int pending_sleep_step(double now, enum pending_sleep_kind request)
 
 static int request_sleep(const char *who, char *err, size_t err_size)
 {
+    char detail[160];
+    const char *inhibit = sleep_inhibited_why(detail, sizeof detail);
     const char *why = shutdown_how >= 0 ? "shutdown in progress" :
                       pending_sleep != SLEEP_NONE ? "sleep already in progress" :
-                      apps_sleep_inhibited() ? "inhibited by active session" : NULL;
+                      inhibit ? inhibit : NULL;
     if (why) {
         snprintf(err, err_size, "%s", why);
         return -1;
@@ -5899,7 +5962,7 @@ static void lid_changed(int edge)
      * latch any idle lock due on the live link before tearing extdisplay down. */
     double now = base_monotonic_ms();
     int is_docked = docked();
-    int stopping = edge || (!is_docked && now >= lid_holdoff_until && !apps_sleep_inhibited());
+    int stopping = edge || (!is_docked && now >= lid_holdoff_until && !sleep_inhibited_why(NULL, 0));
     if (stopping) latch_lock_due();
     /* The program that sends the view goes on; another computer's picture that it shows here ends all the same. */
     const int keep_view = stopping && view.client >= 0;
@@ -6511,14 +6574,6 @@ static void swaps_read(char *disk, size_t size)
 #define UPDATE_REEXEC_GAP_MS 10000 /* between two replacements of process 1 */
 #define UPDATE_SCAN_MS 30000       /* a file system that does not answer stalls the scan */
 
-/* Under the compute parent, the person's environments are env-NAME and
- * vm-NAME; anything else there is compute's own infrastructure (its
- * container runtime clients, its service), never waited for. */
-static int compute_env(const char *name)
-{
-    return !strncmp(name, "env-", 4) || !strncmp(name, "vm-", 3);
-}
-
 /* What a process running replaced files is, by its cgroup: KEY is the first
  * component ("/svc-NAME", "/pN", "/app_NAME"), the second too under the SSH
  * and compute parents. Anything else (process 1's own cgroup included) is
@@ -6782,7 +6837,7 @@ static void update_scan_done(int ok, const char *status, double now)
                  * start the autostart environments a person has stopped. */
                 name = key + sizeof COMPUTE_PARENT;
                 if (!strcmp(name, "service")) name = "compute";
-                else if (!compute_env(name)) continue;
+                else if (!compute_env_entry(name)) continue;
             } else {
                 int at = 0;
                 for (struct frame *f; !name && (f = frame_next(&at));)
@@ -6824,14 +6879,20 @@ static void blocker(void *ctx, const char *kind, const char *name)
 /* Visit compute's user environments for blocker sampling or event watches. */
 static void compute_cgroups(struct blockers *blockers, int watch)
 {
-    DIR *d = opendir(CGROUP COMPUTE_PARENT);
+    const struct compute_probe_paths p = compute_paths();
+    DIR *d = opendir(p.cgroup_root);
     for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
-        if (!compute_env(e->d_name)) continue;
-        char events[sizeof CGROUP COMPUTE_PARENT + NAME_MAX + 16];
-        snprintf(events, sizeof events, CGROUP COMPUTE_PARENT "/%s/cgroup.events", e->d_name);
-        if (watch >= 0 && inotify_add_watch(watch, events, IN_MODIFY | IN_DELETE_SELF) < 0 && errno != ENOENT)
-            say("init: update: cannot watch %s: %s", events, strerror(errno));
-        if (blockers && cgroup_populated(events)) blocker(blockers, "compute", e->d_name);
+        if (!compute_env_entry(e->d_name)) continue;
+        struct compute_activity act;
+        if (compute_activity_probe(&p, e->d_name, &act) < 0) continue;
+        if (watch >= 0) compute_activity_watch(&p, e->d_name, &act, watch);
+        if (blockers && act.busy_restart) {
+            char name[192], detail[96];
+            compute_activity_summary(&act, 0, detail, sizeof detail);
+            if (act.structured && detail[0]) snprintf(name, sizeof name, "%s (%s)", e->d_name, detail);
+            else base_copy_z(name, sizeof name, e->d_name);
+            blocker(blockers, "compute", name);
+        }
     }
     if (d) closedir(d);
 }
@@ -6900,10 +6961,10 @@ static void update_publish(const struct blockers *b)
  * compute environments), built again after each event of it. */
 static void update_watch_sync(void)
 {
-    static const struct base_watch_spec more[] = {
+    const struct base_watch_spec more[] = {
         { CGROUP SSH_PARENT, IN_CREATE | IN_DELETE | IN_ONLYDIR },
         { CGROUP SSH_SESSIONS "/cgroup.events", IN_MODIFY | IN_DELETE_SELF },
-        { CGROUP COMPUTE_PARENT, IN_CREATE | IN_DELETE | IN_ONLYDIR },
+        { COMPUTE_CGROUP_ROOT, IN_CREATE | IN_DELETE | IN_ONLYDIR },
     };
     if (upd.watch >= 0) close(upd.watch);
     upd.watch = -1;

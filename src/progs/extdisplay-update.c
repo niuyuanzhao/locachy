@@ -270,9 +270,9 @@ static struct json_object *state_json(struct update_session *s)
     else if (can_reload(s) && stale_frontend(s->host.stale_programs)) {
         phase = "reconnect_to_apply"; summary = _("Reconnect to use the new Extended Display");
     } else if (s->host.step == UPDATE_WAITING_RESTART || s->host.step == UPDATE_SWAPPING) {
-        phase = "restart_needed"; summary = _("Restart required"); detail = s->host.blockers;
+        phase = "restart_needed"; summary = _("Restart required");
     } else if (s->applied || s->host.step == UPDATE_SERVICES || s->host.step == UPDATE_WAITING_INIT) {
-        phase = "applied_live"; summary = _("Updates applied"); detail = s->host.blockers;
+        phase = "applied_live"; summary = _("Updates applied");
     } else if (s->pending) summary = _("Updates available");
     else if (s->checked) summary = _("Up to date");
     if (*s->error) { phase = "failed"; summary = _("Update request failed"); detail = s->error; }

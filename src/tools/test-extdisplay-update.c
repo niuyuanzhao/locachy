@@ -55,9 +55,12 @@ static void wire_state(void)
     s->host.step = UPDATE_WAITING_RESTART;
     strcpy(s->host.restart_why, "kernel");
     strcpy(s->host.method, "kexec");
+    strcpy(s->host.blockers, "compute:env-dev (1 SSH; GPU active)");
     o = state_json(s);
     check(is_field(o, "phase", "restart_needed") && is_field(o, "restartWhy", "kernel") &&
-          is_field(o, "method", "kexec") && !jobj_get(o, "canRestart"), "restart state is reported read-only without a remote reboot verb");
+          is_field(o, "method", "kexec") && is_field(o, "detail", "") &&
+          is_field(o, "blockers", "compute:env-dev (1 SSH; GPU active)") && !jobj_get(o, "canRestart"),
+          "restart state sends structured blockers cleanly without duplicating them in detail or offering remote reboot");
     json_object_put(o);
 
     static const char ping[] = "{\"type\":\"ping\",\"t\":1700}", pong[] = "{\"type\":\"pong\",\"t\":1700}";

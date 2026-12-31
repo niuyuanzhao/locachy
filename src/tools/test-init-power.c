@@ -21,7 +21,9 @@
 #include "labwc-config.h"
 
 static const char rc_path[] = "rc.conf", job_path[] = "job-cgroups", jobs_dir[] = "jobs",
-                  hook_dir[] = "no-hooks", socket_path[] = "power.sock", supply_path[] = "no-power-supplies";
+                  hook_dir[] = "no-hooks", socket_path[] = "power.sock", supply_path[] = "no-power-supplies",
+                  compute_cg[] = "compute-cgroups", compute_proc[] = "compute-proc",
+                  compute_dev[] = "compute-dev", compute_cdi[] = "compute-cdi";
 static double fixture_uptime(void);
 static int64_t fixture_monotonic_ms(void);
 static int fixture_open(const char *, int, ...);
@@ -49,6 +51,11 @@ static ssize_t fixture_send(int, const void *, size_t, int);
 #define CPU_SYSFS "cpus"
 #define JOBS_CGROUP job_path
 #define JOBS_DIR jobs_dir
+#define COMPUTE_CGROUP_ROOT compute_cg
+#define COMPUTE_PROC_ROOT compute_proc
+#define COMPUTE_DEV_ROOT compute_dev
+#define COMPUTE_CDI_ETC compute_cdi
+#define COMPUTE_CDI_RUN compute_cdi
 #define SLEEP_HOOK_DIR hook_dir
 #define SHUTDOWN_HOOK_DIR hook_dir
 #define uptime fixture_uptime
@@ -480,6 +487,30 @@ static void socket_test(const char *job_events)
     states = "freeze disk";
     exchange(request[1], 0, "status", "ok locked=0 jobs=0 sleep_inhibited=0 can_sleep=0");
     states = "freeze mem disk";
+    /* Compute sleep inhibition: idle systemd env allows sleep; active SSH/sleep-inhibit blocks it;
+     * shutdown-only inhibit does not inhibit sleep. */
+    assert(mkdir(compute_cg, 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle", 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle/podman", 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle/podman/libpod-1", 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle/podman/libpod-1/init.scope", 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle/podman/libpod-1/system.slice", 0700) == 0 &&
+           mkdir("compute-cgroups/env-idle/podman/libpod-1/user.slice", 0700) == 0 &&
+           mkdir("compute-proc", 0700) == 0 && mkdir("compute-proc/501", 0700) == 0 &&
+           mkdir("compute-proc/501/root", 0700) == 0 && mkdir("compute-proc/501/root/run", 0700) == 0 &&
+           mkdir("compute-proc/501/root/run/systemd", 0700) == 0 &&
+           mkdir("compute-proc/501/root/run/systemd/inhibit", 0700) == 0);
+    put_file("compute-cgroups/env-idle/cgroup.events", "populated 1\nfrozen 0\n");
+    put_file("compute-cgroups/env-idle/podman/libpod-1/init.scope/cgroup.procs", "501\n");
+    put_file("compute-cgroups/env-idle/podman/libpod-1/user.slice/cgroup.events", "populated 0\nfrozen 0\n");
+    exchange(request[1], 0, "status", "ok locked=0 jobs=0 sleep_inhibited=0 can_sleep=1");
+    put_file("compute-proc/501/root/run/systemd/inhibit/1", "WHAT=shutdown\nMODE=block\n");
+    exchange(request[1], 0, "status", "ok locked=0 jobs=0 sleep_inhibited=0 can_sleep=1");
+    put_file("compute-proc/501/root/run/systemd/inhibit/1", "WHAT=sleep\nMODE=block\n");
+    exchange(request[1], 0, "status", "ok locked=0 jobs=0 sleep_inhibited=1 can_sleep=1");
+    exchange(request[1], 0, "sleep", "error inhibited by active compute environment");
+    assert(unlink("compute-proc/501/root/run/systemd/inhibit/1") == 0);
+    exchange(request[1], 0, "status", "ok locked=0 jobs=0 sleep_inhibited=0 can_sleep=1");
     exchange(subscriber[1], 1, "subscribe", "ok");
     exchange(request[1], 0, "sleep", "ok");
     exchange(request[1], 0, "sleep", "error sleep already in progress");

@@ -23,6 +23,7 @@ struct compute_img_row {
 enum compute_env_state { COMPUTE_ENV_UNKNOWN = -1, COMPUTE_ENV_STOPPED, COMPUTE_ENV_RUNNING };
 struct compute_env_row {
     char name[64], image[64], net[24], since[32];
+    char activity[96];
     char volumes[240], mounts[240], devices[240], memory_max[32], cpu_max[32], workdir[120];
     char error[240], init[PATH_MAX];
     enum compute_env_state running;
@@ -111,7 +112,7 @@ static void compute_parse_status_tsv(const char *tsv)
                          (cols[10][0] == '1' && !cols[10][1]) ? COMPUTE_ENV_RUNNING : COMPUTE_ENV_UNKNOWN;
             r->pid = cols[11] && cols[11][0] ? atoi(cols[11]) : 0;
             base_copy_z(r->since, sizeof r->since, cols[12]);
-            /* Column 13 is reserved for TSV compatibility. */
+            base_copy_z(r->activity, sizeof r->activity, cols[13]);
             base_copy_z(r->devices, sizeof r->devices, cols[14]);
             r->autostart = cols[15] && cols[15][0] && atoi(cols[15]) != 0;
             base_copy_z(r->error, sizeof r->error, cols[16]); base_copy_z(r->init, sizeof r->init, cols[17]);
@@ -1029,10 +1030,15 @@ static int compute_mgr_format(int idx, char *buf, size_t size, void *arg)
     const struct compute_mgr_row *mr = &c->rows[idx];
     const char *svol = compute_storage_name();
     const struct compute_env_row *e = (mr->kind == CMR_DEFAULT || mr->kind == CMR_ENV || mr->kind == CMR_ENV_ERROR) ? &compute_snap.envs[mr->arg] : NULL;
-    char since[64] = "";
+    char since[64] = "", state_buf[128];
     const char *estate = !e ? "" : e->running == COMPUTE_ENV_RUNNING ? _("RUNNING") : e->running == COMPUTE_ENV_STOPPED ? _("stopped") : _("status unavailable");
-    if (e && e->running == COMPUTE_ENV_RUNNING)
+    if (e && e->running == COMPUTE_ENV_RUNNING) {
         snprintf(since, sizeof since, _("pid %d since %.24s"), e->pid, e->since);
+        if (e->activity[0]) {
+            snprintf(state_buf, sizeof state_buf, "%s (%s)", _("RUNNING"), e->activity);
+            estate = state_buf;
+        }
+    }
     switch (mr->kind) {
     case CMR_DEFAULT:
         snprintf(buf, size, compute_snap.nenvs > 1 ?

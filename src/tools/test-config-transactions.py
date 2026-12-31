@@ -525,6 +525,49 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(run_mon({}, "bad/name").returncode, 2)
         self.assertEqual(run_mon({}, "DSI-1", "extra").returncode, 2)
 
+    def test_cli_compute_activity(self):
+        cg = self.root / "compute-cg"
+        proc = self.root / "compute-proc"
+        dev = self.root / "compute-dev"
+        cdi = self.root / "compute-cdi"
+        for d in (
+            cg / "env-idle/podman/libpod-1/init.scope",
+            cg / "env-idle/podman/libpod-1/system.slice",
+            cg / "env-idle/podman/libpod-1/user.slice",
+            cg / "env-busy/podman/libpod-2/init.scope",
+            cg / "env-busy/podman/libpod-2/system.slice",
+            cg / "env-busy/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope",
+            proc / "701/fd", dev, cdi,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (cg / "env-idle/cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-idle/podman/libpod-1/user.slice/cgroup.events").write_text("populated 0\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-busy/cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-busy/podman/libpod-2/user.slice/cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-busy/podman/libpod-2/user.slice/user-1000.slice/cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-busy/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope/cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+        (cg / "env-busy/podman/libpod-2/user.slice/user-1000.slice/session-c1.scope/cgroup.procs").write_text("701\n", encoding="utf-8")
+        (proc / "701/comm").write_text("sshd-session\n", encoding="utf-8")
+        cli = self.root / "locachy-config-compute"
+        cc = shutil.which("gcc") or "cc"
+        say = self.root / "say.c"
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-flto=auto", "-Wall", "-Wextra", "-Werror",
+            "-I", str(SOURCE / "base/include"),
+            f'-DCONFIG_COMPUTE_CGROUP="{cg}"', f'-DCONFIG_PROC_ROOT="{proc}"',
+            f'-DCONFIG_DEV_ROOT="{dev}"', f'-DCONFIG_CDI_ETC="{cdi}"', f'-DCONFIG_CDI_RUN="{cdi}"',
+            str(SOURCE / "progs/locachy-config.c"), str(say), *base_link(), "-o", str(cli),
+        ], check=True, capture_output=True, text=True)
+        got = subprocess.run([str(cli), "compute", "activity"], check=True, capture_output=True, text=True)
+        rows = {line.split("\t")[0]: line.split("\t") for line in got.stdout.splitlines() if line}
+        self.assertEqual(set(rows), {"env-idle", "env-busy"})
+        self.assertEqual(rows["env-idle"][3:5] + [rows["env-idle"][13]], ["0", "0", "idle"])
+        self.assertEqual(rows["env-busy"][3:6] + [rows["env-busy"][13]], ["1", "1", "1", "1 SSH"])
+        one = subprocess.run([str(cli), "compute", "activity", "env-busy"], check=True, capture_output=True, text=True)
+        self.assertEqual(one.stdout.strip().split("\t")[13], "1 SSH")
+        bad = subprocess.run([str(cli), "compute", "activity", "podman"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
     def test_machine_profiles_parse_and_layer(self):
         mdir = SOURCE / "machines"
         profiles = sorted(mdir.glob("*.conf"))

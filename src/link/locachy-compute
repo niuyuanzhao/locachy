@@ -574,6 +574,7 @@ def node_status(*, storage_only=False) -> dict:
             except (ComputeError, OSError, ValueError) as exc:
                 inventory_errors.append(f"{kind}s: {exc}")
     images, envs, vms = inventory.values()
+    running_envs = [inst for e in envs if (inst := e.get("instance")) and inst.get("running")]
     gpu_info, paired_peers, daemon_running = gpu_probe(), -1, False
     with suppress(OSError, peers_mod.PeerStoreError):
         paired_peers = len(peers_mod.list_peers(peers_mod.peers_dir_path(), scope="compute"))
@@ -595,8 +596,8 @@ def node_status(*, storage_only=False) -> dict:
         "gpu": dict(devices=len(gpu_info["gpu_devices"]), kinds=gpu_info["gpu_kinds"], error="; ".join(gpu_info["errors"])),
         "paired_peers": paired_peers,
         "ssh": _ssh_fields("", "", None, ""),
-        "counts": {"images": len(images), "envs": len(envs),
-                   "envs_running": sum(1 for e in envs if (e.get("instance") or {}).get("running")),
+        "counts": {"images": len(images), "envs": len(envs), "envs_running": len(running_envs),
+                   "envs_busy": sum((inst.get("activity") or {}).get("busy") is not False for inst in running_envs),
                    "vms_running": sum(1 for v in vms if v.get("running")), "vms_total": len(vms)},
         **inventory,
     }
@@ -1161,6 +1162,7 @@ def _list_records(kind: str, *, raw=False, enrich=False) -> list:
                       f"{rec if isinstance(rec, Exception) else 'not a JSON object'}", file=sys.stderr, flush=True)
     if raw or not enrich:
         return records
+    activities = _probe_compute_activity() if kind == "env" and records else {}
     for rec in records:
         if kind == "image":
             rec.setdefault("guest_init", "")
@@ -1175,6 +1177,8 @@ def _list_records(kind: str, *, raw=False, enrich=False) -> list:
                     instance = {"running": None, "error": "invalid environment record name"}
                 elif inst := _instance_running(name):
                     instance = dict(running=True, connections=None, **{k: inst[k] for k in ("pid", "started_at", "gpu", "net")})
+                    if (act := activities.get(f"env-{name}")) and act.get("populated"):
+                        instance["activity"] = act
                 elif _reserved_mounts(name):
                     instance = {"running": None, "error": "start in progress or interrupted; check env stop"}
                 else:
@@ -1546,8 +1550,45 @@ def _control_request(req: dict) -> dict:
     return reply
 
 
+def _read_compute_activity_local() -> dict[str, dict]:
+    tool = os.environ.get("LOCACHY_CONFIG_TOOL") or "/usr/local/lib/locachy/locachy-config"
+    if not os.access(tool, os.X_OK):
+        return {}
+    try:
+        proc = subprocess.run([tool, "compute", "activity"], timeout=5, capture_output=True, text=True, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return {}
+    if proc.returncode:
+        return {}
+    entries = {}
+    for line in proc.stdout.splitlines():
+        cols = line.split("\t")
+        if len(cols) != 14:
+            continue
+        try:
+            populated, structured, restart, sleep, ssh, detached, services, local, gpu, unreadable, shutdown_i, sleep_i = map(int, cols[1:13])
+        except ValueError:
+            continue
+        entries[cols[0]] = dict(populated=bool(populated), structured=bool(structured),
+                                busy=None if not restart and unreadable else bool(restart),
+                                busy_sleep=None if not sleep and unreadable else bool(sleep),
+                                ssh_sessions=ssh, detached=detached, user_services=services, local_exec=local,
+                                gpu_active=gpu > 0, gpu_unreadable=bool(unreadable),
+                                inhibit_shutdown=shutdown_i, inhibit_sleep=sleep_i, summary=cols[13])
+    return entries
+
+
+def _probe_compute_activity() -> dict[str, dict]:
+    if os.geteuid() != 0:
+        with suppress(ComputeError):
+            reply = _control_request({"op": "activity"})
+            if isinstance(reply, dict) and isinstance(reply.get("entries"), dict):
+                return reply["entries"]
+    return _read_compute_activity_local()
+
+
 def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
-    """Serve cgroup delegation on the local control socket (or handle one connection when conn is given)."""
+    """Serve cgroup delegation and activity on the local control socket (one request if conn is given)."""
     if conn is not None:
         with conn:
             conn.settimeout(5.0)
@@ -1560,6 +1601,8 @@ def _control_listen(stop_event: threading.Event | None, conn=None) -> None:
                     req = json.loads(conn.recv(65536))
                     if not isinstance(req, dict):
                         reply = {"error": "malformed request"}
+                    elif req.get("op") == "activity":
+                        reply = {"ok": True, "entries": _read_compute_activity_local()}
                     elif req.get("op") == "prepare":
                         _delegate_instance(str(req.get("name", "")))
                     elif req.get("op") != "enter" or not _CGROUP_CLIENT_RE.fullmatch(name := str(req.get("name", ""))):
@@ -3223,13 +3266,13 @@ def remote_request(creds_dir: Path, host: str, port: int, method: str, path: str
 _print_tsv = lambda *fields: print("\t".join(
     locachy_sys.clean_tsv(str(field[0]))[:field[1]] if isinstance(field, tuple) else str(field) for field in fields))
 
-# The Settings reader (settings-compute.inc) uses column positions, including the reserved env column.
+# The Settings reader (settings-compute.inc) uses fixed column positions.
 _TSV_RECORD_FIELDS = {
     "image": (("name", 64), ("imported_at", 32), ("source", 160), ("verification", 24),
               ("sha256", 16), ("guest_init", None), ("catalog_product", 96)),
     "env": (("name", 64), ("image", 64), "gpu", ("net", 24), ("volumes", None), ("mounts", None),
             ("memory_max", 32), ("cpu_max", 32), ("workdir", 120), "running", "pid", ("started_at", 32),
-            "reserved", ("devices", None), "autostart", ("error", 240), ("init", None)),
+            ("activity", 96), ("devices", None), "autostart", ("error", 240), ("init", None)),
     "vm": (("name", 64), "running", "memory_mb", "cpus", "ssh_port", ("ssh_user", 64)),
 }
 _BIND_COLUMNS = {"volumes": (("name", ""), ("target", ""), ("mode", "rw")),
@@ -3288,7 +3331,8 @@ def _emit_text(kind: str, data, args) -> None:
                                                   for bind in it.get(key) or ()) for key, columns in _BIND_COLUMNS.items()})
                         row.update(gpu=int(bool(it.get("gpu"))), net=it.get("net", "none"), workdir=it.get("workdir", "/"),
                                    running="" if inst.get("running") is None else int(inst["running"]), pid=int(inst.get("pid") or 0),
-                                   started_at=inst.get("started_at", ""), reserved="", autostart=int(bool(it.get("autostart"))),
+                                   started_at=inst.get("started_at", ""), autostart=int(bool(it.get("autostart"))),
+                                   activity=(inst.get("activity") or {}).get("summary", "") if inst.get("running") else "",
                                    error=inst.get("error") or it.get("autostart_error", ""))
                     else:
                         row.update(running=int(bool(it.get("running"))),
@@ -3302,7 +3346,9 @@ def _emit_text(kind: str, data, args) -> None:
             print(f"storage: {stor['volume'] or 'root'} ({'mounted' if stor['mounted'] else 'UNMOUNTED'}, {stor['base'] or stor['error']})")
             kinds, error = (f", {', '.join(gpu['kinds'])}" if gpu["kinds"] else ""), (f"; {gpu['error']}" if gpu["error"] else "")
             print(f"gpu: {'enabled' if data['gpu_enabled'] else 'disabled'} (CDI devices={gpu['devices']}{kinds}{error})")
-            print(f"inventory: images={cnt['images']} envs={cnt['envs']} (running={cnt['envs_running']}) vms={cnt['vms_running']}/{cnt['vms_total']}")
+            busy = f", busy={cnt['envs_busy']}" if cnt["envs_running"] else ""
+            print(f"inventory: images={cnt['images']} envs={cnt['envs']} (running={cnt['envs_running']}{busy}) "
+                  f"vms={cnt['vms_running']}/{cnt['vms_total']}")
     else:
         for it in data:
             if kind == "image":
@@ -3313,8 +3359,12 @@ def _emit_text(kind: str, data, args) -> None:
                            *([f"ssh=127.0.0.1:{port}"] if port > 0 else []))
             else:
                 inst = it.get("instance") or {}
-                state = (f"running pid={inst['pid']} since={inst['started_at']}" if inst.get("running") else
-                         f"unknown ({inst['error']})" if inst.get("error") else "stopped")
+                if inst.get("running"):
+                    summary = (inst.get("activity") or {}).get("summary")
+                    detail = f" ({summary})" if summary else ""
+                    state = f"running{detail} pid={inst['pid']} since={inst['started_at']}"
+                else:
+                    state = f"unknown ({inst['error']})" if inst.get("error") else "stopped"
                 _print_tsv(it["name"], it["image"], f"gpu={int(it['gpu'])}", f"net={it['net']}", state)
 
 

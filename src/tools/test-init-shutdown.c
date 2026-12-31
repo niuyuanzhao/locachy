@@ -68,6 +68,7 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define JOBS_CGROUP jobs_cgroup
 #define JOBS_DIR jobs_dir
+#define COMPUTE_CGROUP_ROOT "no-compute"
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close

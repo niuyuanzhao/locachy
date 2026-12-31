@@ -64,8 +64,13 @@ static int fixture_reboot(int);
 static int fixture_swapoff(const char *);
 static int fixture_sethostname(const char *, size_t);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
-static char root[1024], supply_root[1200];
+static char root[1024], supply_root[1200], compute_root[1200], compute_proc[1200], compute_dev[1200], compute_cdi[1200];
 #define POWER_SUPPLY_CLASS supply_root
+#define COMPUTE_CGROUP_ROOT compute_root
+#define COMPUTE_PROC_ROOT compute_proc
+#define COMPUTE_DEV_ROOT compute_dev
+#define COMPUTE_CDI_ETC compute_cdi
+#define COMPUTE_CDI_RUN compute_cdi
 #define open fixture_open
 #define base_write_file fixture_write_file
 #define cgroup_write fixture_write_file
@@ -402,6 +407,10 @@ int main(int argc, char **argv)
     file_text("power/suspend_stats/last_failed_dev", "\n");
     file_text("power/suspend_stats/last_failed_step", "suspend\n");
     snprintf(supply_root, sizeof supply_root, "%s/power", root);
+    snprintf(compute_root, sizeof compute_root, "%s/compute-cg", root);
+    snprintf(compute_proc, sizeof compute_proc, "%s/compute-proc", root);
+    snprintf(compute_dev, sizeof compute_dev, "%s/compute-dev", root);
+    snprintf(compute_cdi, sizeof compute_cdi, "%s/compute-cdi", root);
     file_text("power/BAT0/type", "Battery\n");
     file_text("power/BAT0/energy_full", "50000000\n");
     file_text("power/BAT0/power_now", "10000000\n");
@@ -787,6 +796,53 @@ int main(int argc, char **argv)
 
         assert(unlink(cg_kill) == 0 && unlink(cg_freeze) == 0 && rmdir(cg) == 0);
         puts("PASS lid close force-stops extdisplay (graceful SIGTERM, bounded cgroup.kill, never frozen) and locks by union");
+    }
+
+    /* Lid close with a compute container: active session locks and holds sleep until idle;
+     * an idle systemd compute container suspends immediately. */
+    {
+        const char *cdirs[] = {
+            "compute-cg", "compute-cg/env-train", "compute-cg/env-train/podman",
+            "compute-cg/env-train/podman/libpod-1", "compute-cg/env-train/podman/libpod-1/init.scope",
+            "compute-cg/env-train/podman/libpod-1/system.slice",
+            "compute-cg/env-train/podman/libpod-1/user.slice",
+            "compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice",
+            "compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice/session-c1.scope",
+        };
+        char p[1400];
+        for (size_t i = 0; i < sizeof cdirs / sizeof *cdirs; i++) {
+            snprintf(p, sizeof p, "%s/%s", root, cdirs[i]);
+            assert(mkdir(p, 0700) == 0);
+        }
+        file_text("compute-cg/env-train/cgroup.events", "populated 1\nfrozen 0\n");
+        file_text("compute-cg/env-train/podman/libpod-1/user.slice/cgroup.events", "populated 1\nfrozen 0\n");
+        file_text("compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice/cgroup.events", "populated 1\nfrozen 0\n");
+        file_text("compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice/session-c1.scope/cgroup.events",
+                  "populated 1\nfrozen 0\n");
+        reset_case();
+        lid_shut = 1;
+        lid_changed(1);
+        assert(locked && sleeps == 0 && lid_check_at > 0 && logged("inhibited by active compute environment"));
+        file_text("compute-cg/env-train/podman/libpod-1/user.slice/cgroup.events", "populated 0\nfrozen 0\n");
+        mono_s += 5;
+        lid_check_at = -1;
+        lid_changed(0);
+        assert(sleeps == 1);
+        const char *cfiles[] = {
+            "compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice/session-c1.scope/cgroup.events",
+            "compute-cg/env-train/podman/libpod-1/user.slice/user-1000.slice/cgroup.events",
+            "compute-cg/env-train/podman/libpod-1/user.slice/cgroup.events",
+            "compute-cg/env-train/cgroup.events",
+        };
+        for (size_t i = 0; i < sizeof cfiles / sizeof *cfiles; i++) {
+            snprintf(p, sizeof p, "%s/%s", root, cfiles[i]);
+            assert(unlink(p) == 0);
+        }
+        for (size_t i = sizeof cdirs / sizeof *cdirs; i-- > 0;) {
+            snprintf(p, sizeof p, "%s/%s", root, cdirs[i]);
+            assert(rmdir(p) == 0);
+        }
+        puts("PASS lid close: active compute container locks and inhibits sleep; idle systemd compute allows sleep");
     }
 
     char path[1400];
