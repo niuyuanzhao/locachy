@@ -548,12 +548,11 @@ class PreparedBuilder(m.LocalBuild):
         installed_helper.mkdir()
         for sibling in siblings:
             shutil.copyfile(source / 'link' / sibling, installed_helper / sibling)
-        self.script.write_text(self.script.read_text().replace('/run/netns/locachy-net',
-                                                               str(self.root / 'no-netns'))
-                               .replace("sys.path.insert(0, '/usr/local/lib/locachy')",
-                                        f"sys.path.insert(0, {str(installed_helper)!r})")
-                               .replace('/usr/local/lib/locachy/locachy_transaction.py',
-                                        str(installed_helper / 'locachy_transaction.py')))
+        text = self.script.read_text()
+        self.assertIn('_lib=/usr/local/lib/locachy\n', text)
+        self.assertIn('tx_verifier=$_lib/locachy_transaction.py\n', text)
+        self.script.write_text(text.replace('/run/netns/locachy-net', str(self.root / 'no-netns'))
+                               .replace('_lib=/usr/local/lib/locachy\n', f'_lib={installed_helper}\n'))
         self.command('getent', ':')
         self.command('modprobe', ':')
         self.command('mount', 'printf "mount %s\\n" "$*" >>"$TEST_LOG"')
