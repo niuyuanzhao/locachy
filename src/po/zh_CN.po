@@ -17721,6 +17721,16 @@ msgid "Enter: arrange the screens with the direction buttons."
 msgstr "Enter: 使用方向按钮排列显示器。"
 
 #: progs/settings.c
+msgid "Top-left corner opens the overview"
+msgstr "左上角打开窗口概览"
+
+#: progs/settings.c
+msgid ""
+"The corner glows as the pointer approaches. Keep pushing into it until the "
+"overview opens, or choose Off to disable the corner."
+msgstr "指针靠近时，左上角会亮起。抵住角落继续推即可打开窗口概览；选择关闭可停用此功能。"
+
+#: progs/settings.c
 msgid "X11 application scaling"
 msgstr "X11 应用缩放"
 

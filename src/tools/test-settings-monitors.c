@@ -4343,7 +4343,7 @@ static void test_xwayland_scaling(void)
     const struct setting_row *r = setting_spec(SR_XWAYLAND_SCALE);
     assert(r && r->section == SS_DISPLAY && r->kind == SK_CYCLE_RC && r->view == SV_CHOICE &&
            r->rc == &rc_bindings[RB_XWAYLAND_SCALE] && r->flags == SF_LABWC);
-    assert(r > setting_rows && r[-1].id == SR_MONITOR_ROTATION && r[1].id == SR_EXTD);
+    assert(r > setting_rows && r[-1].id == SR_MONITOR_ROTATION && r[1].id == SR_OVERVIEW_CORNER);
     int category_before = category, selected_before = selected, matches = 0;
     category = CAT_INPUT;
     build_entries();
@@ -4404,6 +4404,57 @@ static void test_xwayland_scaling(void)
     selected = selected_before;
     entries_dirty = 1;
     puts("PASS X11 application scaling: one display row, safe defaults, transactional save and live reload of both labwc configurations");
+}
+
+static void test_overview_corner(void)
+{
+    const struct setting_row *r = setting_spec(SR_OVERVIEW_CORNER);
+    assert(r && r->section == SS_DISPLAY && r->kind == SK_CYCLE_RC && r->view == SV_CHOICE &&
+           r->rc == &rc_bindings[RB_OVERVIEW_CORNER] && r->flags == SF_BAR && r->hint);
+    int category_before = category, selected_before = selected, matches = 0;
+    int before = bar_hups;
+    category = CAT_INPUT;
+    build_entries();
+    for (int i = 0; i < nentries; i++) matches += entries[i].idx == SR_OVERVIEW_CORNER;
+    assert(matches == 1);
+
+    selected = SR_OVERVIEW_CORNER;
+    rc_file_fixture = 1;
+    char line[256], value[32];
+    assert(overview_corner_hold == 250 && r->rc->def == 250);
+    setting_render(selected, line, sizeof line);
+    assert(strstr(line, "Top-left corner opens the overview") && strstr(line, "< 250 ms >"));
+
+    file_text("rc.conf", "overview_corner_hold_ms=\"200\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && overview_corner_hold == 200);
+    setting_render(selected, line, sizeof line);
+    assert(strstr(line, "< 200 ms >"));
+    fail_rc = 1;
+    fixture_commit(+1);
+    fail_rc = 0;
+    assert(overview_corner_hold == 200 && bar_hups == before && strstr(notice, "Cannot write"));
+    assert(rc_get(r->rc->key, value, sizeof value) && !strcmp(value, "200"));
+    fixture_commit(-1);
+    assert(overview_corner_hold == 150 && bar_hups == ++before);
+
+    const char *const wire[] = { "250", "300", "off", "75", "150" };
+    const char *const display[] = { "< 250 ms >", "< 300 ms >", "< Off >", "< 75 ms >", "< 150 ms >" };
+    for (size_t i = 0; i < sizeof wire / sizeof *wire; i++) {
+        fixture_commit(+1);
+        assert(bar_hups == ++before);
+        assert(rc_get(r->rc->key, value, sizeof value) && !strcmp(value, wire[i]));
+        setting_render(selected, line, sizeof line);
+        assert(strstr(line, display[i]));
+    }
+    file_text("rc.conf", "overview_corner_hold_ms=\"301\"\n");
+    assert(rc_read(on_rc, NULL) == 0 && overview_corner_hold == 250);
+    assert(rc_set(r->rc->key, NULL) == 0);
+    rc_log[0] = '\0';
+    rc_file_fixture = 0;
+    category = category_before;
+    selected = selected_before;
+    entries_dirty = 1;
+    puts("PASS overview corner: one display row, delay choices and live bar reload after a successful save");
 }
 
 static void test_display_rotation(void)
@@ -6035,6 +6086,7 @@ int main(int argc, char **argv)
     test_pages();
     test_display_rotation();
     test_xwayland_scaling();
+    test_overview_corner();
     test_tablet_mode();
     test_winmaint_status();
     /* Line editing in prompts: cursor movement, Delete and Ctrl+U; Ctrl+A

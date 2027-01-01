@@ -48,6 +48,7 @@
 #include "file-io.h"
 #include "internal.h"
 #include "input-match.h"
+#include "net-util.h"
 #include "status.h"
 #include "ime.h"
 #include "archive-proto.h"
@@ -115,7 +116,7 @@ struct bar {
     int first;                  /* the window list scrolled: its first entry shown */
     struct window *focus_seen;  /* the focused window when it was last drawn */
     double wheel;               /* scrolling not yet a whole entry */
-    long long corner_attempt, corner_triggered; /* this output's approach/cooldown, ms */
+    uint32_t corner_attempt, corner_triggered; /* this output's approach/cooldown, ms */
     int nbuttons;
     struct bar *next;
 };
@@ -1035,6 +1036,7 @@ static struct wl_seat_devices seat_dev;
 static struct bar *pointer_bar;
 static struct wl_surface *pointer_surface;
 static double pointer_x, pointer_y;
+static unsigned pointer_buttons;
 static struct wl_cursor_state cursor;
 static struct zwp_relative_pointer_manager_v1 *relative_mgr;
 static struct zwp_relative_pointer_v1 *relative;
@@ -1075,6 +1077,8 @@ static struct bar *bar_by_surface(const struct wl_surface *s)
 }
 
 static void pointer_clear(struct wl_surface *s);
+static void corner_refresh(void);
+static void corner_glow_set(unsigned strength);
 enum overlay_input { OVERLAY_MOTION, OVERLAY_WHEEL, OVERLAY_TAP, OVERLAY_RELEASE, OVERLAY_ACTIVATE };
 static void overlay_input_step(struct overlay *o, enum overlay_input event, double x, double y, uint32_t button);
 static void surface_button(struct wl_surface *s, enum overlay_input event, double x, double y,
@@ -1108,9 +1112,14 @@ static void pointer_clear(struct wl_surface *s)
 {
     if (s != pointer_surface) return;
     struct overlay *o = overlay_by_surface(s);
-    if (pointer_bar) { pointer_bar->corner_attempt = 0; pointer_bar->wheel = 0; }
+    if (pointer_bar) {
+        pointer_bar->corner_attempt = 0;
+        pointer_bar->wheel = 0;
+        corner_glow_set(0);
+    }
     pointer_bar = NULL;
     pointer_surface = NULL;
+    pointer_buttons = 0;
     middle_pressed_win = NULL;
     desktop_wait_pressed = 0;
     if (o) o->wheel = 0;
@@ -1298,6 +1307,8 @@ static int pointer_event(const void *impl, void *target, uint32_t opcode, const 
         pointer_x = wl_fixed_to_double(opcode == POINTER_ENTER ? a[2].f : a[1].f);
         pointer_y = wl_fixed_to_double(opcode == POINTER_ENTER ? a[3].f : a[2].f);
         overlay_input_step(overlay_by_surface(pointer_surface), OVERLAY_MOTION, pointer_x, pointer_y, 0);
+        /* A pointer that is merely there, after a window was dropped in the corner, does not approach it. */
+        if (pointer_bar && opcode == POINTER_MOTION) corner_refresh();
 #ifdef CORNER_TEST_MOTION
         if (pointer_bar) {
             printf("corner-pointer %u %.3f %.3f\n", pointer_bar->name, pointer_x, pointer_y);
@@ -1310,9 +1321,13 @@ static int pointer_event(const void *impl, void *target, uint32_t opcode, const 
         }
     } else if (opcode == POINTER_BUTTON) {
         uint32_t state = a[3].u;
-        if (state == WL_POINTER_BUTTON_STATE_PRESSED || state == WL_POINTER_BUTTON_STATE_RELEASED)
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED || state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            if (state == WL_POINTER_BUTTON_STATE_PRESSED) pointer_buttons++;
+            else if (pointer_buttons) pointer_buttons--;
+            if (pointer_bar && state == WL_POINTER_BUTTON_STATE_PRESSED) corner_refresh();
             surface_button(pointer_surface, state == WL_POINTER_BUTTON_STATE_PRESSED ? OVERLAY_TAP : OVERLAY_RELEASE,
                            pointer_x, pointer_y, a[2].u, 0);
+        }
     } else if (opcode == POINTER_AXIS) {
         if (a[1].u != WL_POINTER_AXIS_VERTICAL_SCROLL && a[1].u != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return 0;
         double delta = wl_fixed_to_double(a[2].f);
@@ -1372,37 +1387,130 @@ static int touch_event(const void *impl, void *target, uint32_t opcode, const st
     return 0;
 }
 
-/* Every output has its own top-left approach and cooldown. The thresholds
- * follow KWin's Edge::check/canActivate defaults: 75 ms, a 350 ms attempt,
- * 30 logical pixels to reset, and 275 ms quiet before reactivation. The
- * compositor's bounded corner-edge hold makes an internal seam reachable;
- * raw relative motion still reaches this one logical pixel while held.
- * (x, y) are surface-local logical coordinates, independent of output
- * origin, transform and fractional scale. No timer runs while idle. */
-static int corner_push(struct bar *b, double x, double y, double dx, double dy, long long ms)
+enum { CORNER_DEFAULT_MS = 250, CORNER_APPROACH = 40, CORNER_RESET = 30 };
+static int corner_hold = CORNER_DEFAULT_MS;
+static struct {
+    struct wl_layer_output layer;
+    struct wl_shm_buf bufs[2];
+    unsigned strength;
+    uint32_t drawn;
+} corner_glow;
+
+/* KWin's attempt expires after max(hold + 50 ms, 350 ms). The quiet time
+ * before reactivation is that interval minus the hold. */
+static unsigned corner_expiry(unsigned hold)
 {
-    if (x < 0 || y < 0 || x >= 1 || y >= 1 || (dx >= 0 && dy >= 0)) {
-        if (x < 0 || y < 0 || x + y > 30 || dx > 0 || dy > 0) b->corner_attempt = 0;
+    return hold + 50 > 350 ? hold + 50 : 350;
+}
+
+/* Relative events still arrive when the compositor holds the pointer at a
+ * seam. Each output has its own attempt; coordinates are logical pixels. */
+static int corner_push(struct bar *b, double x, double y, double dx, double dy, uint32_t ms, unsigned hold)
+{
+    if (!hold || x < 0 || y < 0 || x >= 1 || y >= 1 || dx > 0 || dy > 0 || (!dx && !dy)) {
+        if (!hold || x < 0 || y < 0 || x + y > CORNER_RESET || dx > 0 || dy > 0) b->corner_attempt = 0;
         return 0;
     }
-    if (b->corner_triggered && ms - b->corner_triggered < 350 - 75) {
+    unsigned expiry = corner_expiry(hold);
+    if (b->corner_triggered && ms - b->corner_triggered < expiry - hold) {
         b->corner_triggered = ms; /* continued pushing postpones reactivation */
         return 0;
     }
-    if (!b->corner_attempt || ms - b->corner_attempt > 350) { b->corner_attempt = ms; return 0; }
-    if (ms - b->corner_attempt < 75) return 0;
+    if (!b->corner_attempt || ms - b->corner_attempt > expiry) { b->corner_attempt = ms; return 0; }
+    if (ms - b->corner_attempt < hold) return 0;
     b->corner_triggered = ms;
     b->corner_attempt = 0;
     return 1;
+}
+
+/* As KWin's Edge::updateApproaching: the nearer, the brighter, by the larger
+ * of the two distances in a square at the corner. */
+static unsigned corner_strength(double x, double y)
+{
+    double distance = x > y ? x : y;
+    if (x < 0 || y < 0 || distance >= CORNER_APPROACH) return 0;
+    return (unsigned)(255 * (1 - distance / CORNER_APPROACH) + 0.5);
+}
+
+static void corner_glow_draw(struct wl_layer_output *l, void *data)
+{
+    (void)data;
+    /* The accent as it is readable on the bar: the plain one hardly shows there. */
+    uint32_t color = (corner_glow.strength << 24) | (OVL_FG2 & 0xFFFFFFu);
+    if (!l->configured || (!l->dirty && corner_glow.drawn == color)) return;
+    uint32_t scale = wl_layer_scale(l);
+    int w = wl_scale_pixels((int)l->w, scale), h = wl_scale_pixels((int)l->h, scale);
+    struct wl_shm_frame frame;
+    if (!bar_frame_begin(&frame, l, corner_glow.bufs, w, h)) return;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        double dx = (x + 0.5) / w, dy = (y + 0.5) / h;
+        double falloff = 1 - dx * dx - dy * dy;
+        int alpha = falloff > 0 ? (int)(corner_glow.strength * falloff * falloff + 0.5) : 0;
+        frame.px[(size_t)y * w + x] = ((uint32_t)alpha << 24) | theme_mix(0, color, alpha);
+    }
+    wl_shm_frame_end(&frame, NULL);
+    corner_glow.drawn = color;
+    l->dirty = 0;
+}
+
+static void corner_glow_configured(struct wl_layer_output *l, int resized, void *data)
+{
+    (void)resized;
+    corner_glow_draw(l, data);
+}
+
+static void corner_glow_closed(struct wl_layer_output *l, void *data)
+{
+    (void)l; (void)data;
+    corner_glow_set(0);
+}
+
+static void corner_glow_set(unsigned strength)
+{
+    static const struct wl_layer_ops ops = {
+        .configured = corner_glow_configured, .scaled = corner_glow_draw, .closed = corner_glow_closed,
+    };
+    struct wl_layer_output *l = &corner_glow.layer;
+    corner_glow.strength = strength;
+    if (!strength) {
+        if (l->surf) {
+            wl_shm_buf_free_pair(corner_glow.bufs);
+            wl_layer_surface_close(l);
+        }
+        return;
+    }
+    if (!l->surf) {
+        const struct wl_layer_spec spec = { .ns = "locachy-corner-glow", .output = pointer_bar->output,
+            .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+            .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, .exclusive = -1,
+            .width = CORNER_APPROACH, .height = CORNER_APPROACH,
+            .flags = WL_LAYER_FRACTIONAL | WL_LAYER_NO_INPUT, .ops = &ops };
+        if (wl_layer_surface_open(l, &layer_globals, &spec) < 0)
+            say("locachy-bar: cannot show the corner glow: %s", strerror(errno));
+    } else corner_glow_draw(l, NULL);
+}
+
+static int corner_available(void)
+{
+    /* Pointer focus excludes the surfaces that cover the bar (for example,
+     * fullscreen windows). A released local seat can still have a view. */
+    return pointer_bar && relative && corner_hold && !pointer_buttons && desktop_seen();
+}
+
+static void corner_refresh(void)
+{
+    int usable = corner_available();
+    if (pointer_bar && !usable) pointer_bar->corner_attempt = 0;
+    corner_glow_set(usable ? corner_strength(pointer_x, pointer_y) : 0);
 }
 
 static void relative_motion(void *data, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo,
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
     (void)data; (void)r; (void)udx; (void)udy;
-    long long ms = (long long)(((uint64_t)hi << 32 | lo) / 1000);
-    if (pointer_bar && corner_push(pointer_bar, pointer_x, pointer_y,
-                                   wl_fixed_to_double(dx), wl_fixed_to_double(dy), ms)) {
+    uint32_t ms = (uint32_t)(((uint64_t)hi << 32 | lo) / 1000);
+    if (corner_available() && corner_push(pointer_bar, pointer_x, pointer_y,
+                                          wl_fixed_to_double(dx), wl_fixed_to_double(dy), ms, (unsigned)corner_hold)) {
         say("locachy-bar: the top left corner: the overview");
         seat_open(SEAT_OVERVIEW, NULL, NULL);
     }
@@ -2662,6 +2770,7 @@ static int keyboard_signals(void)
         if (!(events & event)) continue;
         if (event == SEAT_RELEASE) {
             active = 0;
+            if (pointer_bar) corner_refresh();
             set_grab(0);
             reset_keyboard_state();
             /* Acknowledge as soon as the devices have been released. */
@@ -2694,8 +2803,10 @@ static int keyboard_signals(void)
         if (bar_locks >= 0) layouts_take_locks(bar_locks, -1); /* the new layouts keep the locks */
         if (active) layout_vkbd(active_layout, LAYOUT_RESTORE);
         if (resumed && keys_link >= 0) control_send_fields(keys_link, (const char *const[]){ "desktop-wait?", NULL });
-        if (hup && theme_reload && theme_reload())
+        if (hup && theme_reload && theme_reload()) {
             for (size_t i = 0; i < G_N_ELEMENTS(overlays); i++) if (overlays[i]->l.surf) overlays[i]->render(overlays[i]);
+            if (corner_glow.layer.surf) corner_glow_draw(&corner_glow.layer, NULL);
+        }
         for (struct bar *b = bars; b; b = b->next) b->last_hash_valid = 0;
         bar_draw.dirty = 1;
         want_grab = grab_wanted();
@@ -4050,9 +4161,27 @@ static void osk_sync_surface(void)
 static void osk_config_reload(void)
 {
     int dnd = 0, old_dock = osk.dock, old_height = osk.row_px;
-    struct conf_field field = { "notifications_dnd", &dnd, CONF_FIELD_BOOL, 0 };
-    rc_read_fields(&field, 1);
-    if (dnd != notes_dnd) { notes_dnd = dnd; if (visible_modal == MODAL_NOTES) notes_center_ovl.dirty = 1; }
+    char hold_text[16];
+    struct conf_field fields[] = {
+        { "notifications_dnd", &dnd, CONF_FIELD_BOOL, 0 },
+        { "overview_corner_hold_ms", hold_text, sizeof hold_text, 0 },
+    };
+    if (rc_read_fields(fields, G_N_ELEMENTS(fields)) == 0) {
+        long long hold = CORNER_DEFAULT_MS;
+        if (fields[1].found) {
+            hold = !strcmp(hold_text, "off") ? 0 : base_parse_uint(hold_text, 50, 300, 1);
+            if (hold < 0) {
+                say("locachy-bar: invalid overview_corner_hold_ms; expected off or 50–300, using %d ms", CORNER_DEFAULT_MS);
+                hold = CORNER_DEFAULT_MS;
+            }
+        }
+        if (hold != corner_hold) {
+            corner_hold = (int)hold;
+            for (struct bar *b = bars; b; b = b->next) b->corner_attempt = b->corner_triggered = 0;
+            if (pointer_bar) corner_refresh();
+        }
+        if (dnd != notes_dnd) { notes_dnd = dnd; if (visible_modal == MODAL_NOTES) notes_center_ovl.dirty = 1; }
+    } else say("locachy-bar: cannot reload corner and notification settings: %s", strerror(errno));
     osk_load_rc(&osk, &osk_policy);
     if (osk_policy == OSK_POLICY_OFF && osk.vis != OSK_HIDDEN) {
         osk_hide_due = -1;

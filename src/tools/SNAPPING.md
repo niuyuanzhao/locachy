@@ -10,9 +10,18 @@ Upstream labwc's `screenEdgeStrength` resists a window rectangle's edges, not th
 - Releasing during the hold snaps the window to the half-screen tile on the original output; continuing past 750 ms crosses into the adjacent output; pulling back cancels the hold immediately.
 - Ordinary pointer movement and interactive resizing are unaffected.
 
-## Overview hot corners at output seams
+## Top-left overview corner
 
-`pkgbuilds/labwc-locachy/corner-edge-hold.patch` holds a diagonal pointer approach crossing an output's top or left boundary within 30 logical pixels of its top-left corner for up to 350 ms so the bar's 75 ms overview hot-corner trigger can fire at shared output edges. Pure-axis motion is captured only on the 1-pixel trigger edge; window moves, resizes, button drags, and fullscreen surfaces are unaffected.
+As the pointer approaches a screen's top-left corner, the corner glows in the
+accent color: the nearer, the brighter, as in KDE. Keep pushing into the corner
+to open or close the overview.
+
+In **Settings → Input & Output → Display & Monitor**, **Top-left corner opens
+the overview** offers **Off**, **75 ms**, **150 ms**, **250 ms** (default), and
+**300 ms**. The change takes effect immediately. The setting is saved as
+`overview_corner_hold_ms="250"` in `/etc/locachy/rc.conf`; it also accepts `off`
+or a whole number from 50 to 300. Turning it off does not disable the overview
+button or shortcut.
 
 ## Tests
 

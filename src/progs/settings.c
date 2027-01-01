@@ -46,6 +46,7 @@
 #include "labwc-config.h"
 #include "monitor-layout.h"
 #include "monitor-profile.h"
+#include "net-util.h"
 #include "osk.h"
 #include "periph.h"
 #include "theme.h"
@@ -299,6 +300,8 @@ enum { CIRCULAR_WIDTH_DEFAULT = 25, CIRCULAR_DELAY_DEFAULT = 300 };
 static int circular_width = CIRCULAR_WIDTH_DEFAULT, circular_delay = CIRCULAR_DELAY_DEFAULT;
 static int circular_width_set, circular_delay_set;
 static int mid_scroll = LABWC_MID_SCROLL_AUTO, xwayland_scale = LABWC_XWAYLAND_SYSTEM;
+enum { OVERVIEW_CORNER_DEFAULT_MS = 250 };
+static int overview_corner_hold = OVERVIEW_CORNER_DEFAULT_MS;
 /* rc.conf's touchpad_clicks (Touchpad Clicks): unset, a touchpad clicks when tapped and when pressed; "pres */
 enum { CLICKS_TAP, CLICKS_PRESS, CLICKS_POINTING };
 static int clicks;
@@ -1117,6 +1120,11 @@ static const struct setting_option xwayland_scale_options[] = {
     { .value = LABWC_XWAYLAND_SYSTEM, .wire = "system", .label = N_("Scaled by the system") },
     { .value = LABWC_XWAYLAND_NATIVE, .wire = "native", .label = N_("Apply scaling themselves") },
 };
+static const struct setting_option overview_corner_options[] = {
+    { .value = 0, .wire = "off", .label = N_("Off") },
+    { .value = 75, .wire = "75" }, { .value = 150, .wire = "150" },
+    { .value = OVERVIEW_CORNER_DEFAULT_MS, .wire = "250" }, { .value = 300, .wire = "300" },
+};
 static const struct setting_option tb_options[] = {
     { .value = -1, .label = N_("auto"), .notice = N_("Thunderbolt sharing set to auto; updating firewall...") },
     { .value = 1, .wire = "1", .label = N_("on"), .notice = N_("Thunderbolt link shared inside locachy-net; updating firewall...") },
@@ -1144,7 +1152,7 @@ static const struct setting_option osk_dock_options[] = {
 };
 
 enum {
-    RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_XWAYLAND_SCALE, RB_EXTD,
+    RB_CLICKS, RB_CIRC, RB_MID_SCROLL, RB_GAMEPAD_NAV, RB_OVERVIEW_CORNER, RB_XWAYLAND_SCALE, RB_EXTD,
     RB_EXTD_TB_SHARED, RB_AUTO_ROTATE, RB_TABLET_INPUT, RB_OSK, RB_OSK_DOCK,
     RB_EXTD_SEND_SCREENS, RB_PERIPH_HID, RB_POWER_PROFILE, RB_POWER_BUTTON, RB_BOOT_SESSION, RB_GPU_GSP,
     RB_IME_EN, RB_EXTD_PAIRED_ONLY, RB_EXTD_LAN, RB_EXTD_SEND, RB_TABLET_LID, RB_GPU_GRAPHICS, RB_VOLUME_FEEDBACK,
@@ -1158,6 +1166,9 @@ static const struct rc_binding rc_bindings[] = {
     [RB_CIRC] = { .key = "touchpad_scroll", .type = RC_ENUM, .target = &tp_scroll, .options = tp_scroll_options, .count = sizeof tp_scroll_options / sizeof *tp_scroll_options, .def = LABWC_TP_SCROLL_AUTO, .seen = &tp_scroll_seen, .flags = RC_MACHINE },
     [RB_MID_SCROLL] = { .key = "middle_button_scroll", .type = RC_ENUM, .target = &mid_scroll, .options = mid_scroll_options, .count = sizeof mid_scroll_options / sizeof *mid_scroll_options, .def = LABWC_MID_SCROLL_AUTO, .flags = RC_MACHINE },
     [RB_GAMEPAD_NAV] = { .key = "gamepad_nav", .type = RC_INT, .target = &gamepad_nav, .flags = RC_MACHINE | RC_LOGICAL, .def = 1 },
+    [RB_OVERVIEW_CORNER] = { .key = "overview_corner_hold_ms", .type = RC_ENUM, .target = &overview_corner_hold,
+        .options = overview_corner_options, .count = sizeof overview_corner_options / sizeof *overview_corner_options,
+        .def = OVERVIEW_CORNER_DEFAULT_MS, .min = 50, .max = 300 },
     [RB_XWAYLAND_SCALE] = { .key = "xwayland_scaling", .type = RC_ENUM, .target = &xwayland_scale, .options = xwayland_scale_options, .count = sizeof xwayland_scale_options / sizeof *xwayland_scale_options, .def = LABWC_XWAYLAND_SYSTEM },
     [RB_EXTD] = { .key = "extdisplay_decode", .type = RC_ENUM, .target = &extd_decode, .options = extd_options, .count = sizeof extd_options / sizeof *extd_options, .def = EXTD_AUTO },
     [RB_EXTD_TB_SHARED] = { .key = "extdisplay_tb_shared", .type = RC_ENUM, .target = &extd_tb_shared, .options = tb_options, .count = sizeof tb_options / sizeof *tb_options, .def = -1 },
@@ -1275,6 +1286,11 @@ static void rc_decode(const struct rc_binding *b, const char *value)
     case RC_TOKEN: n = value && !strcmp(value, b->token ? b->token : "1"); break;
     case RC_NOT0: n = !value || strcmp(value, "0"); break;
     case RC_ENUM:
+        /* Bounded numeric enums allow hand-written values between the presets. */
+        if (value && b->max > b->min) {
+            long long x = base_parse_uint(value, (unsigned)b->min, (unsigned)b->max, 1);
+            if (x >= 0) { n = (int)x; break; }
+        }
         for (int k = 0; value && k < b->count; k++)
             if (b->options[k].wire && !strcmp(value, b->options[k].wire)) n = b->options[k].value;
         break;
@@ -2708,7 +2724,7 @@ enum setting_id {
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
-    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_XWAYLAND_SCALE, SR_RULE, SR_VOLUME_FEEDBACK,
+    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_XWAYLAND_SCALE, SR_OVERVIEW_CORNER, SR_RULE, SR_VOLUME_FEEDBACK,
     SR_BOOT_SESSION, SR_POWER_BUTTON, SR_GAMEPAD_NAV,
     SR_PERIPH_SVC, SR_PERIPH_HID, SR_PERIPH_CAM, SR_PERIPH_MANAGE, SR_UPDATE_APPLY, SR_KERNEL_SWAP,
     SR_REMOTE_UPDATE, SR_COUNT
@@ -5176,6 +5192,9 @@ static const struct setting_row setting_rows[] = {
     { .id = SR_MONITOR_ROTATION, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .provider = SP_OUTPUT, .flags = SF_IND },
     { .id = SR_XWAYLAND_SCALE, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("X11 application scaling"), .rc = &rc_bindings[RB_XWAYLAND_SCALE], .flags = SF_LABWC,
       .hint = N_("The system scales X11 windows, or DPI-aware apps draw at 1:1 on the highest-scale screen. labwc reloads immediately.") },
+    { .id = SR_OVERVIEW_CORNER, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE,
+      .label = N_("Top-left corner opens the overview"), .rc = &rc_bindings[RB_OVERVIEW_CORNER], .flags = SF_BAR, .format = N_("%d ms"),
+      .hint = N_("The corner glows as the pointer approaches. Keep pushing into it until the overview opens, or choose Off to disable the corner.") },
     { .id = SR_EXTD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display video"), .rc = &rc_bindings[RB_EXTD] },
     { .id = SR_DISPLAY_CARD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Display GPU"), .key = "display_card", .target = display_card_cfg, .size = sizeof display_card_cfg },
     { .id = SR_EXTD_CARD, .section = SS_DISPLAY, .kind = SK_CYCLE_RC, .view = SV_CHOICE, .label = N_("Extended display GPU"), .key = "extdisplay_card", .target = extdisplay_card_cfg, .size = sizeof extdisplay_card_cfg },
@@ -5605,14 +5624,16 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
         if (label) base_copy_z(vbuf, vsize, _(label));
         else if (r->view == SV_SWITCH) describe_value(v, SV_SWITCH, NULL, on ? _("ON ") : _("OFF"), NULL);
         else base_copy_z(vbuf, vsize, on ? _("on") : _("off"));
-    } else if (r->kind == SK_CYCLE_RC && r->rc && (r->format || (r->flags & SF_TIME))) {
+    } else if (r->kind == SK_CYCLE_RC && r->rc && !r->rc->options && (r->format || (r->flags & SF_TIME))) {
         int val = *(int *)r->rc->target;
         if (!val && r->zero) base_copy_z(vbuf, vsize, _(r->zero));
         else if (r->id == SR_LOCK_GRACE && val % 60) snprintf(vbuf, vsize, P_("%d s", "%d s", val), val);
         else if (r->flags & SF_TIME) { int mins = r->id == SR_LOCK_GRACE ? val / 60 : val; snprintf(vbuf, vsize, P_("%d min", "%d min", mins), mins); }
         else snprintf(vbuf, vsize, r->format, val);
     } else if (r->kind == SK_CYCLE_RC && r->rc && r->rc->options) {
-        for (int k = 0; k < r->rc->count; k++) if (r->rc->options[k].value == *(int *)r->rc->target) { base_copy_z(vbuf, vsize, _(r->rc->options[k].label)); break; }
+        int val = *(int *)r->rc->target;
+        for (int k = 0; k < r->rc->count; k++) if (r->rc->options[k].value == val && r->rc->options[k].label) { base_copy_z(vbuf, vsize, _(r->rc->options[k].label)); break; }
+        if (!*vbuf && r->rc->max > r->rc->min && r->format) snprintf(vbuf, vsize, _(r->format), val);
     } else if (r->kind == SK_CYCLE_RC && r->size) drm_card_label(r->target, vbuf, vsize);
     else if (r->text_edit && r->text_edit->repo) {
         const struct settings_text_edit *s = r->text_edit;
@@ -6290,6 +6311,12 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         } else {
             int i = 0;
             while (i < b->count && b->options[i].value != *value) i++;
+            if (i == b->count && b->max > b->min) {
+                /* For a value between sorted presets, step to either side. */
+                i = 0;
+                while (i < b->count && b->options[i].value < *value) i++;
+                if (dir > 0) i--;
+            }
             next = &b->options[step_wrap(i, b->count, dir)];
         }
         int previous = *value;
