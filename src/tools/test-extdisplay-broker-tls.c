@@ -44,7 +44,7 @@
 #include <openssl/ssl.h>
 
 #include "../progs/extdisplay-broker.h"
-#include "../progs/extdisplay-broker-protocol.h"
+#include "../progs/extdisplay-broker-tls.c"
 #include "../progs/extdisplay-pair.h"
 #include "../progs/extdisplay-protocol.h"
 #include "config.h"
@@ -57,6 +57,9 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+/* The loopback build's entry into the real pump without its sandbox. */
+int extdisplay_broker_pump_test(struct extdisplay_broker_key *key, int status);
 
 static int failures;
 
@@ -114,25 +117,25 @@ static void identity_tests(void)
     check_in("identity", !strcmp(id, "p101112131415161718191a1b1c1d1e1f5abd374d5ddcb333f76a5a57920f17a8"),
              "paired identity matches independent HMAC-SHA256 vector");
     check_in("identity", !strcmp(hex, "f12564a4b7175747"), "DNS-SD tag matches independent HMAC-SHA256 vector");
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_DISPLAY,
+    check_in("identity", match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_DISPLAY,
              "paired key returns its load index and the display kind");
     id[0] = EXTDISPLAY_BROKER_IDENTITY_VIEW;
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_VIEW,
+    check_in("identity", match_identity(&keys, id, &kind) == 1 && kind == EXTDISPLAY_BROKER_IDENTITY_VIEW,
              "the same identity with v asks for a view");
     id[0] = 'w';
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH && !kind,
+    check_in("identity", match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH && !kind,
              "an identity of another kind refused");
     id[0] = EXTDISPLAY_BROKER_IDENTITY_DISPLAY;
     id[sizeof id - 2] = '9';
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "wrong HMAC refused");
+    check_in("identity", match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "wrong HMAC refused");
     id[sizeof id - 2] = 'Z';
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "non-hex refused");
+    check_in("identity", match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "non-hex refused");
     id[sizeof id - 2] = 0;
-    check_in("identity", extdisplay_broker_match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "short identity refused");
-    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
+    check_in("identity", match_identity(&keys, id, &kind) == EXTDISPLAY_BROKER_NO_MATCH, "short identity refused");
+    check_in("identity", match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
              EXTDISPLAY_BROKER_NO_MATCH, "session identity refused without enabled key");
     keys.set = 1;
-    check_in("identity", extdisplay_broker_match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
+    check_in("identity", match_identity(&keys, EXTDISPLAY_BROKER_SESSION_IDENTITY, &kind) ==
              EXTDISPLAY_BROKER_SESSION, "session identity selects enabled session key");
 }
 
@@ -547,7 +550,7 @@ static int dial_from(unsigned port, unsigned source)
 static int frame_put(int fd, const char *json)
 {
     unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1];
-    ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json);
+    ssize_t n = extdisplay_frame_printf(frame, sizeof frame, "%s", json);
     return n > 0 && write_all_fd(fd, frame, (size_t)n, base_monotonic_ms() + 5000) == 0 ? 0 : -1;
 }
 
@@ -713,7 +716,7 @@ static void tls_close(SSL *ssl)
 static int tls_put(SSL *ssl, const char *json)
 {
     unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1];
-    ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json);
+    ssize_t n = extdisplay_frame_printf(frame, sizeof frame, "%s", json);
     return n > 0 && SSL_write(ssl, frame, (int)n) == (int)n ? 0 : -1;
 }
 
@@ -1165,7 +1168,7 @@ static int pump_view_test(void)
         memset(chunk, 0xff, sizeof chunk);
         beside = beside && read_exact_fd(shown, chunk, sizeof chunk, base_monotonic_ms() + 5000) == 0 &&
                  chunk[0] == i && chunk[sizeof chunk - 1] == i;
-        ssize_t n = extdisplay_pair_frame(chunk, sizeof chunk, "%s", control);
+        ssize_t n = extdisplay_frame_printf(chunk, sizeof chunk, "%s", control);
         beside = beside && n > 0 && write_all_fd(shown, chunk, (size_t)n, base_monotonic_ms() + 5000) == 0 && took(host, "frameShown");
     }
     check_in("view", beside, "a display session relays both ways while the view beside it is held back");
@@ -1215,7 +1218,7 @@ static int pump_view_test(void)
 
     /* The engine ends while its viewer is behind and still talks: what goes to
      * the engine is lost, what it said last is not. */
-    ssize_t word = extdisplay_pair_frame(picture + PICTURE, 128, "%s", "{\"type\":\"unavailable\",\"reason\":\"stopped\"}");
+    ssize_t word = extdisplay_frame_printf(picture + PICTURE, 128, "%s", "{\"type\":\"unavailable\",\"reason\":\"stopped\"}");
     const size_t total = PICTURE + (size_t)(word > 0 ? word : 0);
     memcpy(picture, &length, sizeof length);
     sent = read_back = 0;

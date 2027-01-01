@@ -54,6 +54,23 @@ static int app_result(struct ui_app *app, int r, int *result)
     return result ? 0 : r;
 }
 
+int ui_app_set_list(struct ui_app *app, int count, int selected, int top)
+{
+    app->list_count = count;
+    app->list_top = top;
+    return app->list_sel = base_clamp(selected, 0, count > 0 ? count - 1 : 0);
+}
+
+void ui_app_draw_header(struct ui_rect area, const struct ui_app_header_line *lines, int n)
+{
+    for (int i = 0; i < area.rows && i < n; i++) {
+        const struct ui_app_header_line *l = &lines[i];
+        if (!l->text) continue;
+        if (l->fill) screen_fill(area.col, area.row + i, area.cols, 1, l->bg);
+        ui_draw_fit(area.col + l->left, area.row + i, l->text, area.cols - l->left - l->right, 0, l->fg, l->bg);
+    }
+}
+
 void ui_app_layout_calc(struct ui_app *app, int cols, int rows)
 {
     struct ui_app_layout l = { .cols = cols, .rows = rows };
@@ -178,6 +195,7 @@ static void app_paint(int output, int is_input, void *arg)
         }
     }
 
+    if (app->header_lines) ui_app_draw_header(l->header, app->header_lines, app->header_rows);
     if (l->header.rows > 0 && app->draw_header) app->draw_header(l->header, app->arg);
     if (l->body.rows > 0 && l->body.cols > 0) {
         if (app->draw_body) app->draw_body(l->body, app->focus == UI_FOCUS_LIST, app->arg);
@@ -439,9 +457,9 @@ int ui_app_step(struct ui_app *app, int key, int mods)
         return emit(app, UI_APP_EV_POINTER, ptr.hit, &in, 0);
     }
 
-    if (act == ACT_HELP && (app->on_help || app->help.lines)) {
-        if (app->on_help) app->on_help(app->arg);
-        else if (ui_help(app_translate ? app_translate(app->help.title) : app->help.title, app->help.lines) == ACT_QUIT) {
+    int help = act == ACT_HELP ? ui_app_help(app) : ACT_NONE;
+    if (help != ACT_NONE) {
+        if (help == ACT_QUIT) {
             if (!app->on_quit || app->on_quit(app->arg)) return UI_APP_QUIT;
             key_close_kept();
         }

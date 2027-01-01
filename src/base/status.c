@@ -60,11 +60,12 @@ static void drain_glib(void)
 }
 #endif
 
-static void set_bt(const char *short_s, const char *dev_s, const char *line_s)
+static void set_bt(int powered, const char *detail)
 {
-    snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", short_s);
-    snprintf(fields.bt_device, sizeof fields.bt_device, "%s", dev_s);
-    snprintf(cached_bt, sizeof cached_bt, "%s", line_s);
+    /* TRANSLATORS: status bar: keep short. */
+    base_copy_z(fields.bluetooth, sizeof fields.bluetooth, powered < 0 ? _("BT --") : powered ? _("BT on") : _("BT off"));
+    base_copy_z(cached_bt, sizeof cached_bt, powered < 0 ? _("BT: --") : powered ? _("BT: on") : _("BT: off"));
+    base_copy_z(fields.bt_device, sizeof fields.bt_device, detail);
 }
 
 /* Only the display may infer AC when none of the inputs provides an answer. */
@@ -120,10 +121,10 @@ static void audio_format_fields(int which, const int *level, int muted)
     int pct = level ? *level : 0;
     if (which) {
         snprintf(fields.mic, sizeof fields.mic, !level ? _("Mic --") : muted ? _("Mic muted") : _("Mic %d%%"), pct);
-        return;
+    } else {
+        snprintf(cached_audio, sizeof cached_audio, !level ? _("Vol: --") : muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
+        snprintf(fields.volume, sizeof fields.volume, !level ? _("Vol --") : muted ? _("Vol muted") : _("Vol %d%%"), pct);
     }
-    snprintf(cached_audio, sizeof cached_audio, !level ? _("Vol: --") : muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
-    snprintf(fields.volume, sizeof fields.volume, !level ? _("Vol --") : muted ? _("Vol muted") : _("Vol %d%%"), pct);
 }
 
 #ifdef CONFIG_PIPEWIRE
@@ -145,22 +146,17 @@ static int pw_socket_present(void)
     return access("/run/user/0/pipewire-0", F_OK) == 0 || access("/run/pipewire/pipewire-0", F_OK) == 0;
 }
 
-static const struct audio_node *pw_default_node(enum audio_node_kind kind)
-{
-    const char *name = audio_default_name(&pw_audio, kind);
-    /* Metadata can name a new device before its registry event arrives. */
-    if (name[0]) return audio_find_by_ref(&pw_audio, name, kind);
-    for (int i = 0; i < pw_audio.nnodes; i++)
-        if (pw_audio.nodes[i].kind == kind) return &pw_audio.nodes[i];
-    return NULL;
-}
-
-/* Wait for the graph and its Props subscriptions, not a delay after hotplug.
- * Bound the synchronous input path if the local daemon stops responding. */
-static const struct audio_node *pw_default_node_ready(enum audio_node_kind kind)
+/* Metadata can name a device before its registry event. For key actions wait
+ * for the graph and Props subscriptions, bounded if the daemon stops replying. */
+static const struct audio_node *pw_default_node(enum audio_node_kind kind, int wait_for_props)
 {
     for (int synced = 0; ; synced = 1) {
-        const struct audio_node *n = pw_default_node(kind);
+        const char *name = audio_default_name(&pw_audio, kind);
+        const struct audio_node *n = NULL;
+        if (name[0]) n = audio_find_by_ref(&pw_audio, name, kind);
+        else for (int i = 0; i < pw_audio.nnodes; i++)
+            if (pw_audio.nodes[i].kind == kind) { n = &pw_audio.nodes[i]; break; }
+        if (!wait_for_props) return n;
         const struct audio_route *r = audio_find_route(&pw_audio, n, NULL);
         if (n && (n->has_props || (r && r->has_props))) return n;
         if (synced || audio_sync_wait(&pw_audio, 150) < 0) return NULL;
@@ -175,7 +171,7 @@ static void pw_apply_status_fields(void)
         return;
     }
     for (int mic = 0; mic <= !!want_fields; mic++) {
-        const struct audio_node *n = pw_default_node(mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+        const struct audio_node *n = pw_default_node(mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK, 0);
         audio_format_fields(mic, n ? &(int){ audio_node_volume_pct(&pw_audio, n) } : NULL,
                             n && audio_node_is_muted(&pw_audio, n));
     }
@@ -200,7 +196,8 @@ static int pw_ensure_conn(void)
     return pw_audio.connected ? 0 : -1;
 }
 
-static void pw_maybe_drop(void)
+/* Temporary connections are released after the current look or adjustment. */
+static void pw_drop_temporary(void)
 {
     if (!pw_persistent) audio_disconnect(&pw_audio);
 }
@@ -415,9 +412,7 @@ static void bt_signal(GDBusConnection *bus, const gchar *sender, const gchar *pa
  * or changed, or bluetoothd started or stopped, reads its objects again. */
 static GDBusConnection *bt_get_bus(void)
 {
-    if (bt_bus && g_dbus_connection_is_closed(bt_bus)) {
-        g_clear_object(&bt_bus);
-    }
+    if (bt_bus && g_dbus_connection_is_closed(bt_bus)) g_clear_object(&bt_bus);
     if (bt_bus || !(bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL))) return bt_bus;
     g_dbus_connection_set_exit_on_close(bt_bus, FALSE);
     g_dbus_connection_signal_subscribe(bt_bus, "org.bluez", NULL, NULL, NULL, NULL,
@@ -428,24 +423,36 @@ static GDBusConnection *bt_get_bus(void)
     return bt_bus;
 }
 
-static void bt_cache_clear(void)
+#endif
+
+static void bt_unavailable(int enabled)
 {
+#ifdef CONFIG_NETWORKMANAGER
     bt_adapter_path[0] = '\0';
     bt_powered_val = -1;
     bt_paired_count = 0;
+#endif
+    if (enabled) set_bt(0, _("starting"));
+    else cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
 }
 
-static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+#ifdef CONFIG_NETWORKMANAGER
+enum bt_reply { BT_REPLY_MUTATION, BT_REPLY_OBJECTS };
+
+static void bt_reply_ready(GObject *source, GAsyncResult *res, gpointer data)
 {
-    (void)user_data;
-    bt_in_flight = 0;
+    int objects = GPOINTER_TO_INT(data) == BT_REPLY_OBJECTS;
+    if (objects) bt_in_flight = 0;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
+    if (!objects) {
+        if (reply) g_variant_unref(reply);
+        bt_stale = 1;
+        return;
+    }
     bt_failed = !reply;
     if (!bt_wanted) { if (reply) g_variant_unref(reply); return; }
     if (!reply) {
-        bt_cache_clear();
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), _("starting"), _("BT: off"));
+        bt_unavailable(1);
         return;
     }
     int has_adapter = 0, powered = 0, nconnected = 0, dev_pct = -1, npaired = 0;
@@ -505,10 +512,10 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
     if (npaired > 0) memcpy(bt_paired_list, paired, (size_t)npaired * sizeof *paired);
     if (!has_adapter || !powered) {
         /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
+        set_bt(0, has_adapter ? _("unpowered") : _("no adapter"));
     } else if (!nconnected) {
         /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT on"), _("idle"), _("BT: on"));
+        set_bt(1, _("idle"));
     } else {
         if (dev_pct >= 0 && nconnected == 1) {
             /* TRANSLATORS: status bar: keep short. */
@@ -527,13 +534,6 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
     }
 }
 
-static void bt_call_done(GObject *source, GAsyncResult *res, gpointer user_data)
-{
-    (void)user_data;
-    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
-    if (reply) g_variant_unref(reply);
-    bt_stale = 1;
-}
 #endif
 
 int base_bt_powered(void)
@@ -557,7 +557,7 @@ int base_bt_set_power(int on)
                                      g_variant_new_boolean(on ? TRUE : FALSE));
     g_dbus_connection_call(bt_bus, "org.bluez", bt_adapter_path,
         "org.freedesktop.DBus.Properties", "Set", params, NULL,
-        G_DBUS_CALL_FLAGS_NONE, 250, NULL, bt_call_done, NULL);
+        G_DBUS_CALL_FLAGS_NONE, 250, NULL, bt_reply_ready, GINT_TO_POINTER(BT_REPLY_MUTATION));
     bt_powered_val = on ? 1 : 0;
     bt_stale = 1;
     drain_glib();
@@ -597,7 +597,7 @@ int base_bt_connect(const char *path, int connect)
     if (!bt_get_bus()) return -1;
     g_dbus_connection_call(bt_bus, "org.bluez", path,
         "org.bluez.Device1", connect ? "Connect" : "Disconnect", NULL, NULL,
-        G_DBUS_CALL_FLAGS_NONE, 15000, NULL, bt_call_done, NULL);
+        G_DBUS_CALL_FLAGS_NONE, 15000, NULL, bt_reply_ready, GINT_TO_POINTER(BT_REPLY_MUTATION));
     bt_stale = 1;
     drain_glib();
     return 0;
@@ -648,7 +648,7 @@ static void poll_status(void)
         audio_dirty = 0;
         if (!pw_audio.connected) (void)pw_ensure_conn();
         pw_apply_status_fields();
-        if (pw_audio.connected) pw_maybe_drop();
+        if (pw_audio.connected) pw_drop_temporary();
     }
 #endif
 #ifdef CONFIG_NETWORKMANAGER
@@ -659,39 +659,37 @@ static void poll_status(void)
 #endif
     /* NetworkManager's cache and BlueZ's signals: read at once, as they change. */
 #ifdef CONFIG_NETWORKMANAGER
-    {
-        static NMClient *client;
-        if (!client) client = nm_client_new(NULL, NULL);
-        drain_glib();
-        NMActiveConnection *active = client ? nm_client_get_primary_connection(client) : NULL;
-        if (!active) {
-            snprintf(cached_network, sizeof cached_network, "%s", _("Network: disconnected"));
-            snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
-            snprintf(fields.address, sizeof fields.address, "%s", _("disconnected"));
-        } else {
-            const char *type = nm_active_connection_get_connection_type(active);
-            const char *label = type && !strcmp(type, NM_SETTING_WIRED_SETTING_NAME) ? _("Ethernet") :
-                                type && !strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) ? _("Wi-Fi") : _("Network");
-            NMIPConfig *config = nm_active_connection_get_ip4_config(active);
-            const GPtrArray *addresses = config ? nm_ip_config_get_addresses(config) : NULL;
-            if (!addresses || !addresses->len) {
-                config = nm_active_connection_get_ip6_config(active);
-                addresses = config ? nm_ip_config_get_addresses(config) : NULL;
-            }
-            const char *address = addresses && addresses->len ?
-                nm_ip_address_get_address(g_ptr_array_index(addresses, 0)) : NULL;
-            const char *id = nm_active_connection_get_id(active);
-            if (address) snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
-            else snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
-            snprintf(fields.network, sizeof fields.network, "%s %.48s", label, id);
-            snprintf(fields.address, sizeof fields.address, "%.48s", address ? address : _("no address"));
+    static NMClient *client;
+    if (!client) client = nm_client_new(NULL, NULL);
+    drain_glib();
+    NMActiveConnection *active = client ? nm_client_get_primary_connection(client) : NULL;
+    if (active) {
+        const char *type = nm_active_connection_get_connection_type(active);
+        const char *label = type && !strcmp(type, NM_SETTING_WIRED_SETTING_NAME) ? _("Ethernet") :
+                            type && !strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) ? _("Wi-Fi") : _("Network");
+        NMIPConfig *config = nm_active_connection_get_ip4_config(active);
+        const GPtrArray *addresses = config ? nm_ip_config_get_addresses(config) : NULL;
+        if (!addresses || !addresses->len) {
+            config = nm_active_connection_get_ip6_config(active);
+            addresses = config ? nm_ip_config_get_addresses(config) : NULL;
         }
-    }
+        const char *address = addresses && addresses->len ?
+            nm_ip_address_get_address(g_ptr_array_index(addresses, 0)) : NULL;
+        const char *id = nm_active_connection_get_id(active);
+        if (address) snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
+        else snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
+        snprintf(fields.network, sizeof fields.network, "%s %.48s", label, id);
+        snprintf(fields.address, sizeof fields.address, "%.48s", address ? address : _("no address"));
+    } else {
+        const char *network = _("Network: disconnected"), *address = _("disconnected");
 #else
-    snprintf(cached_network, sizeof cached_network, "%s", _("Network: --"));
-    snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
-    snprintf(fields.address, sizeof fields.address, "%s", "--");
+    {
+        const char *network = _("Network: --"), *address = "--";
 #endif
+        base_copy_z(cached_network, sizeof cached_network, network);
+        base_copy_z(fields.network, sizeof fields.network, _("Network"));
+        base_copy_z(fields.address, sizeof fields.address, address);
+    }
     {
         static int bt_enabled;
         int bt_due = last_bt_poll < 0.0 || now - last_bt_poll >= 5.0;
@@ -701,9 +699,9 @@ static void poll_status(void)
         }
         if (!bt_enabled) {
 #ifdef CONFIG_NETWORKMANAGER
-            bt_wanted = 0; bt_stale = 1; bt_cache_clear();
+            bt_wanted = 0; bt_stale = 1;
 #endif
-            cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
+            bt_unavailable(0);
         } else {
 #ifdef CONFIG_NETWORKMANAGER
             drain_glib();
@@ -711,23 +709,20 @@ static void poll_status(void)
             bt_stale |= bt_due && bt_failed;
             if (!bt_in_flight && bt_stale) {
                 if (!bt_get_bus()) {
-                    bt_cache_clear();
-                    set_bt(_("BT off"), _("starting"), _("BT: off"));
+                    bt_unavailable(1);
                 } else {
                     bt_stale = 0; bt_in_flight = 1;
                     g_dbus_connection_call(bt_bus, "org.bluez", "/",
                         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
                         G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 150, NULL,
-                        bt_objects_ready, NULL);
+                        bt_reply_ready, GINT_TO_POINTER(BT_REPLY_OBJECTS));
                     drain_glib();
                 }
             }
 #else
             if (bt_due) {
                 int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
-                if (st == 1) set_bt(_("BT on"), _("enabled"), _("BT: on"));
-                else if (st == 0) set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
-                else set_bt(_("BT --"), "", _("BT: --"));
+                set_bt(st, st < 0 ? "" : st ? _("enabled") : has_adapter ? _("unpowered") : _("no adapter"));
             }
 #endif
         }
@@ -761,26 +756,17 @@ static void poll_status(void)
 
 
 #ifdef CONFIG_PIPEWIRE
-/* The volume feedback sound on SINK, the XDG sound naming event a desktop
- * volume control plays (plasma-pa volumefeedback.cpp), unless rc.conf has
- * volume_feedback="0". */
-static void pw_feedback(const char *sink)
-{
-    char on[8];
-    if (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))
-        (void)audio_event_sound("audio-volume-change", sink);
-}
 #endif
 
 int base_audio_get(int *pct, int *muted)
 {
 #ifdef CONFIG_PIPEWIRE
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *s = pw_default_node_ready(AUDIO_NODE_SINK);
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK, 1);
     int p = s ? base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100) : 0;
     int m = s && audio_node_is_muted(&pw_audio, s);
     pw_apply_status_fields();
-    pw_maybe_drop();
+    pw_drop_temporary();
     if (!s) return -1;
     if (pct) *pct = p;
     if (muted) *muted = m;
@@ -795,9 +781,9 @@ int base_audio_set(int pct, int unmute)
 {
 #ifdef CONFIG_PIPEWIRE
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *s = pw_default_node_ready(AUDIO_NODE_SINK);
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK, 1);
     if (!s) {
-        pw_maybe_drop();
+        pw_drop_temporary();
         return -1;
     }
     pct = base_clamp(pct, 0, 100);
@@ -809,7 +795,7 @@ int base_audio_set(int pct, int unmute)
              audio_set_prop(&pw_audio, s->id, 0, pct);
     pw_apply_status_fields();
     audio_dirty = 1;
-    pw_maybe_drop();
+    pw_drop_temporary();
     return rc == 0 ? 0 : -1;
 #else
     (void)pct; (void)unmute;
@@ -822,7 +808,7 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
 #ifdef CONFIG_PIPEWIRE
     if (!out || max <= 0) return 0;
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *def = pw_default_node(AUDIO_NODE_SINK);
+    const struct audio_node *def = pw_default_node(AUDIO_NODE_SINK, 0);
     int n = 0;
     for (int i = 0; i < pw_audio.nnodes && n < max; i++) {
         const struct audio_node *s = &pw_audio.nodes[i];
@@ -841,7 +827,7 @@ int base_audio_sinks(struct base_audio_sink *out, int max)
         dst->pct = base_clamp(audio_node_volume_pct(&pw_audio, s), 0, 100);
         dst->muted = audio_node_is_muted(&pw_audio, s) ? 1 : 0;
     }
-    pw_maybe_drop();
+    pw_drop_temporary();
     return n;
 #else
     (void)out; (void)max;
@@ -859,9 +845,10 @@ int base_audio_set_default(const char *name)
         (void)audio_wait_default_sink(&pw_audio, 150, name);
         pw_apply_status_fields();
         audio_dirty = 1;
-        pw_feedback(name); /* the chosen output sounds; a muted or 0% one stays silent */
+        char on[8];
+        if (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0")) (void)audio_event_sound("audio-volume-change", name);
     }
-    pw_maybe_drop();
+    pw_drop_temporary();
     return rc == 0 ? 0 : -1;
 #else
     (void)name;
@@ -873,9 +860,10 @@ void base_audio_feedback(void)
 {
 #ifdef CONFIG_PIPEWIRE
     if (pw_ensure_conn() < 0) return;
-    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK);
-    if (s) pw_feedback(s->name);
-    pw_maybe_drop();
+    const struct audio_node *s = pw_default_node(AUDIO_NODE_SINK, 0);
+    char on[8];
+    if (s && (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))) (void)audio_event_sound("audio-volume-change", s->name);
+    pw_drop_temporary();
 #endif
 }
 
@@ -904,10 +892,10 @@ int base_audio_key(int action_key, char *toast, size_t size)
         action_key != K_VOL_MUTE && action_key != K_MIC_MUTE)
         return -1;
     if (pw_ensure_conn() < 0) return -1;
-    const struct audio_node *n = pw_default_node_ready(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK);
+    const struct audio_node *n = pw_default_node(is_mic ? AUDIO_NODE_SOURCE : AUDIO_NODE_SINK, 1);
     if (!n) {
         audio_format_fields(is_mic, NULL, 0);
-        pw_maybe_drop();
+        pw_drop_temporary();
         return -1;
     }
     int rc, feedback;
@@ -922,12 +910,13 @@ int base_audio_key(int action_key, char *toast, size_t size)
         rc = audio_set_prop(&pw_audio, n->id, 1, !unmute);
         feedback = unmute && !is_mic; /* the mute key sounds only when it unmutes the output */
     }
-    if (rc == 0 && feedback) pw_feedback(n->name);
+    char on[8];
+    if (rc == 0 && feedback && (!rc_get("volume_feedback", on, sizeof on) || strcmp(on, "0"))) (void)audio_event_sound("audio-volume-change", n->name);
     pw_apply_status_fields();
     if (is_mic && !want_fields)
         audio_format_fields(1, &(int){ audio_node_volume_pct(&pw_audio, n) }, audio_node_is_muted(&pw_audio, n));
     audio_dirty = 1;
-    pw_maybe_drop();
+    pw_drop_temporary();
 #else
     if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
     char *node = (char *)wp_nodes[is_mic];
@@ -992,14 +981,6 @@ static struct tm *local_now(struct tm *buf)
 #define STATUS_UPDATE_STATE UPDATE_STATE_FILE
 #endif
 
-/* The update's top bar block, read from its state file at each look. */
-static void update_badge(char *top, size_t tsize, char *detail, size_t dsize)
-{
-    struct update_state us;
-    (void)base_update_state(STATUS_UPDATE_STATE, &us);
-    base_update_badge(&us, top, tsize, detail, dsize);
-}
-
 void base_status(const char *ime_tag, char *out, size_t size)
 {
     poll_status();
@@ -1007,7 +988,9 @@ void base_status(const char *ime_tag, char *out, size_t size)
     char clk[32] = "--:--", bt_part[80] = "", top[24], detail[48], update_part[80] = "";
     if (tm) strftime(clk, sizeof clk, "%Y-%m-%d %H:%M", tm);
     if (cached_bt[0]) snprintf(bt_part, sizeof bt_part, "  |  %s", cached_bt);
-    update_badge(top, sizeof top, detail, sizeof detail);
+    struct update_state us;
+    (void)base_update_state(STATUS_UPDATE_STATE, &us);
+    base_update_badge(&us, top, sizeof top, detail, sizeof detail);
     if (top[0]) snprintf(update_part, sizeof update_part, "%s: %s  |  ", top, detail);
     int tagged = ime_tag && ime_tag[0];
     /* TRANSLATORS: status bar: keep short. */
@@ -1035,7 +1018,9 @@ int base_status_fields(struct status_fields *out)
     base_periph_status(NULL, NULL, &ps);
     base_copy_z(out->periph, sizeof out->periph, ps.active == 1 ? ps.label : "");
     base_copy_z(out->periph_detail, sizeof out->periph_detail, ps.active == 1 ? ps.detail : "");
-    update_badge(out->update, sizeof out->update, out->update_detail, sizeof out->update_detail);
+    struct update_state us;
+    (void)base_update_state(STATUS_UPDATE_STATE, &us);
+    base_update_badge(&us, out->update, sizeof out->update, out->update_detail, sizeof out->update_detail);
     /* Event-driven fields include peripheral sharing and the update; the
      * clock, memory, CPU and temperature are left to the reader's own clock. */
     uint64_t sig = base_fnv1a(14695981039346656037ULL, out, offsetof(struct status_fields, memory));
@@ -1054,16 +1039,25 @@ static int status_audio_idx = -1;
 #endif
 static int status_run_fd = -1, status_run_idx = -1, status_run_changed;
 
+static const int status_run_all = BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+
 static void status_run_event(const struct inotify_event *ev, void *arg)
 {
     int *changed = arg;
     if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
-        *changed |= BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+        *changed |= status_run_all;
         if (ev->mask & IN_IGNORED) status_run_idx = -1;
-    } else if (ev->len && !strcmp(ev->name, base_path_name(TABLET_STATE))) *changed |= BASE_STATUS_TABLET;
-    else if (ev->len && !strcmp(ev->name, base_path_name(KEEP_AWAKE_STATE))) *changed |= BASE_STATUS_AWAKE;
-    else if (ev->len && (!strcmp(ev->name, base_path_name(LOCACHY_PERIPH_STATE)) ||
-                          !strcmp(ev->name, base_path_name(UPDATE_STATE_FILE)))) *changed |= BASE_STATUS_CHANGED;
+    } else if (ev->len) {
+        static const struct { const char *path; int bit; } watches[] = {
+            { TABLET_STATE, BASE_STATUS_TABLET }, { KEEP_AWAKE_STATE, BASE_STATUS_AWAKE },
+            { LOCACHY_PERIPH_STATE, BASE_STATUS_CHANGED }, { UPDATE_STATE_FILE, BASE_STATUS_CHANGED },
+        };
+        static const char *names[sizeof watches / sizeof *watches];
+        if (!names[0])
+            for (size_t i = 0; i < sizeof watches / sizeof *watches; i++) names[i] = base_path_name(watches[i].path);
+        for (size_t i = 0; i < sizeof watches / sizeof *watches; i++)
+            if (!strcmp(ev->name, names[i])) { *changed |= watches[i].bit; break; }
+    }
 }
 
 /* The status's event sources in a caller's poll, as bar.c's loop and the
@@ -1085,7 +1079,7 @@ int base_status_poll_prepare(struct pollfd *fds, int max, int *timeout_ms)
             int fd = base_inotify_open(&watch, 1, NULL);
             if (fd >= 0) {
                 status_run_fd = fd;
-                status_run_changed = BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+                status_run_changed = status_run_all;
             } else fprintf(stderr, "locachy status: cannot watch %s (%s); runtime state is checked "
                            "on regular bar refreshes\n", dir, strerror(errno));
         }
@@ -1138,7 +1132,7 @@ int base_status_poll_dispatch(const struct pollfd *fds, int n, int polled, int c
             ((events & POLLIN) && (base_inotify_drain(status_run_fd, 8, status_run_event, &changed) < 0 || status_run_idx < 0))) {
             close(status_run_fd);
             status_run_fd = status_run_idx = -1;
-            changed |= BASE_STATUS_CHANGED | BASE_STATUS_TABLET | BASE_STATUS_AWAKE;
+            changed |= status_run_all;
         }
     }
     (void)check_status;

@@ -170,13 +170,10 @@ static struct blob *find_format(const struct contents *c, const char *mime)
 
 static void pending_offer_unlink(struct offer *o)
 {
-    for (struct offer **p = &pending_offers; *p; p = &(*p)->pending_next) {
-        if (*p == o) {
-            *p = o->pending_next;
-            o->pending_next = NULL;
-            return;
-        }
-    }
+    struct offer **slot = &pending_offers;
+    while (*slot && *slot != o) slot = &(*slot)->pending_next;
+    if (*slot) *slot = o->pending_next;
+    o->pending_next = NULL;
 }
 
 /* Drop or replace an offer. A failed transfer preserves the previous saved bytes. */
@@ -244,24 +241,17 @@ static int add_file_uri_format(struct contents *c, const struct blob *gnome)
 
 static void publish(int which, int force);
 
-static void publish_done(void *data, struct wl_callback *callback, uint32_t serial)
+static void sync_done(void *data, struct wl_callback *callback, uint32_t serial)
 {
     (void)serial;
-    struct selection *sel = data;
+    struct wl_callback **slot = data;
     wl_callback_destroy(callback);
-    sel->published = NULL;
-    publish((int)(sel - selections), 0);
+    *slot = NULL;
+    for (int i = 0; i < CLIPBOARD_SELECTIONS; i++)
+        if (slot == &selections[i].published) publish(i, 0);
 }
 
-static void barrier_done(void *data, struct wl_callback *callback, uint32_t serial)
-{
-    (void)serial;
-    wl_callback_destroy(callback);
-    ((struct client *)data)->callback = NULL;
-}
-
-static const struct wl_callback_listener publish_listener = { .done = publish_done };
-static const struct wl_callback_listener barrier_listener = { .done = barrier_done };
+static const struct wl_callback_listener sync_listener = { .done = sync_done };
 
 static void publish(int which, int force)
 {
@@ -303,7 +293,7 @@ static void publish(int which, int force)
     else ext_data_control_device_v1_set_selection(device, obj);
     sel->published_revision = sel->revision;
     sel->published = wl_display_sync(display);
-    if (sel->published) wl_callback_add_listener(sel->published, &publish_listener, sel);
+    if (sel->published) wl_callback_add_listener(sel->published, &sync_listener, &sel->published);
     else sel->failed = disconnected = 1;
 }
 
@@ -379,91 +369,74 @@ static void offer_mime(void *data, struct ext_data_control_offer_v1 *object, con
 
 static const struct ext_data_control_offer_v1_listener offer_listener = { .offer = offer_mime };
 
-static void device_offer(void *data, struct ext_data_control_device_v1 *d, struct ext_data_control_offer_v1 *object)
+/* The ext_data_control_device_v1 events, in protocol order. */
+static int device_event(const void *impl, void *target, uint32_t opcode,
+                        const struct wl_message *msg, union wl_argument *args)
 {
-    (void)data; (void)d;
-    struct offer *o = calloc(1, sizeof *o);
-    if (!o) {
-        if (object) ext_data_control_offer_v1_destroy(object);
-        disconnected = 1;
-        return;
+    (void)impl; (void)target; (void)msg;
+    enum { DEVICE_OFFER, DEVICE_SELECTION, DEVICE_FINISHED, DEVICE_PRIMARY };
+    if (opcode == DEVICE_FINISHED) disconnected = 1;
+    else if (opcode == DEVICE_SELECTION || opcode == DEVICE_PRIMARY) {
+        int which = opcode == DEVICE_SELECTION ? CLIPBOARD_REGULAR : CLIPBOARD_PRIMARY;
+        struct ext_data_control_offer_v1 *object = (struct ext_data_control_offer_v1 *)args[0].o;
+        struct selection *sel = &selections[which];
+        struct offer *o = object ? ext_data_control_offer_v1_get_user_data(object) : NULL;
+        if (o) pending_offer_unlink(o);
+        int initial = sel->initial;
+        sel->initial = 0;
+        for (size_t i = 0; o && sel->source && i < o->data.count; i++) {
+            if (strcmp(o->data.formats[i].mime, sel->source->marker)) continue;
+            offer_replace(&o, NULL);
+            return 0;
+        }
+        /* A local update while Wayland was frozen wins over the stale initial
+         * selection. No Wayland response is needed for the local SET reply. */
+        if (initial && sel->publish_pending) { offer_replace(&o, NULL); publish(which, 0); return 0; }
+        if (!o && initial && sel->present) { publish(which, 1); return 0; }
+        if (sel->publish_pending && sel->published && sel->revision != sel->published_revision) { offer_replace(&o, NULL); return 0; }
+        if (!o) { selection_commit(which, NULL, 0, SELECTION_REMOTE_CLEAR); return 0; }
+        offer_replace(&sel->offer, o);
+        sel->takeover_at = 0;
+        sel->failed = 0;
+        generation++;
+        sel->revision++;
+        o->until = o->until == 0 ? 0 : base_monotonic_ms() + transfer_ms;
+        advance_offer(which, NULL);
     }
-    o->object = object;
-    o->pipe = o->data_fd = -1;
-    o->until = base_monotonic_ms() + transfer_ms;
-    o->pending_next = pending_offers;
-    pending_offers = o;
-    ext_data_control_offer_v1_add_listener(object, &offer_listener, o);
-}
-
-static void new_selection(int which, struct ext_data_control_offer_v1 *object)
-{
-    struct selection *sel = &selections[which];
-    struct offer *o = object ? ext_data_control_offer_v1_get_user_data(object) : NULL;
-    if (o) pending_offer_unlink(o);
-    int initial = sel->initial;
-    sel->initial = 0;
-    if (o && sel->source) {
-        for (size_t i = 0; i < o->data.count; i++) {
-            if (strcmp(o->data.formats[i].mime, sel->source->marker) == 0) {
-                offer_replace(&o, NULL);
-                return;
-            }
+    else if (opcode == DEVICE_OFFER) {
+        struct ext_data_control_offer_v1 *object = (struct ext_data_control_offer_v1 *)args[0].o;
+        struct offer *o = calloc(1, sizeof *o);
+        if (!o) {
+            if (object) ext_data_control_offer_v1_destroy(object);
+            disconnected = 1;
+        } else {
+            *o = (struct offer){ .object = object, .pipe = -1, .data_fd = -1,
+                .until = base_monotonic_ms() + transfer_ms, .pending_next = pending_offers };
+            pending_offers = o;
+            ext_data_control_offer_v1_add_listener(object, &offer_listener, o);
         }
     }
-    /* A local update while Wayland was frozen wins over the stale initial
-     * selection. No Wayland response is needed for the local SET reply. */
-    if (initial && sel->publish_pending) {
-        offer_replace(&o, NULL);
-        publish(which, 0);
-        return;
-    }
-    if (!o && initial && sel->present) {
-        publish(which, 1);
-        return;
-    }
-    if (sel->publish_pending && sel->published && sel->revision != sel->published_revision) {
-        offer_replace(&o, NULL);
-        return;
-    }
-    if (!o) {
-        selection_commit(which, NULL, 0, SELECTION_REMOTE_CLEAR);
-        return;
-    }
-    offer_replace(&sel->offer, o);
-    sel->takeover_at = 0;
-    sel->failed = 0;
-    generation++;
-    sel->revision++;
-    o->until = o->until == 0 ? 0 : base_monotonic_ms() + transfer_ms;
-    advance_offer(which, NULL);
+    return 0;
 }
 
-static void device_selection(void *data, struct ext_data_control_device_v1 *d, struct ext_data_control_offer_v1 *o)
-{ (void)data; (void)d; new_selection(CLIPBOARD_REGULAR, o); }
-static void device_primary(void *data, struct ext_data_control_device_v1 *d, struct ext_data_control_offer_v1 *o)
-{ (void)data; (void)d; new_selection(CLIPBOARD_PRIMARY, o); }
-static void device_finished(void *data, struct ext_data_control_device_v1 *d)
-{ (void)data; (void)d; disconnected = 1; }
-static const struct ext_data_control_device_v1_listener device_listener = {
-    .data_offer = device_offer, .selection = device_selection, .finished = device_finished,
-    .primary_selection = device_primary,
-};
-
-static void global(void *data, struct wl_registry *r, uint32_t name, const char *interface, uint32_t version)
+static int registry_event(const void *impl, void *target, uint32_t opcode,
+                          const struct wl_message *msg, union wl_argument *args)
 {
-    (void)data;
-    wl_bind_once(r, name, interface, version, &wl_seat_interface, 1, &seat, NULL, NULL);
-    wl_bind_once(r, name, interface, version, &ext_data_control_manager_v1_interface, 1, &manager, NULL, NULL);
-    if (seat && manager && !device) {
+    (void)impl; (void)msg;
+    if (opcode != 0) return 0;
+    static const struct wl_binding globals[] = {
+        { .type = &wl_seat_interface, .max = 1, .slot = &seat },
+        { .type = &ext_data_control_manager_v1_interface, .max = 1, .slot = &manager },
+    };
+    if (wl_bind_table(target, args[0].u, args[1].s, args[2].u, globals, sizeof globals / sizeof *globals, 0) &&
+        seat && manager && !device) {
         for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) selections[i].initial = 1;
         device = ext_data_control_manager_v1_get_data_device(manager, seat);
-        if (device) ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
-        else disconnected = 1;
+        if (!device || wl_proxy_add_dispatcher((struct wl_proxy *)device, device_event, NULL, NULL) < 0)
+            disconnected = 1;
     }
+    return 0;
 }
-static void global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
-static const struct wl_registry_listener registry_listener = { global, global_remove };
 
 /* Resolve the socket used by connect and keep its parent watch while offline. */
 static int display_watch(char *sock, size_t size)
@@ -578,31 +551,6 @@ static void hold_slot_clear(struct held_slot *slot)
     slot->until = 0;
 }
 
-static int hold_snapshot(void)
-{
-    struct held_slot snapshot = { .generation = generation };
-    for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
-        const struct selection *sel = &selections[i];
-        if (contents_replace(&snapshot.sel[i].saved, &sel->saved) < 0) {
-            hold_slot_clear(&snapshot);
-            return CLIPBOARD_FAILED;
-        }
-        snapshot.sel[i].present = sel->present;
-        snapshot.sel[i].revision = sel->revision;
-    }
-    struct held_slot *slot = NULL;
-    for (size_t i = 0; i < HOLD_SLOTS; i++) {
-        struct held_slot *entry = &held_ring[i];
-        if (entry->until && entry->generation == generation) { slot = entry; break; }
-        if (!entry->until && !slot) slot = entry;
-    }
-    if (!slot) slot = &held_ring[held_next++ % HOLD_SLOTS];
-    hold_slot_clear(slot);
-    snapshot.until = base_monotonic_ms() + HOLD_MS;
-    *slot = snapshot;
-    return CLIPBOARD_OK;
-}
-
 static void barrier_step(struct client *c)
 {
     if (c->fd < 0 || c->callback || c->phase == BARRIER_INTERRUPTED) return;
@@ -624,7 +572,31 @@ static void barrier_step(struct client *c)
                 return;
             }
             c->message.generation = generation;
-            client_reply(c, hold_snapshot(), -1);
+            struct held_slot snapshot = { .generation = generation };
+            int held_status = CLIPBOARD_OK;
+            for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
+                const struct selection *sel = &selections[i];
+                if (contents_replace(&snapshot.sel[i].saved, &sel->saved) < 0) {
+                    hold_slot_clear(&snapshot);
+                    held_status = CLIPBOARD_FAILED;
+                    break;
+                }
+                snapshot.sel[i].present = sel->present;
+                snapshot.sel[i].revision = sel->revision;
+            }
+            if (held_status == CLIPBOARD_OK) {
+                struct held_slot *slot = NULL;
+                for (size_t i = 0; i < HOLD_SLOTS; i++) {
+                    struct held_slot *entry = &held_ring[i];
+                    if (entry->until && entry->generation == generation) { slot = entry; break; }
+                    if (!entry->until && !slot) slot = entry;
+                }
+                if (!slot) slot = &held_ring[held_next++ % HOLD_SLOTS];
+                hold_slot_clear(slot);
+                snapshot.until = base_monotonic_ms() + HOLD_MS;
+                *slot = snapshot;
+            }
+            client_reply(c, held_status, -1);
             return;
         }
         /* Take over any prefetched selection immediately before sync/freeze finishes. */
@@ -635,7 +607,7 @@ static void barrier_step(struct client *c)
     c->snapshot = generation;
     if (!display) return;
     c->callback = wl_display_sync(display);
-    if (c->callback) wl_callback_add_listener(c->callback, &barrier_listener, c);
+    if (c->callback) wl_callback_add_listener(c->callback, &sync_listener, &c->callback);
     else { c->phase = BARRIER_INTERRUPTED; disconnected = 1; }
 }
 
@@ -811,8 +783,8 @@ int main(int argc, char **argv)
                     display_watch(NULL, 0);
                     retry.at = -1; retry.delay = RETRY_FIRST_MS;
                     registry = wl_display_get_registry(display);
-                    if (registry) wl_registry_add_listener(registry, &registry_listener, NULL);
-                    else drop_display();
+                    if (!registry || wl_proxy_add_dispatcher((struct wl_proxy *)registry, registry_event, NULL, NULL) < 0)
+                        drop_display();
                 }
             }
         }

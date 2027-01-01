@@ -19,7 +19,7 @@ struct cast {
     struct pw_main_loop *loop;
     struct pw_registry *registry;
     struct pw_security_context *security;
-    int sequence, result, ended;
+    int sequence, error, ended;
 };
 
 static void global(void *arg, uint32_t id, uint32_t perms, const char *type,
@@ -41,23 +41,15 @@ static void failed(void *arg, uint32_t id, int seq, int error, const char *messa
 {
     (void)id; (void)seq;
     struct cast *c = arg;
-    c->result = error;
+    c->error = error;
     fprintf(stderr, "screencast-session: PipeWire: %s\n", message);
     pw_main_loop_quit(c->loop);
 }
 
-static void shutdown_cast(void *arg, int sig)
+static void cast_signal(void *arg, int sig)
 {
-    (void)sig;
     struct cast *c = arg;
-    c->ended = 1;
-    pw_main_loop_quit(c->loop);
-}
-
-static void reaped(void *arg, int sig)
-{
-    (void)sig;
-    struct cast *c = arg;
+    if (sig != SIGCHLD) c->ended = 1;
     pw_main_loop_quit(c->loop);
 }
 
@@ -72,7 +64,7 @@ static int sync_core(struct cast *c, struct pw_core *core)
     c->sequence = pw_core_sync(core, PW_ID_CORE, 0);
     if (c->sequence < 0) return c->sequence;
     int result = pw_main_loop_run(c->loop);
-    return c->ended ? -EINTR : c->result < 0 ? c->result : result;
+    return c->ended ? -EINTR : c->error < 0 ? c->error : result;
 }
 
 static int serve(struct cast *c, const char *manager, const char *sink, const char *source,
@@ -82,7 +74,11 @@ static int serve(struct cast *c, const char *manager, const char *sink, const ch
     struct pw_context *ctx = pw_context_new(loop, NULL, 0);
     if (!ctx) return -errno;
     struct pw_core *core = pw_context_connect(ctx, pw_properties_new(PW_KEY_REMOTE_NAME, manager, NULL), 0);
-    int result = -errno, lease[2] = {-1, -1}, fds[2] = {-1, -1};
+    int result = -errno, lease[2] = {-1, -1};
+    struct { const char *path, *engine; mode_t mode; int fd; } listeners[] = {
+        { sink, "org.locachy.screencast", 0666, -1 },
+        { source, "org.locachy.screencast-provider", 0600, -1 },
+    };
     pid_t child = -1;
     if (!core) goto done;
     struct spa_hook core_hook, registry_hook;
@@ -93,23 +89,21 @@ static int serve(struct cast *c, const char *manager, const char *sink, const ch
     if (!c->registry) goto done;
     pw_registry_add_listener(c->registry, &registry_hook, &registry_events, c);
     c->security = NULL;
-    c->result = 0;
+    c->error = 0;
     if ((result = sync_core(c, core)) < 0 || !c->security) {
         if (result >= 0) result = -ENOTSUP;
         goto done;
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, lease) < 0) { result = -errno; goto done; }
-    const char *paths[] = { sink, source };
-    const char *engines[] = { "org.locachy.screencast", "org.locachy.screencast-provider" };
-    for (unsigned i = 0; i < 2; i++) {
-        fds[i] = base_unix_listen(paths[i], SOCK_STREAM, i == 0 ? 0666 : 0600);
-        if (fds[i] < 0) { result = -errno; goto done; }
+    for (size_t i = 0; i < sizeof listeners / sizeof *listeners; i++) {
+        int fd = listeners[i].fd = base_unix_listen(listeners[i].path, SOCK_STREAM, listeners[i].mode);
+        if (fd < 0) { result = -errno; goto done; }
         const struct spa_dict_item props[] = {
-            { PW_KEY_SEC_ENGINE, engines[i] }, { PW_KEY_SEC_APP_ID, app },
+            { PW_KEY_SEC_ENGINE, listeners[i].engine }, { PW_KEY_SEC_APP_ID, app },
             { PW_KEY_SEC_INSTANCE_ID, instance }, { PW_KEY_ACCESS, "restricted" },
         };
         const struct spa_dict properties = SPA_DICT_INIT_ARRAY(props);
-        if ((result = pw_security_context_create(c->security, fds[i], lease[1], &properties)) < 0) goto done;
+        if ((result = pw_security_context_create(c->security, fd, lease[1], &properties)) < 0) goto done;
     }
     if ((result = sync_core(c, core)) < 0) goto done;
     close(lease[1]); lease[1] = -1;
@@ -119,22 +113,20 @@ static int serve(struct cast *c, const char *manager, const char *sink, const ch
         .sandbox = &(struct base_child_sandbox){ .flags = BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NNP } });
     unsetenv("PIPEWIRE_REMOTE");
     if (child < 0) { result = -errno; goto done; }
-    for (;;) {
-        int running = pw_main_loop_run(c->loop);
-        if (c->ended || c->result < 0) break;
-        if (running < 0) { c->result = running; break; }
+    while ((result = pw_main_loop_run(c->loop)) >= 0 && !c->ended && c->error >= 0) {
         if (waitpid(child, NULL, WNOHANG) == child) {
             child = -1;
-            c->result = -ECHILD;
+            result = -ECHILD;
             break;
         }
     }
-    result = c->result;
+    if (c->error < 0) result = c->error;
 done:
-    if (child > 0) { kill(child, SIGKILL); while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {} }
-    for (unsigned i = 0; i < 2; i++) { base_close(fds[i]); base_close(lease[i]); }
-    if (fds[0] >= 0) unlink(sink);
-    if (fds[1] >= 0) unlink(source);
+    if (child > 0) { kill(child, SIGKILL); base_child_wait(child, 0, 0, NULL); }
+    base_close(lease[0]);
+    base_close(lease[1]);
+    for (size_t i = 0; i < sizeof listeners / sizeof *listeners; i++)
+        if (listeners[i].fd >= 0) { close(listeners[i].fd); unlink(listeners[i].path); }
     pw_context_destroy(ctx);
     return result;
 }
@@ -153,8 +145,10 @@ int main(int argc, char **argv)
     if (!c.loop) return 1;
     struct pw_loop *loop = pw_main_loop_get_loop(c.loop);
     struct spa_source *watch = pw_loop_add_io(loop, fd, 0, true, changed, &c);
-    if (!watch || !pw_loop_add_signal(loop, SIGTERM, shutdown_cast, &c) ||
-        !pw_loop_add_signal(loop, SIGINT, shutdown_cast, &c) || !pw_loop_add_signal(loop, SIGCHLD, reaped, &c)) return 1;
+    if (!watch) return 1;
+    const int signals[] = { SIGTERM, SIGINT, SIGCHLD, 0 };
+    for (const int *sig = signals; *sig; ++sig)
+        if (!pw_loop_add_signal(loop, *sig, cast_signal, &c)) return 1;
     while (!c.ended) {
         base_inotify_drain(fd, 0, NULL, NULL);
         int result = serve(&c, argv[2], argv[3], argv[4], argv[5], argv[6], argv + 7);

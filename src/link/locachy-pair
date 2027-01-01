@@ -40,11 +40,11 @@ def read_psk_line(stream) -> str:
     return line.decode("ascii").lower()
 
 
-def public_status(args):
+def public_output(args):
     if args.cmd == "init":
         data = peers.init_host(args.dir)
         lines = [f"{key}={data[key]}" for key in ("host_id", "host_cert_sha256")]
-    else:
+    elif args.cmd == "status":
         host = peers.load_host(args.dir) or {}
         items = peers.list_peers(args.dir)
         data = dict(initialized=bool(host), host_id=host.get("host_id", ""),
@@ -52,42 +52,36 @@ def public_status(args):
                     **{f"{scope}_peers": sum(scope in p["scopes"] for p in items) for scope in peers.VALID_SCOPES})
         lines = [f"initialized\t{int(data['initialized'])}", f"host_id\t{data['host_id']}",
                  f"host_cert_sha256\t{data['host_cert_sha256']}", f"peers\t{data['peer_count']}"]
-    lsys.emit_status(data, args, lines, sort_keys=True)
-    return 0
-
-
-def public_peers(args):
-    listing = args.cmd == "list"
-    changing = args.cmd == "scopes"
-    revoking = args.cmd in ("revoke", "remove", "rm")
-    if listing:
-        records = peers.list_peers(args.dir, scope=args.scope)
-    elif revoking:
-        records = [peers.revoke_peer(args.peer, args.dir)]
     else:
-        scopes = peers.normalize_scopes(args.scopes) if changing else None
-        rec = peers.get_peer(args.peer, args.dir)
-        if rec is None:
-            raise peers.PeerStoreError(f"peer not found: {args.peer}")
-        if scopes and not confirm(args.yes, "change scopes", f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
-                                   f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
-            print("Scopes unchanged.", file=sys.stderr)
-            return 1
-        records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir) if scopes else rec]
-    items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
-    if listing:
-        data = items
-        lines = ([f"{it['peer_id']}\t{it['name']}\t{','.join(it['scopes'])}\t{it['created_at']}\t"
-                  f"{it['client_cert_sha256'][:16]}" for it in items] if args.machine else
-                 [f"{it['peer_id']}  {it['name']}  [{','.join(it['scopes'])}]  "
-                  f"cert={it['client_cert_sha256'][:16] or '-'}  created={it['created_at']}"
-                  for it in items] or ["No paired devices."])
-    elif revoking:
-        data = {"revoked": items[0]}
-        lines = [f"Revoked peer: {items[0]['name']} ({items[0]['peer_id']})"]
-    else:
-        data = items[0]
-        lines = [f"{k}={','.join(v) if isinstance(v, list) else v}" for k, v in data.items()]
+        listing, changing, revoking = args.cmd == "list", args.cmd == "scopes", args.cmd in ("revoke", "remove", "rm")
+        if listing:
+            records = peers.list_peers(args.dir, scope=args.scope)
+        elif revoking:
+            records = [peers.revoke_peer(args.peer, args.dir)]
+        else:
+            scopes = peers.normalize_scopes(args.scopes) if changing else None
+            rec = peers.get_peer(args.peer, args.dir)
+            if rec is None:
+                raise peers.PeerStoreError(f"peer not found: {args.peer}")
+            if scopes and not confirm(args.yes, "change scopes", f"Change scopes for '{rec['name']}' ({rec['peer_id']}) from "
+                                       f"[{','.join(rec['scopes'])}] to [{','.join(scopes)}]?"):
+                print("Scopes unchanged.", file=sys.stderr)
+                return 1
+            records = [peers.set_peer_scopes(rec["peer_id"], scopes, args.dir) if scopes else rec]
+        items = [{k: rec.get(k, "") for k in _PUBLIC_KEYS} for rec in records]
+        if listing:
+            data = items
+            lines = ([f"{it['peer_id']}\t{it['name']}\t{','.join(it['scopes'])}\t{it['created_at']}\t"
+                      f"{it['client_cert_sha256'][:16]}" for it in items] if args.machine else
+                     [f"{it['peer_id']}  {it['name']}  [{','.join(it['scopes'])}]  "
+                      f"cert={it['client_cert_sha256'][:16] or '-'}  created={it['created_at']}"
+                      for it in items] or ["No paired devices."])
+        elif revoking:
+            data = {"revoked": items[0]}
+            lines = [f"Revoked peer: {items[0]['name']} ({items[0]['peer_id']})"]
+        else:
+            data = items[0]
+            lines = [f"{k}={','.join(v) if isinstance(v, list) else v}" for k, v in data.items()]
     lsys.emit_status(data, args, lines, sort_keys=True)
     return 0
 
@@ -96,14 +90,14 @@ def main() -> int:
     p = argparse.ArgumentParser(prog="locachy-pair", description="Manage LOCachy once-forever paired peers.")
     p.add_argument("--dir", default=None, help="Override peer store directory (default /etc/locachy/peers)")
     lsys.add_subcommands(p.add_subparsers(dest="cmd", required=True), {
-        "init": {"help": "Initialize host identity and TLS certificate", "json": True, "func": public_status},
-        "status": {"help": "Show host identity and peer counts", "json": True, "func": public_status},
-        "list": {"help": "List paired peers", "json": True, "func": public_peers,
+        "init": {"help": "Initialize host identity and TLS certificate", "json": True, "func": public_output},
+        "status": {"help": "Show host identity and peer counts", "json": True, "func": public_output},
+        "list": {"help": "List paired peers", "json": True, "func": public_output,
                  "args": (("--scope", {"choices": peers.VALID_SCOPES}), ("--machine", {"action": "store_true"}))},
-        "show": {"help": "Show non-secret metadata for one peer", "json": True, "func": public_peers, "args": (("peer",),)},
-        **{name: {"help": "Revoke and remove a paired peer", "json": True, "func": public_peers, "args": (("peer",),)}
+        "show": {"help": "Show non-secret metadata for one peer", "json": True, "func": public_output, "args": (("peer",),)},
+        **{name: {"help": "Revoke and remove a paired peer", "json": True, "func": public_output, "args": (("peer",),)}
            for name in ("revoke", "remove", "rm")},
-        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "func": public_peers, "args": (
+        "scopes": {"help": "Replace the scopes of a paired peer", "json": True, "func": public_output, "args": (
             ("peer",), ("scopes", {"nargs": "+", "metavar": "scope", "help": ", ".join(peers.VALID_SCOPES)}),
             ("--yes", {"action": "store_true", "help": "Confirm the change without the terminal question"}),
         )},

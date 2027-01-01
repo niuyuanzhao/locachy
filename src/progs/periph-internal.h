@@ -93,30 +93,27 @@ struct periph_cam_dev {
     int nmodes;
 };
 
-struct periph_cam_export;
-struct periph_cam_import;
+struct periph_cam_session;
 
 /* Scan ordinary V4L2 capture cameras, excluding IR / face-unlock and loopback.
  * dev_root NULL -> "/dev". A non-NULL loopback-test fixture replaces the scan. */
 int periph_cam_scan(const char *dev_root, const struct periph_cam_dev *fixture, struct periph_cam_dev *out, int max);
 
-/* Export side (V4L2 mmap capture -> PERIPH_MSG_CAM_FRAME with real UTC PTS). */
-struct periph_cam_export *periph_cam_export_open(const struct periph_cam_dev *dev,
-                                                 const struct periph_cam_mode *mode,
-                                                 uint16_t slot,
-                                                 int *poll_fd, periph_send_fn send_cb, void *send_ctx);
-int periph_cam_export_poll(struct periph_cam_export *e, uint32_t clock_unc_us);
-void periph_cam_export_close(struct periph_cam_export *e);
-
-/* Import side (native PipeWire Video/Source when built with CONFIG_PERIPH_PIPEWIRE
- * + atomic timestamp sidecar file for 3D pose / multi-view sync). */
-struct periph_cam_import *periph_cam_import_open(const char *peer_name,
-                                                 const char *camera_id,
-                                                 const struct periph_cam_mode *mode,
-                                                 uint16_t slot,
-                                                 const char *meta_dir);
-int periph_cam_import_on_frame(struct periph_cam_import *im,
+/* Export side (V4L2 mmap capture -> PERIPH_MSG_CAM_FRAME with real UTC PTS)
+ * and import side (native PipeWire Video/Source when built with
+ * CONFIG_PERIPH_PIPEWIRE + atomic timestamp sidecar file). */
+struct periph_cam_session *periph_cam_export_open(const struct periph_cam_dev *dev,
+                                                  const struct periph_cam_mode *mode,
+                                                  uint16_t slot,
+                                                  int *poll_fd, periph_send_fn send_cb, void *send_ctx);
+struct periph_cam_session *periph_cam_import_open(const char *peer_name,
+                                                  const char *camera_id,
+                                                  const struct periph_cam_mode *mode,
+                                                  uint16_t slot,
+                                                  const char *meta_dir);
+int periph_cam_export_poll(struct periph_cam_session *cam, uint32_t clock_unc_us);
+int periph_cam_import_on_frame(struct periph_cam_session *cam,
                                const uint8_t *payload, uint32_t len);
-void periph_cam_import_close(struct periph_cam_import *im);
+void periph_cam_close(struct periph_cam_session *cam);
 
 #endif /* LOCACHY_PERIPH_INTERNAL_H */

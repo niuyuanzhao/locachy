@@ -13,6 +13,15 @@
 #include "tls.h"
 #include "extdisplay-broker-protocol.h"
 
+/* TLS 1.2 only: forward-secret PSK, no certificates or resumption. */
+#define EXTDISPLAY_BROKER_ALPN "locachy-extdisplay-v2"
+#define EXTDISPLAY_BROKER_CIPHER "ECDHE-PSK-CHACHA20-POLY1305"
+#define EXTDISPLAY_BROKER_CIPHER_ID 0xCCAC
+#define EXTDISPLAY_BROKER_GROUPS "X25519:P-256"
+
+#define EXTDISPLAY_BROKER_IDENTITY_LABEL "locachy-extdisplay-identity"
+#define EXTDISPLAY_BROKER_TAG_LABEL "locachy-extdisplay-tag"
+#define EXTDISPLAY_BROKER_CODE_SYMBOLS 26
 static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], char *text, size_t size)
@@ -98,7 +107,7 @@ int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
     return hmac_nonce(psk, nonce, EXTDISPLAY_BROKER_TAG_LABEL, out, EXTDISPLAY_BROKER_TAG_BYTES);
 }
 
-int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity, char *kind)
+static int match_identity(const struct extdisplay_broker_key *key, const char *identity, char *kind)
 {
     *kind = 0;
     if (!key || !identity) return EXTDISPLAY_BROKER_NO_MATCH;
@@ -140,7 +149,7 @@ static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *ps
     struct extdisplay_broker_handshake *match = SSL_get_app_data(ssl);
     const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
     if (!match || !identity || strlen(identity) != match->wire_len || max < EXTDISPLAY_BROKER_KEY_BYTES ||
-        (match->peer = extdisplay_broker_match_identity(key, identity, &match->kind)) == EXTDISPLAY_BROKER_NO_MATCH) return 0;
+        (match->peer = match_identity(key, identity, &match->kind)) == EXTDISPLAY_BROKER_NO_MATCH) return 0;
     memcpy(psk, match->peer == EXTDISPLAY_BROKER_SESSION ? key->key : key->peers[match->peer], EXTDISPLAY_BROKER_KEY_BYTES);
     return EXTDISPLAY_BROKER_KEY_BYTES;
 }

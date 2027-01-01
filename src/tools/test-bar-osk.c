@@ -502,6 +502,13 @@ static void test_osk_policy_and_geometry(void)
     puts("PASS OSK rc policy/dock/height reload and invariant logical height / exclusive_zone");
 }
 
+static void im_step(const char *name, uint32_t purpose)
+{
+    const struct wl_message msg = { .name = name };
+    union wl_argument args[2] = { { 0 }, { .u = purpose } };
+    im_event(NULL, NULL, 0, &msg, args);
+}
+
 static void test_input_method_transitions(void)
 {
     static const char *const rc_tablet[] = { "osk", "tablet", "osk_dock", "1", NULL };
@@ -631,7 +638,6 @@ static void test_quick_popover_geometry_and_sliders(void)
     fixture_rc = rc_full;
     fake_tablet_capable = 1;
     fake_tablet_on = 0;
-    bar_tablet_capable = 1;
     bar_tablet_on = 0;
     fake_audio_pct = 40;
     fake_audio_muted = 0;
@@ -648,8 +654,9 @@ static void test_quick_popover_geometry_and_sliders(void)
 
     cc_init(&bar_cc);
     bar_cc_inited = 1;
-    struct cc_host host = bar_cc_host();
-    cc_refresh(&bar_cc, &host);
+    visible_modal = MODAL_QUICK;
+    status_changed();
+    visible_modal = MODAL_NONE;
     assert(bar_cc.have_vol && bar_cc.vol_pct == 40 && !bar_cc.vol_muted);
     assert(bar_cc.have_bri && bar_cc.bri_pct == 70);
     assert(bar_cc.has_accel && bar_cc.rotate_on == 1);
@@ -839,8 +846,9 @@ static void test_quick_popover_geometry_and_sliders(void)
         NULL,
     };
     fixture_rc = rc_filtered;
-    host = bar_cc_host();
-    cc_refresh(&bar_cc, &host);
+    visible_modal = MODAL_QUICK;
+    status_changed();
+    visible_modal = MODAL_NONE;
     cc_layout_size(&bar_cc, 120, 1280, 900, &w120, &h120);
     cc_paint(&bar_cc, NULL, w120, h120, w120, 0, 0, w120, h120, 120);
     assert(find_cc_hit(CC_HIT_EDIT, 0) && find_cc_hit(CC_HIT_CLOSE, 0));
@@ -872,10 +880,10 @@ static void test_osk_pointer_leave_and_shortcuts(void)
     assert(osk_input_step(OSK_DOWN, 1, 0, ctrl_x, y));
     assert(osk_input_step(OSK_DOWN, 0, 0, shift_x, y));
     assert(osk.mod_held[OSK_MOD_CTRL] == 1 && osk.mod_held[OSK_MOD_SHIFT] == 1);
-    pointer_leave(NULL, NULL, 0, osk_ovl.l.surf);
+    pointer_clear(osk_ovl.l.surf);
     assert(!osk_has_slot(&osk, OSK_POINTER_SLOT) && osk_has_slot(&osk, 0));
     assert(osk.mod_held[OSK_MOD_CTRL] == 1 && !osk.mod_held[OSK_MOD_SHIFT]);
-    touch_cancel(NULL, NULL);
+    touch_clear();
     assert(!osk_has_slot(&osk, 0) && !osk.mod_held[OSK_MOD_CTRL]);
 
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -997,14 +1005,14 @@ static void test_overlay_stability_and_wait(void)
     struct wl_output *target = NULL;
     bars = &first;
     pointer_bar = &second;
-    overlay_prepare(&osk_ovl, &target);
+    overlay_prepare(&osk_ovl, &target, NULL, NULL);
     assert(target == second.output);
     pointer_bar = NULL;
-    overlay_prepare(&osk_ovl, &target);
+    overlay_prepare(&osk_ovl, &target, NULL, NULL);
     assert(target == NULL); /* not the arbitrary first output: compositor picks */
     bars = NULL;
     bar_draw.dirty = launcher_ovl.dirty = question.dirty = quick_ovl.dirty = 0;
-    toast_active = 0;
+    toast_expire = -1;
     active = 0;
     osk.vis = OSK_FULL;
     osk_hide_due = -1;
@@ -1142,18 +1150,18 @@ static void test_two_row_tablet_and_narrow_bar(void)
     b.l.layer = (struct zwlr_layer_surface_v1 *)&dummy_layer;
     b.l.configured = 1;
     b.l.scale120 = 120;
-    uint32_t h1 = bar_height(120);
+    uint32_t h1 = bar_height(120, 1);
 
     /* Wide desktop (1920px, tablet off): 1-row bar. */
     bar_tablet_on = 0;
     b.l.w = 1920;
     b.l.h = h1;
     b.l.requested_h = h1;
-    assert(bar_total_height(&b, 120) == h1);
+    assert(bar_height(120, bar_rows(&b)) == h1);
 
     /* Narrow screen (< 900px, tablet off): switches to 2-row height and exclusive zone. */
     b.l.w = 720;
-    assert(bar_total_height(&b, 120) == h1 * 2);
+    assert(bar_height(120, bar_rows(&b)) == h1 * 2);
     fake_set_size_calls = fake_set_excl_calls = fake_commit_calls = 0;
     bar_sync_height(&b);
     assert(b.two_row == 0 && b.l.requested_h == h1 * 2);
@@ -1164,12 +1172,12 @@ static void test_two_row_tablet_and_narrow_bar(void)
     b.l.w = 1920;
     bar_tablet_on = 1;
     b.two_row = 1; /* rendered as 2-row once compositor configures and repaints */
-    assert(bar_total_height(&b, 120) == h1 * 2);
+    assert(bar_height(120, bar_rows(&b)) == h1 * 2);
 
     /* Leaving tablet mode on wide screen requests 1-row height without clobbering
      * rendered b.two_row before compositor reconfigure and repaint. */
     bar_tablet_on = 0;
-    assert(bar_total_height(&b, 120) == h1);
+    assert(bar_height(120, bar_rows(&b)) == h1);
     bar_sync_height(&b);
     assert(b.two_row == 1 && b.l.requested_h == h1 && fake_last_excl == (int32_t)h1);
 
@@ -1222,7 +1230,7 @@ static void test_notification_viewport(void)
 {
     enum { W = NOTE_CENTER_WIDTH_LOGICAL, H = 68, PAD = 10, TOP = 44 };
     uint32_t pixels[W * H];
-    struct bar b = { .screen_w = 1280, .screen_h = H + (int)bar_height(120) + 12 };
+    struct bar b = { .screen_w = 1280, .screen_h = H + (int)bar_height(120, 1) + 12 };
     const struct overlay saved = notes_center_ovl;
     bars = &b;
     active = 1;

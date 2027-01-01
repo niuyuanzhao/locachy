@@ -46,8 +46,9 @@ int main(int argc, char **argv)
     if (cn_enabled && en_enabled) {
         assert(ime_cycle_mode() == IME_MODE_CN);
         /* Native labels are UTF-8 resources, not the global system UI locale. */
-        assert(strstr(ime_mode_desc(), "Pinyin") == NULL);
-        printf("Chinese mode: %s\n", ime_mode_desc());
+        const char *notice = NULL;
+        assert(ime_action(K_ACT_IME_CN, &notice) && notice && strstr(notice, "Pinyin") == NULL);
+        printf("Chinese mode: %s\n", notice);
         assert(ime_cycle_mode() == IME_MODE_EN);
         assert(ime_cycle_mode() == IME_MODE_RAW);
     } else if (cn_enabled) {

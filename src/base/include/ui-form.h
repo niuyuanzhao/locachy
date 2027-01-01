@@ -319,6 +319,7 @@ struct ui_pick {
     unsigned flags; /* ui_pick_flags */
     int wheel_rows; /* positive lines per notch; 0 uses the list default */
     const char *const *strings; /* fixed labels, taking precedence over label */
+    size_t string_stride; /* nonzero: strings is a flat array of fixed-size char rows */
 };
 /* Returns 1 with *chosen set on selection, 0 on cancel, UI_FORM_QUIT on Quit/Close. */
 int ui_pick_run(const struct ui_pick *p, int *chosen);

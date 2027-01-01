@@ -19,7 +19,6 @@
 #include "session.h"
 #include "file-io.h"
 #include "tls.h"
-#include <arpa/inet.h>
 #include <linux/seccomp.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -48,7 +47,7 @@ static struct {
     struct base_tx_queue tx;
     double last_rx, last_ping;
     enum { WAIT_HELLO, WAIT_WELCOME, WAIT_CAPS, WAIT_CONFIG, STREAMING, RELEASE_PENDING, WAIT_DROP } phase;
-    int frame_pending, dmabuf_off;
+    int dmabuf_off;
     int pending_caps, pending_screen; /* latest unsent Caps Lock and sender screen state: -1/0/1 */
     int decode_errors;
     struct dmabuf_slots {
@@ -58,8 +57,8 @@ static struct {
     } slots;
     /* Receiver pacing (EXTDISPLAY_FRAME_WINDOW): video messages received, frameShown
      * sent, and the message whose picture the decoder holds (decoded) or the
-     * frontend has not acknowledged yet (flight, while frame_pending); 0: none.
-     * A message no picture holds was presented or dropped. */
+     * frontend has not acknowledged yet (flight); 0: none. A re-export can
+     * be in flight with no new video message: UINT64_MAX marks that case. */
     struct { uint64_t received, shown, decoded, flight; } seq;
     uint32_t width, height;
     unsigned hw_caps;
@@ -130,9 +129,10 @@ static size_t pending_output(void)
 
 static int enqueue(const void *data, size_t n)
 {
-    uint32_t length = htonl((uint32_t)n);
-    if (!n || n > EXTDISPLAY_CONTROL_MAX || n + sizeof length > TX_MAX - pending_output() ||
-        base_tx_push(&session.tx, &length, sizeof length, data, n, 0) < 0) return fail("tx-overflow");
+    size_t room = TX_MAX - pending_output();
+    room = room > sizeof(uint32_t) ? room - sizeof(uint32_t) : 0;
+    if (extdisplay_tx_push(&session.tx, data, n, room < EXTDISPLAY_CONTROL_MAX ? room : EXTDISPLAY_CONTROL_MAX, 0) < 0)
+        return fail("tx-overflow");
     return 0;
 }
 
@@ -161,7 +161,7 @@ static int send_cancel(void)
  * skipped, never sent before that. */
 static int frames_shown(void)
 {
-    const uint64_t held[] = { session.seq.decoded, session.slots.seq, session.frame_pending ? session.seq.flight : 0 };
+    const uint64_t held[] = { session.seq.decoded, session.slots.seq, session.seq.flight };
     uint64_t done = session.seq.received;
     for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
         if (held[i] && held[i] <= done) done = held[i] - 1;
@@ -197,7 +197,7 @@ static int prepare_dmabuf_slot(void)
 /* Send the ready dma-buf slot (exporting PRIME fds once) or fall back to CPU memfd. */
 static int send_latest(void)
 {
-    if (session.frame_pending) return 0;
+    if (session.seq.flight) return 0;
     struct extdisplay_ipc m;
     int fds[EXTDISPLAY_DMABUF_MAX_PLANES];
     unsigned nfds = 0;
@@ -208,24 +208,19 @@ static int send_latest(void)
             (!extdisplay_decoder_size(session.decoder, NULL, NULL) || prepare_dmabuf_slot() < 0)) return 0;
         slot = session.slots.ready;
         if (slot >= 0) {
-            struct extdisplay_dmabuf info = { .slot = (uint32_t)slot,
-                .generation = extdisplay_decoder_dmabuf_gen(session.decoder) };
-            if (!info.generation) {
+            struct extdisplay_dmabuf info;
+            int *export_fds = session.slots.exported[slot] ? NULL : fds;
+            int exported = extdisplay_decoder_export_slot(session.decoder, (uint32_t)slot, export_fds, &info);
+            if (!exported) {
                 session.slots.ready = -1;
                 session.slots.seq = 0;
                 return 0;
             }
-            if (!session.slots.exported[slot]) {
-                for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
-                if (extdisplay_decoder_export_slot(session.decoder, (uint32_t)slot, fds, &info) <= 0 ||
-                    info.num_objects < 1 || info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES) {
-                    for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++)
-                        if (fds[i] >= 0) close(fds[i]);
-                    session.dmabuf_off = 1;
-                    session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1 };
-                    slot = -1;
-                } else nfds = info.num_objects;
-            }
+            if (exported < 0) {
+                session.dmabuf_off = 1;
+                session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1 };
+                slot = -1;
+            } else nfds = info.num_objects;
             if (slot >= 0) {
                 m = (struct extdisplay_ipc){ .op = EXTDISPLAY_IPC_DMABUF, .width = session.width,
                                              .height = session.height, .length = sizeof info };
@@ -253,8 +248,7 @@ static int send_latest(void)
     nfds = 1;
 send:
     if (ipc_out(&m, fds, nfds) < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : fail("frontend-err");
-    session.frame_pending = 1;
-    session.seq.flight = picture; /* done when the frontend acknowledges it */
+    session.seq.flight = picture ? picture : UINT64_MAX;
     if (slot >= 0) {
         if (nfds) session.slots.exported[slot] = 1;
         session.slots.busy[slot] = 1;
@@ -296,7 +290,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         if (session.phase < WAIT_CONFIG) return fail("config-err");
         session.phase = WAIT_CONFIG;
         /* Every picture of the old stream is dropped (frames_shown below acknowledges them). */
-        session.frame_pending = 0;
+        session.seq.flight = 0;
         session.decode_errors = 0;
         session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1 };
         session.seq.decoded = 0;
@@ -323,7 +317,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
             /* Its picture replaces an older one the decoder still held (dropped). */
             session.decode_errors = 0;
             session.seq.decoded = session.seq.received;
-            if ((session.dmabuf_off || prepare_dmabuf_slot() >= 0) && !session.frame_pending && send_latest() < 0) return -1;
+            if ((session.dmabuf_off || prepare_dmabuf_slot() >= 0) && !session.seq.flight && send_latest() < 0) return -1;
         }
         return frames_shown(); /* without a picture (r == 0) it is done too */
     }
@@ -394,7 +388,7 @@ int main(void)
         int ipc_want_out = session.phase == RELEASE_PENDING ||
                            (session.phase == STREAMING &&
                             (session.pending_caps >= 0 || session.pending_screen >= 0 ||
-                             (!session.frame_pending && (session.slots.ready >= 0 ||
+                             (!session.seq.flight && (session.slots.ready >= 0 ||
                               (session.dmabuf_off && extdisplay_decoder_size(session.decoder, NULL, NULL))))));
         struct pollfd p[2] = {
             { EXTDISPLAY_IPC_FD, (short)(POLLIN | (ipc_want_out ? POLLOUT : 0)), 0 },
@@ -439,7 +433,7 @@ int main(void)
                     if (status(EXTDISPLAY_IPC_CANCELLED, NULL) != 0) goto frontend_err;
                     break;
                 case EXTDISPLAY_IPC_FRAME_ACK:
-                    session.frame_pending = 0;
+                    session.seq.flight = 0;
                     if (m.width == EXTDISPLAY_DMABUF_RELEASE_ALL) memset(session.slots.busy, 0, sizeof session.slots.busy);
                     else if (m.width >= 1 && m.width <= EXTDISPLAY_DMABUF_SLOTS) session.slots.busy[m.width - 1] = 0;
                     if ((session.phase == STREAMING && flush_pending(0) < 0) || send_latest() < 0) goto ended;
@@ -455,7 +449,7 @@ int main(void)
                     /* The frontend gave up the picture it had (dropped); the ready one keeps its
                      * message, and a resent old one stands for none. */
                     session.slots = (struct dmabuf_slots){ .ready = -1, .sent = -1, .seq = session.slots.seq };
-                    session.frame_pending = 0;
+                    session.seq.flight = 0;
                     if (m.width >= 1 && m.width <= EXTDISPLAY_DMABUF_SLOTS && (int)(m.width - 1) != target)
                         session.slots.busy[m.width - 1] = 1;
                     session.slots.ready = target;
@@ -488,7 +482,7 @@ int main(void)
         }
         if (!transport_ended && (p[0].revents & POLLOUT) && session.phase == STREAMING) {
             if (flush_pending(0) < 0) break;
-            if (!session.frame_pending && (session.slots.ready >= 0 || session.dmabuf_off) && send_latest() < 0) break;
+            if (!session.seq.flight && (session.slots.ready >= 0 || session.dmabuf_off) && send_latest() < 0) break;
         }
         if (releasing) goto notify_release;
         /* The frontend's acknowledgements (presented or dropped) become frameShown. */

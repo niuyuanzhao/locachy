@@ -56,13 +56,6 @@ def command(args):
     return lsys.capture_tool(args, text=True, timeout=30).stdout
 
 
-def _mounted(path):
-    mounts = lsys.findmnt_json("TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN", mountpoint=path, output=command).get("filesystems", [])
-    if len(mounts) != 1 or Path(mounts[0]["target"]) != path:
-        raise RuntimeError(f"{path}: an explicit filesystem mount is required")
-    return mounts[0]
-
-
 def private_namespace():
     """Whether this process's mount namespace is not process 1's."""
     try:
@@ -74,7 +67,7 @@ def private_namespace():
 def _esp_mount(path):
     if path.resolve() != path:
         raise RuntimeError(f"{path}: linked mount paths are not accepted")
-    fs = _mounted(path)
+    fs = lsys.findmnt_mount(path, output=command)
     if fs.get("fstype") != "vfat":
         raise RuntimeError(f"{path}: not a FAT ESP")
     source = os.path.realpath(fs["source"])
@@ -160,12 +153,12 @@ def require_writable_efivars(*, writable=True):
     # Under `ip netns exec` /sys has its own sysfs without efivarfs; mount it
     # again only inside that private mount namespace, never in process 1's.
     try:
-        variables = _mounted(EFIVARS)
+        variables = lsys.findmnt_mount(EFIVARS, output=command)
     except RuntimeError:
         if not private_namespace():
             raise RuntimeError(f"{EFIVARS}: efivarfs is not mounted") from None
         command(["mount", "-t", "efivarfs", "-o", "nosuid,nodev,noexec", "efivarfs", str(EFIVARS)])
-        variables = _mounted(EFIVARS)
+        variables = lsys.findmnt_mount(EFIVARS, output=command)
     if variables.get("fstype") != "efivarfs" or (writable and (
             "rw" not in variables.get("options", "").split(",") or not os.access(EFIVARS, os.W_OK))):
         raise RuntimeError("EFI variables are unavailable or read-only")
@@ -402,11 +395,6 @@ def remove_entry(label=WINMAINT_LABEL, partuuid=None, *, previous_esp=None):
         return 0
 
 
-def drop_previous(esp="/efi"):
-    """Remove Previous on esp; firmware cleanup after verified file removal is best effort."""
-    return remove_entry(previous_esp=esp)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--esp", default="/efi")
@@ -439,7 +427,7 @@ def main():
         if args.drop_prev:
             if args.bootnext_entry or args.windows_first or args.ensure_first or args.first:
                 raise RuntimeError("--drop-prev cannot be combined with registration")
-            return drop_previous(args.esp)
+            return remove_entry(previous_esp=args.esp)
         if args.bootnext_entry or args.windows_first:
             if not args.disk or args.part is None or not args.partuuid:
                 flag = "--bootnext-entry" if args.bootnext_entry else "--windows-first"

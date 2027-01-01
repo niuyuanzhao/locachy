@@ -112,13 +112,12 @@ static bool test_learning_gate_days(void)
     struct bat_ctrl_power plug = { true, false, 60.0, 60.0 };
     (void)bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC, 100.0);
     CHECK(c.state == BAT_CTRL_STATE_HEURISTIC_DISABLED);
-    CHECK(c.prediction_requested);
+    CHECK(c.prediction_reason);
 
     double probs[BAT_ADAPTIVE_OUTPUTS] = { 0, 0, 0, 0, 0, 0, 0, 1.0, 0 };
     enum bat_ctrl_action action = bat_ctrl_on_prediction(&c, true, probs, BASE_DAY_UTC, 100.0);
     CHECK(action == BAT_CTRL_ACTION_NONE);
     CHECK(c.sustain_percent == -1);
-    CHECK(!c.is_sustain_set);
 
     /* Now with 14 days and ratio 0.6 -> ACTIVE and HOLD. */
     CHECK(setup_controller_with_history(&c, 14, 5, 2, 1, 10, BASE_DAY_UTC, 100.0));
@@ -127,7 +126,6 @@ static bool test_learning_gate_days(void)
     action = bat_ctrl_on_prediction(&c, true, probs, BASE_DAY_UTC, 100.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
     CHECK(c.sustain_percent == 80);
-    CHECK(c.is_sustain_set);
     return true;
 }
 
@@ -143,7 +141,7 @@ static bool test_learning_gate_ratio(void)
     double probs[BAT_ADAPTIVE_OUTPUTS] = { 0, 0, 0, 0, 0, 0, 0, 0, 1.0 };
     enum bat_ctrl_action action = bat_ctrl_on_prediction(&c, true, probs, BASE_DAY_UTC, 100.0);
     CHECK(action == BAT_CTRL_ACTION_NONE);
-    CHECK(!c.is_sustain_set);
+    CHECK(c.sustain_percent == -1);
 
     /* Zero on_ac time across 14 days -> ratio 0.0 -> HEURISTIC_DISABLED. */
     CHECK(setup_controller_with_history(&c, 14, 0, 0, 0, 0, BASE_DAY_UTC, 100.0));
@@ -238,7 +236,6 @@ static bool test_percentile_cap_and_no_pushout(void)
     /* Next recheck at t=1900 (30 min later): bucket 8 is clamped by 6h cap from
      * hold_start (100 + 6h = 21700), so release_at = 21700 - 2h = 14500. */
     (void)bat_ctrl_tick(&c, BASE_DAY_UTC + 1800, 1900.0);
-    CHECK(c.prediction_requested);
     CHECK(c.prediction_reason == BAT_CTRL_REASON_PERIODIC_LOG);
     action = bat_ctrl_on_prediction(&c, true, p8, BASE_DAY_UTC + 1800, 1900.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
@@ -271,8 +268,8 @@ static bool test_percentile_cap_and_no_pushout(void)
     action = bat_ctrl_tick(&c, BASE_DAY_UTC + 1800 + 3600, 1900.0 + 3600.0);
     CHECK(action == BAT_CTRL_ACTION_RESUME);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
-    CHECK(!c.is_sustain_set);
-    CHECK(!c.prediction_requested && c.recheck_alarm_at < 0.0);
+    CHECK(c.sustain_percent == -1);
+    CHECK(!c.prediction_reason && c.recheck_alarm_at < 0.0);
     CHECK(near(c.charge_alarm_at, -1.0) && near(c.target_full_boot_sec, 1900.0 + 3.0 * 3600.0));
 
     /* Short percentile history (2h): target_delay <= 2h -> immediate RESUME. */
@@ -314,7 +311,7 @@ static bool test_96_guard_and_full_downgrade(void)
     struct bat_ctrl_power plug96 = { true, false, 95.0, 96.0 };
     enum bat_ctrl_action action = bat_ctrl_on_power(&c, &plug96, BASE_DAY_UTC, 100.0);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
-    CHECK(!c.prediction_requested);
+    CHECK(!c.prediction_reason);
     CHECK(!c.started);
     CHECK(action == BAT_CTRL_ACTION_NONE);
 
@@ -324,14 +321,14 @@ static bool test_96_guard_and_full_downgrade(void)
     struct bat_ctrl_power plug_full = { true, true, 92.0, 92.0 };
     (void)bat_ctrl_on_power(&c, &plug_full, BASE_DAY_UTC + 120, 220.0);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
-    CHECK(!c.prediction_requested);
+    CHECK(!c.prediction_reason);
 
     /* Unplug, plug in at 95.9% (below 96%) -> ACTIVE & HOLD, then FULL downgrades it. */
     (void)bat_ctrl_on_power(&c, &unplug, BASE_DAY_UTC + 180, 280.0);
     struct bat_ctrl_power plug95 = { true, false, 95.0, 95.9 };
     (void)bat_ctrl_on_power(&c, &plug95, BASE_DAY_UTC + 240, 340.0);
     CHECK(c.state == BAT_CTRL_STATE_ACTIVE);
-    CHECK(c.prediction_requested);
+    CHECK(c.prediction_reason);
     double p7[BAT_ADAPTIVE_OUTPUTS] = { 0, 0, 0, 0, 0, 0, 0, 1.0, 0 };
     action = bat_ctrl_on_prediction(&c, true, p7, BASE_DAY_UTC + 240, 340.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
@@ -341,7 +338,7 @@ static bool test_96_guard_and_full_downgrade(void)
     action = bat_ctrl_on_power(&c, &now_full, BASE_DAY_UTC + 600, 700.0);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
     CHECK(action == BAT_CTRL_ACTION_RESUME);
-    CHECK(!c.is_sustain_set);
+    CHECK(c.sustain_percent == -1);
     return true;
 }
 
@@ -362,7 +359,7 @@ static bool test_charge_now(void)
     action = bat_ctrl_charge_now(&c, BASE_DAY_UTC + 300, 400.0);
     CHECK(c.state == BAT_CTRL_STATE_USER_CANCELED);
     CHECK(action == BAT_CTRL_ACTION_RESUME);
-    CHECK(!c.is_sustain_set);
+    CHECK(c.sustain_percent == -1);
     CHECK(c.recheck_alarm_at < 0.0);
     CHECK(near(c.charge_alarm_at, -1.0));
 
@@ -371,19 +368,19 @@ static bool test_charge_now(void)
     action = bat_ctrl_on_power(&c, &climb, BASE_DAY_UTC + 1800, 1900.0);
     CHECK(c.state == BAT_CTRL_STATE_USER_CANCELED);
     CHECK(action == BAT_CTRL_ACTION_NONE);
-    CHECK(!c.prediction_requested);
+    CHECK(!c.prediction_reason);
 
     action = bat_ctrl_tick(&c, BASE_DAY_UTC + 3600, 3700.0);
     CHECK(c.state == BAT_CTRL_STATE_USER_CANCELED);
     CHECK(action == BAT_CTRL_ACTION_NONE);
-    CHECK(!c.prediction_requested);
+    CHECK(!c.prediction_reason);
 
     /* Next unplug + replug re-activates adaptive charging. */
     struct bat_ctrl_power unplug = { false, false, 85.0, 85.0 };
     (void)bat_ctrl_on_power(&c, &unplug, BASE_DAY_UTC + 4000, 4100.0);
     (void)bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC + 4500, 4600.0);
     CHECK(c.state == BAT_CTRL_STATE_ACTIVE);
-    CHECK(c.prediction_requested);
+    CHECK(c.prediction_reason);
     action = bat_ctrl_on_prediction(&c, true, p7, BASE_DAY_UTC + 4500, 4600.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
     return true;
@@ -401,10 +398,10 @@ static bool test_shutdown(void)
     enum bat_ctrl_action action = bat_ctrl_on_prediction(&c, true, p7, BASE_DAY_UTC, 100.0);
     CHECK(action == BAT_CTRL_ACTION_HOLD);
 
-    action = bat_ctrl_enter_low_power(&c, BAT_LOW_POWER_SHUTDOWN, BASE_DAY_UTC + 600, 700.0);
+    action = bat_ctrl_power_transition(&c, BAT_LOW_POWER_SHUTDOWN, BASE_DAY_UTC + 600, 700.0);
     CHECK(c.state == BAT_CTRL_STATE_SHUTDOWN);
     CHECK(action == BAT_CTRL_ACTION_RESUME);
-    CHECK(!c.is_sustain_set);
+    CHECK(c.sustain_percent == -1);
     CHECK(c.recheck_alarm_at < 0.0);
     CHECK(near(c.charge_alarm_at, -1.0));
     CHECK(!c.cfg.enabled);
@@ -419,7 +416,7 @@ static bool test_shutdown(void)
     (void)bat_ctrl_on_power(&c, &unplug, BASE_DAY_UTC + 700, 800.0);
     (void)bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC + 750, 850.0);
     CHECK(c.state == BAT_CTRL_STATE_SHUTDOWN);
-    CHECK(!c.prediction_requested);
+    CHECK(!c.prediction_reason);
     return true;
 }
 
@@ -453,12 +450,13 @@ static bool test_support_user_disabled_and_suspend(void)
     const struct bat_daily_summary *today = &c.history.days[c.history.day_count - 1];
     CHECK(today->day_utc_sec == BASE_DAY_UTC);
     int64_t hold_before = today->duration_sec[HIST_FIELD_HOLD];
-    bat_ctrl_enter_low_power(&c, BAT_LOW_POWER_SUSPEND, BASE_DAY_UTC + H(1), 100.0 + 3600.0);
-    CHECK(c.prediction_requested);
+    bat_ctrl_power_transition(&c, BAT_LOW_POWER_SUSPEND, BASE_DAY_UTC + H(1), 100.0 + 3600.0);
     CHECK(c.prediction_reason == BAT_CTRL_REASON_SUSPEND);
     CHECK(today->duration_sec[HIST_FIELD_HOLD] == hold_before + H(1));
 
-    bat_ctrl_on_resume(&c, BASE_DAY_UTC + H(2), 100.0 + 7200.0);
+    CHECK(bat_ctrl_power_transition(&c, BAT_LOW_POWER_RESUME, BASE_DAY_UTC + H(2), 100.0 + 7200.0)
+          == BAT_CTRL_ACTION_NONE);
+    CHECK(today->duration_sec[HIST_FIELD_HOLD] == hold_before + H(1));
     return true;
 }
 
@@ -891,7 +889,7 @@ static bool test_export_import_roundtrip_and_validation(void)
     CHECK(bat_ctrl_deserialize_history(&c3, buf, (size_t)nw, &on,
                                        BASE_DAY_UTC + H(2), 50.0) == -1);
 
-    /* 8) Invalid config rejected by bat_ctrl_init; default context sanity. */
+    /* 8) Invalid config rejected by bat_ctrl_init. */
     struct bat_ctrl_config bad_cfg;
     bat_ctrl_default_config(&bad_cfg);
     bad_cfg.hold_percent = 100;
@@ -900,9 +898,6 @@ static bool test_export_import_roundtrip_and_validation(void)
     bad_cfg.min_probability = 1.5;
     CHECK(bat_ctrl_init(&c2, &bad_cfg) == -1);
 
-    struct bat_ctrl_context dctx;
-    bat_ctrl_default_context(&dctx);
-    CHECK(dctx.mode == BAT_CTRL_MODE_LAPTOP && dctx.screen_brightness_pct == 0);
     return true;
 }
 

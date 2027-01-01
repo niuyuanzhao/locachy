@@ -28,6 +28,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define EXTDISPLAY_SETUP_GRACE_SECONDS 10
+#define EXTDISPLAY_BROKER_FD 3
+
 /* What each broker token may hold: a kernel interface name ([A-Za-z0-9._-]),
  * a link-local address with its zone (also ':' and '%'), and a hardware
  * address (lowercase hex and ':'). */
@@ -140,9 +143,9 @@ int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_c
         [EXTDISPLAY_SETUP_LAN_STOP] = { "lan stop", UNTIL_RELEASE, 0, 0, 0, 0 },
         [EXTDISPLAY_SETUP_PAIR_OPEN] = { "pair open", UNTIL_RELEASE, 0, TRUST_CODE, TRUSTING(IDLE), TRUST_ASKING },
         [EXTDISPLAY_SETUP_PAIR_CANCEL] = { "pair cancel", UNTIL_RELEASE, 0, TRUST_CODE,
-                                           TRUSTING(ASKING) | TRUSTING(OPEN), TRUST_STOPPING },
+                                           TRUSTING(ASKING) | TRUSTING(OPEN), TRUST_CLOSING },
         [EXTDISPLAY_SETUP_PAIR_ACCEPT] = { "pair accept", UNTIL_RELEASE, 0, TRUST_CODE, TRUSTING(CONFIRM), TRUST_SAVING },
-        [EXTDISPLAY_SETUP_PAIR_DECLINE] = { "pair decline", UNTIL_RELEASE, 0, TRUST_CODE, TRUSTING(CONFIRM), TRUST_REFUSING },
+        [EXTDISPLAY_SETUP_PAIR_DECLINE] = { "pair decline", UNTIL_RELEASE, 0, TRUST_CODE, TRUSTING(CONFIRM), TRUST_CLOSING },
         [EXTDISPLAY_SETUP_REMEMBER] = { "remember", UNTIL_RELEASE, 0, TRUST_CABLE, TRUSTING(IDLE), TRUST_ASKING },
         [EXTDISPLAY_SETUP_REMEMBER_ACCEPT] = { "remember accept", UNTIL_RELEASE, 0, TRUST_CABLE,
                                                TRUSTING(CONFIRM), TRUST_SAVING },
@@ -249,7 +252,7 @@ int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_c
     return 0;
 }
 
-int extdisplay_setup_automatic(const struct extdisplay_setup *s)
+static int extdisplay_setup_automatic(const struct extdisplay_setup *s)
 {
     if (s->state != EXTDISPLAY_SETUP_LIST || s->changed) return -1;
     if (s->count == 1) return 0;
@@ -356,7 +359,7 @@ static int host_parse(const struct extdisplay_setup *s, char *const tok[], int a
     return 0;
 }
 
-enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *text, const int *fds, int nfds)
+static enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *text, const int *fds, int nfds)
 {
     char line[EXTDISPLAY_SETUP_LINE + 1], *tok[3 + EXTDISPLAY_BROKER_LAN_MAX] = {0};
     const int token_cap = (int)(sizeof tok / sizeof *tok);
@@ -470,7 +473,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         int cable = cmd == REPLY_REMEMBER, first = 2 + cable;
         const char *what = tok[1], *arg = tok[first];
         int one = arity == first + 1, two = arity == first + 2;
-        int closing = t->state == TRUST_STOPPING || t->state == TRUST_REFUSING;
+        int closing = t->state == TRUST_CLOSING;
         if (t->kind != (cable ? TRUST_CABLE : TRUST_CODE) || (cable && slot != t->slot))
             return broken(s, fds, nfds);
         int named = one && !strcmp(what, "name") && token_ok(arg, 1, sizeof t->name, NULL);
@@ -486,17 +489,14 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             if (!cable && closing) return EXTDISPLAY_SETUP_EV_NONE;
             snprintf(t->name, sizeof t->name, "%s", arg);
             t->state = TRUST_CONFIRM;
-        } else if (two && !strcmp(what, "saved") && t->state == TRUST_SAVING &&
-                   base_peer_id_valid(arg) &&
-                   token_ok(tok[first + 1], 1, sizeof t->name, NULL)) {
-            snprintf(t->name, sizeof t->name, "%s", tok[first + 1]);
-            host_add(s, t->name);
-            t->outcome = TRUST_SAVED;
-            if (cable) t->show = 1;
-            t->state = TRUST_IDLE;
-        } else if (failed) {
-            snprintf(t->text, sizeof t->text, "%s", arg);
-            t->outcome = TRUST_FAILED;
+        } else if (failed || (two && !strcmp(what, "saved") && t->state == TRUST_SAVING &&
+                              base_peer_id_valid(arg) && token_ok(tok[first + 1], 1, sizeof t->name, NULL))) {
+            if (failed) snprintf(t->text, sizeof t->text, "%s", arg);
+            else {
+                snprintf(t->name, sizeof t->name, "%s", tok[first + 1]);
+                host_add(s, t->name);
+            }
+            t->outcome = failed ? TRUST_FAILED : TRUST_SAVED;
             if (cable) t->show = 1;
             t->state = TRUST_IDLE;
         } else if (!cable && two && !strcmp(what, "code")) {
@@ -518,31 +518,27 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         } else return broken(s, fds, nfds);
         return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_TRUST;
     }
-    case REPLY_UPDATER: {
-        struct extdisplay_candidate host;
-        if (!base_socket_is(fds[0], AF_UNIX, SOCK_STREAM) || host_parse(s, tok, arity, &host) < 0)
-            return broken(s, fds, nfds);
-        if (releasing) { close(fds[0]); return EXTDISPLAY_SETUP_EV_NONE; }
-        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        s->stream = fds[0];
-        s->updater_slot = slot;
-        return EXTDISPLAY_SETUP_EV_UPDATER;
-    }
     case REPLY_UPDATER_ENDED: case REPLY_UPDATER_FLUSHED:
         s->updater_slot = slot;
         return cmd == REPLY_UPDATER_ENDED ? EXTDISPLAY_SETUP_EV_UPDATER_ENDED : EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED;
-    case REPLY_VIEWER: case REPLY_PAIRED: {
-        /* After "send now" the chosen viewer belongs to the lobby; otherwise
-         * it opens independently. A report can cross its source's stop. */
-        int now = s->send == EXTDISPLAY_SEND_NOW, stream = fds[0];
+    case REPLY_UPDATER: case REPLY_VIEWER: case REPLY_PAIRED: {
+        int stream = fds[0], now = s->send == EXTDISPLAY_SEND_NOW;
         if (!base_socket_is(stream, AF_UNIX, SOCK_STREAM)) return broken(s, fds, nfds);
+        struct extdisplay_candidate host = {0};
+        if (cmd != REPLY_PAIRED && host_parse(s, tok, arity, &host) < 0) return broken(s, fds, nfds);
+        if (cmd == REPLY_UPDATER) {
+            if (releasing) goto crossed_stream;
+            s->updater_slot = slot;
+            event = EXTDISPLAY_SETUP_EV_UPDATER;
+            goto take_stream;
+        }
         if (cmd == REPLY_VIEWER) {
-            struct extdisplay_candidate viewer = {0};
+            /* After "send now" the chosen viewer belongs to the lobby; otherwise it opens independently. */
             if (s->send == EXTDISPLAY_SEND_UNASKED || (now ? slot != s->pending_slot : s->candidates[slot].link != 0) ||
-                s->views >> slot & 1u || host_parse(s, tok, arity, &viewer) < 0) return broken(s, fds, nfds);
+                s->views >> slot & 1u) return broken(s, fds, nfds);
             s->views |= 1u << slot;
             if (!now && (releasing || s->send != EXTDISPLAY_SEND_TAKING)) goto crossed_stream;
-            s->viewer = viewer;
+            s->viewer = host;
             s->viewer_slot = slot;
         } else if (now) return broken(s, fds, nfds);
         const int chosen = cmd == REPLY_PAIRED || now;
@@ -557,9 +553,11 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
                 (c->link == EXTDISPLAY_LINK_CABLE ? phase == PHASE(CANCELLING) : s->lan == EXTDISPLAY_LAN_STOPPING))
                 goto crossed_stream;
         }
+        event = chosen ? EXTDISPLAY_SETUP_EV_PAIRED : EXTDISPLAY_SETUP_EV_VIEWER;
+    take_stream:
         fcntl(stream, F_SETFD, FD_CLOEXEC);
         s->stream = stream;
-        return chosen ? EXTDISPLAY_SETUP_EV_PAIRED : EXTDISPLAY_SETUP_EV_VIEWER;
+        return event;
     crossed_stream:
         close(stream); /* keep the slot for its end report */
         return EXTDISPLAY_SETUP_EV_NONE;
@@ -598,8 +596,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         if (!up && !down) return broken(s, fds, nfds);
         if (!token_ok(tok[5], 2, sizeof s->ifaces[0].address, "0123456789abcdef:"))
             return broken(s, fds, nfds);
-        for (int j = 0; j < s->count; j++)
-            if (!strcmp(s->ifaces[j].name, tok[1])) return broken(s, fds, nfds);
+        if (base_text_index(s->ifaces, sizeof *s->ifaces, s->count, tok[1]) >= 0) return broken(s, fds, nfds);
         if (s->count < EXTDISPLAY_SETUP_IFACES) {
             struct extdisplay_iface *i = &s->ifaces[s->count++];
             snprintf(i->name, sizeof i->name, "%s", tok[1]);
@@ -656,11 +653,10 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         }
         int listening = next == EXTDISPLAY_LAN_LISTENING;
         if (listening) {
-            size_t used = 0;
             for (int i = 2; i < arity; i++) {
-                if (!base_net_ifname_valid(tok[i])) return broken(s, fds, nfds);
-                for (int j = 2; j < i; j++) if (!strcmp(tok[i], tok[j])) return broken(s, fds, nfds);
-                used += (size_t)snprintf(names + used, sizeof names - used, "%s%s", i == 2 ? "" : ", ", tok[i]);
+                if (!base_net_ifname_valid(tok[i]) || base_text_index(tok + 2, 0, i - 2, tok[i]) >= 0)
+                    return broken(s, fds, nfds);
+                base_append(names, sizeof names, ", ", "%s", tok[i]);
             }
             if (s->lobby == LOBBY_CLOSED) s->lobby = LOBBY_WAITING;
         } else if (s->lan_listening && source_ended(s, EXTDISPLAY_LINK_LAN, s->cable_ready) < 0)
@@ -738,19 +734,12 @@ void extdisplay_auto_init(struct extdisplay_auto *a)
                                    .countdown.slot = -1 };
 }
 
-static size_t excluded_index(const struct extdisplay_auto *a, const char *peer)
-{
-    for (size_t i = 0; i < a->n_excluded; i++)
-        if (!strcmp(peer, a->excluded[i])) return i;
-    return a->n_excluded;
-}
-
 static int exclude_peer(struct extdisplay_auto *a, const char *peer, int on)
 {
-    size_t i = excluded_index(a, peer);
-    if (!*peer || (i < a->n_excluded) == on) return 0;
+    int i = base_text_index(a->excluded, sizeof *a->excluded, a->n_excluded, peer);
+    if (!*peer || (i >= 0) == on) return 0;
     if (!on) {
-        if (i != --a->n_excluded) memcpy(a->excluded[i], a->excluded[a->n_excluded], sizeof *a->excluded);
+        if ((size_t)i != --a->n_excluded) memcpy(a->excluded[i], a->excluded[a->n_excluded], sizeof *a->excluded);
     } else {
         void *p = reallocarray(a->excluded, a->n_excluded + 1, sizeof *a->excluded);
         if (!p) return -1;
@@ -769,7 +758,7 @@ static int own_move(const struct extdisplay_candidate *from, const struct extdis
     return to->link && to->link <= from->link && strcmp(to->peer_id, EXTDISPLAY_SETUP_SESSION) && !strcmp(to->peer_id, from->peer_id);
 }
 
-struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
+static struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
                                                const struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS],
                                                int active_slot, double now)
 {
@@ -781,7 +770,7 @@ struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
         if (i == active_slot || !c->link || (a->paired_only && !paired)) continue;
         if (paired && c->requested && (request < 0 || c->seen_at < candidates[request].seen_at)) request = i;
         const int own = active ? own_move(active, c) : a->last[0] && !strcmp(c->peer_id, a->last);
-        if ((active || !a->paired_only) && excluded_index(a, c->peer_id) < a->n_excluded) continue;
+        if ((active || !a->paired_only) && base_text_index(a->excluded, sizeof *a->excluded, a->n_excluded, c->peer_id) >= 0) continue;
         int is_default = !strcmp(c->peer_id, a->default_host);
         if (is_default && (def < 0 || c->seen_at < candidates[def].seen_at)) def = i;
         /* The picture moves at once to the cable from nothing or from a network
@@ -1099,32 +1088,6 @@ void extdisplay_setup_reap_broker(pid_t pid)
         (void)base_child_wait(pid, 0, 0, NULL);
 }
 
-/* An engine with the view's stream, which is closed here either way; *control is
- * the panel's end of its counters (-1: the view goes without them). */
-static pid_t view_spawn(int stream, const char *viewer, int *control)
-{
-    /* The shared display's runtime directory, as process 1 gives it to its programs. */
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-    char runtime[256];
-    snprintf(runtime, sizeof runtime, "XDG_RUNTIME_DIR=%s", dir && *dir ? dir : "/run/user/0");
-    int sv[2] = { -1, -1 };
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) say("extdisplay: no counters for a view (%s)", strerror(errno));
-    const size_t nfds = sv[1] < 0 ? 1 : 2;
-    const struct base_fd_map map[] = { { stream, 3 }, { sv[1], 4 } };
-    char *const argv[] = { "locachy-extdisplay-send", "--stream", "3", "--viewer", (char *)viewer,
-                           nfds > 1 ? "--control" : NULL, "4", NULL };
-    char *const env[] = { "LANG=C", "PATH=/usr/bin", runtime, NULL };
-    pid_t pid = spawn_with(EXTDISPLAY_SEND_PROGRAM, argv, env, map, nfds,
-                           BASE_SANDBOX_NNP | (geteuid() == 0 ? BASE_SANDBOX_CLEAR_CAPS : 0));
-    int error = errno;
-    close(stream);
-    base_close(sv[1]);
-    if (pid < 0) base_close(sv[0]);
-    *control = pid < 0 ? -1 : sv[0];
-    errno = error;
-    return pid;
-}
-
 void extdisplay_views_init(struct extdisplay_views *v)
 {
     *v = (struct extdisplay_views){ .fd = epoll_create1(EPOLL_CLOEXEC) };
@@ -1166,8 +1129,30 @@ int extdisplay_views_on_event(struct extdisplay_views *v, struct extdisplay_setu
     while (e < end && e->pid > 0) e++;
     pid_t pid = -1;
     v->why = NULL;
-    if (e < end) pid = view_spawn(stream, s->viewer.name, &control);
-    else { close(stream); errno = EAGAIN; }
+    if (e < end) {
+        const char *dir = getenv("XDG_RUNTIME_DIR");
+        char runtime[256];
+        snprintf(runtime, sizeof runtime, "XDG_RUNTIME_DIR=%s", dir && *dir ? dir : "/run/user/0");
+        int sv[2] = { -1, -1 };
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+            say("extdisplay: no counters for a view (%s)", strerror(errno));
+        const size_t nfds = sv[1] < 0 ? 1 : 2;
+        const struct base_fd_map map[] = { { stream, 3 }, { sv[1], 4 } };
+        char *const argv[] = { "locachy-extdisplay-send", "--stream", "3", "--viewer", s->viewer.name,
+                               nfds > 1 ? "--control" : NULL, "4", NULL };
+        char *const env[] = { "LANG=C", "PATH=/usr/bin", runtime, NULL };
+        pid = spawn_with(EXTDISPLAY_SEND_PROGRAM, argv, env, map, nfds,
+                         BASE_SANDBOX_NNP | (geteuid() == 0 ? BASE_SANDBOX_CLEAR_CAPS : 0));
+        int spawn_err = errno;
+        close(stream);
+        base_close(sv[1]);
+        if (pid < 0) base_close(sv[0]);
+        else control = sv[0];
+        errno = spawn_err;
+    } else {
+        close(stream);
+        errno = EAGAIN;
+    }
     if (pid > 0) {
         *e = (struct extdisplay_engine){ .pid = pid, .pidfd = (int)syscall(SYS_pidfd_open, pid, 0), .control = control,
                                          .slot = s->viewer_slot, .pictures_s = -1, .kbytes_s = -1 };
@@ -1190,22 +1175,6 @@ int extdisplay_views_on_event(struct extdisplay_views *v, struct extdisplay_setu
     return -1;
 }
 
-/* A stats line. An answer makes rates with the answer before it, unless this
- * panel did not ask for a while (nobody saw it) or it comes at once. */
-static void engine_stats(struct extdisplay_engine *e, const struct extdisplay_view_stats *stats, double now)
-{
-    e->stats = *stats;
-    if (!e->asked) return;
-    const double apart = e->answer.at > 0 ? now - e->answer.at : 0;
-    const int rates = apart > 0.5 && apart < 3;
-    e->pictures_s = rates ? (double)(stats->pictures - e->answer.pictures) / apart : -1;
-    e->kbytes_s = rates ? (double)(stats->kbytes - e->answer.kbytes) / apart : -1;
-    e->answer.at = now;
-    e->answer.pictures = stats->pictures;
-    e->answer.kbytes = stats->kbytes;
-    e->asked = 0;
-}
-
 static void engine_says(struct extdisplay_views *v, struct extdisplay_engine *e, double now)
 {
     char line[192];
@@ -1216,9 +1185,20 @@ static void engine_says(struct extdisplay_views *v, struct extdisplay_engine *e,
         line[n] = '\0';
         if (sscanf(line, "stats %u %u %u %u %15s %15s %llu %llu %d %d%n %u %u%n", &st.width, &st.height, &st.scale_milli, &st.fps,
                    st.codec, st.backend, &st.pictures, &st.kbytes, &st.delay_ms, &st.on_gpu, &end, &st.asked_width,
-                   &st.asked_height, &end) >= 10 && !line[end])
-            engine_stats(e, &st, now);
-        else if (!strcmp(line, "state locked") || !strcmp(line, "state shown")) e->locked = !strcmp(line, "state locked");
+                   &st.asked_height, &end) >= 10 && !line[end]) {
+            e->stats = st;
+            if (e->asked) {
+                /* A rate needs two answers, with neither a long absence nor an immediate repeat. */
+                const double apart = e->answer.at > 0 ? now - e->answer.at : 0;
+                const int rates = apart > 0.5 && apart < 3;
+                e->pictures_s = rates ? (double)(st.pictures - e->answer.pictures) / apart : -1;
+                e->kbytes_s = rates ? (double)(st.kbytes - e->answer.kbytes) / apart : -1;
+                e->answer.at = now;
+                e->answer.pictures = st.pictures;
+                e->answer.kbytes = st.kbytes;
+                e->asked = 0;
+            }
+        } else if (!strcmp(line, "state locked") || !strcmp(line, "state shown")) e->locked = !strcmp(line, "state locked");
         else if (!strcmp(line, "state gaming")) v->why = N_("An exclusive gaming session has this computer.");
         else if (!strcmp(line, "state stopped")) v->why = N_("The shared desktop has ended or cannot start.");
         else say("extdisplay: the engine for %s said something unknown", e->name);

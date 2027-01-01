@@ -279,16 +279,16 @@ class Service:
         rows = json.loads(result.stdout)
         if not isinstance(rows, list):
             raise CloudError("rclone listed no remotes")
-        names = []
+        names = {}
         for row in rows:
             name = row.get("name") if isinstance(row, dict) else None
             if safe_name(name):
-                names.append(name)
+                names[name] = None
             else:
                 # One unusable name must not take the other remotes down with it.
                 print("rclone-client: a remote name cannot be a mount directory; it is not mounted",
                       file=sys.stderr, flush=True)
-        return list(dict.fromkeys(names))
+        return list(names)
 
     def start(self, remote):
         if remote.paused or time.monotonic() < remote.retry_at:
@@ -350,13 +350,15 @@ class Service:
                 # Only the category leaves this process, never the message.
                 self.failed(remote, str(entry.get("msg", "")))
 
+    def _remote_call(self, remote, operation, params=None):
+        return rc(remote.rc_socket, operation, params, auth=remote.rc_auth, expected_uid=self.user.pw_uid)
+
     def stop(self, remote, *, exited_at=None):
         if exited_at is not None:
             remote.process, remote.retry_at = None, exited_at + 30
         process = remote.process
         try:
-            if process and process.poll() is None and pending_writes(
-                    rc(remote.rc_socket, "vfs/stats", auth=remote.rc_auth, expected_uid=self.user.pw_uid)):
+            if process and process.poll() is None and pending_writes(self._remote_call(remote, "vfs/stats")):
                 raise CloudBusy("pending uploads; the mount remains active")
             if (own_mount := remote.mount_state()) is not None:
                 if not remote.mounted_once or not own_mount:
@@ -368,11 +370,10 @@ class Service:
                 if process.poll() is None:
                     process.terminate()
                 process.wait(timeout=10)
-        except CloudBusy:
-            if exited_at is None:
-                raise
         except OP_ERRORS as e:
             if exited_at is None:
+                if isinstance(e, CloudBusy):
+                    raise
                 self.failed(remote, e)
                 raise CloudError("cloud drive is unavailable; pending cache is kept") from e
         remote.process = None
@@ -433,8 +434,7 @@ class Service:
                         or not remote.mount_state()):
                     raise CloudError("cloud drive is not mounted")
                 remote.mounted_once = True
-                data = rc(remote.rc_socket, "vfs/refresh", refresh_params(directory),
-                          auth=remote.rc_auth, expected_uid=self.user.pw_uid)
+                data = self._remote_call(remote, "vfs/refresh", refresh_params(directory))
                 jobid = data.get("jobid")
                 if not isinstance(jobid, int):
                     raise CloudError("rclone did not start a refresh job")
@@ -448,11 +448,8 @@ class Service:
                 self.reply(client, "unmounted", ok=True)
                 return
             raise CloudError("unsupported cloud drive operation")
-        except CloudBusy:
-            self.reply(client, "busy")
         except OP_ERRORS as e:
-            state = error_kind(str(e))
-            self.reply(client, state)
+            self.reply(client, "busy" if isinstance(e, CloudBusy) else error_kind(str(e)))
 
     def tick(self):
         now = time.monotonic()
@@ -510,15 +507,14 @@ class Service:
             self.next_jobs = now + 0.2
             for remote in (r for r in self.remotes.values() if r.job):
                 jobid, directory, client, deadline = remote.job
+                params = {"jobid": jobid}
                 try:
-                    job = rc(remote.rc_socket, "job/status", {"jobid": jobid},
-                             auth=remote.rc_auth, expected_uid=self.user.pw_uid)
+                    job = self._remote_call(remote, "job/status", params)
                     if not job.get("finished"):
                         if time.monotonic() < deadline:
                             continue
                         with suppress(*RC_ERRORS):
-                            rc(remote.rc_socket, "job/stop", {"jobid": jobid},
-                               auth=remote.rc_auth, expected_uid=self.user.pw_uid)
+                            self._remote_call(remote, "job/stop", params)
                         raise CloudError("context deadline exceeded")
                     if not job.get("success") or job.get("error"):
                         raise CloudError(str(job.get("error") or "refresh failed"))
@@ -579,11 +575,10 @@ class Service:
                     for key, _ in self.selector.select(timeout):
                         if key.data == "server":
                             self.request()
-                        elif key.data == "wakeup":
-                            locachy_network.drain_fd(wakeup)
-                        elif key.data == "inotify" and self.inotify_fd is not None:
-                            locachy_network.drain_fd(self.inotify_fd)
-                            self._update_config_watch()  # tick checks the config signature before rediscovery.
+                        else:
+                            locachy_network.drain_fd(key.fd)
+                            if key.data == "inotify":
+                                self._update_config_watch()  # tick checks the config signature before rediscovery.
             finally:
                 for remote in self.remotes.values():
                     if remote.job:

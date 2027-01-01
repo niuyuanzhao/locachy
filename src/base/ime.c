@@ -119,30 +119,21 @@ static void load_mode_settings(int check_schema)
 #define IME_MODE_LABELS "/usr/local/share/locachy/ime-mode-labels.conf"
 #endif
 
-struct ime_label { const char *key; char *dst; size_t cap; };
-
-static void read_mode_label(const char *key, const char *value, void *arg)
-{
-    for (const struct ime_label *f = arg; f->key; f++)
-        if (!strcmp(key, f->key)) { base_copy_z(f->dst, f->cap, value); break; }
-}
-
 static void load_mode_labels(void)
 {
-    static struct ime_label fields[] = {
-        { "raw_label",        mode_labels[0],        sizeof mode_labels[0] },
-        { "raw_description",  mode_descriptions[0],  sizeof mode_descriptions[0] },
-        { "cn_label",         mode_labels[1],        sizeof mode_labels[1] },
-        { "cn_description",   mode_descriptions[1],  sizeof mode_descriptions[1] },
-        { "en_label",         mode_labels[2],        sizeof mode_labels[2] },
-        { "en_description",   mode_descriptions[2],  sizeof mode_descriptions[2] },
-        { "half_label",       width_labels[0],       sizeof width_labels[0] },
-        { "full_label",       width_labels[1],       sizeof width_labels[1] },
-        { "half_description", width_descriptions[0], sizeof width_descriptions[0] },
-        { "full_description", width_descriptions[1], sizeof width_descriptions[1] },
-        { NULL, NULL, 0 },
+    struct conf_field fields[] = {
+        { "raw_label",        mode_labels[0],        sizeof mode_labels[0], 0 },
+        { "raw_description",  mode_descriptions[0],  sizeof mode_descriptions[0], 0 },
+        { "cn_label",         mode_labels[1],        sizeof mode_labels[1], 0 },
+        { "cn_description",   mode_descriptions[1],  sizeof mode_descriptions[1], 0 },
+        { "en_label",         mode_labels[2],        sizeof mode_labels[2], 0 },
+        { "en_description",   mode_descriptions[2],  sizeof mode_descriptions[2], 0 },
+        { "half_label",       width_labels[0],       sizeof width_labels[0], 0 },
+        { "full_label",       width_labels[1],       sizeof width_labels[1], 0 },
+        { "half_description", width_descriptions[0], sizeof width_descriptions[0], 0 },
+        { "full_description", width_descriptions[1], sizeof width_descriptions[1], 0 },
     };
-    conf_kv_read(IME_MODE_LABELS, read_mode_label, fields);
+    (void)conf_kv_read_fields(IME_MODE_LABELS, fields, sizeof fields / sizeof *fields);
     load_mode_settings(0);
 }
 
@@ -344,7 +335,6 @@ int ime_cycle_mode(void)
 }
 
 int ime_mode(void) { return current_mode; }
-const char *ime_mode_desc(void) { return mode_descriptions[current_mode]; }
 
 const char *ime_mode_label(void)
 {
@@ -395,7 +385,7 @@ int ime_action(int key, const char **notice)
     } else if (key == K_ACT_IME_RAW) ime_set_mode(IME_MODE_RAW);
     else if (key == K_ACT_IME_WIDTH) { *notice = ime_toggle_width(); return 1; }
     else return 0;
-    *notice = ime_mode_desc();
+    *notice = mode_descriptions[current_mode];
     return 1;
 }
 
@@ -414,12 +404,6 @@ static int menu_count(void)
     return n;
 }
 
-static void commit_add(const char *text)
-{
-    size_t used = strlen(commit_buf);
-    snprintf(commit_buf + used, sizeof commit_buf - used, "%s", text ? text : "");
-}
-
 /* Collect any pending Rime commit into commit_buf. When select_idx >= 0, first
  * selects that candidate on the current page if in range. */
 static void rime_collect(int select_idx, int ncands)
@@ -428,7 +412,7 @@ static void rime_collect(int select_idx, int ncands)
         !rime->select_candidate_on_current_page(session, (size_t)select_idx))) return;
     RIME_STRUCT(RimeCommit, commit);
     if (rime->get_commit(session, &commit)) {
-        commit_add(commit.text);
+        if (commit.text) base_append(commit_buf, sizeof commit_buf, "", "%s", commit.text);
         rime->free_commit(&commit);
     }
 }
@@ -443,7 +427,8 @@ static void end_composition(void)
         int pick = en_pick;
         en_pick = -1;
         if (pick >= 0) rime_collect(pick, menu_count());
-        commit_add(rime->get_input(session)); /* what no completion took */
+        const char *in = rime->get_input(session);
+        if (in) base_append(commit_buf, sizeof commit_buf, "", "%s", in); /* what no completion took */
     }
     rime->clear_composition(session);
 }

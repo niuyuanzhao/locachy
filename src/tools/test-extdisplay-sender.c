@@ -379,9 +379,12 @@ static int send_inputs(struct server *s, SSL *ssl)
 {
     char pointer[96], touch[256], key[160];
     struct extdisplay_touch_point point = { 0, EXTDISPLAY_TOUCH_DOWN, 0.25, 0.75, 10, 20 };
-    if (extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.5, 0.5, 0, 0, 0) < 0 ||
-        extdisplay_touch_input_json(touch, sizeof touch, NULL, &point, 1) < 0 ||
-        extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0) return fail(s, "cannot format test input");
+    if (extdisplay_input_json(pointer, sizeof pointer, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0.5, 0.5, 0, 0, 0 } }) < 0 ||
+        extdisplay_input_json(touch, sizeof touch, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TOUCH, .touch = { &point, 1 } }) < 0 ||
+        extdisplay_input_json(key, sizeof key, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 1, 30, 97, 0, 0, 1 } }) < 0) return fail(s, "cannot format test input");
     const char *const batch[] = { "{\"type\":\"kf\"}", pointer, touch, key, EXTDISPLAY_CANCEL_JSON, "{\"type\":\"ping\",\"t\":42}" };
     return controls(s, ssl, batch, COUNT(batch));
 }
@@ -839,7 +842,7 @@ static const char *const pairing_names[] = {
 static int frame_out(int fd, const struct base_deadline *deadline, const char *json)
 {
     unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1];
-    ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json), sent = 0;
+    ssize_t n = extdisplay_frame_printf(frame, sizeof frame, "%s", json), sent = 0;
     while (n > 0 && sent < n) {
         ssize_t w = send(fd, frame + sent, (size_t)(n - sent), MSG_NOSIGNAL);
         if (w > 0) sent += w;
@@ -1296,9 +1299,12 @@ static int input_case(struct viewer *v)
     size_t n = 0;
     v->acks = 1;
     if (view_start(v) < 0 || view_screen(v, 1, "no screenState on after the first streamConfig") < 0) return -1;
-    if (extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.5, 0.5, 0, 0, 0) < 0 ||
-        extdisplay_scroll_json(scroll[0], sizeof scroll[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE) < 0 ||
-        extdisplay_scroll_json(scroll[1], sizeof scroll[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) < 0)
+    if (extdisplay_input_json(pointer, sizeof pointer, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0.5, 0.5, 0, 0, 0 } }) < 0 ||
+        extdisplay_input_json(scroll[0], sizeof scroll[0], NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE } }) < 0 ||
+        extdisplay_input_json(scroll[1], sizeof scroll[1], NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE } }) < 0)
         return view_fail(v, "cannot format input");
     const char *const toggle = EXTDISPLAY_CAPS_LOCK_TOGGLE_JSON;
     if (view_say(v, toggle) < 0 || view_caps(v, 1, "capsLockToggle does not turn Caps Lock on") < 0 ||
@@ -1309,7 +1315,8 @@ static int input_case(struct viewer *v)
     batch[n++] = scroll[1];
     batch[n++] = "{\"type\":\"motion\",\"dx\":-12.5,\"dy\":3}";
     for (unsigned i = 0; i < COUNT(press); i++) {
-        if (extdisplay_button_json(press[i], sizeof press[i], BTN_LEFT + i, 1, 0.5, 0.5) < 0)
+        if (extdisplay_input_json(press[i], sizeof press[i], NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { BTN_LEFT + i, 1, 0.5, 0.5 } }) < 0)
             return view_fail(v, "cannot format input");
         batch[n++] = press[i];
     }
@@ -1401,9 +1408,12 @@ static int lock_case(struct viewer *v)
 {
     char press[96], key[160], pointer[96];
     v->acks = 1;
-    if (extdisplay_button_json(press, sizeof press, BTN_LEFT, 1, 0.5, 0.5) < 0 ||
-        extdisplay_pointer_input_json(pointer, sizeof pointer, NULL, 0.25, 0.25, 0, 0, 0) < 0 ||
-        extdisplay_key_json(key, sizeof key, 1, 30, 97, 0, 0, 1) < 0) return view_fail(v, "cannot format input");
+    if (extdisplay_input_json(press, sizeof press, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { BTN_LEFT, 1, 0.5, 0.5 } }) < 0 ||
+        extdisplay_input_json(pointer, sizeof pointer, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0.25, 0.25, 0, 0, 0 } }) < 0 ||
+        extdisplay_input_json(key, sizeof key, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 1, 30, 97, 0, 0, 1 } }) < 0) return view_fail(v, "cannot format input");
     if (view_say(v, VIEW_HELLO(RESIZABLE, 60)) < 0 || view_silent(v, "an answer before the display is ready") < 0) return -1;
     struct pollfd held_screen = { .fd = v->hold, .events = POLLIN };
     if (poll(&held_screen, 1, 0) != 0) return view_fail(v, "the sender offered a screen before old process 1 was ready");
@@ -1697,7 +1707,8 @@ static int hands_rest(struct viewer *v, const char *failure)
 static int key_say(struct viewer *v, uint32_t code, uint32_t sym, uint32_t mods, int down)
 {
     char key[160];
-    return extdisplay_key_json(key, sizeof key, 1, code, sym, mods, 0, down) < 0 ? view_fail(v, "cannot format input") : view_say(v, key);
+    return extdisplay_input_json(key, sizeof key, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 1, code, sym, mods, 0, down } }) < 0 ? view_fail(v, "cannot format input") : view_say(v, key);
 }
 
 static int home_input_case(struct viewer *v)
@@ -1705,10 +1716,14 @@ static int home_input_case(struct viewer *v)
     char press[96], right[96], wheel[2][160];
     const int x = 65535 / 4, y = 65535 / 2;
     v->acks = 1;
-    if (extdisplay_button_json(press, sizeof press, BTN_LEFT, 1, 0.25, 0.5) < 0 ||
-        extdisplay_button_json(right, sizeof right, BTN_RIGHT, 1, 0.75, 0.75) < 0 ||
-        extdisplay_scroll_json(wheel[0], sizeof wheel[0], NULL, -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE) < 0 ||
-        extdisplay_scroll_json(wheel[1], sizeof wheel[1], NULL, 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) < 0)
+    if (extdisplay_input_json(press, sizeof press, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { BTN_LEFT, 1, 0.25, 0.5 } }) < 0 ||
+        extdisplay_input_json(right, sizeof right, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { BTN_RIGHT, 1, 0.75, 0.75 } }) < 0 ||
+        extdisplay_input_json(wheel[0], sizeof wheel[0], NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { -15, 30, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_WHEEL, EXTDISPLAY_EDGE_NONE } }) < 0 ||
+        extdisplay_input_json(wheel[1], sizeof wheel[1], NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, -2.5, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE } }) < 0)
         return view_fail(v, "cannot format input");
     if (view_start_held(v) < 0) return -1;
     for (int i = 0; i < HAND_COUNT; i++)

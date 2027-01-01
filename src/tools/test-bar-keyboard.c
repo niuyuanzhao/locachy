@@ -393,26 +393,6 @@ static void write_schema(const char *directory)
 }
 #endif
 
-static void integration_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version)
-{
-    (void)data;
-    if (!strcmp(iface, "wl_compositor")) layer_globals.compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
-    else if (!strcmp(iface, "wl_shm")) layer_globals.shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
-    else if (!strcmp(iface, "zwlr_layer_shell_v1")) layer_globals.layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
-    else if (!strcmp(iface, "wl_output")) {
-        struct bar *b = calloc(1, sizeof *b);
-        assert(b);
-        b->name = name;
-        b->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
-        b->next = bars; bars = b;
-    }
-    else if (!strcmp(iface, "wl_seat")) layer_globals.seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
-    else if (!strcmp(iface, "zwp_virtual_keyboard_manager_v1"))
-        vkbd_mgr = wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
-}
-static void integration_remove(void *data, struct wl_registry *reg, uint32_t name)
-{ (void)data; (void)reg; (void)name; }
-
 static void handle_kbd_fd(int fd)
 {
     for (int i = 0; i < nkbds; i++) if (kbds[i].fd == fd) { handle_kbd_event(&kbds[i]); return; }
@@ -533,7 +513,7 @@ static void layout_transition(void)
     assert(raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0 && keyboard_signals() && !active);
     assert(sigprocmask(SIG_BLOCK, &seat_signals, NULL) == 0);
     assert(kill(getpid(), SIGUSR1) == 0 && kill(getpid(), SIGUSR2) == 0);
-    assert(enable_keyboard_signals() && keyboard_signals() && active);
+    assert(keyboard_signals_setup(SEAT_SIGNALS_UNBLOCK) && keyboard_signals() && active);
     puts("PASS seat changes delivered before the bar can dispatch them finish in delivery order");
     puts("PASS first per-keyboard setup, clear and re-enable never grab the direct program's keyboards; "
          "only the seat take enables forwarding");
@@ -588,12 +568,12 @@ static void warning_targets(int base)
     assert(keys_down != 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://example.org/a b" });
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal == MODAL_WARNING && again.wait_release && opened_calls == 1);
     key(KEY_ENTER, 2);
     assert(visible_modal == MODAL_WARNING && again.client == pair[0]);
     key(KEY_ENTER, 0);
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal == MODAL_WARNING && grabbed && want_grab && !again.wait_release);
     key(KEY_ESC, 1);
     assert(visible_modal != MODAL_WARNING && !want_grab && grabbed); /* dismissal key still ours */
@@ -606,7 +586,7 @@ static void warning_targets(int base)
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replacement) == 0);
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://old.invalid/" });
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = replacement[0], .name = "tor-browser", .target = "https://example.org/a b" });
     reply_is(pair[1], "error cancelled");
     snprintf(choose.target, sizeof choose.target, "https://changed.invalid/");
@@ -636,10 +616,10 @@ static void warning_targets(int base)
     for (int shown = 0; shown < 2; shown++) {
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
         modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://locked.invalid/" });
-        if (shown) warning_tick();
+        if (shown) modal_step(MODAL_TICK, (struct modal_payload){ 0 });
         assert(raise(SIGUSR2) == 0);
         keyboard_signals();
-        warning_tick();
+        modal_step(MODAL_TICK, (struct modal_payload){ 0 });
         assert(!again.pending && visible_modal != MODAL_WARNING && again.client == -1 && !grabbed);
         reply_is(pair[1], "error cancelled");
         assert(raise(SIGUSR1) == 0);
@@ -648,15 +628,15 @@ static void warning_targets(int base)
     }
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://timeout.invalid/" });
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     test_time += 61.0;
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(!question_active() && grabbed == base);
     reply_is(pair[1], "error timed out");
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://gone.invalid/" });
     close(pair[1]);
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(!question_active() && again.client == -1 && grabbed == base);
 
     /* The queued warning cannot steal the chooser's surface, selection or FD. */
@@ -664,12 +644,12 @@ static void warning_targets(int base)
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, replacement) == 0);
     modal_step(MODAL_SHOW, (struct modal_payload){ .kind = MODAL_CHOOSER, .client = pair[0] });
     modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = replacement[0], .name = "tor-browser", .target = "https://queued.invalid/" });
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal == MODAL_CHOOSER && choose.client == pair[0] && again.pending && again.client == replacement[0]);
     key(KEY_ESC, 1);
     key(KEY_ESC, 0);
     reply_is(pair[1], "error cancelled");
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal == MODAL_WARNING && choose.client == -1 && !again.pending && again.client == replacement[0]);
     key(KEY_ESC, 1);
     key(KEY_ESC, 0);
@@ -694,10 +674,10 @@ static void request_is(const char *path, const char *request, const char *expect
 {
     int fd = base_unix_connect(path, SOCK_SEQPACKET, NULL);
     assert(fd >= 0 && send(fd, request, strlen(request), 0) == (ssize_t)strlen(request));
-    socket_accept(0);
-    for (int i = 0; i < BAR_PENDING; i++) if (pending[0][i].until) {
-        struct pollfd p = { .fd = pending[0][i].fd, .events = POLLIN };
-        if (poll(&p, 1, 0) > 0) socket_dispatch(&pending[0][i], 0, p.revents, base_monotonic_ms());
+    socket_step(NULL, BAR_OPEN, 0, base_monotonic_ms());
+    for (int i = 0; i < BAR_PENDING; i++) if (pending[BAR_OPEN][i].until) {
+        struct pollfd p = { .fd = pending[BAR_OPEN][i].fd, .events = POLLIN };
+        if (poll(&p, 1, 0) > 0) socket_step(&pending[BAR_OPEN][i], BAR_OPEN, p.revents, base_monotonic_ms());
     }
     reply_is(fd, expected);
 }
@@ -725,7 +705,8 @@ static void view_while_released(const char *directory)
     keyboard_signals();
     /* No other deadline: the clock's alone is measured. */
     tray_watching = 1;
-    tray_changed = toast_active = 0;
+    tray_changed = 0;
+    toast_expire = -1;
     bar_draw.dirty = launcher_ovl.dirty = question.dirty = quick_ovl.dirty = notes_center_ovl.dirty = 0;
     host_notes.generation = 1;
     assert(!active && !desktop_seen() && wait_ms() == -1);
@@ -737,17 +718,17 @@ static void view_while_released(const char *directory)
     assert(overlay_screen(&question) == view.output);
     int silent = base_unix_connect(path, SOCK_SEQPACKET, NULL);
     assert(silent >= 0);
-    socket_accept(0);
-    assert(pending[0][0].until && fcntl(pending[0][0].fd, F_GETFD) >= 0);
+    socket_step(NULL, BAR_OPEN, 0, base_monotonic_ms());
+    assert(pending[BAR_OPEN][0].until && fcntl(pending[BAR_OPEN][0].fd, F_GETFD) >= 0);
     request_is(path, "other", "error unknown request"); /* another peer got through */
     assert(send(silent, "other", 5, 0) == 5);
-    socket_dispatch(&pending[0][0], 0, POLLIN, base_monotonic_ms());
+    socket_step(&pending[BAR_OPEN][0], BAR_OPEN, POLLIN, base_monotonic_ms());
     reply_is(silent, "error unknown request");
     silent = base_unix_connect(path, SOCK_SEQPACKET, NULL);
     assert(silent >= 0);
-    socket_accept(0);
-    assert(pending[0][0].until);
-    socket_dispatch(&pending[0][0], 0, 0, pending[0][0].until);
+    socket_step(NULL, BAR_OPEN, 0, base_monotonic_ms());
+    assert(pending[BAR_OPEN][0].until);
+    socket_step(&pending[BAR_OPEN][0], BAR_OPEN, 0, pending[BAR_OPEN][0].until);
     char reply;
     assert(recv(silent, &reply, 1, MSG_DONTWAIT) == 0);
     close(silent);
@@ -809,11 +790,11 @@ static void view_while_released(const char *directory)
     for (int gone = 0; gone < 2; gone++) {
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
         modal_step(MODAL_QUEUE_WARNING, (struct modal_payload){ .client = pair[0], .name = "tor-browser", .target = "https://view.invalid/" });
-        warning_tick();
+        modal_step(MODAL_TICK, (struct modal_payload){ 0 });
         assert(visible_modal == MODAL_WARNING);
         if (gone) {
             bars = &here;
-            warning_tick();
+            modal_step(MODAL_TICK, (struct modal_payload){ 0 });
         } else view_key(KEY_ESC);
         assert(!question_active() && again.client == -1);
         reply_is(pair[1], "error cancelled");
@@ -962,30 +943,53 @@ static void launcher_keys(void)
         /* Pointer click on PANEL_BLOCK_TABLET sends NUL-separated "tablet\0toggle". */
         char msg[64], *fields[4];
         int fds[CONTROL_MAX_FDS], nfds = 0;
-        bar_click(&fake_bar, 1020.0, 10.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        pointer_surface = fake_bar.l.surf;
+        pointer_event(NULL, NULL, POINTER_MOTION, NULL, (union wl_argument[]){
+            { .u = 1 }, { .f = wl_fixed_from_int(1020) }, { .f = wl_fixed_from_int(10) } });
+        pointer_event(NULL, NULL, POINTER_BUTTON, NULL, (union wl_argument[]){
+            { .u = 1 }, { .u = 1 }, { .u = BTN_LEFT }, { .u = WL_POINTER_BUTTON_STATE_PRESSED } });
+        pointer_clear(fake_bar.l.surf);
         int len = control_recv(link[1], msg, sizeof msg, fds, &nfds);
         assert(len > 0 && nfds == 0 && control_fields(msg, len, fields, 4) == 2 &&
                strcmp(fields[0], "tablet") == 0 && strcmp(fields[1], "toggle") == 0);
 
         /* Touch tap on PANEL_BLOCK_TABLET sends the same toggle. */
-        touch_down(NULL, NULL, 1, 1, fake_bar.l.surf, 7, wl_fixed_from_double(1030.0), wl_fixed_from_double(12.0));
-        touch_motion(NULL, NULL, 2, 7, wl_fixed_from_double(1032.0), wl_fixed_from_double(14.0));
-        touch_up(NULL, NULL, 2, 3, 7);
+        touch_event(NULL, NULL, TOUCH_DOWN, NULL, (union wl_argument[]){
+            { .u = 1 }, { .u = 1 },
+            { .o = (struct wl_object *)fake_bar.l.surf }, { .i = 7 },
+            { .f = wl_fixed_from_double(1030.0) },
+            { .f = wl_fixed_from_double(12.0) } });
+        touch_event(NULL, NULL, TOUCH_MOTION, NULL, (union wl_argument[]){
+            { .u = 2 }, { .i = 7 },
+            { .f = wl_fixed_from_double(1032.0) },
+            { .f = wl_fixed_from_double(14.0) } });
+        touch_event(NULL, NULL, TOUCH_UP, NULL, (union wl_argument[]){
+            { .u = 2 }, { .u = 3 }, { .i = 7 } });
         len = control_recv(link[1], msg, sizeof msg, fds, &nfds);
         assert(len > 0 && nfds == 0 && control_fields(msg, len, fields, 4) == 2 &&
                strcmp(fields[0], "tablet") == 0 && strcmp(fields[1], "toggle") == 0);
 
         /* Touch cancel discards the tap without firing. */
-        touch_down(NULL, NULL, 3, 4, fake_bar.l.surf, 8, wl_fixed_from_double(1030.0), wl_fixed_from_double(12.0));
-        touch_cancel(NULL, NULL);
-        touch_up(NULL, NULL, 4, 5, 8);
+        touch_event(NULL, NULL, TOUCH_DOWN, NULL, (union wl_argument[]){
+            { .u = 3 }, { .u = 4 },
+            { .o = (struct wl_object *)fake_bar.l.surf }, { .i = 8 },
+            { .f = wl_fixed_from_double(1030.0) },
+            { .f = wl_fixed_from_double(12.0) } });
+        touch_event(NULL, NULL, TOUCH_CANCEL, NULL, NULL);
+        touch_event(NULL, NULL, TOUCH_UP, NULL, (union wl_argument[]){
+            { .u = 4 }, { .u = 5 }, { .i = 8 } });
         assert(recv(link[1], msg, sizeof msg, MSG_DONTWAIT) < 0 && errno == EAGAIN);
 
         /* Touch tap on any other status block (Network) acts as a left click. */
         int before_wins = win_calls;
         win_prog[0] = win_target[0] = '\0';
-        touch_down(NULL, NULL, 5, 6, fake_bar.l.surf, 9, wl_fixed_from_double(1120.0), wl_fixed_from_double(10.0));
-        touch_up(NULL, NULL, 6, 7, 9);
+        touch_event(NULL, NULL, TOUCH_DOWN, NULL, (union wl_argument[]){
+            { .u = 5 }, { .u = 6 },
+            { .o = (struct wl_object *)fake_bar.l.surf }, { .i = 9 },
+            { .f = wl_fixed_from_double(1120.0) },
+            { .f = wl_fixed_from_double(10.0) } });
+        touch_event(NULL, NULL, TOUCH_UP, NULL, (union wl_argument[]){
+            { .u = 6 }, { .u = 7 }, { .i = 9 } });
         assert(win_calls == before_wins + 1 && !strcmp(win_prog, "settings") && !strcmp(win_target, "network"));
 
         fake_bar.status[0].id = PANEL_BLOCK_PERIPH;
@@ -1011,21 +1015,21 @@ static void launcher_keys(void)
         int h_two_scaled = panel_max_h(fake_bar.output, 180, 720, quick_ovl.margin);
         bar_tablet_on = 0;
         int h_one = panel_max_h(fake_bar.output, 120, 720, quick_ovl.margin);
-        assert(h_one == 720 - (int)bar_height(120) - 2 * quick_ovl.margin);
-        assert(h_two == 720 - 2 * (int)bar_height(120) - 2 * quick_ovl.margin);
+        assert(h_one == 720 - (int)bar_height(120, 1) - 2 * quick_ovl.margin);
+        assert(h_two == 720 - 2 * (int)bar_height(120, 1) - 2 * quick_ovl.margin);
         assert(h_two < h_one);
-        assert(h_two_scaled == wl_scale_pixels(720 - 2 * (int)bar_height(180) - 2 * quick_ovl.margin, 180));
+        assert(h_two_scaled == wl_scale_pixels(720 - 2 * (int)bar_height(180, 1) - 2 * quick_ovl.margin, 180));
         /* A panel or launcher of the greatest height, rounded up to a pixel and to a logical row, still ends
          * above the screen's lower edge: at most one logical pixel of its margin is lost. */
         for (uint32_t s = 120; s <= 480; s += 5)
             for (int sh = 600; sh <= 2160; sh += 7)
-                assert((int)bar_height(s) + 4 + (int)logical_ceil((uint32_t)panel_max_h(fake_bar.output, s, sh, 4), s) <= sh - 3);
+                assert((int)bar_height(s, 1) + 4 + (int)logical_ceil((uint32_t)panel_max_h(fake_bar.output, s, sh, 4), s) <= sh - 3);
         /* Leaving tablet mode requests 1-row height, but until render_bars draws
          * the reconfigured 1-row frame, rendered two_row stays 1 so Row 2 clicks
          * still hit Row 2 buttons instead of Row 1 status blocks at the same x. */
         fake_bar.l.layer = NULL;
         bar_sync_height(&fake_bar);
-        assert(fake_bar.two_row == 1 && bar_total_height(&fake_bar, 120) == bar_height(120));
+        assert(fake_bar.two_row == 1 && bar_height(120, bar_rows(&fake_bar)) == bar_height(120, 1));
         int first_before = fake_bar.first;
         bar_click(&fake_bar, 1020.0, 40.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
         assert(fake_bar.first == first_before + 1);
@@ -1140,7 +1144,7 @@ static void launcher_keys(void)
     opened_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(visible_modal != MODAL_LAUNCHER && opened_calls == 0 && again.pending && again.own_tor && !strcmp(again.name, "tor-browser"));
-    warning_tick();
+    modal_step(MODAL_TICK, (struct modal_payload){ 0 });
     assert(visible_modal == MODAL_WARNING && grabbed);
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(visible_modal != MODAL_WARNING && opened_calls == 1 && !strcmp(opened_container, "tor-browser") && opened_own_tor);
@@ -1238,13 +1242,13 @@ static void launcher_keys(void)
            !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed"));
     assert(control_send(sl[1], "apps", sizeof "apps", NULL, 0) == 0); /* no containers listed */
     keyboards_message();
-    assert(app_states_known && napp_states == 0 && !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running"));
+    assert(napp_states == 0 && !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running"));
     assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
     keyboards_message();
     launcher_ovl.dirty = 0;
-    napp_states = app_states_known = 0;
+    napp_states = 0;
     if (visible_modal == MODAL_LAUNCHER) launcher_refresh_states(0); /* as when the seat's link ends */
-    assert(launcher_ovl.dirty && !app_states_known &&
+    assert(launcher_ovl.dirty &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
            !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
     modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_LAUNCHER });
@@ -1296,8 +1300,8 @@ static void launcher_keys(void)
  * Updating in place (bar_exec), in a process of its own: test-bar-keyboard
  * exec-child, started from a copy of this program that the parent then
  * replaces with a new file, as a rebuild does. The child runs the bar's own
- * steps: exe_record, bar_inherit, the listening sockets, the seat's
- * signals, keyboard_signals on SIGHUP, exec_ready and bar_exec in its loop.
+ * steps: bar_inherit adopts the listeners and descriptors, then the loop
+ * handles SIGHUP and runs a replacement once exec_ready permits it.
  * It reports on TEST_REPORT and takes commands on TEST_COMMANDS (fds):
  * "lend" (a keyboard: a pipe), "busy N" (N notifications on the screen),
  * "quit".
@@ -1329,7 +1333,7 @@ static int exec_child(char **argv)
     init_xkb();
     bar_inherit();
     bar_listen();
-    assert(register_keyboard_signals() && enable_keyboard_signals());
+    assert(keyboard_signals_setup(SEAT_SIGNALS_REGISTER) && keyboard_signals_setup(SEAT_SIGNALS_UNBLOCK));
     sigprocmask(SIG_SETMASK, NULL, &mask);
     assert(!sigismember(&mask, SIGHUP) && !sigismember(&mask, SIGUSR2));
     /* A request made while the previous image ran waits in the backlog. */
@@ -1354,11 +1358,11 @@ static int exec_child(char **argv)
                 reconcile_keyboards(&kbd[0], 1);
                 report("lent kbds=%d", nkbds);
             } else if (!strncmp(line, "peer", 4)) {
-                socket_accept(0);
-                assert(pending[0][0].until && !exec_ready() && exec_wanted);
+                socket_step(NULL, BAR_OPEN, 0, base_monotonic_ms());
+                assert(pending[BAR_OPEN][0].until && !exec_ready(EXEC_REPLACEMENT) && exec_wanted);
                 report("peer pending");
             } else if (!strncmp(line, "serve", 5)) {
-                socket_dispatch(&pending[0][0], 0, POLLIN, base_monotonic_ms());
+                socket_step(&pending[BAR_OPEN][0], BAR_OPEN, POLLIN, base_monotonic_ms());
                 report("peer served");
             } else if (!strncmp(line, "busy ", 5)) {
                 nnotes = atoi(line + 5);
@@ -1369,7 +1373,7 @@ static int exec_child(char **argv)
                 return 0;
             }
         }
-        if (exec_wanted && exec_ready()) bar_exec();
+        if (exec_wanted && exec_ready(EXEC_REPLACEMENT)) bar_exec();
     }
 }
 
@@ -1503,7 +1507,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "exec-child")) return exec_child(argv);
     int integration = argc >= 2 && !strcmp(argv[1], "--headless");
     assert(argc == 1 || integration);
-    assert(register_keyboard_signals() && enable_keyboard_signals());
+    assert(keyboard_signals_setup(SEAT_SIGNALS_REGISTER) && keyboard_signals_setup(SEAT_SIGNALS_UNBLOCK));
 #ifdef CONFIG_IME
     if (integration) {
         assert(argc == 4);
@@ -1516,8 +1520,7 @@ int main(int argc, char **argv)
         display = wl_display_connect(NULL);
         assert(display);
         struct wl_registry *registry = wl_display_get_registry(display);
-        static const struct wl_registry_listener listener = { integration_global, integration_remove };
-        wl_registry_add_listener(registry, &listener, NULL);
+        assert(registry && wl_proxy_add_dispatcher((struct wl_proxy *)registry, reg_event, NULL, NULL) == 0);
         assert(wl_display_roundtrip(display) >= 0 && wl_display_roundtrip(display) >= 0);
         assert(vkbd_mgr && layer_globals.seat);
         text_vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkbd_mgr, layer_globals.seat);
@@ -1702,7 +1705,7 @@ int main(int argc, char **argv)
         assert(wl_display_roundtrip(display) >= 0);
         init_xkb();
         assert(nlayouts == 1 && layouts[0].keymap_fd >= 0 && !strcmp(layouts[0].names[3], "ctrl:swapcaps"));
-        restore_passthrough_keymap();
+        layout_vkbd(active_layout, LAYOUT_RESTORE);
         assert(wl_display_roundtrip(display) >= 0);
         grabbed = want_grab = 1;
 #ifdef CONFIG_IME
@@ -1755,7 +1758,7 @@ int main(int argc, char **argv)
         assert(layouts[0].down[KEY_RIGHT]);
         assert(bars);
         uint32_t removed_name = bars->name;
-        reg_remove(NULL, NULL, removed_name);
+        reg_event(NULL, NULL, 1, NULL, (union wl_argument[]){ { .u = removed_name } });
         assert(!layouts[0].down[KEY_RIGHT] && !keys_down);
         key(KEY_RIGHT, 0);
         key(KEY_D, 1); key(KEY_D, 0);
@@ -2050,7 +2053,7 @@ int main(int argc, char **argv)
     assert(!(held_mods & KEYS_SHIFT) && keys_down == 0 && !kbds[0].down[KEY_LEFTSHIFT]);
     puts("PASS after SYN_DROPPED a key the kernel has up is released, none left down");
     revoked_fd = fresh[0];
-    drop_dead_keyboards();
+    reconcile_keyboards(NULL, -1);
     revoked_fd = -1;
     assert(nkbds == 1 && kbds[0].fd == events[0] && fcntl(fresh[0], F_GETFD) < 0);
     close(fresh[1]);
@@ -2134,10 +2137,10 @@ int main(int argc, char **argv)
     static const char one[] = "apps\0edge\topening\t0\t0\t";
     assert(control_send(link[1], one, sizeof one - 1, NULL, 0) == 0);
     keyboards_message();
-    assert(app_states_known && napp_states == 1 && !strcmp(app_states[0].state, "opening"));
+    assert(napp_states == 1 && !strcmp(app_states[0].state, "opening"));
     close(link[1]);
     keyboards_message(); /* the seat's end closed */
-    assert(keys_link == -1 && !app_states_known && napp_states == 0 && nkbds == 0);
+    assert(keys_link == -1 && napp_states == 0 && nkbds == 0);
     puts("PASS the seat's link ending drops process 1's container states with the keyboards");
     close(board[0]); close(board[1]); close(extra[0]); close(extra[1]);
     ime_done();

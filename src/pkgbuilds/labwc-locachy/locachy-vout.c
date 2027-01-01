@@ -62,8 +62,8 @@ static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static struct vout {
 	struct wlr_output *output; /* NULL: a free slot */
 	bool only;
-	bool watch_pointer;  /* holder asked for pointer-lock state updates */
-	bool pointer_locked; /* last state sent to this holder */
+	/* Opt-in subscription, then the last lock state sent to the holder. */
+	enum { POINTER_UNWATCHED, POINTER_UNLOCKED, POINTER_LOCKED } pointer_state;
 	int holder; /* the connection it lasts as long as; -1: until "remove" */
 	int clock_fd;
 	bool ticking; /* the clock is asking for a frame now */
@@ -76,8 +76,7 @@ static struct vout {
 
 static struct wl_listener pointer_focus;
 static struct {
-	bool valid;
-	const struct wlr_pointer *pointer;
+	const struct wlr_pointer *pointer; /* NULL before the first sample */
 	double lx, ly;
 } locked_abs;
 
@@ -142,14 +141,6 @@ screen_find(const struct wlr_output *o)
 	return NULL;
 }
 
-static void
-screen_identify(struct screen *s, struct wlr_output *o)
-{
-	snprintf(s->name, sizeof s->name, "%s", o->name);
-	snprintf(s->description, sizeof s->description, "%s", o->description ? o->description : "");
-	s->card = output_card(o);
-}
-
 static bool
 backend_has_master(struct wlr_backend *backend)
 {
@@ -163,12 +154,20 @@ backend_has_master(struct wlr_backend *backend)
 static void
 check_drm_master(struct wlr_backend *backend, void *data)
 {
-	bool *all = data;
 	if (wlr_backend_is_drm(backend) && !backend_has_master(backend)) {
-		*all = false;
+		*(bool *)data = false;
 	}
 }
 #endif
+
+static void
+screen_save(struct screen *s, struct wlr_output *o, struct screen initial)
+{
+	*s = initial;
+	snprintf(s->name, sizeof s->name, "%s", o->name);
+	snprintf(s->description, sizeof s->description, "%s", o->description ? o->description : "");
+	s->card = output_card(o);
+}
 
 static bool
 screens_off(void)
@@ -177,7 +176,7 @@ screens_off(void)
 	if (!config) {
 		return false;
 	}
-	bool first = !hiding, any = false;
+	bool first = !hiding;
 	hiding = true;
 	struct output *output;
 	wl_list_for_each(output, &server.outputs, link) {
@@ -185,20 +184,19 @@ screens_off(void)
 		if (is_virtual(o)) {
 			continue;
 		}
+		bool on = in_layout(output);
 		if (first && !screen_find(o) && nscreens < ARRAY_SIZE(screens)) {
-			struct screen *s = &screens[nscreens++];
-			*s = (struct screen){
-				.on = in_layout(output),
+			screen_save(&screens[nscreens++], o, (struct screen){
+				.on = on,
 				.fixed_mode = o->current_mode,
 				.adaptive_sync = o->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED,
 				.x = output->scene_output ? output->scene_output->x : 0,
 				.y = output->scene_output ? output->scene_output->y : 0,
 				.width = o->width, .height = o->height, .refresh = o->refresh,
 				.scale = o->scale, .transform = o->transform,
-			};
-			screen_identify(s, o);
+			});
 		}
-		if (!in_layout(output)) {
+		if (!on) {
 			continue;
 		}
 		struct wlr_output_configuration_head_v1 *head =
@@ -208,9 +206,8 @@ screens_off(void)
 			return false;
 		}
 		head->state.enabled = false;
-		any = true;
 	}
-	if (!any) {
+	if (wl_list_empty(&config->heads)) {
 		wlr_output_configuration_v1_destroy(config);
 		return true;
 	}
@@ -243,12 +240,9 @@ screen_restore(struct output *output, const struct screen *s)
 	head->state.custom_mode.refresh = 0;
 	if (s->fresh) {
 		/* Right of the others, as labwc places a new one. */
-		struct output *other;
-		wl_list_for_each(other, &server.outputs, link) {
-			struct wlr_box box;
-			wlr_output_layout_get_box(server.output_layout, other->wlr_output, &box);
-			head->state.x = MAX(head->state.x, box.x + box.width);
-		}
+		struct wlr_box box;
+		wlr_output_layout_get_box(server.output_layout, NULL, &box);
+		head->state.x = MAX(head->state.x, MAX(0, box.x + box.width));
 	} else {
 		head->state.x = s->x;
 		head->state.y = s->y;
@@ -342,23 +336,26 @@ locachy_vout_output_destroy(struct wlr_output *output)
 	}
 }
 
-#if WLR_HAS_SESSION
 static void
-on_session_active(struct wl_listener *listener, void *data)
+on_vout_signal(struct wl_listener *listener, void *data)
 {
+	(void)data;
+	if (listener == &pointer_focus) {
+		locachy_vout_pointer_lock_changed();
+		return;
+	}
+#if WLR_HAS_SESSION
+	if (listener == &session_destroy) {
+		wl_list_remove(&session_active.link);
+		wl_list_remove(&session_destroy.link);
+		session_active.notify = NULL;
+		return;
+	}
 	if (nscreens && server.session->active) {
 		queue_screens_restore();
 	}
-}
-
-static void
-on_session_destroy(struct wl_listener *listener, void *data)
-{
-	wl_list_remove(&session_active.link);
-	wl_list_remove(&session_destroy.link);
-	session_active.notify = NULL;
-}
 #endif
+}
 
 static void
 output_darken(struct wlr_output *output)
@@ -401,9 +398,7 @@ locachy_vout_configure(struct wlr_output *output, bool auto_enable)
 		return !s->on;
 	}
 	if (!s && nscreens < ARRAY_SIZE(screens)) {
-		s = &screens[nscreens++];
-		*s = (struct screen){ .on = auto_enable, .fresh = true };
-		screen_identify(s, output);
+		screen_save(&screens[nscreens++], output, (struct screen){ .on = auto_enable, .fresh = true });
 	}
 	output_darken(output);
 	/*
@@ -447,19 +442,13 @@ vout_refresh(const struct vout *vout)
 	return vout->output->refresh > 0 ? vout->output->refresh : 60000;
 }
 
-/*
- * The headless backend counts whole milliseconds from each commit: 6 of them
- * for 144 Hz as for 165, and the time a frame took on top. This clock comes
- * first (the backend's timer starts again at every commit) and keeps the
- * output's rate exactly: a frame that is late does not move those after it.
- * Without a commit it does not run, and the first one after a pause is shown
- * at once: the count begins again with it.
- */
+/* Use the exact refresh period, not the headless backend's whole milliseconds.
+ * A late timer does not move later frames; a new commit after a pause starts afresh. */
 static void
-on_vout_commit(struct wl_listener *commit, void *data)
+on_vout_commit(struct wl_listener *listener, void *data)
 {
 	(void)data;
-	struct vout *vout = wl_container_of(commit, vout, commit);
+	struct vout *vout = wl_container_of(listener, vout, commit);
 	int32_t refresh = vout_refresh(vout);
 	int64_t period = 1000 * NS_PER_S / refresh, now = monotonic_ns();
 	if (refresh != vout->refresh
@@ -482,32 +471,54 @@ on_vout_commit(struct wl_listener *commit, void *data)
 	timerfd_settime(vout->clock_fd, TFD_TIMER_ABSTIME, &at, NULL);
 }
 
-static int
-on_vout_clock(int fd, uint32_t mask, void *data)
-{
-	(void)mask;
-	struct vout *vout = data;
-	uint64_t ticks;
-	if (read(fd, &ticks, sizeof ticks) == sizeof ticks) {
-		vout->ticking = true;
-		wlr_output_send_frame(vout->output);
-		vout->ticking = false;
-	}
-	return 0;
-}
-
-/*
- * The headless backend leaves the rate out of its presentation events, which
- * says that it varies: a client that paces itself by them, as a compositor in
- * a window does, would keep that of the output it was on before. The clients'
- * own listeners come after this one.
- */
 static void
-on_vout_present(struct wl_listener *present, void *data)
+on_vout_present(struct wl_listener *listener, void *data)
 {
-	struct vout *vout = wl_container_of(present, vout, present);
+	/* Headless reports variable refresh; give clients the actual period. */
+	struct vout *vout = wl_container_of(listener, vout, present);
 	struct wlr_output_event_present *event = data;
 	event->refresh = 1000 * NS_PER_S / vout_refresh(vout);
+}
+
+static void
+on_vout_destroy(struct wl_listener *listener, void *data)
+{
+	(void)data;
+	struct vout *vout = wl_container_of(listener, vout, destroy);
+	wl_list_remove(&vout->destroy.link);
+	wl_list_remove(&vout->commit.link);
+	wl_list_remove(&vout->present.link);
+	const struct { struct wl_event_source *source; int fd; } watches[] = {
+		{ vout->clock, vout->clock_fd }, { vout->held, vout->holder },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(watches); ++i) {
+		if (watches[i].source) {
+			wl_event_source_remove(watches[i].source);
+		}
+		if (watches[i].fd >= 0) {
+			close(watches[i].fd);
+		}
+	}
+	bool only = vout->only;
+	*vout = (struct vout){ 0 };
+	locachy_vout_locked_abs_reset();
+	if (only && server.backend) {
+		queue_screens_restore();
+	}
+}
+
+static void
+vout_notify_pointer_lock(struct vout *vout, bool locked)
+{
+	if (vout->pointer_state == POINTER_UNWATCHED || vout->holder < 0
+			|| (vout->pointer_state == POINTER_LOCKED) == locked) {
+		return;
+	}
+	const char *msg = locked ? "pointer locked" : "pointer unlocked";
+	size_t len = strlen(msg);
+	if (send(vout->holder, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len) {
+		vout->pointer_state = locked ? POINTER_LOCKED : POINTER_UNLOCKED;
+	}
 }
 
 static struct wlr_output *
@@ -535,26 +546,51 @@ locked_constraint_output(void)
 	return NULL;
 }
 
-static void
-vout_notify_pointer_lock(struct vout *vout, bool locked)
+static int
+on_vout_clock(int fd, uint32_t mask, void *data)
 {
-	if (!vout->watch_pointer || vout->holder < 0 || vout->pointer_locked == locked) {
-		return;
+	(void)mask;
+	struct vout *vout = data;
+	uint64_t ticks;
+	if (read(fd, &ticks, sizeof ticks) == sizeof ticks) {
+		vout->ticking = true;
+		wlr_output_send_frame(vout->output);
+		vout->ticking = false;
 	}
-	const char *msg = locked ? "pointer locked" : "pointer unlocked";
-	size_t len = strlen(msg);
-	if (send(vout->holder, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len) {
-		vout->pointer_locked = locked;
+	return 0;
+}
+
+static int
+on_vout_holder(int fd, uint32_t mask, void *data)
+{
+	struct vout *vout = data;
+	char request[32];
+	ssize_t len = recv(fd, request, sizeof request - 1, MSG_DONTWAIT | MSG_TRUNC);
+	if (len > 0) {
+		if ((size_t)len < sizeof request && !memchr(request, '\0', (size_t)len)) {
+			request[len] = '\0';
+			if (!strcmp(request, "watch pointer")) {
+				vout->pointer_state = POINTER_UNLOCKED;
+				vout_notify_pointer_lock(vout, locked_constraint_output() == vout->output);
+			}
+		}
+		return 0;
 	}
+	if (len < 0 && (errno == EAGAIN || errno == EINTR)
+			&& !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+		return 0;
+	}
+	wlr_output_destroy(vout->output);
+	return 0;
 }
 
 void
 locachy_vout_pointer_lock_changed(void)
 {
-	locked_abs.valid = false;
+	locachy_vout_locked_abs_reset();
 	struct wlr_output *locked = locked_constraint_output();
 	for (size_t i = 0; i < ARRAY_SIZE(outputs); ++i) {
-		if (outputs[i].output && outputs[i].watch_pointer) {
+		if (outputs[i].output) {
 			vout_notify_pointer_lock(&outputs[i], outputs[i].output == locked);
 		}
 	}
@@ -563,8 +599,7 @@ locachy_vout_pointer_lock_changed(void)
 bool
 locachy_vout_locked_abs_delta(const struct wlr_pointer *pointer, double lx, double ly, double *dx, double *dy)
 {
-	if (!locked_abs.valid || locked_abs.pointer != pointer) {
-		locked_abs.valid = true;
+	if (!pointer || locked_abs.pointer != pointer) {
 		locked_abs.pointer = pointer;
 		locked_abs.lx = lx;
 		locked_abs.ly = ly;
@@ -580,69 +615,7 @@ locachy_vout_locked_abs_delta(const struct wlr_pointer *pointer, double lx, doub
 void
 locachy_vout_locked_abs_reset(void)
 {
-	locked_abs.valid = false;
-}
-
-static void
-on_pointer_focus(struct wl_listener *focus, void *data)
-{
-	(void)focus;
-	(void)data;
-	locachy_vout_pointer_lock_changed();
-}
-
-static int
-on_vout_holder(int fd, uint32_t mask, void *data)
-{
-	struct vout *vout = data;
-	char request[32];
-	ssize_t len = recv(fd, request, sizeof request - 1, MSG_DONTWAIT | MSG_TRUNC);
-	if (len > 0) {
-		if ((size_t)len < sizeof request && !memchr(request, '\0', (size_t)len)) {
-			request[len] = '\0';
-			if (!strcmp(request, "watch pointer")) {
-				vout->watch_pointer = true;
-				vout->pointer_locked = false;
-				vout_notify_pointer_lock(vout, locked_constraint_output() == vout->output);
-			}
-		}
-		return 0;
-	}
-	if (len < 0 && (errno == EAGAIN || errno == EINTR)
-			&& !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
-		return 0;
-	}
-	wlr_output_destroy(vout->output);
-	return 0;
-}
-
-/* However the output goes: its slot, its connection, and the other screens. */
-static void
-on_vout_destroy(struct wl_listener *destroy, void *data)
-{
-	(void)data;
-	struct vout *vout = wl_container_of(destroy, vout, destroy);
-	wl_list_remove(&vout->destroy.link);
-	wl_list_remove(&vout->commit.link);
-	wl_list_remove(&vout->present.link);
-	if (vout->clock) {
-		wl_event_source_remove(vout->clock);
-	}
-	if (vout->clock_fd >= 0) {
-		close(vout->clock_fd);
-	}
-	if (vout->held) {
-		wl_event_source_remove(vout->held);
-	}
-	if (vout->holder >= 0) {
-		close(vout->holder);
-	}
-	bool only = vout->only;
-	*vout = (struct vout){ 0 };
-	locked_abs.valid = false;
-	if (only && server.backend) {
-		queue_screens_restore();
-	}
+	locked_abs.pointer = NULL;
 }
 
 /* *holder, if it is taken, becomes -1. */
@@ -701,7 +674,7 @@ vout_request(char *request, int *holder, char reply[static LOCACHY_VOUT_NAME_MAX
 		}
 		return "error could not enable virtual output";
 	}
-	*slot = (struct vout){ .output = created, .only = only, .holder = -1 };
+	*slot = (struct vout){ .output = created, .only = only, .holder = -1, .clock_fd = -1 };
 	slot->destroy.notify = on_vout_destroy;
 	wl_signal_add(&created->events.destroy, &slot->destroy);
 	slot->commit.notify = on_vout_commit;
@@ -746,34 +719,6 @@ vout_client_close(void *data)
 	return 0;
 }
 
-/* One packet, and the one descriptor that may come with it (-1: none). */
-static ssize_t
-vout_receive(int fd, char *request, size_t size, int *passed)
-{
-	union {
-		struct cmsghdr align;
-		char bytes[CMSG_SPACE(sizeof(int))];
-	} control;
-	struct iovec iov = { .iov_base = request, .iov_len = size };
-	struct msghdr message = {
-		.msg_iov = &iov, .msg_iovlen = 1,
-		.msg_control = control.bytes, .msg_controllen = sizeof control.bytes,
-	};
-	*passed = -1;
-	ssize_t len = recvmsg(fd, &message, MSG_DONTWAIT | MSG_TRUNC | MSG_CMSG_CLOEXEC);
-	struct cmsghdr *c = len < 0 ? NULL : CMSG_FIRSTHDR(&message);
-	if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-		/* Alignment leaves room for a second one. */
-		for (size_t at = CMSG_LEN(0); at + sizeof(int) <= c->cmsg_len; at += sizeof(int)) {
-			if (*passed >= 0) {
-				close(*passed);
-			}
-			memcpy(passed, (char *)c + at, sizeof *passed);
-		}
-	}
-	return len;
-}
-
 static int
 on_vout_request(int fd, uint32_t mask, void *data)
 {
@@ -781,13 +726,32 @@ on_vout_request(int fd, uint32_t mask, void *data)
 		return vout_client_close(data);
 	}
 	char request[129];
-	int passed;
-	ssize_t len = vout_receive(fd, request, sizeof request - 1, &passed);
+	union {
+		struct cmsghdr align;
+		char bytes[CMSG_SPACE(sizeof(int))];
+	} control;
+	struct iovec iov = { .iov_base = request, .iov_len = sizeof request - 1 };
+	struct msghdr message = {
+		.msg_iov = &iov, .msg_iovlen = 1,
+		.msg_control = control.bytes, .msg_controllen = sizeof control.bytes,
+	};
+	ssize_t len = recvmsg(fd, &message, MSG_DONTWAIT | MSG_TRUNC | MSG_CMSG_CLOEXEC);
 	if (len < 0 && (errno == EAGAIN || errno == EINTR)
 			&& !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
 		return 0;
 	}
+	int passed = -1;
 	if (len >= 0) {
+		struct cmsghdr *c = CMSG_FIRSTHDR(&message);
+		if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+			/* Alignment leaves room for a second descriptor; keep the last. */
+			for (size_t at = CMSG_LEN(0); at + sizeof(int) <= c->cmsg_len; at += sizeof(int)) {
+				if (passed >= 0) {
+					close(passed);
+				}
+				memcpy(&passed, (char *)c + at, sizeof passed);
+			}
+		}
 		char result[LOCACHY_VOUT_NAME_MAX + 4];
 		const char *reply = "error invalid packet";
 		if (len > 0 && (size_t)len < sizeof request && !memchr(request, '\0', (size_t)len)) {
@@ -865,14 +829,14 @@ locachy_vout_init(struct wl_event_loop *loop)
 	listener_source = wl_event_loop_add_fd(loop, listener, WL_EVENT_READABLE, on_vout_accept, NULL);
 	if (listener_source) {
 		if (server.seat.wlr_seat) {
-			pointer_focus.notify = on_pointer_focus;
+			pointer_focus.notify = on_vout_signal;
 			wl_signal_add(&server.seat.wlr_seat->pointer_state.events.focus_change, &pointer_focus);
 		}
 #if WLR_HAS_SESSION
 		if (server.session) {
-			session_active.notify = on_session_active;
+			session_active.notify = on_vout_signal;
 			wl_signal_add(&server.session->events.active, &session_active);
-			session_destroy.notify = on_session_destroy;
+			session_destroy.notify = on_vout_signal;
 			wl_signal_add(&server.session->events.destroy, &session_destroy);
 		}
 #endif
@@ -890,10 +854,10 @@ locachy_vout_finish(void)
 		wl_list_remove(&pointer_focus.link);
 		pointer_focus = (struct wl_listener){ 0 };
 	}
-	locked_abs.valid = false;
+	locachy_vout_locked_abs_reset();
 #if WLR_HAS_SESSION
 	if (session_active.notify) {
-		on_session_destroy(&session_destroy, NULL);
+		on_vout_signal(&session_destroy, NULL);
 	}
 #endif
 	if (listener_source) {

@@ -871,12 +871,16 @@ class WinmaintTests(unittest.TestCase):
             self.assertIn(need, vargv)
         share = TMP / "r18-share-src"
         share.mkdir()
-        self.assertEqual(wm.parse_share_dir(f"{share}:work", 0), {"host": str(share), "tag": "work"})
-        self.assertEqual(wm.parse_share_dir(str(share), 2)["tag"], "share2")
-        with self.assertRaises(RuntimeError):
-            wm.parse_share_dir("relative/path", 0)
-        with self.assertRaises(RuntimeError):
-            wm.parse_share_dir(f"{share}:bad tag!", 0)
+        self.assertEqual(wm.parse_share_dirs([f"{share}:work", str(share)]), [
+            {"host": str(share.resolve()), "tag": tag, "mode": "rw"} for tag in ("work", "share1")])
+        link = share.with_name("r18-share-link")
+        link.symlink_to(share)
+        self.assertEqual(wm.parse_share_dirs([f"{link}:work"])[0]["host"], str(share.resolve()))  # a link is followed
+        for specs, reason in (([f"{share}:work"] * 2, "duplicate --share-dir tag"),
+                              (["relative/path"], "--share-dir needs an absolute existing directory"),
+                              ([f"{share}:bad tag!"], "invalid --share-dir tag")):
+            with self.assertRaisesRegex(ValueError, reason):
+                wm.parse_share_dirs(specs)
         print("PASS --share-dir: memfd backend, machine memory-backend, vhost-user-fs-pci, virtiofsd argv, PATH[:TAG]")
 
     def test_19_vm_dry_run_wires_cli_options_into_argv(self):

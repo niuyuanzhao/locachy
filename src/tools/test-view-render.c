@@ -1230,7 +1230,12 @@ static void test_magick(void)
           "dds-huge.dds: 16384 x 16384 refused in %.2f s (%d: %s), the next opens", s, r.status, r.text);
     /* The policy view-render gives ImageMagick: these coders only, no
      * delegate programs (as in this process, view-image.c's). */
-    check(magick_start(), "ImageMagick: view-render's security policy is set");
+    static const char svg[] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>";
+    char why[256];
+    int w, h;
+    unsigned char *rgba = magick_rgba(svg, sizeof svg - 1, "SVG", VIEW_MAX_PIXELS, &w, &h, why, sizeof why);
+    check(!rgba && strstr(why, "not authorized"), "ImageMagick: an SVG read with its coder is refused (%s)", why);
+    free(rgba);
     static const char *const allowed[] = { "CUR", "DDS", "EXR", "HDR", "ICO", "MNG", "PCX", "PNG", "SGI", "TGA", "XBM", "XCF", "XPM" };
     static const char *const refused[] = { "SVG", "MSVG", "MVG", "MSL", "PS", "EPS", "PDF", "TXT", "TEXT", "URL", "HTTPS", "JPEG", "BMP", "VIDEO", "EPHEMERAL", "INLINE" };
     int all = 1, none = 1;
@@ -1239,12 +1244,6 @@ static void test_magick(void)
     check(all && none && IsRightsAuthorized(DelegatePolicyDomain, ExecutePolicyRights, "ps:alpha") == MagickFalse &&
           IsRightsAuthorized(DelegatePolicyDomain, ExecutePolicyRights, "https") == MagickFalse,
           "ImageMagick: read rights for the 13 coders only, no delegate programs");
-    static const char svg[] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>";
-    char why[256];
-    int w, h;
-    unsigned char *rgba = magick_rgba(svg, sizeof svg - 1, "SVG", VIEW_MAX_PIXELS, &w, &h, why, sizeof why);
-    check(!rgba && strstr(why, "not authorized"), "ImageMagick: an SVG read with its coder is refused (%s)", why);
-    free(rgba);
 }
 
 /* Fonts dvipdfmx (or kpathsea) could not find, in what it said. */

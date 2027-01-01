@@ -50,10 +50,9 @@ int main(void)
     assert(!corner_push(&b, 0, 1, 0, -1, 1225));
     puts("PASS retreat and coordinates outside the one logical pixel do not trigger");
 
-    struct wl_pointer *p = NULL;
     pointer_bar = &left;
     left.corner_attempt = 4000;
-    pointer_leave(NULL, p, 0, NULL);
+    pointer_clear(NULL);
     assert(!pointer_bar && !left.corner_attempt);
     left.corner_attempt = left.corner_triggered = 5000;
     destroy_bar_surface(&left);

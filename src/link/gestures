@@ -22,12 +22,6 @@ CONFIG = "/etc/locachy/libinput-gestures.conf"
 CONFIG_TOOL = os.environ.get("LOCACHY_CONFIG_TOOL") or "/usr/local/lib/locachy/locachy-config"
 
 
-def lisgd_orientation(transform):
-    """Invert the panel transform (monitor_transform_point) for lisgd's
-    device-native swipereorient: DU stays DU, or becomes RL, UD, LR."""
-    return (-int(transform)) % 4
-
-
 def read_panel(config_tool=None):
     """Read the internal panel; lisgd needs -w/-h so wl_output cannot override -o."""
     tool = config_tool or CONFIG_TOOL
@@ -98,7 +92,8 @@ class Gestures:
             if devices.get(path) != (node, initialized) or child.poll() is not None:
                 self.remove(path)
         transform, width, height = self.panel
-        turn = ["-o", str(lisgd_orientation(transform))]
+        # Invert the panel transform for lisgd's device-native swipereorient.
+        turn = ["-o", str((-int(transform)) % 4)]
         if width > 0 and height > 0:
             turn += ["-w", str(width), "-h", str(height)]
         # lisgd uses system(): background commands so it keeps reading gestures.
@@ -153,27 +148,18 @@ def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which,
 
 def main():
     import pyudev
-    stopping = False
-    reloading = False
+    state = {"stopping": False, "reloading": False}
 
     def notify(signum, _frame):
-        nonlocal stopping, reloading
         if signum == signal.SIGHUP:
-            reloading = True
+            state["reloading"] = True
         elif signum != signal.SIGCHLD:
-            stopping = True
-
-    def consume_reload():
-        nonlocal reloading
-        if not reloading:
-            return False
-        reloading = False
-        return True
+            state["stopping"] = True
 
     with SignalWakeup(dict.fromkeys((signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCHLD), notify)) as wakeup_fd:
         context = pyudev.Context()
-        run(context, pyudev.Monitor.from_netlink(context, source="udev"), lambda: stopping,
-            reload_pending=consume_reload, wakeup_fd=wakeup_fd)
+        run(context, pyudev.Monitor.from_netlink(context, source="udev"), lambda: state["stopping"],
+            reload_pending=lambda: state.pop("reloading", False), wakeup_fd=wakeup_fd)
 
 
 if __name__ == "__main__":

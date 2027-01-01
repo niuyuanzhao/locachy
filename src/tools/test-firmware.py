@@ -367,11 +367,15 @@ sys.exit(0)
         self.assertEqual(list((self.root / "snapshots").glob("firmware-input-*")), [])  # removed after use
 
     def test_spi_backup_options_pass_to_the_job_in_their_checked_form(self):
+        seen = []
         args = type("A", (), {"programmer": "ch341a_spi", "out_dir": "/var/x", "chip": "W25Q64", "regions": "bios"})()
-        self.assertEqual(fw.spi_job_args(args, [args.programmer, args.out_dir]),
-                         ["ch341a_spi", "/var/x", "--chip", "W25Q64", "--regions", "bios"])
         bare = type("A", (), {"programmer": "internal"})()
-        self.assertEqual(fw.spi_job_args(bare, ["internal"]), ["internal"])
+        with mock.patch.object(fw, "FLASHROM_BIN_PATH", sys.executable), \
+                mock.patch.object(fw, "run_mutation", side_effect=lambda kind, job_args, *a, **kw: seen.append((kind, job_args)) or 0):
+            self.assertEqual(fw.cmd_spi_backup(args), 0)
+            self.assertEqual(fw.cmd_spi_probe(bare), 0)
+        self.assertEqual(seen, [("spi-backup", ["ch341a_spi", "/var/x", "--chip", "W25Q64", "--regions", "bios"]),
+                                ("spi-probe", ["internal"])])
 
     def test_production_backends_take_no_lock_flasher_or_guard_from_the_environment(self):
         self.assertNotIn("os.environ", (SOURCE / "link/locachy-firmware").read_text())

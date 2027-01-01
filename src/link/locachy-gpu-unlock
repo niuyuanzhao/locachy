@@ -40,13 +40,6 @@ def recipe_packages():
     return locachy_upstream.recipe_outputs(rdir, RECIPE)
 
 
-def prepare_recipe(repo="", branch=""):
-    """Pin the upstream commit and make it the effective recipe; return the candidate lock."""
-    root = root_path()
-    return locachy_upstream.sync_git_candidate(RECIPE, root / RECIPE_REL / RECIPE, root / RECORDS_REL, net=lsys.in_net,
-                                               activate=True, repo_url=repo, branch=branch)[2]
-
-
 def mutate(args):
     root = root_path()
     installing, removing = args.cmd == "install", args.cmd == "remove"
@@ -67,7 +60,9 @@ def mutate(args):
         if not os.path.exists(pkg):
             raise RuntimeError(f"{pkg} is missing: kernel headers for DKMS cannot be declared")
         lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
-        lock = prepare_recipe(args.repo or "", args.branch or "")
+        lock = locachy_upstream.sync_git_candidate(
+            RECIPE, root / RECIPE_REL / RECIPE, root / RECORDS_REL, net=lsys.in_net,
+            activate=True, repo_url=args.repo or "", branch=args.branch or "")[2]
         if not lock.get("pinned_ref"):
             print(f"locachy-gpu-unlock: upstream.json pins no commit or tag; building the head of "
                   f"{lock['source_authority']} ({lock['branch']}): {lock['packaging_commit']}", file=sys.stderr, flush=True)

@@ -453,22 +453,6 @@ static void copy_log(int all)
     free(selection);
 }
 
-static void draw_header_cb(struct ui_rect area, void *arg)
-{
-    (void)arg;
-    int running = 0, waiting = 0;
-    for (int i = 0; i < njobs; i++) {
-        running += !strcmp(jobs[i].state, "running") || !strcmp(jobs[i].state, "stopping");
-        waiting += !strcmp(jobs[i].state, "queued");
-    }
-    char summary[160] = "", line[512];
-    if (running || waiting) snprintf(summary, sizeof summary, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
-    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, nmarked, summary);
-    ui_put_fit(1, area.row, line, area.cols > 2 ? area.cols - 2 : 1, 0, ACCENT_TEXT, BG);
-    if (update_line[0] && area.rows > 1)
-        ui_put_fit(1, area.row + 1, update_line, area.cols > 2 ? area.cols - 2 : 1, 0, update_failed ? ERROR : WARN, BG);
-}
-
 static void draw_body_cb(struct ui_rect area, int focused, void *arg)
 {
     (void)focused; (void)arg;
@@ -650,6 +634,20 @@ static void draw(int ready)
     base_copy_z(notice_buf, sizeof notice_buf, err_msg[0] ? err_msg : last_msg);
     home_app.notice = notice_buf;
     home_app.notice_role = err_msg[0] ? THEME_ERROR : THEME_ACCENT_TEXT;
+    int running = 0, waiting = 0;
+    for (int i = 0; i < njobs; i++) {
+        running += !strcmp(jobs[i].state, "running") || !strcmp(jobs[i].state, "stopping");
+        waiting += !strcmp(jobs[i].state, "queued");
+    }
+    char summary[160] = "";
+    static char line[512];
+    if (running || waiting) snprintf(summary, sizeof summary, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
+    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, nmarked, summary);
+    static struct ui_app_header_line header[2];
+    int right = screen_cols() > 2 ? 1 : -1;
+    header[0] = (struct ui_app_header_line){ .text = line, .fg = ACCENT_TEXT, .bg = BG, .left = 1, .right = right };
+    header[1] = (struct ui_app_header_line){ .text = update_line, .fg = update_failed ? ERROR : WARN, .bg = BG, .left = 1, .right = right };
+    home_app.header_lines = header;
     home_app.header_rows = update_line[0] ? 2 : 1;
 
     enum { GRID_BAR = 1, LOG_BAR = 2, QUESTION_BAR = 4 };
@@ -717,7 +715,7 @@ static int run_requested(int with_folder)
             }
         }
         if (!with_folder || !files_request()) return took;
-        files_view();
+        files_view(NULL, 0);
         with_folder = 0; took = 1;
     }
 }
@@ -904,7 +902,7 @@ static void exit_detail_record(const char *line, void *arg)
 static void open_entry(int host)
 {
     const struct entry *e = &entries[host];
-    if (e->builtin == BUILTIN_FILES) { files_view(); run_requested(0); refresh(); return; }
+    if (e->builtin == BUILTIN_FILES) { files_view(NULL, 0); run_requested(0); refresh(); return; }
     action_error[0] = '\0';
     snprintf(last, sizeof last, _("opening %s..."), e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name);
     draw(0);
@@ -1035,7 +1033,7 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     default:
         return UI_APP_CONT;
     }
-    int ka = key_action(key, mods), cancel_job = key == 'k' || key == 'K';
+    int ka = key_action(key, mods), letter = key | 0x20; /* Only for case-insensitive ASCII commands. */
     if (key > 0 && ka != ACT_COPY && ka != ACT_SELECT_ALL && key != K_ACT_HOME) {
         textsel_clear(); log_all_selected = 0;
     }
@@ -1045,19 +1043,19 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     else if (page == HOME_LOGS && ka == ACT_SELECT_ALL) {
         textsel_clear(); log_all_selected = 1;
         base_copy_z(last, sizeof last, _("All of the log is selected: Ctrl+C copies it."));
-    } else if (key == 'j' || key == 'J' || key == 'l' || key == 'L') {
-        if (key == 'l' || key == 'L') open_logs();
+    } else if (letter == 'j' || letter == 'l') {
+        if (letter == 'l') open_logs();
         else page = page == HOME_JOBS ? HOME_GRID : HOME_JOBS;
         refresh();
-    } else if (page != HOME_GRID && ka == ACT_CANCEL) page = HOME_GRID;
+    } else if (page != HOME_GRID && ka == ACT_CANCEL) page = HOME_GRID; /* a page's Esc button */
     else if (page == HOME_LOGS) {
-        if (key == '\t' || ka == ACT_NEXT_TAB || ka == ACT_PREV_TAB || key == 't' || key == 'T') {
+        if (key == '\t' || ka == ACT_NEXT_TAB || ka == ACT_PREV_TAB || letter == 't') {
             log_system = !log_system || !log_name[0]; log_from = 0;
             ui_log_reset(&app_log);
             refresh_log();
         } else move_selection(key);
     } else if (page == HOME_JOBS) {
-        if (cancel_job) confirm_job();
+        if (letter == 'k') confirm_job();
         else if (njobs && (key == K_UP || key == K_DOWN))
             job_selected = base_clamp(job_selected + (key == K_UP ? -1 : 1), 0, njobs - 1);
     } else if (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT ||
@@ -1065,9 +1063,8 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     else if (key == ' ' && selected < napps) {
         apps[selected].marked = !apps[selected].marked;
         nmarked += apps[selected].marked ? 1 : -1;
-    } else if (key == 'r' || key == 'R' || key == 'f' || key == 'F')
-        act(key == 'r' || key == 'R' ? APP_START : APP_FREEZE, 0);
-    else if (cancel_job || (key == 'x' && !nmarked && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
+    } else if (letter == 'r' || letter == 'f') act(letter == 'r' ? APP_START : APP_FREEZE, 0);
+    else if (letter == 'k' || (key == 'x' && !nmarked && selected >= napps && selected < napps + nentries)) act(APP_STOP, 0);
     else if (key == '\n') {
         if (selected < napps) { if (act(APP_OPEN, 0)) return UI_APP_CONT; }
         else if (selected >= napps + nentries) confirming = selected == napps + nentries ? CONF_REBOOT : CONF_POWEROFF;
@@ -1089,7 +1086,7 @@ int main(void)
     say("home: %d containers, %d host programs", napps, nentries);
     home_app = (struct ui_app){
         .bar_title = _("home"),
-        .header_rows = 1, .draw_header = draw_header_cb,
+        .header_rows = 1,
         .draw_body = draw_body_cb,
         .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS, .raw_pointer = 1,
         .on_tick = home_on_tick, .on_event = home_on_event,

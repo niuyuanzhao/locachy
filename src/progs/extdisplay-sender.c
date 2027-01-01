@@ -79,12 +79,9 @@ enum { HELLO_MS = 5000, PING_MS = 2000, IDLE_MS = 8000, QUEUE_MAX = 32, POINTER_
        SOUNDS_MAX = 16, /* messages of sound that wait for the stream: some 40 ms */
        REPORT_MS = 10000, REPORT_PICTURES = 10 /* fewer in that time are no flow to report */ };
 enum phase { WAIT_HELLO, HELD, STARTING, STREAMING };
-/* What the pictures wait for: every step is taken when its event is there. */
-enum stage {
-    NO_PICTURE,     /* no hello yet */
-    WAIT_DISPLAY,   /* process 1: the lock state (and the shared display when not a view) */
-    PICTURE_READY,  /* nothing; a size asked for (asked) is set up at once */
-};
+/* The display prerequisites can change independently of the wire phase. */
+enum stage { NO_PICTURE, WAIT_DISPLAY, PICTURE_READY };
+enum config_state { CONFIG_NONE, CONFIG_REQUESTED, CONFIG_PREPARED, CONFIG_SENT };
 /* What this computer has in front (process 1; not said yet: nothing). */
 enum front { FRONT_UNKNOWN, FRONT_NONE, FRONT_HOST, FRONT_DESKTOP, FRONT_GAMING, FRONT_LOCK };
 static const char *const fronts[] = { "", "front none", "front host", "front desktop", "front gaming", "front lock" };
@@ -95,7 +92,7 @@ enum close_reason { RUNNING, PEER_CLOSING, STREAM_EOF, FRAME_LIMIT, REPLACED, NO
 /* What the viewer still lacks, cleared once a picture is with the encoder:
  * nothing, the newest picture, or a keyframe of it. */
 enum owed { OWE_NONE, OWE_LATEST, OWE_KEYFRAME };
-enum message { CONTROL_FRAME, PICTURE_FRAME, SOUND_FRAME };
+enum message { CONTROL_FRAME, PICTURE_FRAME, SOUND_FRAME, FRAME_KINDS };
 enum input_type { POINTER, BUTTON, SCROLL, TOUCH, KEY, CANCEL, MOTION, GAMEPAD_STATE, INPUT_COUNT };
 static const char *const input_names[INPUT_COUNT] = { "pointer", "button", "scroll", "touch", "key", "cancel",
                                                       EXTDISPLAY_CAP_MOTION_NAME, "gamepadState" };
@@ -203,7 +200,7 @@ struct viewer_gamepad {
 
 /* The one picture that is with the encoder. */
 struct encoding {
-    int busy, stale; /* stale: it does not go out (a new size, the lock) */
+    enum { ENCODE_IDLE, ENCODE_PENDING, ENCODE_STALE } state; /* stale: discard the packet after a resize or lock */
     int key;         /* a keyframe was asked for */
     int whole;       /* the memory screen was not being drawn on when it was given (seq) */
     uint32_t seq;
@@ -244,13 +241,12 @@ struct sender {
     char window[24]; /* and how it ends when the viewer's window is larger */
     struct extdisplay_parser parser;
     struct base_tx_queue tx;
-    int video_pending;
-    unsigned sounds_pending;
+    unsigned pending_frames[FRAME_KINDS];
     int64_t last_rx, next_ping;
     uint32_t caps, codecs;
-    /* asked: want is not answered yet (streamConfig); current: config is what want led to. */
     struct picture want;
-    int resizable, asked, current;
+    enum config_state config_state; /* requested -> encoder prepared -> streamConfig sent */
+    int resizable;
     struct extdisplay_encode_cfg config;
     struct extdisplay_encoder *encoder;
     int backend; /* the encoder's: enum extdisplay_enc_backend */
@@ -267,7 +263,6 @@ struct sender {
     int no_screen;    /* process 1 takes no memory screen: only the shared display is shown */
     int screen_state;   /* last screenState sent to the receiver: -1 none, 0 off, 1 on */
     int pointer_locked; /* last pointerLock sent to the receiver: 0 unlocked, 1 locked */
-    int hands_tried;
     /* The receiver's hello had "frameAck":true: no more than the pace's window go out
      * without its frameShown (unacked). When they were taken and sent, by the frame's
      * number, and how long the last one shown took (-1: none yet). */
@@ -295,7 +290,8 @@ struct sender {
     unsigned buttons, scroll_axes;
     uint32_t pointer_x, pointer_y, scroll_source;
     double motion_scale; /* the output's logical pixels in one of the stream */
-    int touch, positioned, relative; /* relative: the last move was a motion, and its place is not known here */
+    int touch;
+    enum pointer_mode { POINTER_UNSET, POINTER_ABSOLUTE, POINTER_RELATIVE } pointer_mode;
     int caps_lock; /* negotiated (capsLock): the Caps Lock of the virtual keyboard, and so of the seat */
     /* --synthetic: inputs taken, what was let go for the viewer, and scrolling by Wayland's axes. */
     unsigned inputs[INPUT_COUNT], released;
@@ -423,17 +419,12 @@ static int connect_tls(struct sender *s)
 
 static int queue_frame(struct sender *s, const void *data, size_t len, enum message kind)
 {
-    if (kind == CONTROL_FRAME) len = strlen(data);
     /* Leave room for release/closing even when the running queue is full. */
-    if (!len || len > (kind == PICTURE_FRAME ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX) ||
-        s->tx.count >= QUEUE_MAX + (unsigned)(s->stop || s->closing))
+    if (s->tx.count >= QUEUE_MAX + (unsigned)(s->stop || s->closing))
         return error("Invalid or backed-up outgoing frame queue");
-    unsigned char header[4];
-    periph_put_be(header, sizeof header, len);
-    if (base_tx_push(&s->tx, header, sizeof header, data, len, (unsigned)kind) < 0)
-        return error("Cannot allocate outgoing frame");
-    if (kind == PICTURE_FRAME) s->video_pending = 1;
-    if (kind == SOUND_FRAME) s->sounds_pending++;
+    if (extdisplay_tx_push(&s->tx, data, len, kind == PICTURE_FRAME ? EXTDISPLAY_WIRE_MAX : EXTDISPLAY_CONTROL_MAX, kind) < 0)
+        return error("Cannot queue outgoing frame: %s", strerror(errno));
+    s->pending_frames[kind]++;
     return 0;
 }
 
@@ -444,7 +435,7 @@ __attribute__((format(printf, 2, 3))) static int queue_json(struct sender *s, co
     va_start(args, format);
     int n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
-    return n < 0 || (size_t)n >= sizeof text ? -1 : queue_frame(s, text, 0, CONTROL_FRAME);
+    return n < 0 || (size_t)n >= sizeof text ? -1 : queue_frame(s, text, strlen(text), CONTROL_FRAME);
 }
 
 /* Whether c is smaller than what was asked for, by more than the pixel that makes a side even. */
@@ -492,13 +483,6 @@ static int queue_config(struct sender *s, const struct extdisplay_encode_cfg *c)
     return 0;
 }
 
-/* Both negotiated in the hello. This end owns Caps Lock and says how it is ... */
-static int queue_caps_lock(struct sender *s)
-{
-    return s->caps & EXTDISPLAY_INPUT_CAPS_LOCK ?
-        queue_json(s, "{\"type\":\"capsLockState\",\"caps\":%s}", s->caps_lock ? "true" : "false") : 0;
-}
-
 static int is_view(const struct sender *s) { return s->options.viewer && !s->options.output; }
 /* Clear the last displayed frame during the lock handoff, even before the
  * separate "locked" notification; a new picture can appear only at front lock. */
@@ -512,30 +496,28 @@ static int pointer_lock_agreed(const struct sender *s)
     return (s->caps & need) == need;
 }
 
-static int queue_pointer_lock(struct sender *s)
+/* Caps Lock has its own welcome/LED/toggle cadence. Screen and pointer state
+ * are tracked even without an offer, and sent only on negotiated changes. */
+enum notice { CAPS_NOTICE, SCREEN_NOTICE, POINTER_NOTICE };
+static int queue_notice(struct sender *s, enum notice kind)
 {
-    const int locked = s->wl.pointer_locked && input_active(s) && !on_screen(s);
-    if (s->pointer_locked == locked) return 0;
-    s->pointer_locked = locked;
-    return pointer_lock_agreed(s) ?
-        queue_json(s, "{\"type\":\"" EXTDISPLAY_CAP_POINTER_LOCK_NAME "\",\"locked\":%s}", locked ? "true" : "false") : 0;
-}
-
-/* ... and a locked computer without a lock on the view shows nothing, and says so. */
-static int queue_screen_state(struct sender *s)
-{
-    const int on = !screen_off(s);
-    if (s->screen_state == on) return 0;
-    s->screen_state = on;
-    return s->caps & EXTDISPLAY_INPUT_SCREEN_STATE ?
-        queue_json(s, "{\"type\":\"screenState\",\"on\":%s}", on ? "true" : "false") : 0;
+    const struct { const char *type, *field; int agreed, value; int *last; } notices[] = {
+        [CAPS_NOTICE] = { "capsLockState", "caps", s->caps & EXTDISPLAY_INPUT_CAPS_LOCK, s->caps_lock, NULL },
+        [SCREEN_NOTICE] = { "screenState", "on", s->caps & EXTDISPLAY_INPUT_SCREEN_STATE, !screen_off(s), &s->screen_state },
+        [POINTER_NOTICE] = { EXTDISPLAY_CAP_POINTER_LOCK_NAME, "locked", pointer_lock_agreed(s),
+                             s->wl.pointer_locked && input_active(s) && !on_screen(s), &s->pointer_locked },
+    };
+    int *last = notices[kind].last, value = notices[kind].value;
+    if (last && *last == value) return 0;
+    if (last) *last = value;
+    return notices[kind].agreed ? queue_json(s, "{\"type\":\"%s\",\"%s\":%s}", notices[kind].type, notices[kind].field,
+                                             value ? "true" : "false") : 0;
 }
 
 static void frame_written(const struct base_tx_node *frame, void *arg)
 {
     struct sender *s = arg;
-    if (frame->tag == PICTURE_FRAME) s->video_pending = 0;
-    if (frame->tag == SOUND_FRAME) s->sounds_pending--;
+    s->pending_frames[frame->tag]--;
 }
 
 /* Keep the stream framing (including a partial write), but never start
@@ -637,11 +619,18 @@ static void report(struct sender *s)
     s->tally = (struct tally){0};
 }
 
-/* A picture was shown after delay seconds, at a rate of one in period. More under way
- * than fits into the shortest delay only waits somewhere on the path, and so
- * does a picture that takes one picture's time longer than that. */
-static void pace_shown(struct pace *p, double now, double delay, double period)
+/* The oldest picture under way has been shown (or dropped) there. A viewer whose
+ * window is hidden says so only when it can be seen again: that is not the path's time. */
+static void picture_shown(struct sender *s)
 {
+    const struct way *way = &s->way[(s->frames - s->unacked--) % COUNT(s->way)];
+    struct tally *t = &s->tally;
+    const double now = base_monotonic();
+    if (now - way->sent > HIDDEN_S) return;
+    s->delay_ms = s->last_rx - way->taken;
+    /* A window larger than the shortest delay plus one period just queues more frames. */
+    struct pace *p = &s->pace;
+    const double delay = now - way->sent, period = 1.0 / s->config.fps;
     if (now >= p->turn) {
         p->shortest[1] = p->turn ? p->shortest[0] : delay;
         p->shortest[0] = delay;
@@ -652,18 +641,6 @@ static void pace_shown(struct pace *p, double now, double delay, double period)
     const unsigned window = needed < p->most ? (unsigned)needed : p->most;
     if (p->window > window || (p->window > EXTDISPLAY_FRAME_WINDOW && delay > shortest + period)) p->window--;
     else if (p->window < window && delay <= shortest + period) p->window++;
-}
-
-/* The oldest picture under way has been shown (or dropped) there. A viewer whose
- * window is hidden says so only when it can be seen again: that is not the path's time. */
-static void picture_shown(struct sender *s)
-{
-    const struct way *way = &s->way[(s->frames - s->unacked--) % COUNT(s->way)];
-    struct tally *t = &s->tally;
-    const double now = base_monotonic();
-    if (now - way->sent > HIDDEN_S) return;
-    s->delay_ms = s->last_rx - way->taken;
-    pace_shown(&s->pace, now, now - way->sent, 1.0 / s->config.fps);
     t->shown++;
     t->waits[base_clamp((int)(s->delay_ms > INT_MAX ? INT_MAX : s->delay_ms), 0, COUNT(t->waits) - 1)]++;
     if (s->delay_ms > t->worst) t->worst = s->delay_ms;
@@ -690,32 +667,27 @@ static void offer(struct sender *s, int64_t taken)
  * synthetic frame limit is not reached. */
 static int picture_waits(const struct sender *s)
 {
-    return s->newest && s->owed && !s->encoding.busy && !s->video_pending && !(s->frame_ack && s->unacked >= s->pace.window) &&
-           !(s->options.frames && s->frames == s->options.frames);
+    return s->newest && s->owed && s->encoding.state == ENCODE_IDLE && !s->pending_frames[PICTURE_FRAME] &&
+           !(s->frame_ack && s->unacked >= s->pace.window) && !(s->options.frames && s->frames == s->options.frames);
 }
 
-/* s->copy in the stream's size. */
-static int copy_ready(struct sender *s)
+/* --synthetic: draw a numbered test picture in a reusable, padded buffer. */
+static int draw_picture(struct sender *s)
 {
     struct wl_image *im = &s->copy;
     const int w = (int)s->config.width, h = (int)s->config.height;
-    if (im->px && im->w == w && im->h == h) return 0;
-    wl_image_free(im);
-    /* swscale may read 16 bytes past the last row. */
-    if (!(im->px = malloc((size_t)w * (size_t)h * 4 + 16))) return error("Cannot allocate a picture: %s", strerror(errno));
-    im->w = w;
-    im->h = h;
-    return 0;
-}
-
-/* --synthetic: a numbered test picture in place of a capture. */
-static void draw_picture(struct sender *s)
-{
-    const struct wl_image *im = &s->copy;
+    if (!im->px || im->w != w || im->h != h) {
+        wl_image_free(im);
+        /* swscale may read 16 bytes past the last row. */
+        if (!(im->px = malloc((size_t)w * (size_t)h * 4 + 16))) return error("Cannot allocate a picture: %s", strerror(errno));
+        im->w = w;
+        im->h = h;
+    }
     const unsigned shift = s->pictures * 5u;
-    for (int y = 0; y < im->h; y++) for (int x = 0; x < im->w; x++)
-        im->px[(size_t)y * (size_t)im->w + (size_t)x] = 0xff000000u | ((((unsigned)x + shift) & 255u) << 16) |
-                                                        ((((unsigned)y + shift) & 255u) << 8) | ((unsigned)(x ^ y) & 255u);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+        im->px[(size_t)y * (size_t)w + (size_t)x] = 0xff000000u | ((((unsigned)x + shift) & 255u) << 16) |
+                                                  ((((unsigned)y + shift) & 255u) << 8) | ((unsigned)(x ^ y) & 255u);
+    return 0;
 }
 
 static void global_add(void *data, struct wl_registry *r, uint32_t id, const char *iface, uint32_t version)
@@ -797,7 +769,7 @@ static void capture_ready(struct wl_capture *c, int resized)
     if (s->source != SHOW_DESKTOP) return;
     /* Keep the next capture armed when the encoder is free; while it is busy,
      * encoded() re-arms capture so an overloaded GPU skips throwaway blits. */
-    if (!s->encoding.busy) wl_capture_next_frame(c);
+    if (s->encoding.state == ENCODE_IDLE) wl_capture_next_frame(c);
     offer(s, c->at_ms);
 }
 
@@ -871,25 +843,20 @@ static int control_event(struct sender *s)
     return r < 0 ? error("The shared display ended the virtual output") : 0;
 }
 
-/* 1 once the output and its head are there, 0 while they are still to come. */
-static int find_output(struct desktop *w)
+/* Wait for both representations of the output, then open its pinned pointer. */
+static int open_output(struct desktop *w)
 {
     if (w->syncs < 2) return 0;
     if (!w->shm || !w->seat || !w->sources || !w->copier || !w->pointer_manager || !w->heads.manager)
         return error("Host Wayland display lacks output management, output capture, or pinned virtual pointer");
     struct output *out = w->outputs;
     while (out && (!out->watch.snapshot.valid || strcmp(out->watch.snapshot.name, w->name))) out = out->next;
-    if ((!out || !captured_head(w)) && w->fixed) return error("There is no enabled output %s", w->name);
-    if (!out || !captured_head(w) || w->heads.changed || (!w->fixed && !w->created)) return 0;
+    if (!out || !captured_head(w)) return w->fixed ? error("There is no enabled output %s", w->name) : 0;
+    if (w->heads.changed || (!w->fixed && !w->created)) return 0;
     w->target = out;
-    return 1;
-}
-
-static int open_input(struct desktop *w)
-{
     w->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(w->pointer_manager, w->seat,
-                                                                                   w->target->watch.snapshot.output);
-    return w->pointer ? 0 : error("Cannot create an output-pinned virtual pointer");
+                                                                                   out->watch.snapshot.output);
+    return w->pointer ? 1 : error("Cannot create an output-pinned virtual pointer");
 }
 
 /* This computer's layout, as its own keyboards have it (seat.c, keys.c), to map
@@ -1105,7 +1072,7 @@ static void hand_does(struct hands *h, enum hand hand, unsigned type, unsigned c
 {
     if (h->link[hand].fd < 0) return;
     h->events[hand][h->count[hand]++] = (struct input_event){ .type = (uint16_t)type, .code = (uint16_t)code, .value = value };
-    if (h->count[hand] == COUNT(h->events[hand]) - 1) hand_send(h, hand);
+    if (hand == KEYBOARD_HAND || h->count[hand] == COUNT(h->events[hand]) - 1) hand_send(h, hand);
 }
 
 static int gamepad_rumble(struct sender *s, unsigned id, int effect, uint32_t duration)
@@ -1125,19 +1092,6 @@ static void gamepad_close(struct viewer_gamepad *p)
     *p = (struct viewer_gamepad){ .link.fd = -1, .active_effect = -1 };
 }
 
-static void gamepads_close(struct sender *s)
-{
-    for (unsigned i = 0; i < COUNT(s->gamepads); i++) gamepad_close(&s->gamepads[i]);
-}
-
-static int gamepad_lost(struct sender *s, unsigned id, const char *reason)
-{
-    (void)error("The viewer's gamepad is lost here: %s", reason);
-    int r = gamepad_rumble(s, id, -1, 0);
-    gamepad_close(&s->gamepads[id]);
-    return r;
-}
-
 static void gamepad_report(struct viewer_gamepad *p, const struct pad_state *next)
 {
     if (p->link.fd < 0) return;
@@ -1154,13 +1108,26 @@ static void gamepad_report(struct viewer_gamepad *p, const struct pad_state *nex
     else p->state = *next;
 }
 
-static int gamepad_connect(struct sender *s, struct json_object *j)
+static int gamepad_message(struct sender *s, struct json_object *j, int update)
 {
     int64_t id;
-    struct json_object *connected = jobj_get(j, "connected"), *rumble = NULL;
-    if (jobj_int_range(j, "id", 0, EXTDISPLAY_GAMEPADS_MAX - 1, &id) || !json_object_is_type(connected, json_type_boolean) ||
-        (json_object_object_get_ex(j, "rumble", &rumble) && !json_object_is_type(rumble, json_type_boolean))) return -1;
+    if (jobj_int_range(j, "id", 0, EXTDISPLAY_GAMEPADS_MAX - 1, &id)) return -1;
     struct viewer_gamepad *p = &s->gamepads[id];
+    if (update) {
+        int64_t value;
+        struct pad_state next;
+        if (jobj_int_range(j, "buttons", 0, (1u << COUNT(gamepad_buttons)) - 1, &value)) return -1;
+        next.buttons = (unsigned)value;
+        for (size_t i = 0; i < COUNT(gamepad_axes); i++) {
+            if (jobj_int_range(j, gamepad_axes[i].name, gamepad_axes[i].min, gamepad_axes[i].max, &value)) return -1;
+            next.axes[i] = (int)value;
+        }
+        gamepad_report(p, &next);
+        return 1;
+    }
+    struct json_object *connected = jobj_get(j, "connected"), *rumble = NULL;
+    if (!json_object_is_type(connected, json_type_boolean) ||
+        (json_object_object_get_ex(j, "rumble", &rumble) && !json_object_is_type(rumble, json_type_boolean))) return -1;
     int on = json_object_get_boolean(connected), ff = rumble && json_object_get_boolean(rumble);
     int r = gamepad_rumble(s, (unsigned)id, -1, 0);
     if (on && p->link.fd >= 0 && p->rumble == ff) {
@@ -1196,37 +1163,40 @@ static int gamepad_connect(struct sender *s, struct json_object *j)
     return r;
 }
 
-static int gamepad_update(struct sender *s, struct json_object *j)
-{
-    int64_t id, value;
-    struct pad_state next;
-    if (jobj_int_range(j, "id", 0, EXTDISPLAY_GAMEPADS_MAX - 1, &id) ||
-        jobj_int_range(j, "buttons", 0, (1u << COUNT(gamepad_buttons)) - 1, &value)) return -1;
-    next.buttons = (unsigned)value;
-    for (size_t i = 0; i < COUNT(gamepad_axes); i++) {
-        if (jobj_int_range(j, gamepad_axes[i].name, gamepad_axes[i].min, gamepad_axes[i].max, &value)) return -1;
-        next.axes[i] = (int)value;
-    }
-    gamepad_report(&s->gamepads[id], &next);
-    return 1;
-}
-
-/* uinput.rst: begin and end an upload/erase ioctl. Like periph-hid, the mock
- * sends the request body as a separate packet; the next poll reads it. */
-static int gamepad_ff_request(struct sender *s, unsigned id, unsigned code, uint32_t request)
+/* The kernel supplies an event plus an ioctl body. The mock delivers the same
+ * body in a separate packet, so it can be pending across poll iterations. */
+static int viewer_gamepad_event(struct sender *s, unsigned id)
 {
     struct viewer_gamepad *p = &s->gamepads[id];
-    const int upload = code == UI_FF_UPLOAD;
-    union { struct uinput_ff_upload up; struct uinput_ff_erase er; } rq = {0};
-    size_t size = upload ? sizeof rq.up : sizeof rq.er;
-    if (p->link.mock) {
-        ssize_t n = base_input_link_read(&p->link, &rq, size);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-        if (n != (ssize_t)size) return gamepad_lost(s, id, n < 0 ? strerror(errno) : "an invalid force feedback request");
-        p->mock_request = 0;
-    } else {
-        if (upload) rq.up.request_id = request;
-        else rq.er.request_id = request;
+    union { struct uinput_ff_upload up; struct uinput_ff_erase er; struct input_event ev; } rq = {0};
+    const unsigned pending = p->mock_request;
+    const size_t size = !pending ? sizeof rq.ev : pending == UI_FF_UPLOAD ? sizeof rq.up : sizeof rq.er;
+    ssize_t n = base_input_link_read(&p->link, &rq, size);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n != (ssize_t)size) {
+        (void)error("The viewer's gamepad is lost here: %s", n < 0 ? strerror(errno) :
+                    pending ? "an invalid force feedback request" : "an invalid event");
+        int r = gamepad_rumble(s, id, -1, 0);
+        gamepad_close(&s->gamepads[id]);
+        return r;
+    }
+    int upload = pending == UI_FF_UPLOAD;
+    if (pending) p->mock_request = 0;
+    else {
+        const struct input_event ev = rq.ev;
+        if (ev.type == EV_FF && ev.code < GAMEPAD_EFFECTS && p->effects[ev.code].valid) {
+            if (ev.value > 0 && input_active(s)) {
+                uint64_t duration = (uint64_t)p->effects[ev.code].length * (uint32_t)ev.value;
+                return gamepad_rumble(s, id, ev.code, duration > UINT16_MAX ? UINT16_MAX : (uint32_t)duration);
+            }
+            if (!ev.value && p->active_effect == ev.code) return gamepad_rumble(s, id, -1, 0);
+        }
+        if (ev.type != EV_UINPUT || (ev.code != UI_FF_UPLOAD && ev.code != UI_FF_ERASE)) return 0;
+        if (p->link.mock) { p->mock_request = ev.code; return 0; }
+        upload = ev.code == UI_FF_UPLOAD;
+        memset(&rq, 0, sizeof rq);
+        if (upload) rq.up.request_id = (uint32_t)ev.value;
+        else rq.er.request_id = (uint32_t)ev.value;
         if (ioctl(p->link.fd, upload ? UI_BEGIN_FF_UPLOAD : UI_BEGIN_FF_ERASE, &rq) < 0) {
             (void)error("Cannot read the viewer's gamepad force feedback request: %s", strerror(errno));
             return 0;
@@ -1256,27 +1226,6 @@ static int gamepad_ff_request(struct sender *s, unsigned id, unsigned code, uint
     return r;
 }
 
-static int viewer_gamepad_event(struct sender *s, unsigned id)
-{
-    struct viewer_gamepad *p = &s->gamepads[id];
-    if (p->mock_request) return gamepad_ff_request(s, id, p->mock_request, 0);
-    struct input_event ev;
-    ssize_t n = base_input_link_read(&p->link, &ev, sizeof ev);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-    if (n != (ssize_t)sizeof ev) return gamepad_lost(s, id, n < 0 ? strerror(errno) : "an invalid event");
-    if (ev.type == EV_UINPUT && (ev.code == UI_FF_UPLOAD || ev.code == UI_FF_ERASE)) {
-        if (p->link.mock) p->mock_request = ev.code;
-        else return gamepad_ff_request(s, id, ev.code, (uint32_t)ev.value);
-    } else if (ev.type == EV_FF && ev.code < GAMEPAD_EFFECTS && p->effects[ev.code].valid) {
-        if (ev.value > 0 && input_active(s)) {
-            uint64_t duration = (uint64_t)p->effects[ev.code].length * (uint32_t)ev.value;
-            return gamepad_rumble(s, id, ev.code, duration > UINT16_MAX ? UINT16_MAX : (uint32_t)duration);
-        }
-        if (!ev.value && p->active_effect == ev.code) return gamepad_rumble(s, id, -1, 0);
-    }
-    return 0;
-}
-
 /* The whole units of value and what was left of the last ones; the rest is kept. */
 static int whole(double *rest, double value)
 {
@@ -1290,29 +1239,25 @@ static int whole(double *rest, double value)
  * the lock by devices of this computer, to the shared display by its pinned
  * virtual pointer. Keys always go through the viewer's keyboard device so
  * seat, bar, IME and shortcuts see one keyboard everywhere. */
-static void move_to(struct sender *s, uint32_t t, uint32_t x, uint32_t y)
+static void move_pointer(struct sender *s, uint32_t t, enum pointer_mode mode, double x, double y)
 {
-    s->pointer_x = x;
-    s->pointer_y = y;
-    s->positioned = 1;
-    s->relative = 0;
-    if (on_screen(s)) {
-        hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_X, (int)x);
-        hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_Y, (int)y);
-    } else if (s->wl.pointer) zwlr_virtual_pointer_v1_motion_absolute(s->wl.pointer, t, x, y, POINTER_EXTENT, POINTER_EXTENT);
-}
-
-/* Relative, in the stream's pixels. The peer holds its pointer: buttons and scrolls stay where this leads. */
-static void move_by(struct sender *s, uint32_t t, double dx, double dy)
-{
-    s->relative = 1;
-    if (on_screen(s)) {
-        const int x = whole(&s->hands.moved[0], dx), y = whole(&s->hands.moved[1], dy);
-        if (x) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_X, x);
-        if (y) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_Y, y);
-    } else if (s->wl.pointer)
-        zwlr_virtual_pointer_v1_motion(s->wl.pointer, t, wl_fixed_from_double(dx * s->motion_scale),
-                                       wl_fixed_from_double(dy * s->motion_scale));
+    const int screen = on_screen(s);
+    struct zwlr_virtual_pointer_v1 *pointer = s->wl.pointer;
+    s->pointer_mode = mode;
+    if (mode == POINTER_ABSOLUTE) {
+        s->pointer_x = (uint32_t)x;
+        s->pointer_y = (uint32_t)y;
+        if (screen) {
+            hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_X, (int)x);
+            hand_does(&s->hands, POINTER_HAND, EV_ABS, ABS_Y, (int)y);
+        } else if (pointer) zwlr_virtual_pointer_v1_motion_absolute(pointer, t, s->pointer_x, s->pointer_y,
+                                                                    POINTER_EXTENT, POINTER_EXTENT);
+    } else if (screen) {
+        const int dx = whole(&s->hands.moved[0], x), dy = whole(&s->hands.moved[1], y);
+        if (dx) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_X, dx);
+        if (dy) hand_does(&s->hands, MOTION_HAND, EV_REL, REL_Y, dy);
+    } else if (pointer)
+        zwlr_virtual_pointer_v1_motion(pointer, t, wl_fixed_from_double(x * s->motion_scale), wl_fixed_from_double(y * s->motion_scale));
 }
 
 /* Merge touch and physical button state before emitting changed edges. */
@@ -1327,12 +1272,6 @@ static void apply_buttons(struct sender *s, uint32_t t, unsigned buttons, int to
         if (on_screen(s)) hand_does(&s->hands, POINTER_HAND, EV_KEY, BTN_LEFT + i, (int)((after >> i) & 1u));
         else if (s->wl.pointer) zwlr_virtual_pointer_v1_button(s->wl.pointer, t, BTN_LEFT + i, (after >> i) & 1u);
     }
-}
-
-static void press_key(struct sender *s, uint32_t code, int down)
-{
-    hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, code, down);
-    hand_send(&s->hands, KEYBOARD_HAND);
 }
 
 /* What the pointer did so far belongs together. */
@@ -1361,26 +1300,19 @@ static int release_input(struct sender *s, uint32_t t)
         gamepad_report(&s->gamepads[i], &(struct pad_state){0});
     }
     s->released += (unsigned)s->nkeys + (unsigned)__builtin_popcount(s->buttons) + (s->touch >= 0);
-    if ((s->buttons || s->touch >= 0 || s->scroll_axes) && s->positioned && !s->relative)
-        move_to(s, t, s->pointer_x, s->pointer_y);
+    if ((s->buttons || s->touch >= 0 || s->scroll_axes) && s->pointer_mode == POINTER_ABSOLUTE)
+        move_pointer(s, t, POINTER_ABSOLUTE, s->pointer_x, s->pointer_y);
     apply_buttons(s, t, 0, -1);
     scroll_stop(s, t);
     input_frame(s);
     for (size_t i = 0; i < s->nkeys; i++) {
         size_t k = 0;
         while (k < i && s->keys[k].injected != s->keys[i].injected) k++;
-        if (k == i) press_key(s, s->keys[i].injected, 0);
+        if (k == i) hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, s->keys[i].injected, 0);
     }
     s->mods = 0;
     s->nkeys = 0;
     return r;
-}
-
-static int toggle_caps_lock(struct sender *s)
-{
-    if (s->hands.link[KEYBOARD_HAND].fd >= 0 || s->options.synthetic) s->caps_lock = !s->caps_lock;
-    for (int down = 1; down >= 0; down--) press_key(s, KEY_CAPSLOCK, down);
-    return queue_caps_lock(s);
 }
 
 /* This computer's own Caps Lock counts everywhere: process 1 and the bar show it on every keyboard's LED. */
@@ -1388,20 +1320,7 @@ static int follow_caps_lock(struct sender *s)
 {
     if (s->hands.link[KEYBOARD_HAND].fd < 0 || s->hands.caps == s->caps_lock) return 0;
     s->caps_lock = s->hands.caps;
-    return s->phase == STREAMING ? queue_caps_lock(s) : 0;
-}
-
-static int keyboard_event(struct sender *s)
-{
-    struct input_event ev;
-    ssize_t n;
-    while ((n = base_input_link_read(&s->hands.link[KEYBOARD_HAND], &ev, sizeof ev)) == (ssize_t)sizeof ev)
-        if (ev.type == EV_LED && ev.code == LED_CAPSL) s->hands.caps = ev.value != 0;
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-        (void)error("The viewer's keyboard and pointer are lost here: %s", n < 0 ? strerror(errno) : "an invalid event");
-        hands_close(&s->hands);
-    }
-    return follow_caps_lock(s);
+    return s->phase == STREAMING ? queue_notice(s, CAPS_NOTICE) : 0;
 }
 
 /* One scroll. Left and up are positive on the wire, right and down on Wayland's axes. */
@@ -1492,28 +1411,28 @@ static int offer_screen(struct sender *s)
     return 0;
 }
 
-static enum source source_wanted(const struct sender *s)
-{
-    if (s->phase != STREAMING || s->asked || screen_off(s) || s->front <= FRONT_NONE) return SHOW_NOTHING;
-    if (on_screen(s)) return s->screen.memfd >= 0 ? SHOW_SCREEN : SHOW_NOTHING;
-    if (s->options.synthetic) return SHOW_TEST;
-    return s->wl.stage == WL_READY ? SHOW_DESKTOP : SHOW_NOTHING;
-}
-
 /* What is shown follows what is in front, the lock and the size asked for. A source
  * that takes another's place changes nothing about the stream; after an answer
  * and after the lock it begins with a keyframe. */
 static void show(struct sender *s)
 {
-    const enum source next = source_wanted(s), last = s->source;
     struct desktop *w = &s->wl;
+    const enum source last = s->source;
+    enum source next = SHOW_NOTHING;
+    if (input_active(s) && s->config_state == CONFIG_SENT) {
+        if (on_screen(s)) next = s->screen.memfd >= 0 ? SHOW_SCREEN : SHOW_NOTHING;
+        else if (s->options.synthetic) next = SHOW_TEST;
+        else if (w->stage == WL_READY) next = SHOW_DESKTOP;
+    }
     if (next == last) return;
     if (last == SHOW_SCREEN) (void)screen_drawn(&s->screen); /* what was drawn so far is no news later */
     s->source = next;
     s->newest = 0;
     s->owed = last == SHOW_NOTHING || s->owed == OWE_KEYFRAME ? OWE_KEYFRAME : OWE_LATEST;
     switch (next) {
-    case SHOW_NOTHING: s->encoding.stale = 1; break;
+    case SHOW_NOTHING:
+        if (s->encoding.state == ENCODE_PENDING) s->encoding.state = ENCODE_STALE;
+        break;
     case SHOW_SCREEN: /* another program draws it anew; the same one after the lock need not */
         if (last == SHOW_NOTHING && s->screen.drawn) s->newest = base_monotonic_ms();
         break;
@@ -1548,13 +1467,12 @@ static int send_newest(struct sender *s)
         picture.px = (const uint32_t *)((const char *)s->screen.map + VIEW_SCREEN_PIXELS);
         picture.screen = s->screen.torn ? NULL : s->screen.map;
     } else {
-        if (copy_ready(s) < 0) return -1;
-        draw_picture(s);
+        if (draw_picture(s) < 0) return -1;
         picture.px = s->copy.px;
     }
     if (extdisplay_encode_submit(s->encoder, &picture, s->owed == OWE_KEYFRAME, (uint64_t)s->newest) <= 0)
         return error("The video encoder takes no picture");
-    s->encoding = (struct encoding){ .busy = 1, .key = s->owed == OWE_KEYFRAME, .picture = picture.dma };
+    s->encoding = (struct encoding){ .state = ENCODE_PENDING, .key = s->owed == OWE_KEYFRAME, .picture = picture.dma };
     s->encoding.whole = s->source == SHOW_SCREEN && view_screen_copy_begin(s->screen.map, &s->encoding.seq);
     if (picture.dma) wl_capture_hold(picture.dma);
     s->last_picture = s->pictures;
@@ -1586,7 +1504,7 @@ static int encoded(struct sender *s)
     s->encoding = (struct encoding){0};
     if (was.picture) wl_capture_release(&w->capture, was.picture);
     if (s->source == SHOW_DESKTOP) wl_capture_next_frame(&w->capture);
-    if (was.stale) return 0;
+    if (was.state == ENCODE_STALE) return 0;
     struct tally *t = &s->tally;
     if (s->screen.torn && was.whole) s->screen.torn = !view_screen_copy_end(s->screen.map, was.seq);
     if (!packet.len) {
@@ -1620,42 +1538,6 @@ static void open_sound(struct sender *s)
     s->audio = extdisplay_audio_open(!s->extend);
 }
 
-/* It goes out as it comes. What the stream has not taken for a while is dropped, for
- * late it is of no use. A locked computer's goes nowhere; it stays open, for the
- * speakers here would have it otherwise. */
-static int sound_event(struct sender *s)
-{
-    unsigned char message[EXTDISPLAY_AUDIO_MAX];
-    ssize_t n;
-    while ((n = extdisplay_audio_take(s->audio, message, sizeof message)) > 0) {
-        if (s->locked) continue;
-        if (s->sounds_pending >= SOUNDS_MAX) s->tally.sounds++;
-        else if (queue_frame(s, message, (size_t)n, SOUND_FRAME) < 0) return -1;
-    }
-    if (n < 0) {
-        extdisplay_audio_close(s->audio);
-        s->audio = NULL;
-    }
-    return 0;
-}
-
-static int start_gamepad(struct sender *s)
-{
-    char address[NI_MAXHOST + 10];
-    snprintf(address, sizeof address, strchr(s->options.host, ':') ? "[%s]:%d" : "%s:%d",
-             s->options.host, LOCACHY_PERIPH_DEFAULT_PORT);
-    char *argv[] = { PERIPH, "attach", s->options.peer, address, "hid", s->options.gamepad, NULL };
-    const struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 7000 };
-    sigset_t mask;
-    sigemptyset(&mask);
-    struct base_child_spec child = {
-        .argv = argv, .flags = BASE_CHILD_DEFAULT_NULL, .deadline = &d, .mask = &mask,
-        .out = { .buf = s->gamepad_out, .cap = sizeof s->gamepad_out },
-        .err = { .buf = s->gamepad_err, .cap = sizeof s->gamepad_err },
-    };
-    return base_child_start(&s->gamepad, &child);
-}
-
 /* The one streamConfig that answers want (after the welcome, for a hello);
  * pictures of its size follow, begun after what they come from has it. */
 static int answer(struct sender *s)
@@ -1667,19 +1549,19 @@ static int answer(struct sender *s)
     char resizable[96] = "";
     extdisplay_encode_most(&s->config, &w, &h); /* the largest window that a picture fills pixel for pixel */
     if (s->resizable) snprintf(resizable, sizeof resizable, ",\"displayConfig\":true,\"maxEncodeWide\":%u,\"maxEncodeHigh\":%u", w, h);
-    if (first && (queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s%s,"
-                             "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"%s%s%s%s%s%s]}", EXTDISPLAY_SENDER_VERSION,
-                             resizable,
-                             s->sound ? ",\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_TOUCH ? ",\"" EXTDISPLAY_CAP_TOUCH_NAME "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_CAPS_LOCK ? ",\"" EXTDISPLAY_CAP_CAPS_LOCK_NAME "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_SCREEN_STATE ? ",\"" EXTDISPLAY_CAP_SCREEN_STATE_NAME "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_MOTION ? ",\"" EXTDISPLAY_CAP_MOTION_NAME "\"" : "",
-                             s->caps & EXTDISPLAY_INPUT_GAMEPAD ? ",\"" EXTDISPLAY_CAP_GAMEPAD_NAME "\"" : "",
-                             pointer_lock_agreed(s) ? ",\"" EXTDISPLAY_CAP_POINTER_LOCK_NAME "\"" : "") < 0 ||
-                  queue_caps_lock(s) < 0)) return -1; /* a receiver takes no streamConfig before it knows Caps Lock */
+    if (first) {
+        uint32_t caps = s->caps & (EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_CAPS_LOCK | EXTDISPLAY_INPUT_SCREEN_STATE |
+                                   EXTDISPLAY_INPUT_MOTION | EXTDISPLAY_INPUT_GAMEPAD);
+        if (pointer_lock_agreed(s)) caps |= EXTDISPLAY_INPUT_POINTER_LOCK;
+        char input[192];
+        /* A receiver takes no streamConfig before it knows Caps Lock. */
+        if (extdisplay_input_names(input, sizeof input, caps) < 0 ||
+            queue_json(s, "{\"type\":\"welcome\",\"locachy\":%d,\"extended\":true%s%s,\"input\":[%s]}",
+                       EXTDISPLAY_SENDER_VERSION, resizable, s->sound ? ",\"audio\":\"" EXTDISPLAY_SOUND_FORMAT "\"" : "", input) < 0 ||
+            queue_notice(s, CAPS_NOTICE) < 0) return -1;
+    }
     if (queue_config(s, &s->config) < 0) return -1;
-    s->asked = 0;
+    s->config_state = CONFIG_SENT;
     s->motion_scale = 1 / stream_scale(s, &s->config);
     if (mode) {
         int width, height;
@@ -1691,11 +1573,25 @@ static int answer(struct sender *s)
         s->last_rx = base_monotonic_ms();
         s->next_ping = s->last_rx + PING_MS;
         tell_panel(s, s->locked ? "state locked" : "state shown");
-        if (queue_screen_state(s) < 0 || queue_pointer_lock(s) < 0) return -1;
+        if (queue_notice(s, SCREEN_NOTICE) < 0 || queue_notice(s, POINTER_NOTICE) < 0) return -1;
         if (s->options.viewer) fprintf(stderr, TAG ": %s sees this computer: %ux%u at %u a second\n", s->options.viewer,
                                        s->config.width, s->config.height, s->config.fps);
-        if (s->options.gamepad && start_gamepad(s) < 0)
-            fprintf(stderr, TAG ": warning: cannot start gamepad attach: %s; video continues\n", strerror(errno));
+        if (s->options.gamepad) {
+            char address[NI_MAXHOST + 10];
+            snprintf(address, sizeof address, strchr(s->options.host, ':') ? "[%s]:%d" : "%s:%d",
+                     s->options.host, LOCACHY_PERIPH_DEFAULT_PORT);
+            char *argv[] = { PERIPH, "attach", s->options.peer, address, "hid", s->options.gamepad, NULL };
+            const struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 7000 };
+            sigset_t mask;
+            sigemptyset(&mask);
+            struct base_child_spec child = {
+                .argv = argv, .flags = BASE_CHILD_DEFAULT_NULL, .deadline = &d, .mask = &mask,
+                .out = { .buf = s->gamepad_out, .cap = sizeof s->gamepad_out },
+                .err = { .buf = s->gamepad_err, .cap = sizeof s->gamepad_err },
+            };
+            if (base_child_start(&s->gamepad, &child) < 0)
+                fprintf(stderr, TAG ": warning: cannot start gamepad attach: %s; video continues\n", strerror(errno));
+        }
         if (s->sound) open_sound(s);
     }
     show(s);
@@ -1705,7 +1601,7 @@ static int answer(struct sender *s)
 static void close_desktop(struct sender *s)
 {
     struct desktop *w = &s->wl;
-    if (s->encoding.busy && s->encoding.picture) close_encoder(s);
+    if (s->encoding.picture) close_encoder(s);
     if (w->display) {
         stop_capture(w);
         if (w->pointer) zwlr_virtual_pointer_v1_destroy(w->pointer);
@@ -1767,8 +1663,7 @@ static int advance_desktop(struct sender *s)
         w->stage = WL_OUTPUT;
         return 1;
     case WL_OUTPUT:
-        if ((r = find_output(w)) <= 0) return r;
-        if (open_input(w) < 0) return -1;
+        if ((r = open_output(w)) <= 0) return r;
         start_capture(s);
         w->stage = WL_DEVICE;
         return 1;
@@ -1776,9 +1671,8 @@ static int advance_desktop(struct sender *s)
         if (!w->capture.frame && !w->capture.params && !w->capture.done) return 0;
         w->device = w->capture.device;
         w->stage = WL_READY;
-        if (s->current && !w->fixed) return ask_layout(s);
-        if (s->phase == STREAMING) show(s);
-        return 1;
+        if (s->config_state >= CONFIG_PREPARED && !w->fixed) return ask_layout(s);
+        break;
     case WL_LAYOUT:
         if (w->layout == LAYOUT_ASKED) return 0;
         w->stage = WL_READY;
@@ -1787,15 +1681,16 @@ static int advance_desktop(struct sender *s)
             (void)error("The compositor refused %ux%u at %u a second; the output's picture is scaled",
                         s->config.width, s->config.height, s->config.fps);
             w->fixed = 1;
-        } else if (s->asked && s->current) return answer(s);
-        if (s->phase == STREAMING) show(s);
-        return 1;
+        } else if (s->config_state == CONFIG_PREPARED) return answer(s);
+        break;
     case WL_READY:
-        if (s->current && !w->fixed && w->layout != LAYOUT_APPLIED && !w->heads.changed && w->heads.serial != w->stale_serial)
+        if (s->config_state >= CONFIG_PREPARED && !w->fixed && w->layout != LAYOUT_APPLIED &&
+            !w->heads.changed && w->heads.serial != w->stale_serial)
             return ask_layout(s);
         return 0;
     }
-    return 0;
+    if (s->phase == STREAMING) show(s);
+    return 1;
 }
 
 /* One step towards the picture: 1 when it was taken, 0 when its event is still to come. */
@@ -1812,7 +1707,7 @@ static int advance(struct sender *s)
         } else {
             if (s->hold < 0 && (s->hold = base_display_hold(is_view(s) ? &s->screen_ready : NULL)) < 0)
                 return error("Cannot have the shared display: %s", strerror(errno));
-            if (!s->hands_tried) { s->hands_tried = 1; hands_open(&s->hands); }
+            hands_open(&s->hands);
             s->stage = WAIT_DISPLAY;
         }
         return 1;
@@ -1821,26 +1716,22 @@ static int advance(struct sender *s)
             if (!s->screen_ready && !s->running) return 0; /* old process 1 requires ready first */
             if (s->screen.memfd < 0) {
                 if (negotiate(s) < 0 || offer_screen(s) < 0) return -1;
-                s->current = 1;
+                s->config_state = CONFIG_PREPARED;
                 return 1;
             }
-            if (s->locked < 0) return 0;
-            s->stage = PICTURE_READY;
-            return 1;
-        }
-        if (!s->running || s->locked < 0) return 0;
-        if (!s->options.synthetic && w->stage < WL_READY) return 0;
+        } else if (!s->running || (!s->options.synthetic && w->stage < WL_READY)) return 0;
+        if (s->locked < 0) return 0;
         s->stage = PICTURE_READY;
         return 1;
     case PICTURE_READY: {
-        if (!s->asked) return 0;
+        if (s->config_state != CONFIG_REQUESTED && s->config_state != CONFIG_PREPARED) return 0;
         const int need_desktop = !is_view(s) || s->no_screen || s->front == FRONT_DESKTOP || s->front == FRONT_GAMING;
         if (need_desktop && w->display && !w->fixed && (w->heads.changed || w->heads.serial == w->stale_serial)) return 0;
         if ((r = negotiate(s)) < 0) return -1;
-        if (!r && s->encoding.busy && !s->encoding.picture) return 0; /* it reads the memory screen, which may go now */
+        if (!r && s->encoding.state != ENCODE_IDLE && !s->encoding.picture) return 0; /* it reads the memory screen, which may go now */
         if (r && w->display && !w->fixed) stop_capture(w); /* its pictures were of another size */
         if (offer_screen(s) < 0) return -1;
-        s->current = 1;
+        s->config_state = CONFIG_PREPARED;
         if (!s->options.synthetic && w->stage == WL_READY && !w->fixed) {
             if (ask_layout(s) < 0) return desktop_failed(s);
             if (need_desktop) return 1;
@@ -1874,39 +1765,25 @@ static int hold_event(struct sender *s)
         screen_close(&s->screen);
         front = FRONT_DESKTOP;
     }
-    if (front > 0) {
+    const int front_changed = front > 0;
+    if (front_changed) {
         if (front == (int)s->front) return 0;
         if (release_input(s, (uint32_t)base_monotonic_ms()) < 0) return -1;
         s->front = (enum front)front;
-        if (front == FRONT_NONE) discard_unsent_media(s);
-        show(s);
-        if (s->phase == STREAMING && queue_screen_state(s) < 0) return -1;
-        return follow_caps_lock(s);
+    } else {
+        if (!strcmp(line, "view-ready")) s->screen_ready = 1;
+        if (!strcmp(line, "ready")) s->running = 1;
+        const int locked = !strcmp(line, "locked");
+        if ((!locked && strcmp(line, "unlocked")) || locked == s->locked) return 0;
+        s->locked = locked;
+        if (s->phase != STREAMING) return 0;
+        if (locked && release_input(s, (uint32_t)base_monotonic_ms()) < 0) return -1;
     }
-    int locked = !strcmp(line, "locked");
-    if (!strcmp(line, "view-ready")) s->screen_ready = 1;
-    if (!strcmp(line, "ready")) s->running = 1;
-    if ((!locked && strcmp(line, "unlocked")) || locked == s->locked) return 0;
-    s->locked = locked;
-    if (s->phase != STREAMING) return 0;
-    if (locked) {
-        if (release_input(s, (uint32_t)base_monotonic_ms()) < 0) return -1;
-        discard_unsent_media(s);
-    }
+    if (front_changed ? front == FRONT_NONE : s->locked) discard_unsent_media(s);
     show(s);
-    tell_panel(s, s->locked ? "state locked" : "state shown");
-    return queue_screen_state(s);
-}
-
-/* The panel asks for its line. Before the first streamConfig that one's line is the answer. */
-static void panel_event(struct sender *s)
-{
-    char line[16];
-    int r = read_line(s->panel, line, sizeof line);
-    if (r < 0) {
-        base_close(s->panel);
-        s->panel = -1;
-    } else if (r && s->agreed[0] && !strcmp(line, "stats")) tell_stats(s);
+    if (!front_changed) tell_panel(s, s->locked ? "state locked" : "state shown");
+    if (s->phase == STREAMING && queue_notice(s, SCREEN_NOTICE) < 0) return -1;
+    return front_changed ? follow_caps_lock(s) : 0;
 }
 
 /* Read what a hello or a displayConfig asks for; fitted() brings it into the limits. */
@@ -1957,8 +1834,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
 {
     struct sender *s = data;
     if (s->closing) return 0;
-    if (!len || len > EXTDISPLAY_CONTROL_MAX || *payload != '{' || memchr(payload, 0, len)) return -1;
-    struct json_object *j = jobj_parse_strict((const char *)payload, len, 16, 1);
+    struct json_object *j = extdisplay_json_control(payload, len);
     if (!j) return -1;
     const char *type = jobj_str_strict(j, "type");
     int r = 0;
@@ -1977,7 +1853,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             else fputs(_("Receiver is waiting to choose a host (--request to take over)"), stderr);
             fputc('\n', stderr);
             if (s->phase == WAIT_HELLO && s->options.request)
-                r = queue_frame(s, EXTDISPLAY_REQUEST_JSON, 0, 0);
+                r = queue_frame(s, EXTDISPLAY_REQUEST_JSON, sizeof EXTDISPLAY_REQUEST_JSON - 1, CONTROL_FRAME);
             s->phase = HELD;
         } else if (!r) {
             if (*name) fprintf(stderr, _("Receiver switched to %s"), name);
@@ -2036,7 +1912,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
                 s->codecs |= EXTDISPLAY_VCAP_HEVC;
         }
         s->sound = jobj_arr_has(jobj_arr(j, "audio"), EXTDISPLAY_SOUND_FORMAT);
-        s->asked = 1;
+        s->config_state = CONFIG_REQUESTED;
         s->phase = STARTING;
     } else if (!strcmp(type, "displayConfig")) {
         struct picture next;
@@ -2045,19 +1921,23 @@ static int receive(void *data, const unsigned char *payload, size_t len)
         else {
             /* No picture of the old size goes out after an answer. A size still being
              * set up is answered here, in its turn, and gets no pictures. */
-            if (s->asked) {
+            if (s->config_state != CONFIG_SENT) {
                 const struct extdisplay_encode_cfg passed_over = fitted(s, s->config.codec);
                 r = queue_config(s, &passed_over);
             }
             s->want = next;
-            s->asked = 1;
-            s->current = 0;
+            s->config_state = CONFIG_REQUESTED;
             show(s);
         }
     } else if (!strcmp(type, "capsLockToggle")) {
-        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && input_active(s)) r = toggle_caps_lock(s);
+        if ((s->caps & EXTDISPLAY_INPUT_CAPS_LOCK) && input_active(s)) {
+            if (s->hands.link[KEYBOARD_HAND].fd >= 0 || s->options.synthetic) s->caps_lock = !s->caps_lock;
+            hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, KEY_CAPSLOCK, 1);
+            hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, KEY_CAPSLOCK, 0);
+            r = queue_notice(s, CAPS_NOTICE);
+        }
     } else if (!strcmp(type, EXTDISPLAY_CAP_GAMEPAD_NAME)) {
-        if (s->phase == STREAMING && (s->caps & EXTDISPLAY_INPUT_GAMEPAD)) r = gamepad_connect(s, j);
+        if (s->phase == STREAMING && (s->caps & EXTDISPLAY_INPUT_GAMEPAD)) r = gamepad_message(s, j, 0);
     } else if (!strcmp(type, "closing")) s->closing = PEER_CLOSING;
     else if (!strcmp(type, "kf")) {
         if (s->newest && s->owed == OWE_NONE) s->newest = s->last_rx; /* the last picture again, as the screen is now */
@@ -2100,7 +1980,7 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             int dup = 0;
             for (size_t k = 0; k < s->nkeys; k++)
                 if ((!state || k != ki) && s->keys[k].injected == inject) { dup = 1; break; }
-            if (!dup) press_key(s, inject, (int)state);
+            if (!dup) hand_does(&s->hands, KEYBOARD_HAND, EV_KEY, inject, (int)state);
             break;
         }
         case TOUCH: {
@@ -2125,7 +2005,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             for (size_t pi = 0; pi < count; pi++) {
                 int down = p[pi].state == EXTDISPLAY_TOUCH_DOWN;
                 if (down ? s->touch >= 0 : s->touch != p[pi].id) continue;
-                if (p[pi].state != EXTDISPLAY_TOUCH_CANCEL) move_to(s, t, p[pi].x, p[pi].y);
+                if (p[pi].state != EXTDISPLAY_TOUCH_CANCEL)
+                    move_pointer(s, t, POINTER_ABSOLUTE, p[pi].x, p[pi].y);
                 int touch = down ? p[pi].id : p[pi].state == EXTDISPLAY_TOUCH_MOVE ? s->touch : -1;
                 apply_buttons(s, t, s->buttons, touch);
                 input_frame(s);
@@ -2140,21 +2021,23 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             break;
         }
         case GAMEPAD_STATE:
-            if (s->caps & EXTDISPLAY_INPUT_GAMEPAD) r = gamepad_update(s, j);
+            if (s->caps & EXTDISPLAY_INPUT_GAMEPAD) r = gamepad_message(s, j, 1);
             break;
         case MOTION: case SCROLL: {
             double dx, dy;
             if (i == MOTION && !(s->caps & EXTDISPLAY_INPUT_MOTION)) break;
             if (number(j, "dx", -100000, 100000, &dx) || number(j, "dy", -100000, 100000, &dy)) { r = -1; break; }
-            if (i == MOTION) move_by(s, t, dx, dy);
+            if (i == MOTION) move_pointer(s, t, POINTER_RELATIVE, dx, dy);
             else {
                 int64_t phase, source;
                 if (jobj_int_range(j, "phase", EXTDISPLAY_PHASE_NONE, EXTDISPLAY_PHASE_CANCEL, &phase) ||
                     jobj_int_range(j, "source", EXTDISPLAY_SOURCE_NONE, EXTDISPLAY_SOURCE_TOUCH, &source)) { r = -1; break; }
                 if (s->touch < 0) {
                     /* A local pointer can move the shared seat between remote events. */
-                    if (!s->relative) move_to(s, t, s->positioned ? s->pointer_x : POINTER_EXTENT / 2,
-                                                    s->positioned ? s->pointer_y : POINTER_EXTENT / 2);
+                    if (s->pointer_mode != POINTER_RELATIVE)
+                        move_pointer(s, t, POINTER_ABSOLUTE,
+                                     s->pointer_mode == POINTER_ABSOLUTE ? s->pointer_x : POINTER_EXTENT / 2,
+                                     s->pointer_mode == POINTER_ABSOLUTE ? s->pointer_y : POINTER_EXTENT / 2);
                     if (phase == EXTDISPLAY_PHASE_END || phase == EXTDISPLAY_PHASE_CANCEL) scroll_stop(s, t);
                     else if (dx || dy) scroll_by(s, t, source == EXTDISPLAY_SOURCE_WHEEL ? WL_POINTER_AXIS_SOURCE_WHEEL :
                         source == EXTDISPLAY_SOURCE_FINGER || source == EXTDISPLAY_SOURCE_TOUCH ? WL_POINTER_AXIS_SOURCE_FINGER :
@@ -2168,7 +2051,8 @@ static int receive(void *data, const unsigned char *payload, size_t len)
             int64_t button = 0, state = 0;
             if (position(j, &x, &y) || (i == BUTTON && (jobj_int_range(j, "button", BTN_LEFT, BTN_TASK, &button) ||
                                                         jobj_int_range(j, "state", 0, 1, &state)))) { r = -1; break; }
-            if (s->touch < 0 && (i == POINTER || !s->relative)) move_to(s, t, x, y);
+            if (s->touch < 0 && (i == POINTER || s->pointer_mode != POINTER_RELATIVE))
+                move_pointer(s, t, POINTER_ABSOLUTE, x, y);
             if (i == BUTTON) {
                 unsigned bit = 1u << (button - BTN_LEFT);
                 apply_buttons(s, t, state ? s->buttons | bit : s->buttons & ~bit, s->touch);
@@ -2315,13 +2199,40 @@ static int session_loop(struct sender *s)
         }
         if (!s->closing && ((wl_result < 0 && error("Cannot read host Wayland events")) ||
                             (fds[CONTROL].revents && control_event(s) < 0)) && desktop_failed(s) < 0) return -1;
-        if (!s->closing && s->phase == STREAMING && queue_pointer_lock(s) < 0) return -1;
+        if (!s->closing && s->phase == STREAMING && queue_notice(s, POINTER_NOTICE) < 0) return -1;
         if (s->closing) break;
-        if (fds[PANEL].revents) panel_event(s);
-        if (fds[KEYBOARD].revents && s->hands.link[KEYBOARD_HAND].fd >= 0 && keyboard_event(s) < 0) return -1;
+        if (fds[PANEL].revents) {
+            char line[16];
+            int pr = read_line(s->panel, line, sizeof line);
+            if (pr < 0) { base_close(s->panel); s->panel = -1; }
+            else if (pr && s->agreed[0] && !strcmp(line, "stats")) tell_stats(s);
+        }
+        if (fds[KEYBOARD].revents && s->hands.link[KEYBOARD_HAND].fd >= 0) {
+            struct input_event ev;
+            ssize_t kn;
+            while ((kn = base_input_link_read(&s->hands.link[KEYBOARD_HAND], &ev, sizeof ev)) == (ssize_t)sizeof ev)
+                if (ev.type == EV_LED && ev.code == LED_CAPSL) s->hands.caps = ev.value != 0;
+            if (kn >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                (void)error("The viewer's keyboard and pointer are lost here: %s", kn < 0 ? strerror(errno) : "an invalid event");
+                hands_close(&s->hands);
+            }
+            if (follow_caps_lock(s) < 0) return -1;
+        }
         for (unsigned i = 0; i < COUNT(s->gamepads); i++)
             if (fds[GAMEPADS + i].revents && s->gamepads[i].link.fd >= 0 && viewer_gamepad_event(s, i) < 0) return -1;
-        if (fds[SOUND].revents && sound_event(s) < 0) return -1;
+        if (fds[SOUND].revents) {
+            unsigned char message[EXTDISPLAY_AUDIO_MAX];
+            ssize_t sn;
+            while ((sn = extdisplay_audio_take(s->audio, message, sizeof message)) > 0) {
+                if (s->locked) continue;
+                if (s->pending_frames[SOUND_FRAME] >= SOUNDS_MAX) s->tally.sounds++;
+                else if (queue_frame(s, message, (size_t)sn, SOUND_FRAME) < 0) return -1;
+            }
+            if (sn < 0) {
+                extdisplay_audio_close(s->audio);
+                s->audio = NULL;
+            }
+        }
         if (fds[SOUND_SERVICE].revents && base_inotify_name_changed(s->sound_watch, "pipewire-0")) open_sound(s);
         if (fds[SCREEN].revents && s->source == SHOW_SCREEN && screen_drawn(&s->screen)) offer(s, base_monotonic_ms());
         if (fds[ENCODER].revents && encoded(s) < 0) return -1;
@@ -2349,7 +2260,7 @@ static int session_loop(struct sender *s)
         if (release_input(s, (uint32_t)base_monotonic_ms()) < 0) return -1;
         const char *end = s->stop ? "{\"type\":\"release\"}" : "{\"type\":\"closing\"}";
         struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 350 };
-        if (s->closing != NO_DESKTOP && queue_frame(s, end, 0, CONTROL_FRAME) < 0) return -1;
+        if (s->closing != NO_DESKTOP && queue_frame(s, end, strlen(end), CONTROL_FRAME) < 0) return -1;
         /* Preserve any in-flight write; a latched stop must not prevent the final write. */
         while (s->tx.head) {
             if (write_stream(s) < 0) return s->closing == PEER_CLOSING ? 0 : -1;
@@ -2368,7 +2279,7 @@ static int session_loop(struct sender *s)
 static int pair_write(struct sender *s, const char *json, const struct base_deadline *deadline)
 {
     unsigned char frame[sizeof(uint32_t) + EXTDISPLAY_PAIR_FRAME_MAX + 1];
-    ssize_t n = extdisplay_pair_frame(frame, sizeof frame, "%s", json), sent = 0;
+    ssize_t n = extdisplay_frame_printf(frame, sizeof frame, "%s", json), sent = 0;
     if (n < 0) return error("Cannot encode a pairing frame");
     while (sent < n) {
         ssize_t w = send(s->net.fd, frame + sent, (size_t)(n - sent), MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -2608,32 +2519,15 @@ static int pair_with(struct sender *s)
     return rc;
 }
 
-/* The PSK of --peer's record or of --code. */
-static int load_credentials(struct sender *s)
-{
-    const struct options *o = &s->options;
-    if (!o->peer) {
-        size_t len = strlen(o->code);
-        int r = extdisplay_broker_code_decode(o->code, len, s->credentials.psk);
-        OPENSSL_cleanse(o->code, len);
-        return r < 0 ? error("Pairing code must be a 26-symbol Base32 PSK") : 0;
-    }
-    /* Only an absent record permits the other layout, not a broken/denied record. */
-    int rc = base_peer_lookup_store(o->peers, o->peer, BASE_PEER_PSK, 0, NULL,
-                                    s->credentials.psk, sizeof s->credentials.psk, NULL);
-    return rc == 0 ? 0 : error("cannot read credential for peer %s under %s: %s", o->peer, o->peers, strerror(errno));
-}
-
 int main(int argc, char **argv)
 {
     struct sender s = { .net.fd = -1, .sig = -1, .hold = -1, .panel = -1, .locked = -1, .screen_state = -1, .touch = -1,
+                        .parser.limit = EXTDISPLAY_CONTROL_MAX,
                         .motion_scale = 1, .delay_ms = -1, .wl.control = -1, .gamepad.phase = BC_DONE, .front = FRONT_DESKTOP,
                         .sound_watch = -1, .screen = { .memfd = -1, .event = -1 }, .pace.window = EXTDISPLAY_FRAME_WINDOW };
     for (int i = 0; i < HANDS; i++) s.hands.link[i].fd = -1;
-    for (unsigned i = 0; i < COUNT(s.gamepads); i++) {
-        s.gamepads[i].link.fd = -1;
-        s.gamepads[i].active_effect = -1;
-    }
+    for (unsigned i = 0; i < COUNT(s.gamepads); i++)
+        s.gamepads[i] = (struct viewer_gamepad){ .link.fd = -1, .active_effect = -1 };
     static const struct option opts[] = {
         { "peer", required_argument, NULL, 'p' }, { "code", required_argument, NULL, 'c' },
         { "output", required_argument, NULL, 'o' }, { "codec", required_argument, NULL, 'v' },
@@ -2736,19 +2630,32 @@ int main(int argc, char **argv)
     s.sig = base_signalfd_open(sigs, COUNT(sigs), 1, NULL);
     if (s.sig < 0) r = error("Cannot set up signal handling");
     else if (s.options.pair) r = pair_with(&s);
-    else r = !streaming && (load_credentials(&s) < 0 || connect_tls(&s) < 0) ? -1 : session_loop(&s);
+    else if (!streaming) {
+        if (!o->peer) {
+            size_t len = strlen(o->code);
+            int dr = extdisplay_broker_code_decode(o->code, len, s.credentials.psk);
+            OPENSSL_cleanse(o->code, len);
+            r = dr < 0 ? error("Pairing code must be a 26-symbol Base32 PSK") : 0;
+        } else {
+            /* Only an absent record permits the other layout, not a broken/denied record. */
+            r = base_peer_lookup_store(o->peers, o->peer, BASE_PEER_PSK, 0, NULL,
+                                       s.credentials.psk, sizeof s.credentials.psk, NULL) == 0 ? 0 :
+                error("cannot read credential for peer %s under %s: %s", o->peer, o->peers, strerror(errno));
+        }
+        if (r == 0) r = connect_tls(&s);
+        if (r == 0) r = session_loop(&s);
+    } else r = session_loop(&s);
     (void)release_input(&s, (uint32_t)base_monotonic_ms());
     report(&s);
     extdisplay_audio_close(s.audio);
     close_encoder(&s); /* before the pictures it reads */
     hands_close(&s.hands);
-    gamepads_close(&s);
+    for (unsigned i = 0; i < COUNT(s.gamepads); i++) gamepad_close(&s.gamepads[i]);
     close_desktop(&s);
     /* The virtual output goes with its connection; with the hold the view's screen goes, and the
      * shared display may rest again. */
-    base_close(s.hold);
-    base_close(s.panel);
-    base_close(s.sound_watch);
+    const int local_fds[] = { s.hold, s.panel, s.sound_watch };
+    for (size_t i = 0; i < COUNT(local_fds); i++) base_close(local_fds[i]);
     xkb_state_unref(s.keysym_state);
     screen_close(&s.screen);
     wl_image_free(&s.copy);

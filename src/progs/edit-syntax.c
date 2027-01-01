@@ -51,6 +51,7 @@
  * highlighting goes line by line, as far as is shown. */
 #define SYNTAX_LIMIT (8u << 20)
 #define QUERY_PATH 512 /* a query file's path */
+#define SYNTAX_SCRATCH 4096
 
 struct lang {
     const char *name;      /* Kate's name for it */
@@ -212,10 +213,10 @@ struct syntax {
     int lang;
     TSParser *parser;
     TSTree *tree;
-    int dirty, off, partial;
+    enum { SYNTAX_READY, SYNTAX_DIRTY, SYNTAX_RESUME, SYNTAX_OFF } state;
     char off_why[128];
     TSParser *inline_parser;   /* Markdown's */
-    char *scratch;             /* a read across the buffer's gap */
+    char scratch[SYNTAX_SCRATCH]; /* a read across the buffer's gap */
     struct syntax_fold *folds;
     size_t nfolds;
     int folds_ready;
@@ -228,7 +229,6 @@ static void invalidate_folds(struct syntax *s)
     s->folds = NULL; s->nfolds = 0; s->folds_ready = 0; s->epoch++;
 }
 
-uint64_t syntax_epoch(const struct syntax *s) { return s ? s->epoch : 0; }
 const char *syntax_name(int lang) { return lang >= 0 && lang < NLANGS ? langs[lang].name : "Normal"; }
 
 int syntax_by_name(const char *name)
@@ -411,15 +411,20 @@ static int load_query(struct loaded *l, const TSLanguage *language, const char *
                     else if (strncmp(base, "any-", 4) == 0 && strcmp(base, "any-of?") != 0) { p.any = 1; base += 4; }
                     else break;
                 }
+                static const struct { const char *name; int kind; } predicates[] = {
+                    { "eq?", PRED_EQ }, { "match?", PRED_MATCH }, { "lua-match?", PRED_MATCH },
+                    { "vim-match?", PRED_MATCH }, { "any-of?", PRED_ANY_OF },
+                };
+                size_t pred = 0;
+                while (pred < G_N_ELEMENTS(predicates) && strcmp(base, predicates[pred].name)) pred++;
+                if (pred == G_N_ELEMENTS(predicates)) { k = end + 1; continue; }
+                p.kind = predicates[pred].kind;
                 int ok = 0;
-                if (strcmp(base, "eq?") == 0 && end == k + 3) {
-                    p.kind = PRED_EQ;
+                if (p.kind == PRED_EQ && end == k + 3) {
                     if (st[k + 2].type == TSQueryPredicateStepTypeCapture) p.other = (int)st[k + 2].value_id;
                     else { uint32_t vl; p.text = strdup(ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl)); }
                     ok = 1;
-                } else if ((strcmp(base, "match?") == 0 || strcmp(base, "lua-match?") == 0 ||
-                            strcmp(base, "vim-match?") == 0) && end == k + 3 &&
-                           st[k + 2].type == TSQueryPredicateStepTypeString) {
+                } else if (p.kind == PRED_MATCH && end == k + 3 && st[k + 2].type == TSQueryPredicateStepTypeString) {
                     uint32_t vl;
                     const char *re = ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl);
                     char conv[1024];
@@ -450,13 +455,11 @@ static int load_query(struct loaded *l, const TSLanguage *language, const char *
                     }
                     int code;
                     PCRE2_SIZE err_off;
-                    p.kind = PRED_MATCH;
                     p.re = pcre2_compile((PCRE2_SPTR)re, PCRE2_ZERO_TERMINATED, PCRE2_UTF | PCRE2_MATCH_INVALID_UTF,
                                          &code, &err_off, NULL);
                     if (p.re) pcre2_jit_compile(p.re, PCRE2_JIT_COMPLETE);
                     ok = p.re != NULL;
-                } else if (strcmp(base, "any-of?") == 0 && end > k + 2) {
-                    p.kind = PRED_ANY_OF;
+                } else if (p.kind == PRED_ANY_OF && end > k + 2) {
                     p.words = calloc(end - k - 2, sizeof *p.words);
                     for (uint32_t w = k + 2; p.words && w < end; w++) {
                         uint32_t vl;
@@ -482,7 +485,8 @@ static const struct loaded *load(int lang)
     struct loaded *l = &loaded[lang];
     if (l->tried) return l->query ? l : NULL;
     l->tried = 1;
-    const char *grammar = lang == MARKDOWN_INLINE ? "markdown-inline" : langs[lang].grammar;
+    int inline_grammar = lang == MARKDOWN_INLINE;
+    const char *grammar = inline_grammar ? "markdown-inline" : langs[lang].grammar;
     char path[512], symbol[64];
     snprintf(path, sizeof path, "%s/libtree-sitter-%s.so", EDIT_GRAMMARS, grammar);
     snprintf(symbol, sizeof symbol, "tree_sitter_%s", grammar);
@@ -491,7 +495,7 @@ static const struct loaded *load(int lang)
     const TSLanguage *(*fn)(void) = dl ? (const TSLanguage *(*)(void))dlsym(dl, symbol) : NULL;
     if (!fn) { snprintf(l->why, sizeof l->why, "no grammar %.500s", path); return NULL; }
     l->language = fn();
-    const char *folder = lang == MARKDOWN_INLINE ? "markdown_inline" : grammar;
+    const char *folder = inline_grammar ? "markdown_inline" : grammar;
     if (load_query(l, l->language, folder, "highlights.scm") < 0) return NULL;
     uint32_t captures = ts_query_capture_count(l->query);
     l->style = calloc(captures ? captures : 1, sizeof *l->style);
@@ -511,7 +515,7 @@ static const struct loaded *load(int lang)
         }
         l->style[i] = best;
     }
-    if (lang != MARKDOWN_INLINE) {
+    if (!inline_grammar) {
         /* folds.scm, if there is one: without it (or with a stale one) the
          * grammar's node rules fold */
         struct loaded *f = calloc(1, sizeof *f);
@@ -523,15 +527,15 @@ static const struct loaded *load(int lang)
 
 struct syntax *syntax_new(int lang, char *why, size_t size)
 {
-    why[0] = '\0';
+    if (!why) size = 0;
+    base_copy_z(why, size, "");
     if (lang < 0 || lang >= NLANGS) return NULL;
     if (!load(lang)) { base_copy_z(why, size, loaded[lang].why); return NULL; }
     struct syntax *s = calloc(1, sizeof *s);
-    if (!s) { snprintf(why, size, "no memory"); return NULL; }
-    s->lang = lang; s->epoch = 1; s->dirty = 1;
+    if (!s) { base_copy_z(why, size, "no memory"); return NULL; }
+    s->lang = lang; s->epoch = 1; s->state = SYNTAX_DIRTY;
     s->parser = ts_parser_new();
-    s->scratch = malloc(4096);
-    if (!s->parser || !s->scratch || !ts_parser_set_language(s->parser, loaded[lang].language)) {
+    if (!s->parser || !ts_parser_set_language(s->parser, loaded[lang].language)) {
         snprintf(why, size, "the %s grammar does not fit this tree-sitter", langs[lang].name);
         syntax_free(s);
         return NULL;
@@ -549,17 +553,21 @@ void syntax_free(struct syntax *s)
     if (s->tree) ts_tree_delete(s->tree);
     if (s->parser) ts_parser_delete(s->parser);
     if (s->inline_parser) ts_parser_delete(s->inline_parser);
-    free(s->scratch); free(s->folds); free(s);
+    free(s->folds); free(s);
 }
 
-const char *syntax_off(const struct syntax *s) { return s && s->off ? s->off_why : NULL; }
+struct syntax_status syntax_status(const struct syntax *s)
+{
+    return s ? (struct syntax_status){ s->epoch, s->state == SYNTAX_DIRTY || s->state == SYNTAX_RESUME,
+                                      s->state == SYNTAX_OFF ? s->off_why : NULL } : (struct syntax_status){0};
+}
 
 void syntax_edit(struct syntax *s, const struct syntax_edit *edit)
 {
     if (!s) return;
     invalidate_folds(s);
-    s->dirty = 1;
-    if (s->partial) { ts_parser_reset(s->parser); s->partial = 0; }
+    if (s->state == SYNTAX_RESUME) ts_parser_reset(s->parser);
+    if (s->state != SYNTAX_OFF) s->state = SYNTAX_DIRTY;
     if (!s->tree) return;
     if (!edit) { ts_tree_delete(s->tree); s->tree = NULL; return; }
     if (edit->new_end > SYNTAX_LIMIT || edit->old_end > SYNTAX_LIMIT) return;
@@ -572,8 +580,6 @@ void syntax_edit(struct syntax *s, const struct syntax_edit *edit)
     ts_tree_edit(s->tree, &e);
 }
 
-int syntax_pending(const struct syntax *s) { return s && !s->off && s->dirty; }
-
 struct reading { struct syntax *s; const struct buffer *b; };
 
 /* The text for tree-sitter: up to the gap, or a copy across it where a
@@ -584,8 +590,8 @@ static const char *read_text(void *payload, uint32_t at, TSPoint point, uint32_t
     struct reading *r = payload;
     size_t len, total = buffer_length(r->b);
     const char *p = buffer_chunk(r->b, at, &len);
-    if (len < 4096 && at + len < total) {
-        len = total - at < 4096 ? total - at : 4096;
+    if (len < SYNTAX_SCRATCH && at + len < total) {
+        len = MIN(total - at, (size_t)SYNTAX_SCRATCH);
         buffer_copy(r->b, at, len, r->s->scratch);
         p = r->s->scratch;
     }
@@ -597,14 +603,13 @@ static bool parse_progress(TSParseState *state) { return base_monotonic() > *(do
 
 int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
 {
-    if (!s || s->off) return -1;
-    if (!s->dirty) return 1;
+    if (!s || s->state == SYNTAX_OFF) return -1;
+    if (s->state == SYNTAX_READY) return 1;
     if (buffer_length(b) > SYNTAX_LIMIT) {
-        s->off = 1;
         snprintf(s->off_why, sizeof s->off_why, "Highlighting is off: the file is larger than %u MiB.",
                  SYNTAX_LIMIT >> 20);
         syntax_edit(s, NULL);
-        s->dirty = 0;
+        s->state = SYNTAX_OFF;
         return -1;
     }
     struct reading r = { s, b };
@@ -614,12 +619,11 @@ int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
     double deadline = base_monotonic() + (budget_ms > 0 ? budget_ms / 1000.0 : 1e9);
     TSParseOptions options = { .payload = &deadline, .progress_callback = parse_progress };
     TSTree *tree = ts_parser_parse_with_options(s->parser, s->tree, input, options);
-    if (!tree) { s->partial = 1; return 0; }
-    s->partial = 0;
+    if (!tree) { s->state = SYNTAX_RESUME; return 0; }
     if (s->tree) ts_tree_delete(s->tree);
     s->tree = tree;
     invalidate_folds(s);
-    s->dirty = 0;
+    s->state = SYNTAX_READY;
     return 1;
 }
 
@@ -693,7 +697,7 @@ static int fold_order(const void *a, const void *b)
 size_t syntax_folds(struct syntax *s, struct buffer *b, const struct syntax_fold **out)
 {
     if (out) *out = NULL;
-    if (!s || s->dirty || s->off || !s->tree || !b) return 0;
+    if (!s || s->state != SYNTAX_READY || !s->tree || !b) return 0;
     if (!s->folds_ready) {
         struct folding f = { 0 };
         const struct loaded *q = loaded[s->lang].folds;
@@ -866,8 +870,9 @@ int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t
     for (size_t i = 0; i < to - from; i++) {
         if (colour) colour[i] = normal;
         if (styles) styles[i] = 0;
+        if (names) names[i] = "";
     }
-    if (!s || s->off || !s->tree || !buf) return 0;
+    if (!s || s->state == SYNTAX_OFF || !s->tree || !buf) return 0;
     paint_tree(&loaded[s->lang], s->tree, buf, from, to, from, to, colour, styles, names);
     if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
         TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
@@ -875,11 +880,4 @@ int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t
         ts_tree_cursor_delete(&walk);
     }
     return 1;
-}
-
-const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)
-{
-    const char *name = "";
-    syntax_paint(s, b, at, at + 1, NULL, NULL, &name);
-    return name;
 }

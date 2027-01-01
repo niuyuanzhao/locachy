@@ -206,9 +206,10 @@ def add_peer(name: str, scopes: Iterable[str] = DEFAULT_SCOPES, *, peer_id: str 
         locachy_config.write_json_atomic(target, record, mode=0o600, locked=False)
         host_cert_pem = Path(host["host_cert"]).read_text(encoding="utf-8")
 
+    syms = base64.b32encode(bytes.fromhex(psk_hex)).decode("ascii").rstrip("=")
     bundle: dict[str, Any] = {
         "version": 1, "host_id": host["host_id"], "host_cert_sha256": host["host_cert_sha256"],
-        "host_cert_pem": host_cert_pem, "extdisplay_code": _extdisplay_code(psk_hex),
+        "host_cert_pem": host_cert_pem, "extdisplay_code": "-".join(syms[i:i + 4] for i in range(0, len(syms), 4)),
         **{k: record[k] for k in ("peer_id", "name", "scopes", "extdisplay_identity", "extdisplay_psk_hex",
                                   "client_cert_sha256", "client_cert_pem")},
     }
@@ -248,11 +249,6 @@ def _mutate_peer(target: str, base: str | os.PathLike[str] | None, *,
 
 set_peer_scopes = lambda target, scopes, base=None: _mutate_peer(target, base, scopes=scopes)
 revoke_peer = lambda peer_id_or_name, base=None: _mutate_peer(peer_id_or_name, base)
-
-
-def _extdisplay_code(psk_hex):
-    syms = base64.b32encode(bytes.fromhex(psk_hex)).decode("ascii").rstrip("=")
-    return "-".join(syms[i:i + 4] for i in range(0, len(syms), 4))
 
 
 def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:

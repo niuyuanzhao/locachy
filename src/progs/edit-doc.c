@@ -18,44 +18,35 @@
 #include "base.h"
 #include "edit-doc.h"
 
-/* The kinds of item, for merging (Kate's editInsertText, editRemoveText,
- * editWrapLine, editUnWrapLine; text with line breaks in it is several). */
-enum { KIND_INSERT, KIND_REMOVE, KIND_WRAP, KIND_UNWRAP, KIND_MIXED };
+/* The low bit of a single edit denotes removal. Only one-line edits and
+ * single newlines can merge with another group of the same kind. */
+enum { KIND_INSERT, KIND_REMOVE, KIND_WRAP, KIND_UNWRAP, KIND_PASTE, KIND_CUT, KIND_BATCH, KIND_MIXED };
 
-/* KateUndoGroup::singleType: the kind of all items, or KIND_MIXED. */
-static int group_kind(const struct undo_group *g)
-{
-    int k = -1;
-    for (size_t i = 0; i < g->n; i++) {
-        const struct undo_item *it = &g->items[i];
-        int ki = KIND_MIXED;
-        if (it->type != UNDO_MANY) {
-            if (!memchr(it->text, '\n', it->len))
-                ki = it->type == UNDO_INSERT ? KIND_INSERT : KIND_REMOVE;
-            else if (it->len == 1)
-                ki = it->type == UNDO_INSERT ? KIND_WRAP : KIND_UNWRAP;
-        }
-        if (ki == KIND_MIXED || (k >= 0 && ki != k)) return KIND_MIXED;
-        k = ki;
-    }
-    return k < 0 ? KIND_MIXED : k;
-}
-
-static void free_item(struct undo_item *it)
-{
-    free(it->text);
-    for (size_t i = 0; it->r && i < it->n; i++) free((char *)it->r[i].text);
-    free(it->r);
-}
+struct undo_item {
+    int kind;
+    size_t at, len; /* for a batch, len is the number of replacements */
+    union { char *text; struct replacement *batch; };
+};
 
 static void free_group(struct undo_group *g)
 {
-    for (size_t i = 0; i < g->n; i++) free_item(&g->items[i]);
+    for (size_t i = 0; i < g->n; i++) {
+        struct undo_item *it = &g->items[i];
+        if (it->kind != KIND_BATCH) free(it->text);
+        else {
+            for (size_t j = 0; j < it->len; j++) free((char *)it->batch[j].text);
+            free(it->batch);
+        }
+    }
     free(g->items);
     memset(g, 0, sizeof *g);
 }
 
-int doc_init(struct doc *d) { memset(d, 0, sizeof *d); d->lang = d->watch = -1; return buffer_init(&d->buf); }
+int doc_init(struct doc *d)
+{
+    *d = (struct doc){.lang = -1, .watch = -1};
+    return buffer_set(&d->buf, NULL, 0, 0);
+}
 
 static void drop_redo(struct doc *d)
 {
@@ -67,7 +58,7 @@ static void drop_redo(struct doc *d)
 void doc_free(struct doc *d)
 {
     d->done = 0; drop_redo(d); free(d->groups);
-    if (d->open) { free_group(d->open); free(d->open); }
+    free_group(&d->pending);
     syntax_free(d->syntax); buffer_free(&d->buf); memset(d, 0, sizeof *d);
 }
 
@@ -77,13 +68,13 @@ int doc_set_text(struct doc *d, const char *text, size_t len, enum doc_text_owne
     size_t old = buffer_length(&d->buf);
     if (buffer_set(&d->buf, text, len, ownership == DOC_TEXT_TAKE) < 0) return -1;
     d->done = 0; drop_redo(d); d->saved = 0;
+    free_group(&d->pending); d->open = 0;
     syntax_edit(d->syntax, NULL);
     if (d->moved) d->moved(d, 0, old, len);
     return 0;
 }
 
 int doc_modified(const struct doc *d) { return d->saved != (long)d->done; }
-void doc_mark_saved(struct doc *d) { d->saved = (long)d->done; doc_safe_point(d); }
 
 void doc_detect_syntax(struct doc *d)
 {
@@ -93,82 +84,75 @@ void doc_detect_syntax(struct doc *d)
     if (lang >= 0) d->syntax = syntax_new(lang, d->syntax_why, sizeof d->syntax_why);
 }
 
-void doc_line_col(const struct doc *d, size_t at, size_t *line, size_t *col)
-{
-    *line = buffer_line_of(&d->buf, at);
-    *col = at - buffer_line_start(&d->buf, *line);
-}
-
 void doc_begin(struct doc *d, size_t cursor, size_t anchor)
 {
     if (d->open) return;
-    d->open = calloc(1, sizeof *d->open);
-    if (d->open) { d->open->cursor_before = cursor; d->open->anchor_before = anchor; }
+    d->open = 1;
+    d->pending.cursor_before = cursor; d->pending.anchor_before = anchor;
 }
 
-/* Kate's mergeUndoItems (typing on one line, and Backspace over it) and append. */
-static int add_item(struct undo_group *g, struct undo_item *it)
+/* The caller reserves space before touching the document. Coalesce adjacent
+ * typing and backspaces; on allocation failure the reserved slot suffices. */
+static void add_item(struct undo_group *g, struct undo_item it)
 {
-    if (g->n > 0) {
-        struct undo_item *base = &g->items[g->n - 1];
-        if (base->type == it->type && base->type != UNDO_MANY &&
-            !memchr(it->text, '\n', it->len) && !memchr(base->text, '\n', base->len)) {
-            if (base->type == UNDO_INSERT && base->at + base->len == it->at) {
-                char *t = realloc(base->text, base->len + it->len);
-                if (t) { memcpy(t + base->len, it->text, it->len); base->text = t; base->len += it->len; free_item(it); return 0; }
-            } else if (base->type == UNDO_REMOVE && base->at == it->at + it->len) {
-                char *t = malloc(base->len + it->len);
-                if (t) {
-                    memcpy(t, it->text, it->len); memcpy(t + it->len, base->text, base->len);
-                    free(base->text); base->text = t; base->at = it->at; base->len += it->len; free_item(it); return 0;
-                }
-            }
+    struct undo_item *last = g->n ? &g->items[g->n - 1] : NULL;
+    int prepend = it.kind == KIND_REMOVE;
+    if (last && it.kind <= KIND_REMOVE && last->kind == it.kind &&
+        (prepend ? it.at + it.len == last->at : last->at + last->len == it.at) &&
+        last->len <= SIZE_MAX - it.len) {
+        char *text = realloc(last->text, last->len + it.len);
+        if (text) {
+            if (prepend) { memmove(text + it.len, text, last->len); last->at = it.at; }
+            memcpy(text + (prepend ? 0 : last->len), it.text, it.len);
+            last->text = text; last->len += it.len;
+            free(it.text);
+            return;
         }
     }
-    if (!base_grow(&g->items, &g->size, g->n + 1, sizeof *g->items)) { free_item(it); return -1; }
-    g->items[g->n++] = *it;
-    return 0;
+    int kind = it.kind < KIND_PASTE ? it.kind : KIND_MIXED;
+    g->kind = !g->n || g->kind == kind ? kind : KIND_MIXED;
+    g->items[g->n++] = it;
 }
 
 void doc_end(struct doc *d, size_t cursor, size_t anchor)
 {
-    struct undo_group *g = d->open;
-    d->open = NULL;
-    if (!g) return;
+    if (!d->open) return;
+    d->open = 0;
+    struct undo_group *g = &d->pending;
+    if (!g->n) { free_group(g); return; }
     g->cursor_after = cursor; g->anchor_after = anchor;
-    if (g->n == 0) { free(g); return; }
     drop_redo(d);
-    struct undo_group *last = d->done > 0 ? &d->groups[d->done - 1] : NULL;
-    int k = last ? group_kind(last) : KIND_MIXED;
-    /* KateUndoGroup::merge: not past a safe point, and only one kind. */
-    if (last && !last->safe && k != KIND_MIXED && group_kind(g) == k) {
-        for (size_t i = 0; i < g->n; i++) add_item(last, &g->items[i]);
+    struct undo_group *last = d->done ? &d->groups[d->done - 1] : NULL;
+    /* If merging fails, the reserved group slot still preserves undo. */
+    if (last && !last->safe && g->kind != KIND_MIXED && last->kind == g->kind &&
+        base_grow(&last->items, &last->size, last->n + g->n, sizeof *last->items)) {
+        for (size_t i = 0; i < g->n; i++) add_item(last, g->items[i]);
         free(g->items);
-        last->cursor_after = cursor; last->anchor_after = anchor; last->safe |= g->safe;
-        free(g); return;
-    }
-    if (!base_grow(&d->groups, &d->size, d->count + 1, sizeof *d->groups)) { free_group(g); free(g); return; }
-    d->groups[d->count++] = *g; d->done = d->count; free(g);
+        last->cursor_after = cursor; last->anchor_after = anchor; last->safe = g->safe;
+    } else d->groups[d->done++] = *g;
+    d->count = d->done;
+    *g = (struct undo_group){0};
 }
 
 void doc_safe_point(struct doc *d)
 {
-    if (d->open) d->open->safe = 1;
+    if (d->open) d->pending.safe = 1;
     else if (d->done > 0) d->groups[d->done - 1].safe = 1;
 }
 
 /* The text changes, without undo. */
 static int splice(struct doc *d, size_t at, size_t removed, const char *text, size_t len)
 {
-    size_t line, col, old_line, old_col;
-    doc_line_col(d, at, &line, &col);
-    doc_line_col(d, at + removed, &old_line, &old_col);
-    if (buffer_splice(&d->buf, at, removed, text, len) < 0) return -1;
-    size_t new_line = line, new_col = col;
-    for (size_t i = 0; i < len; i++) {
-        if (text[i] == '\n') { new_line++; new_col = 0; } else new_col++;
+    struct syntax_edit edit = { .start = at, .old_end = at + removed, .new_end = at + len };
+    if (d->syntax) {
+        buffer_line_col(&d->buf, at, &edit.start_line, &edit.start_col);
+        buffer_line_col(&d->buf, at + removed, &edit.old_line, &edit.old_col);
     }
-    syntax_edit(d->syntax, &(struct syntax_edit){at, at + removed, at + len, line, col, old_line, old_col, new_line, new_col});
+    if (buffer_splice(&d->buf, at, removed, text, len) < 0) return -1;
+    if (d->syntax) {
+        buffer_line_col(&d->buf, at + len, &edit.new_line, &edit.new_col);
+        syntax_edit(d->syntax, &edit);
+    }
     if (d->moved) d->moved(d, at, removed, len);
     return 0;
 }
@@ -178,7 +162,7 @@ static int splice(struct doc *d, size_t at, size_t removed, const char *text, si
  * so that the same call undoes it. */
 static int raw_many(struct doc *d, struct replacement *r, size_t n, int owns_text)
 {
-    char **old = malloc((n ? n : 1) * sizeof *old);
+    char **old = reallocarray(NULL, n, sizeof *old);
     if (!old) return -1;
     size_t got = 0;
     while (got < n && (old[got] = buffer_dup(&d->buf, r[got].at, r[got].len)) != NULL) got++;
@@ -186,12 +170,13 @@ static int raw_many(struct doc *d, struct replacement *r, size_t n, int owns_tex
         while (got > 0) free(old[--got]);
         free(old); return -1;
     }
-    long shift = 0;
+    size_t from = 0, to = 0;
     for (size_t i = 0; i < n; i++) {
-        size_t new_at = (size_t)((long)r[i].at + shift), new_len = r[i].new_len, old_len = r[i].len;
-        shift += (long)new_len - (long)old_len;
+        to += r[i].at - from;
+        from = r[i].at + r[i].len;
         if (owns_text) free((char *)r[i].text);
-        r[i] = (struct replacement){ new_at, new_len, old[i], old_len };
+        r[i] = (struct replacement){ to, r[i].new_len, old[i], r[i].len };
+        to += r[i].len;
     }
     free(old);
     syntax_edit(d->syntax, NULL);
@@ -199,41 +184,54 @@ static int raw_many(struct doc *d, struct replacement *r, size_t n, int owns_tex
     return 0;
 }
 
+/* Reserve undo storage before touching text for either kind of edit. */
+static int record_edit(struct doc *d, struct replacement *r, size_t n, int batch)
+{
+    int alone = !d->open, rc = -1;
+    size_t before = r->at + (batch ? 0 : r->len), after = before;
+    if (alone) doc_begin(d, before, before);
+    struct undo_group *g = &d->pending;
+    if (!base_grow(&d->groups, &d->size, d->done + 1, sizeof *d->groups) ||
+        !base_grow(&g->items, &g->size, g->n + 1, sizeof *g->items)) goto done;
+    if (batch) {
+        struct replacement *copy = reallocarray(NULL, n, sizeof *copy);
+        if (!copy) goto done;
+        memcpy(copy, r, n * sizeof *copy);
+        if ((rc = raw_many(d, copy, n, 0)) < 0) free(copy);
+        else {
+            for (size_t i = 0; i < n; i++) { r[i].at = copy[i].at; r[i].len = copy[i].len; }
+            add_item(g, (struct undo_item){.kind = KIND_BATCH, .len = n, .batch = copy});
+            after = r[n - 1].at + r[n - 1].len;
+        }
+    } else {
+        size_t len = r->len ? r->len : r->new_len;
+        char *text = r->len ? buffer_dup(&d->buf, r->at, len) : malloc(len);
+        if (!text) goto done;
+        if (!r->len) memcpy(text, r->text, len);
+        int kind = (r->len != 0) + (memchr(text, '\n', len) ? (len == 1 ? KIND_WRAP : KIND_PASTE) : KIND_INSERT);
+        if ((rc = splice(d, r->at, r->len, r->len ? NULL : text, r->new_len)) < 0) free(text);
+        else {
+            add_item(g, (struct undo_item){.kind = kind, .at = r->at, .len = len, .text = text});
+            after = r->at + r->new_len;
+        }
+    }
+done:
+    if (alone) doc_end(d, after, after);
+    return rc;
+}
+
 int doc_edit(struct doc *d, size_t at, const char *text, size_t len)
 {
-    int insert = text != NULL, alone = !d->open;
-    if (!insert) {
-        size_t total = buffer_length(&d->buf);
-        if (at >= total) return 0;
-        if (len > total - at) len = total - at;
-    }
-    if (!len) return 0;
-    size_t before = insert ? at : at + len, after = insert ? at + len : at;
-    if (alone) doc_begin(d, before, before);
-    struct undo_item it = { insert ? UNDO_INSERT : UNDO_REMOVE, at, len,
-        insert ? malloc(len) : buffer_dup(&d->buf, at, len), NULL, 0 };
-    int ok = it.text && splice(d, at, insert ? 0 : len, text, insert ? len : 0) == 0;
-    if (ok && insert) memcpy(it.text, text, len);
-    if (d->open && it.text && (ok || !insert)) add_item(d->open, &it);
-    else free(it.text);
-    if (alone) { size_t cursor = !ok && insert ? at : after; doc_end(d, cursor, cursor); }
-    return ok ? 0 : -1;
+    size_t total = buffer_length(&d->buf);
+    if (at > total) at = total;
+    if (!text && len > total - at) len = total - at;
+    struct replacement r = {at, text ? 0 : len, text, text ? len : 0};
+    return len ? record_edit(d, &r, 1, 0) : 0;
 }
 
 int doc_replace_many(struct doc *d, struct replacement *r, size_t n)
 {
-    if (n == 0) return 0;
-    struct replacement *copy = reallocarray(NULL, n, sizeof *copy);
-    if (!copy) return -1;
-    memcpy(copy, r, n * sizeof *copy);
-    int alone = !d->open;
-    if (alone) doc_begin(d, r[0].at, r[0].at);
-    if (raw_many(d, copy, n, 0) < 0) { free(copy); if (alone) doc_end(d, r[0].at, r[0].at); return -1; }
-    for (size_t i = 0; i < n; i++) { r[i].at = copy[i].at; r[i].len = copy[i].len; }
-    struct undo_item it = { UNDO_MANY, 0, 0, NULL, copy, n };
-    if (d->open) add_item(d->open, &it); else free_item(&it);
-    if (alone) doc_end(d, r[n - 1].at + r[n - 1].len, r[n - 1].at + r[n - 1].len);
-    return 0;
+    return n ? record_edit(d, r, n, 1) : 0;
 }
 
 /* Undo (the group before done, its items last first, the cursor from before
@@ -246,9 +244,16 @@ int doc_history_step(struct doc *d, enum doc_history_direction direction, size_t
     struct undo_group *g = &d->groups[undo ? --d->done : d->done++];
     for (size_t i = 0; i < g->n; i++) {
         struct undo_item *it = &g->items[undo ? g->n - 1 - i : i];
-        if (it->type == UNDO_MANY) raw_many(d, it->r, it->n, 1);
-        else if ((it->type == UNDO_INSERT) == !undo) splice(d, it->at, 0, it->text, it->len);
-        else splice(d, it->at, it->len, NULL, 0);
+        int insert = (it->kind & 1) == undo;
+        int rc = it->kind == KIND_BATCH ? raw_many(d, it->batch, it->len, 1) :
+                 splice(d, it->at, insert ? 0 : it->len, insert ? it->text : NULL, insert ? it->len : 0);
+        if (rc < 0) {
+            d->done = undo ? d->done + 1 : d->done - 1;
+            /* If earlier items already changed text, this group no longer
+             * describes it; never mark this partial result as saved. */
+            if (i) { d->done = 0; drop_redo(d); d->saved = -1; }
+            return 0;
+        }
     }
     *cursor = undo ? g->cursor_before : g->cursor_after;
     *anchor = undo ? g->anchor_before : g->anchor_after;

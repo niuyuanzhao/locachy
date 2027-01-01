@@ -189,9 +189,7 @@ struct annotation {
 
 static struct wl_overlay_globals g;
 static struct wl_heads inventory;
-static struct wl_seat_devices seat_dev;
 static struct wl_cursor_state cursor;
-static struct wl_xkb_state xkb;
 
 #define OUTPUTS ((struct output *)g.outputs)
 static struct wl_toplevel_list windows;
@@ -866,25 +864,11 @@ static const struct hit *hud_hit(const struct output *o, int x, int y)
     return NULL;
 }
 
-static void cancel_stage(void)
-{
-    if (target.mode == MODE_UNDERCURSOR) set_target(MODE_REGION);
-    else if (active_tool != TOOL_NONE) active_tool = TOOL_NONE;
-    else if (target.has_rect || target.mode == MODE_FULLSCREEN) {
-        target.has_rect = 0;
-        set_target(MODE_REGION);
-    } else {
-        exit_code = 1;
-        finished = 1;
-    }
-    end_gesture(0);
-}
-
 /* Match HUD ids, shared list actions, or unmodified mode/tool shortcuts. */
 static void dispatch_action(int id, enum key_action action, int shortcut)
 {
     int hud = id > 0, count = sizeof commands / sizeof *commands;
-    if (!hud) {
+    if (id < 0) {
         for (id = 0; id < count; id++) {
             const struct shot_command *c = &commands[id];
             if ((action && (action == c->action || action == c->alternate)) || (shortcut && shortcut == c->key)) break;
@@ -907,11 +891,17 @@ static void dispatch_action(int id, enum key_action action, int shortcut)
         free(a->pts);
         if (gesture.kind == DRAG_ANNO) end_gesture(0);
         else wl_layer_dirty_all(g.outputs);
-    } else if (id == HIT_CANCEL) {
-        exit_code = 1;
-        finished = 1;
-    } else if (id == HIT_ESCAPE) {
-        cancel_stage();
+    } else if (id == HIT_CANCEL || id == HIT_ESCAPE) {
+        if (id == HIT_CANCEL) exit_code = finished = 1;
+        else {
+            if (target.mode == MODE_UNDERCURSOR) set_target(MODE_REGION);
+            else if (active_tool != TOOL_NONE) active_tool = TOOL_NONE;
+            else if (target.has_rect || target.mode == MODE_FULLSCREEN) {
+                target.has_rect = 0;
+                set_target(MODE_REGION);
+            } else exit_code = finished = 1;
+            end_gesture(0);
+        }
     }
 }
 
@@ -1031,6 +1021,7 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
             p->lo.dirty = 1;
         }
     }
+    int inside_output = o && lp->x >= 0 && lp->y >= 0 && lp->x < o->lo.w && lp->y < o->lo.h;
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
         if (button == BTN_LEFT && gesture.kind == DRAG_HUD) {
             if (lp->touch_active) return;
@@ -1038,13 +1029,12 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
             end_gesture(0);
             if (id) dispatch_action(id, ACT_NONE, 0);
         } else if (button == BTN_LEFT && gesture.kind != DRAG_NONE) {
-            end_gesture(gesture.kind == DRAG_MOVE && !gesture.moved && o && o == target.out &&
-                        lp->x >= 0 && lp->y >= 0 && lp->x < o->lo.w && lp->y < o->lo.h);
+            end_gesture(gesture.kind == DRAG_MOVE && !gesture.moved && inside_output && o == target.out);
             gesture.click.ms = time;
         }
         return;
     }
-    if (finished || !o || gesture.kind != DRAG_NONE || lp->x < 0 || lp->y < 0 || lp->x >= o->lo.w || lp->y >= o->lo.h) return;
+    if (finished || !inside_output || gesture.kind != DRAG_NONE) return;
     wl_layer_keyboard_to(g.outputs, &o->lo);
     uint32_t s120 = wl_layer_scale(&o->lo);
     double sc = s120 / 120.0;
@@ -1065,7 +1055,7 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
         return;
     }
     if (button == BTN_RIGHT) {
-        cancel_stage();
+        dispatch_action(HIT_ESCAPE, ACT_NONE, 0);
         return;
     }
     if (button != BTN_LEFT) return;
@@ -1163,10 +1153,8 @@ static void kb_key(uint32_t sym, int mods, const char *utf8)
     if (key == K_INS || (key == 27 && sym < 0x80)) return; /* no Insert or Ctrl+[ binding */
     int shortcut = mods & (KEYS_CTRL | KEYS_ALT | KEYS_META) ? 0 : key;
     if (shortcut >= 'A' && shortcut <= 'Z') shortcut += 'a' - 'A';
-    dispatch_action(0, key_list_action(key, mods), shortcut);
+    dispatch_action(-1, key_list_action(key, mods), shortcut);
 }
-
-static struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key };
 
 /* Registry & main loop */
 
@@ -1178,11 +1166,8 @@ static int shot_global(struct wl_registry *r, uint32_t name, const char *iface, 
 static int shot_ready(struct wl_overlay_globals *globals, void *arg)
 {
     (void)globals; (void)arg;
-    if (request.background) {
-        char path[PATH_MAX];
-        return export_shot(request.copy_image && !request.output ? FINISH_COPY : FINISH_SAVE, path, sizeof path) < 0;
-    }
-    return 0;
+    char path[PATH_MAX];
+    return export_shot(request.copy_image && !request.output ? FINISH_COPY : FINISH_SAVE, path, sizeof path) < 0;
 }
 
 static void shot_cleanup(struct wl_overlay_globals *globals, void *arg)
@@ -1261,25 +1246,27 @@ int main(int argc, char **argv)
     }
     if (!request.background) target.mode = request.mode;
 
-    xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct wl_xkb_state xkb = { .ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS) };
+    struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key };
+    struct wl_seat_devices seat_dev = { .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
+        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd,
+        .touch_listener = &wl_layer_touch_listener, .on_touch_lost = touch_lost };
     g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .global = shot_global,
                                      .configured = configured, .finished = &finished };
     windows.ops = &win_ops;
-    seat_dev = (struct wl_seat_devices){ .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
-        .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd,
-        .touch_listener = &wl_layer_touch_listener, .on_touch_lost = touch_lost };
     const struct wl_overlay_spec spec = {
         .name = "locachy-shot", .required = WL_OVERLAY_COMPOSITOR | WL_OVERLAY_SHM | WL_OVERLAY_COPIER | WL_OVERLAY_OUTPUTS,
         .optional = WL_OVERLAY_WINDOWS | WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES |
             WL_OVERLAY_OUTPUT_SOURCES | WL_OVERLAY_SCALE | WL_OVERLAY_VIEWPORTER,
         .flags = WL_OVERLAY_STOP_SIGNALS | (request.background ? WL_OVERLAY_CAPTURE_ONLY : WL_OVERLAY_THEME),
         .capture_ms = 600, .capture = &capture_ops, .output_size = sizeof(struct output), .output_version = 4,
-        .pointer = &ptr, .ready = shot_ready, .focus = focused_output,
+        .pointer = &ptr, .ready = request.background ? shot_ready : NULL, .focus = focused_output,
         .draw = draw, .cleanup = shot_cleanup,
 #ifdef SHOT_TEST
         .tick = shot_test_tick, .events = shot_test_events,
 #endif
     };
     int r = wl_overlay_run(&g, &spec, NULL);
+    g.seat_devices = NULL;
     return r < 0 ? 1 : r ? r : exit_code;
 }

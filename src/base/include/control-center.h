@@ -163,7 +163,6 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host);
  * turns the screen now. toggle turns it the other way first (0 if that write
  * fails): on in tablet mode writes "tablet", elsewhere "on"; off writes "off". */
 int cc_rotation(int tablet_on, int *on, int toggle);
-int cc_slider_pct(int px, int x0, int x1);
 void cc_layout_size(const struct cc_state *cc, uint32_t s120, int max_w_px, int max_h_px,
                     int *out_w_px, int *out_h_px);
 /* Paint panel at buffer offset (ox, oy) sized (panel_w, panel_h). Pass px=NULL to

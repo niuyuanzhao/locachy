@@ -117,8 +117,8 @@ def parse_repo_info(output):
 
 def repo_info(name, options=(), *, check=False, timeout=None):
     """Read pacman's sync metadata of name: its first record's fields ({} when there is none), None on a failure."""
-    kwargs = {"timeout": timeout} if timeout is not None else {}
-    p = lsys.run_english(["pacman", "-Si", *options, "--", name], **kwargs)
+    p = lsys.run_english(["pacman", "-Si", *options, "--", name],
+                         **({"timeout": timeout} if timeout is not None else {}))
     if check:
         p.check_returncode()
     return None if p.returncode else next(iter(parse_repo_info(p.stdout)), {})
@@ -267,9 +267,10 @@ def place_db_with_sig(source_db, target_db):
         place_file(sig_src, sig_dst)
 
 
-def _published_mismatch_for(sync, repos, record_path=RECORD):
+def check(sync, repos, path=RECORD):
+    """Why the published database set differs, based on an explicit repository list."""
     try:
-        data = locachy_config.read_json(record_path, locachy_config.RAISE_IF_MISSING)
+        data = locachy_config.read_json(path, locachy_config.RAISE_IF_MISSING)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
@@ -286,14 +287,9 @@ def published_mismatch(sync, config, record_path=RECORD):
     published (or nothing is recorded yet), else what differs. Fails closed if
     the check errors."""
     try:
-        return _published_mismatch_for(sync, repositories(config), record_path)
+        return check(sync, repositories(config), record_path)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return f"the published repository databases cannot be checked ({e})"
-
-
-def check(sync, repos, path=RECORD):
-    """Compatibility wrapper for earlier callers passing an explicit repo list."""
-    return _published_mismatch_for(sync, repos, path)
 
 
 def entries(db, tree):

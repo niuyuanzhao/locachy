@@ -51,7 +51,6 @@ WL_BACKEND_WEAK int wl_backend_window(void); /* the window is configured */
 #ifndef WL_BACKEND_IMPLEMENTATION
 static inline int wl_backend_active(void) { return wl_backend_window && wl_backend_window(); }
 #endif
-WL_BACKEND_WEAK void wl_backend_close(void);
 /* Show the picture (w x h, XRGB), changed in [x0, x1) x [y0, y1): 0 shown,
  * 1 held back until the compositor finishes the frame it shows (frame()),
  * -1 failed. The first picture shown tells the launcher the window is ready. */

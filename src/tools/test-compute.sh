@@ -2841,6 +2841,20 @@ if shutil.which("qemu-img"):
                        "--net", "none", "--volume", "vol-shared", "--volume", "vol-compute:cstore:ro")
     check("vm-volume: vm create accepts shared and compute volumes as virtiofs shares",
           r_vv.returncode == 0, r_vv.stdout + r_vv.stderr)
+    share_link = OUT / "share-link"
+    share_link.symlink_to(data_dir)
+    try:
+        linked = lc._vm_resolve_shares({"name": "l", "shares": [{"host": str(share_link), "tag": "src", "mode": "ro"}]})
+    except lc.ComputeError as exc:
+        linked = str(exc)
+    check("vm-share: a linked directory is shared at its real path, new and stored alike",
+          linked == [{"host": str(Path(data_dir).resolve()), "tag": "src", "mode": "ro"}], str(linked))
+    try:
+        damaged = str(lc._vm_resolve_shares({"name": "l", "shares": [{"host": "relative", "tag": "no good", "mode": "rx"}]}))
+    except lc.ComputeError as exc:
+        damaged = str(exc)
+    check("vm-share: a damaged vm.json entry is named with everything it needs and what to do",
+          all(part in damaged for part in ("compute VM l: share 0", "'host'", "'tag'", "'mode'", "vm remove l")), damaged)
     r_vc = run_vol_cli("vm", "cmd", "volvm", "--display", "gtk", "--qmp-sock", str(RUN / "volvm-qmp.sock"), "--json")
     vargv = json.loads(r_vc.stdout) if r_vc.returncode == 0 else []
     vargv_s = " ".join(vargv)
@@ -4091,17 +4105,17 @@ int main(void)
     {
         struct compute_cat_ctx cx;
         memset(&cx, 0, sizeof cx);
-        cx.level = 1;
+        cx.page = CATALOG_DISTRIBUTIONS;
         compute_cat_rows(&cx);
         assert(cx.nos == 2 && cx.os_count[0] == 2 && cx.os_count[1] == 2 &&
                strcmp(compute_catalog[cx.os_first[1]].os, "Alpine") == 0);
         /* Level 1 filters os rows by name; the action rows stay. */
         assert(compute_cat_match(1, "alp", &cx) && !compute_cat_match(0, "alp", &cx) &&
                compute_cat_match(cx.nos + CAT_LOCAL, "alp", &cx));
-        cx.level = 2;
+        cx.page = CATALOG_RELEASES;
         snprintf(cx.open_os, sizeof cx.open_os, "Alpine");
         compute_cat_rows(&cx);
-        assert(cx.nrows == 2 && cx.rows[0] == 2 && cx.rows[1] == 3);
+        assert(cx.pick.count == 2 && cx.rows[0] == 2 && cx.rows[1] == 3);
         assert(compute_cat_match(1, "3.23", &cx) && !compute_cat_match(0, "3.23", &cx));
     }
 

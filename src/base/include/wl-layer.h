@@ -183,9 +183,6 @@ void wl_layer_dirty_all(struct wl_layer_output *first);
  * the others'; each drawn again (the change is committed with it). */
 void wl_layer_keyboard_to(struct wl_layer_output *first, struct wl_layer_output *target);
 
-/* The screen whose surface s is, or NULL. */
-struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const struct wl_surface *s);
-
 uint32_t wl_layer_scale(const struct wl_layer_output *o);
 
 /* Listener data for shared pointer and single-touch coordinates and focus.

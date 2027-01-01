@@ -60,20 +60,13 @@ def read_applied_state():
 
 def write_applied_state(module, package, unload_error="", unloaded_module=""):
     sp = lsys.env_path("LOCACHY_GPU_POWER_STATE", root_path() / STATE_REL)
-    if not module and not unloaded_module and not unload_error:
-        if sp.parent.is_dir():
-            locachy_config.remove(os.path.abspath(sp))
-        return
     record = {"module": module, "package": package}
     record.update((key, value) for key, value in (("unload_error", unload_error), ("unloaded_module", unloaded_module)) if value)
-    locachy_config.write_json_atomic(sp, record, mode=0o644)
-    if sp.is_file():
-        os.chmod(sp, 0o644)
+    payload = locachy_config.json_bytes(record).decode("utf-8") if module or unloaded_module or unload_error else None
+    locachy_config.write_dropin(sp, payload, mode=0o644)
 
 
-def load_driver():
-    root = root_path()
-    rc = lsys.read_rc_layered(root=root)
+def load_driver(root, rc):
     method = rc.get("gpu_power_method", "")
     if not method:
         return None
@@ -122,27 +115,26 @@ def load_driver():
     return prof
 
 
-def resolve_effective_mode(prof, mode):
-    names = [m["name"] for m in prof["modes"]]
-    if mode != "auto":
-        if mode not in names:
-            raise RuntimeError(f"gpu_power_mode {mode!r} is not offered by this machine (offered: auto {' '.join(names)})")
-        return mode
-    pp = lsys.read_rc_layered("power_profile", root=root_path()) or "auto"
-    if pp in PROFILE_KEYS and (target := prof["auto"].get(pp)):
-        return target
-    ps_dir = lsys.env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
-    mains = [lsys.read_text_or(entry / "online") for entry in (ps_dir.iterdir() if ps_dir.is_dir() else ())
-             if lsys.read_text_or(entry / "type") == "Mains"]
-    return prof["auto"]["ac" if "1" in mains or not mains else "battery"]
+def resolve_effective_mode(prof, mode, power_profile):
+    if mode == "auto":
+        if power_profile in PROFILE_KEYS and (target := prof["auto"].get(power_profile)):
+            mode = target
+        else:
+            ps_dir = lsys.env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
+            mains = [lsys.read_text_or(entry / "online") for entry in (ps_dir.iterdir() if ps_dir.is_dir() else ())
+                     if lsys.read_text_or(entry / "type") == "Mains"]
+            mode = prof["auto"]["ac" if "1" in mains or not mains else "battery"]
+    for row in prof["modes"]:
+        if row["name"] == mode:
+            return mode, row["params"]
+    names = " ".join(m["name"] for m in prof["modes"])
+    raise RuntimeError(f"gpu_power_mode {mode!r} is not offered by this machine (offered: auto {names})")
 
 
 def sync_nvidia_powerd_service(enable):
     root = root_path()
     available = (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file()
-    rc = root / "etc/locachy/rc.conf"
-    rc.parent.mkdir(parents=True, exist_ok=True)
-    locachy_config.update(rc.absolute(), {"nvidia_powerd": "1" if enable else "0",
+    locachy_config.update((root / "etc/locachy/rc.conf").absolute(), {"nvidia_powerd": "1" if enable else "0",
         "service_nvidia_powerd": NVIDIA_POWERD_BIN if enable and available else None})
     if os.environ.get("LOCACHY_GPU_POWER_NO_SIGNAL") != "1" and os.geteuid() == 0:
         with suppress(OSError):
@@ -186,14 +178,13 @@ def cmd_apply(args):
     if args.mode is not None and args.mode != "auto" and not MODE_RE.fullmatch(args.mode):
         raise RuntimeError(f"{args.mode!r} is not a mode name")
     root = root_path()
-    prof = load_driver()
-    prev = read_applied_state()
     rc = lsys.read_rc_layered(root=root)
+    prof = load_driver(root, rc)
+    prev = read_applied_state()
     want_powerd = rc.get("nvidia_powerd") == "1"
     if prof is not None:
         mode = args.mode or rc.get("gpu_power_mode") or "auto"
-        eff = resolve_effective_mode(prof, mode)
-        params = next(m["params"] for m in prof["modes"] if m["name"] == eff)
+        eff, params = resolve_effective_mode(prof, mode, rc.get("power_profile"))
         if args.mode:
             lsys.write_rc_key("gpu_power_mode", mode, root=root)
     elif args.mode is not None:
@@ -242,37 +233,30 @@ def cmd_remove(_args):
     return 0
 
 
-def cmd_nvidia_powerd(args):
-    available = sync_nvidia_powerd_service(args.state == "on")
-    print("locachy-gpu-power: nvidia_powerd=1 saved, but /usr/bin/nvidia-powerd is not installed"
-          if args.state == "on" and not available else f"locachy-gpu-power: nvidia_powerd={args.state}", flush=True)
-    return 0
-
-
 def cmd_status(args):
     sys_module = lsys.env_path(*SYS_MODULE)
     root = root_path()
+    rc = lsys.read_rc_layered(root=root)
     data = {
-        "method": lsys.read_rc_layered("gpu_power_method", root=root) or "none",
+        "method": rc.get("gpu_power_method") or "none",
         "driver": "", "module": "", "modes": [],
-        "mode": lsys.read_rc_layered("gpu_power_mode", root=root) or "auto",
+        "mode": rc.get("gpu_power_mode") or "auto",
         "effective_mode": "", "params": "",
         "module_loaded": False, "modprobe_configured": False,
         "applied_module": "", "applied_package": "", "applied_module_loaded": False,
         "unloaded_module": "", "stale_module": "", "unload_error": "", "error": "",
-        "nvidia_powerd": lsys.read_rc_layered("nvidia_powerd", root=root) == "1",
+        "nvidia_powerd": rc.get("nvidia_powerd") == "1",
         "nvidia_powerd_service": bool(locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("service_nvidia_powerd")),
         "nvidia_powerd_available": (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file(),
     }
     errors = []
     try:
-        prof = load_driver()
+        prof = load_driver(root, rc)
         if prof is not None:
             data.update(driver=prof["driver"], module=prof["module"], modes=prof["modes"],
                         module_loaded=(sys_module / prof["module"].replace("-", "_")).is_dir(),
                         modprobe_configured=(root / "etc/modprobe.d" / f"50-locachy-{prof['package']}.conf").is_file())
-            eff = resolve_effective_mode(prof, data["mode"])
-            data.update(effective_mode=eff, params=next(m["params"] for m in prof["modes"] if m["name"] == eff))
+            data["effective_mode"], data["params"] = resolve_effective_mode(prof, data["mode"], rc.get("power_profile"))
     except (OSError, RuntimeError) as exc:
         errors.append(str(exc))
     try:
@@ -312,7 +296,12 @@ COMMANDS = {
     "status": {"func": cmd_status, "json": True, "help": "show machine GPU power mode and nvidia-powerd status"},
     "apply": {"func": cmd_apply, "args": (("mode", {"nargs": "?"}),),
               "help": "apply machine GPU power mode (auto or one the machine profile offers)"},
-    "nvidia-powerd": {"func": cmd_nvidia_powerd, "args": (("state", {"choices": ("on", "off")}),),
+    "nvidia-powerd": {"func": lambda args: (
+                          print("locachy-gpu-power: nvidia_powerd=1 saved, but /usr/bin/nvidia-powerd is not installed"
+                                if args.state == "on" and not sync_nvidia_powerd_service(True)
+                                else f"locachy-gpu-power: nvidia_powerd={args.state}", flush=True)
+                          if args.state == "on" else (sync_nvidia_powerd_service(False), print("locachy-gpu-power: nvidia_powerd=off", flush=True))
+                      ) and 0 or 0, "args": (("state", {"choices": ("on", "off")}),),
                       "help": "enable or disable nvidia-powerd service"},
     "remove": {"func": cmd_remove, "help": "remove the GPU power driver's DKMS and drop-ins, disable nvidia-powerd"},
 }

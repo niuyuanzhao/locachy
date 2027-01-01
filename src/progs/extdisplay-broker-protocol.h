@@ -56,8 +56,6 @@
 #define EXTDISPLAY_BROKER_SLOTS 16
 #define EXTDISPLAY_BROKER_LAN_MAX 4
 
-enum extdisplay_channel { CH_DISPLAY, CH_VIEW, CH_UPDATE, CH_COUNT };
-
 /* Decimal identifier followed by an optional space and argument. */
 static inline int lobby_id(const char *text, const char **arg)
 {
@@ -68,7 +66,6 @@ static inline int lobby_id(const char *text, const char **arg)
     *arg = *end ? end + 1 : NULL;
     return (int)id;
 }
-
 
 /* A refusal is "error TEXT". Its class comes first: a refusal the frontend
  * may retry on its own (a lease still settling, a link not ready yet) is
@@ -84,20 +81,13 @@ static inline int lobby_id(const char *text, const char **arg)
 #define EXTDISPLAY_DISCOVERY_PORT 5353
 #define EXTDISPLAY_DISCOVERY_INSTANCE_BYTES 8
 
-/* TLS 1.2 only: forward-secret PSK, no certificates or resumption. */
-#define EXTDISPLAY_BROKER_ALPN "locachy-extdisplay-v2"
-#define EXTDISPLAY_BROKER_CIPHER "ECDHE-PSK-CHACHA20-POLY1305"
-#define EXTDISPLAY_BROKER_CIPHER_ID 0xCCAC
-#define EXTDISPLAY_BROKER_GROUPS "X25519:P-256"
 #define EXTDISPLAY_BROKER_SESSION_IDENTITY "locachy-session"
-#define EXTDISPLAY_BROKER_IDENTITY_LABEL "locachy-extdisplay-identity"
 /* The first character of a paired identity is what its connection is for: to
  * show the host's picture here, or to view this computer's screen. The receiver
  * knows it from the handshake, before it does anything with the connection. */
 #define EXTDISPLAY_BROKER_IDENTITY_DISPLAY 'p'
 #define EXTDISPLAY_BROKER_IDENTITY_VIEW 'v'
 #define EXTDISPLAY_BROKER_IDENTITY_UPDATE 'u'
-#define EXTDISPLAY_BROKER_TAG_LABEL "locachy-extdisplay-tag"
 #define EXTDISPLAY_BROKER_NONCE_BYTES 16
 #define EXTDISPLAY_BROKER_IDENTITY_LEN 65 /* p, v or u + 32 nonce hex + 32 HMAC hex */
 #define EXTDISPLAY_BROKER_TAG_HEX_LEN 16
@@ -113,32 +103,17 @@ static inline int lobby_id(const char *text, const char **arg)
 #define EXTDISPLAY_DISCOVERY_DOES_BOTH "ds"
 #define EXTDISPLAY_DISCOVERY_DOES_NOW "sn"
 #define EXTDISPLAY_DISCOVERY_DOES "dsnu"
-#define EXTDISPLAY_DISCOVERY_DOES_UPDATE "u"
 #define EXTDISPLAY_DISCOVERY_TAGS_PER_KEY 15
-#define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 
 /* The pairing secret: 16 random bytes as RFC 4648 base32, 26 symbols (the
  * last carries 3 bits and two zero bits), uppercase, in groups of 4. */
 #define EXTDISPLAY_BROKER_KEY_BYTES 16
-#define EXTDISPLAY_BROKER_CODE_SYMBOLS 26
 #define EXTDISPLAY_BROKER_CODE_GROUP 4
 #define EXTDISPLAY_BROKER_CODE_TEXT 33 /* 26 symbols, 6 '-', NUL */
 
 /* Long-term paired peers loaded from /etc/locachy/peers/peers/ JSON files. */
 #define EXTDISPLAY_BROKER_MAX_PEERS 32
 #define EXTDISPLAY_BROKER_HOST_NAME 65 /* a paired host's name: 1..64 printable ASCII + NUL */
-
-/* Idle timeout: from listener start, or the last authenticated slot leaving. */
-#ifdef EXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS
-#define EXTDISPLAY_BROKER_ATTEMPT_SECONDS EXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS
-#else
-#define EXTDISPLAY_BROKER_ATTEMPT_SECONDS 300
-#endif
-/* One accepted connection must finish its handshake within this. */
-#define EXTDISPLAY_BROKER_HANDSHAKE_SECONDS 20
-
-/* Pump buffers, per direction. */
-#define EXTDISPLAY_BROKER_PUMP_BUFFER (64 * 1024)
 
 /* Encode/decode the advertised code; 0 on success (decode leaves key unchanged on failure). */
 int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES], char *text, size_t size);
@@ -166,11 +141,6 @@ int extdisplay_broker_identity(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYT
 int extdisplay_broker_tag(const unsigned char psk[EXTDISPLAY_BROKER_KEY_BYTES],
                           const unsigned char nonce[EXTDISPLAY_BROKER_NONCE_BYTES],
                           unsigned char out[EXTDISPLAY_BROKER_TAG_BYTES]);
-/* Return the matching peer index, SESSION for the enabled session key, or
- * NO_MATCH. A well-formed paired identity is compared against every peer; its
- * kind goes to *kind, which is 0 for any other. */
-int extdisplay_broker_match_identity(const struct extdisplay_broker_key *key, const char *identity, char *kind);
-
 /* Library setup without the system openssl.cnf. */
 int extdisplay_broker_tls_init(void);
 /* Pass exactly one of key (server, must outlive the context) or callback (client). */

@@ -1147,11 +1147,11 @@ int main(void)
 
     {
         struct compute_mgr_ctx mctx;
-        compute_mgr_update_info(&mctx);
+        compute_mgr_rebuild(&mctx);
         assert(strstr(mctx.info[1], "Podman store: nosuid") && strstr(mctx.info[1], "[MOUNTED]"));
         compute_parse_status_tsv("meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\n"
                                  "meta\tstorage_nosuid\t0\nmeta\tstorage_error\tnosuid check failed\n");
-        compute_mgr_update_info(&mctx);
+        compute_mgr_rebuild(&mctx);
         assert(strstr(mctx.info[1], "Podman store: status unavailable") && !strstr(mctx.info[1], "Podman store: ready"));
         setting_render(SR_COMPUTE_STORAGE, line, sizeof line);
         assert(strstr(line, "Podman store: status unavailable") && !strstr(line, "Podman store nosuid"));
@@ -1835,6 +1835,13 @@ int main(void)
      * Derive the expected memory preset after K_RIGHT from the host table so the
      * test never assumes host RAM >= 8 GiB. */
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0}";
+    /* Without the file the form starts from network on: switching it off is written, never dropped. */
+    static const int network_off[] = { K_DOWN, K_DOWN, K_DOWN, K_RIGHT, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n' };
+    nfake_keys = fake_key_pos = 0;
+    for (size_t i = 0; i < sizeof network_off / sizeof *network_off; i++) fake_keys[nfake_keys++] = network_off[i];
+    vm_app_action_row(VM_APP_MAINTENANCE, 'e');
+    assert(base_read_text(wm_conf, wm_text, sizeof wm_text) > 0 && strstr(wm_text, "network=\"0\""));
+    assert(unlink(wm_conf) == 0);
     int wm_presets[MAX_DYN_PRESETS];
     int nwm = compute_host_presets(PRESET_VM_MEM, wm_presets, MAX_DYN_PRESETS);
     assert(nwm >= 1);
@@ -2038,7 +2045,7 @@ int main(void)
     assert(strstr(line, "NVIDIA GPU unlock") && strstr(line, "not installed"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    gpu_unlock_row(0);
+    gpu_unlock_row(0, '\n');
     assert(gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-install all"));
     fake_gpu_unlock_installed = 1;
     assert(rc_set("gpu_unlock_targets", "all") == 0);
@@ -2050,7 +2057,7 @@ int main(void)
     /* Toggle off once installed. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    gpu_unlock_row(0);
+    gpu_unlock_row(0, '\n');
     assert(gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-set off"));
     assert(rc_set("gpu_unlock_targets", NULL) == 0);
     jobs_double_ended = 1;
@@ -2064,10 +2071,10 @@ int main(void)
     assert(strstr(line, "ON: 0000:01:00.0"));
     /* Double-Delete confirmation before gpu-unlock-remove. */
     jobs_double_last[0] = '\0';
-    gpu_unlock_row(1);
+    gpu_unlock_row(0, K_DEL);
     assert(settings_repeat.action == REP_GPU_UNLOCK_REMOVE && gpu_unlock_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
-    gpu_unlock_row(1);
+    gpu_unlock_row(0, K_DEL);
     assert(settings_repeat.action == 0 && gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-remove"));
     fake_gpu_unlock_installed = 0;
     jobs_double_ended = 1;

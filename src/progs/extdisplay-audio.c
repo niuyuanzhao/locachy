@@ -222,23 +222,15 @@ int extdisplay_audio_fd(struct extdisplay_audio *a)
     return audio_poll_fd(&a->st);
 }
 
-/* With only: the default output is this one's. default.audio.sink is where
- * WirePlumber says which it chose; a person's choice is another key
- * (default.configured.audio.sink), and only that one is stored
- * (default-nodes/state-default-nodes.lua). WirePlumber chooses again when an
- * output comes, goes or is chosen; it is told again then. */
-static void keep_output(struct extdisplay_audio *a)
-{
-    if (a->only && strcmp(a->st.def_audio_sink, NODE) != 0 && audio_find_by_ref(&a->st, NODE, AUDIO_NODE_SINK))
-        (void)audio_set_current_sink(&a->st, NODE); /* no metadata yet: it comes with an event */
-}
-
 ssize_t extdisplay_audio_take(struct extdisplay_audio *a, unsigned char *out, size_t size)
 {
     if (size < EXTDISPLAY_AUDIO_MAX) { errno = EINVAL; return -1; }
     size_t n = a->ended ? 0 : sound_take(&a->sound, out);
     if (n) return (ssize_t)n; /* the event that told of it is still there for the next */
-    while (audio_iterate(&a->st)) keep_output(a);
+    /* With only: keep this node as WirePlumber's non-persistent default output. */
+    while (audio_iterate(&a->st))
+        if (a->only && strcmp(a->st.def_audio_sink, NODE) != 0 && audio_find_by_ref(&a->st, NODE, AUDIO_NODE_SINK))
+            (void)audio_set_current_sink(&a->st, NODE);
     if (a->ended || !a->st.connected) {
         a->ended = 1;
         fprintf(stderr, TAG "it has ended: %s\n", a->st.conn_err[0] ? a->st.conn_err : "PipeWire removed its node");

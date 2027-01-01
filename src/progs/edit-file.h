@@ -39,9 +39,6 @@ struct edit_file_image {
  * encoding selects automatic detection. Returns 0 with malloc'd text or an errno. */
 int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out);
 
-/* The file system calls that follow are the user's (on), or root's again. */
-int file_as_user(int on);
-
 /* Read path as the user with the same encoding/line policy as file_load_fd.
  * A missing path is an empty new file (st_ino == 0). */
 int file_load(const char *path, int encoding, size_t line_limit, struct edit_file_image *out);
@@ -56,12 +53,9 @@ int file_load(const char *path, int encoding, size_t line_limit, struct edit_fil
 int file_save(const char *path, const char *text, size_t len, const struct file_format *format, int must_be_new,
               struct stat *st, char *final, size_t final_size, uint8_t digest[DIGEST_SIZE]);
 
-/* The checksum of len bytes at data (GLib's SHA-1 over git's blob header and
- * the bytes): the one implementation for files, buffers and snapshots. */
-void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]);
-/* The checksum of the file's bytes as the user reads them now: 0, or an
- * errno. */
-int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]);
+/* Git blob SHA-1 digest of len bytes at data (path == NULL) or of path's
+ * bytes read as the user (path != NULL). Returns 0 or an errno. */
+int file_blob_digest(const void *data, size_t len, const char *path, uint8_t out[DIGEST_SIZE]);
 
 /* The path a link chain ends at, as QSaveFile follows it (up to 128 links;
  * the target need not exist). */

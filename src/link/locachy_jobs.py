@@ -22,21 +22,6 @@ CONTROL = "/run/locachy/jobs/control"
 CGROUP = "/sys/fs/cgroup/locachy-jobs"
 
 
-def job_members(job):
-    """The members of a job's cgroup. Under `ip netns exec` (pacman runs in
-    locachy-net, so the hooks it runs do too: the guard, the rebuild hook) /sys
-    is a fresh sysfs of that network namespace, and /sys/fs/cgroup in it is
-    empty. The same file is then read through process 1's root, where the
-    hierarchy is. Membership is still checked by pid, as before."""
-    path = Path(CGROUP, job, "cgroup.procs")
-    try:
-        return path.read_text().splitlines()
-    except FileNotFoundError:
-        if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
-            raise
-    return Path("/proc/1/root" + str(path)).read_text().splitlines()
-
-
 def execution_mode():
     return is_host_init_root(job_id=current_job_id)
 
@@ -45,7 +30,16 @@ def current_job_id():
     """Return the verified job cgroup suffix, never an environment claim."""
     for line in Path("/proc/self/cgroup").read_text().splitlines():
         if match := re.fullmatch(r"0::/locachy-jobs/(job-[1-9][0-9]*)", line):
-            if str(os.getpid()) in job_members(match[1]):
+            path = Path(CGROUP, match[1], "cgroup.procs")
+            try:
+                members = path.read_text()
+            except FileNotFoundError:
+                # ip netns exec remounts sysfs; use PID 1's hierarchy only
+                # when this process is in a different mount namespace.
+                if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
+                    raise
+                members = Path("/proc/1/root" + str(path)).read_text()
+            if str(os.getpid()) in members.splitlines():
                 return match[1]
             raise RuntimeError("job cgroup membership could not be verified")
     return None
@@ -163,7 +157,7 @@ def pacman_ancestor(*, target=None) -> int | None:
 
 def route_application(kind, args):
     """Submit a fixed application job or leave it to the caller's inline path."""
-    return submit(kind, args) if execution_mode() == "queue" else 100
+    return run_job(kind, args, lambda _mode: 100)
 
 
 def boot_route(args):

@@ -97,10 +97,6 @@ int extdisplay_pair_hex(struct json_object *obj, const char *key, unsigned char 
 int extdisplay_pair_quote(const char *text, char *out, size_t size);
 /* 1 when name is min..64 printable ASCII characters. */
 int extdisplay_pair_name_valid(const char *name, size_t min);
-/* A u32 big-endian length, then the formatted JSON. size includes the
- * length; returns the frame's whole length or -1. */
-ssize_t extdisplay_pair_frame(void *out, size_t size, const char *format, ...) __attribute__((format(printf, 3, 4)));
-
 /* What pairing or remembering hands to a sender. */
 struct extdisplay_pair_credential {
     char host[EXTDISPLAY_PAIR_ID_MAX + 1], peer[EXTDISPLAY_PAIR_ID_MAX + 1];

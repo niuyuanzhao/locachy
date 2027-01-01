@@ -38,6 +38,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -63,6 +64,7 @@
 #include "exec.h"
 #include "file-io.h"
 #include "internal.h"
+#include "net-util.h"
 #include "jobs.h"
 #include "stale.h"
 
@@ -366,7 +368,7 @@ static int valid_arg(const struct arg_slot *slot, const char *s)
         return d >= 2 && d <= 6 && (!strcmp(s + d, "xx") || !strcmp(s + d, "xx-open"));
     }
     case A_GIB:
-        return n >= 2 && n <= r->max && s[0] != '0' && strspn(s, DIGITS) == n && atoi(s) >= 40 && atoi(s) <= 4096;
+        return n <= r->max && base_parse_uint(s, 40, 4096, 1) >= 0;
     case A_LANG: {
         size_t lang = strspn(s, LOWER);
         if (lang < 2 || lang > 3 || s[lang] != '-') return 0;
@@ -521,19 +523,23 @@ struct queue_summary {
     struct job *next;
 };
 
-/* Running jobs always precede queued jobs. Count queued IDs below before
- * (or all when before is zero), in dispatch order. */
-static struct queue_summary queue_summary(int before, unsigned flags)
+/* Running jobs always precede queued jobs, in dispatch order. */
+static struct queue_summary queue_summary(const struct job *before)
 {
     struct queue_summary q = {0};
-    if (flags & JOBS_STATE_TERMINAL) { q.position = -1; return q; }
-    if (before && (flags & (JOBS_STATE_QUEUED | JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) != JOBS_STATE_QUEUED) return q;
+    if (before) {
+        unsigned flags = jobs_state_flags(before->state);
+        if (!(flags & JOBS_STATE_QUEUED)) {
+            q.position = flags & JOBS_STATE_TERMINAL ? -1 : 0;
+            return q;
+        }
+    }
     for (int i = 0; i < njobs; i++) {
         struct job *j = &jobs[i];
         unsigned f = jobs_state_flags(j->state);
         if (f & JOBS_STATE_TERMINAL) q.ended++;
         else if (f & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) q.running++;
-        else if ((f & JOBS_STATE_QUEUED) && (!before || j->id < before)) {
+        else if ((f & JOBS_STATE_QUEUED) && (!before || j->id < before->id)) {
             if (!q.next) q.next = j;
             q.queued++;
         }
@@ -546,21 +552,6 @@ static struct job *job_by_id(int id)
 {
     for (int i = 0; i < njobs; i++) if (jobs[i].id == id) return &jobs[i];
     return NULL;
-}
-
-/* text into out (size bytes), cut on a character's start if it is longer. */
-static void copy_cut(char *out, size_t size, const char *text)
-{
-    const unsigned char *s = (const unsigned char *)text, *p = s, *end = s + strlen(text);
-    size_t n = 0;
-    if (!size) return;
-    while (p < end) {
-        (void)base_utf8_next(&p, end, BASE_UTF8_TOLERANT);
-        if ((size_t)(p - s) >= size) break;
-        n = (size_t)(p - s);
-    }
-    memcpy(out, text, n);
-    out[n] = '\0';
 }
 
 /* Read j's log tail from a line start; if last_only, extract sanitized last line. */
@@ -593,28 +584,31 @@ static void log_tail(const struct job *j, char *out, size_t size, int last_only)
     line = line ? line + 1 : buf;
     char *cr = strrchr(line, '\r');
     if (cr) line = cr + 1;
-    copy_cut(out, size, line);
+    snprintf(out, size, "%.*s", (int)ui_cut(line, INT_MAX, size - 1), line);
     for (char *p = out; *p; p++) if ((unsigned char)*p < 32 || *p == 127) *p = ' ';
 }
 
 /* A ROW (jobs.h). */
 static void row(const struct job *j, char *out, size_t size)
 {
-    char all[ARGS_TEXT] = "", args[ROW_ARGS], last[ROW_LAST];
-    const char *a[JOBS_ARGS_MAX + 1];
-    job_args(j, a);
+    char last[ROW_LAST];
+    char prefix[ROW_ARGS + 3]; /* Enough lookahead for the last UTF-8 character. */
     size_t len = 0;
-    for (int i = 0; i < j->nargs && len < sizeof all; i++)
-        len += (size_t)snprintf(all + len, sizeof all - len, "%s%s", i ? " " : "", a[i]);
-    copy_cut(args, sizeof args, all);
+    for (int left = j->nargs; left > 0 && len < sizeof prefix - 1; len++) {
+        char c = j->args[len];
+        if (!c && --left == 0) break;
+        prefix[len] = c ? c : ' ';
+    }
+    prefix[len] = '\0';
+    int args_len = (int)ui_cut(prefix, INT_MAX, ROW_ARGS - 1);
     unsigned f = jobs_state_flags(j->state);
     if (f & JOBS_STATE_TERMINAL) base_copy_z(last, sizeof last, j->last);
     else log_tail(j, last, sizeof last, 1);
-    int pos = queue_summary(j->id, f).position;
+    int pos = queue_summary(j).position;
     const struct kind *k = j->kind;
     const char *domain = (k->flags & KF_FW_DOMAIN) ? "firmware" : (k->flags & KF_HOST_PKG) ? "packages" : "system";
-    snprintf(out, size, "%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s", j->id, k->name, j->state, j->status, pos,
-             j->from, args, last, domain);
+    snprintf(out, size, "%d\t%s\t%s\t%d\t%d\t%s\t%.*s\t%s\t%s", j->id, k->name, j->state, j->status, pos,
+             j->from, args_len, prefix, last, domain);
 }
 
 /* Forget the oldest ended jobs beyond JOBS_KEEP, their files with them (their
@@ -685,7 +679,8 @@ static void job_transition(struct job *j, enum job_event event, int status)
             others == 1 ? "" : "es", others ? "" : " (its step itself)");
         return;
     }
-    if (j->input >= 0) { close(j->input); j->input = -1; }
+    base_close(j->input);
+    j->input = -1;
     int queued_cancel = event == JOB_EV_CANCEL_QUEUED;
     if (!queued_cancel && status < 0) {
         long long es;
@@ -732,7 +727,7 @@ static void job_transition(struct job *j, enum job_event event, int status)
 static void advance_queue(void)
 {
     for (;;) {
-        struct queue_summary q = queue_summary(0, 0);
+        struct queue_summary q = queue_summary(NULL);
         if (q.ended > JOBS_KEEP) {
             prune(q.ended);
             continue; /* pruning may move q.next */
@@ -920,8 +915,6 @@ static void request(struct conn *c)
         fields[1] = "malformed request";
         goto send_reply;
     }
-    struct job *j = n >= 2 && f[1][0] && strspn(f[1], "0123456789") == strlen(f[1]) && strlen(f[1]) <= 9
-                    ? job_by_id(atoi(f[1])) : NULL;
     if (op == SUBMIT && n >= 2) {
         const struct kind *k = kind_named(f[1]);
         char args_text[ARGS_TEXT];
@@ -998,7 +991,7 @@ static void request(struct conn *c)
             fields[1] = "this kind needs exactly its complete RAM-only input pipe, or takes no input";
             goto send_reply;
         }
-        struct queue_summary q = queue_summary(0, 0);
+        struct queue_summary q = queue_summary(NULL);
         if (q.queued >= JOBS_QUEUED_MAX) { fields[1] = "the queue is full"; goto send_reply; }
         if (njobs == JOBS_MAX) prune(q.ended);
         if (njobs == JOBS_MAX) { fields[1] = "too many jobs"; goto send_reply; }
@@ -1046,8 +1039,7 @@ static void request(struct conn *c)
         int id = nj->id;
         advance_queue(); /* may move jobs: by id from here */
         struct job *cur = job_by_id(id);
-        unsigned cf = cur ? jobs_state_flags(cur->state) : JOBS_STATE_TERMINAL;
-        int pos = queue_summary(id, cf).position;
+        int pos = cur ? queue_summary(cur).position : -1;
         snprintf(id_s, sizeof id_s, "%d", id);
         snprintf(pos_s, sizeof pos_s, "%d", pos);
         fields[0] = "ok";
@@ -1091,13 +1083,14 @@ static void request(struct conn *c)
         }
     } else if (((op == STATUS || op == LOG || op == CANCEL) && n == 2) ||
                (op == CANCEL && n == 3 && !strcmp(f[2], "confirm"))) {
+        long long id = strlen(f[1]) <= 9 ? base_parse_uint(f[1], 1, 999999999, 0) : -1;
+        struct job *j = id > 0 ? job_by_id((int)id) : NULL;
         if (!j) { fields[1] = "no such job"; goto send_reply; }
         fields[0] = "ok";
-        if (op != CANCEL) {
-            if (op == STATUS) row(j, text, sizeof text);
-            else log_tail(j, text, sizeof text, 0);
-            fields[1] = text;
-        } else {
+        fields[1] = text;
+        if (op == STATUS) row(j, text, sizeof text);
+        else if (op == LOG) log_tail(j, text, sizeof text, 0);
+        else {
             unsigned flags = jobs_state_flags(j->state);
             if (flags & JOBS_STATE_TERMINAL) fields[1] = "ended";
             else if (flags & JOBS_STATE_QUEUED) {
@@ -1118,11 +1111,12 @@ static void request(struct conn *c)
         fields[1] = "unknown request";
     }
 send_reply:
-    if (input >= 0) { close(input); input = -1; }
+    base_close(input);
+    input = -1;
     len = base_packet_pack(reply, sizeof reply, fields);
     if (len >= 0 && base_packet_send(c->fd, reply, (size_t)len, NULL, 0, MSG_DONTWAIT) == 0) return;
 disconnect:
-    if (input >= 0) close(input);
+    base_close(input);
     close(c->fd);
     *c = conns[--nconns];
 }
@@ -1283,7 +1277,7 @@ int main(int argc, char **argv)
                         break;
                     }
             if (stop) {
-                struct queue_summary q = queue_summary(0, 0);
+                struct queue_summary q = queue_summary(NULL);
                 int pending = njobs - q.ended;
                 prune(q.ended);
                 say("locachy-jobs: ending; %d job%s not ended", pending, pending == 1 ? "" : "s");

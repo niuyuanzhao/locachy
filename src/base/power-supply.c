@@ -111,16 +111,6 @@ static int supply_dir(const char *root, const char *name)
     return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
-static int power_supply_read_limits(const char *root, const char *name, struct power_supply_limits *out)
-{
-    if (!out) { errno = EINVAL; return -1; }
-    int dir = supply_dir(root, name);
-    if (dir < 0) return -1;
-    read_limits_fd(dir, out, POWER_LIMIT_START | POWER_LIMIT_END);
-    close(dir);
-    return 0;
-}
-
 /* Test fixtures can model a rounding or failing sysfs store without touching hardware. */
 __attribute__((weak)) int power_charge_limit_store(int dir, const char *attr, const char *value)
 {
@@ -150,11 +140,6 @@ static int charge_lock(int fd)
     return rc;
 }
 
-static int limits_pair_valid(const struct power_supply_limits *limits)
-{
-    return limits->start_pct < 0 || limits->end_pct < 0 || limits->start_pct <= limits->end_pct;
-}
-
 /* Each store may round or change the other field. Order subsequent stores
  * by the effective pair, not by the original request. */
 static int write_limits_fd(int dir, const struct power_supply_limits *target,
@@ -180,7 +165,8 @@ static int write_limits_fd(int dir, const struct power_supply_limits *target,
         int error = errno;
         read_limits_fd(dir, actual, POWER_LIMIT_START | POWER_LIMIT_END);
         if (rc < 0) { errno = error; return -1; }
-        if ((actual->present & ~actual->valid) || !(actual->valid & bit) || !limits_pair_valid(actual)) {
+        if ((actual->present & ~actual->valid) || !(actual->valid & bit) ||
+            (actual->start_pct >= 0 && actual->end_pct >= 0 && actual->start_pct > actual->end_pct)) {
             errno = EIO;
             return -1;
         }
@@ -209,7 +195,7 @@ int power_supply_set_limits(const char *root, const char *name,
         else if (mask && (old.present & ~old.valid)) error = EIO;
         else if (((mask & POWER_LIMIT_START) && (wanted.start_pct < 0 || wanted.start_pct > 100)) ||
                  ((mask & POWER_LIMIT_END) && (wanted.end_pct < 1 || wanted.end_pct > 100)) ||
-                 (mask && !limits_pair_valid(&wanted))) error = EINVAL;
+                 (mask && wanted.start_pct >= 0 && wanted.end_pct >= 0 && wanted.start_pct > wanted.end_pct)) error = EINVAL;
         else if (write_limits_fd(dir, &wanted, &after) < 0) {
             error = errno;
             if (write_limits_fd(dir, &old, &after) < 0 || after.start_pct != old.start_pct || after.end_pct != old.end_pct)
@@ -305,8 +291,15 @@ static int ec_sustain_set(int fd, int version, int start, int end, int off, stru
 int power_charge_limits(const char *pack, const struct power_charge *ctl,
                         const struct power_supply_limits *desired, struct power_supply_limits *actual)
 {
-    if (ctl->backend != POWER_CHARGE_EC_SUSTAIN)
-        return desired ? power_supply_set_limits(NULL, pack, desired, actual) : power_supply_read_limits(NULL, pack, actual);
+    if (ctl->backend != POWER_CHARGE_EC_SUSTAIN) {
+        if (desired) return power_supply_set_limits(NULL, pack, desired, actual);
+        if (!actual) { errno = EINVAL; return -1; }
+        int dir = supply_dir(NULL, pack);
+        if (dir < 0) return -1;
+        read_limits_fd(dir, actual, POWER_LIMIT_START | POWER_LIMIT_END);
+        close(dir);
+        return 0;
+    }
     struct power_supply_limits local;
     if (!actual) actual = &local;
     int fd = ec_open(power_supply_root()), rc = -1;
@@ -547,15 +540,6 @@ static long long sample(struct power_supply_pack *pack, const char *root, const 
     return value >= 0 ? value : -1;
 }
 
-/* What flows, in either direction: some drivers sign it (sbs-battery's
- * current_now is negative while discharging), and the status says which way. */
-static double sample_rate(struct power_supply_pack *pack, const char *root, const char *name,
-                          enum power_supply_sample key, const char *attr)
-{
-    long long value = sample(pack, root, name, key, attr);
-    return pack->raw[key] < 0 ? -(double)pack->raw[key] : (double)value;
-}
-
 static int sample_pack(const char *root, const char *name, unsigned flags, struct power_supply_pack *pack)
 {
     *pack = (struct power_supply_pack){ .energy_uwh = -1, .full_uwh = -1, .power_uw = -1, .capacity_pct = -1,
@@ -583,9 +567,11 @@ static int sample_pack(const char *root, const char *name, unsigned flags, struc
                 total = charge_full * reference / 1e6;
             }
         }
-        double rate = sample_rate(pack, root, name, POWER_PACK_POWER_NOW, "power_now");
+        long long rp = sample(pack, root, name, POWER_PACK_POWER_NOW, "power_now");
+        double rate = pack->raw[POWER_PACK_POWER_NOW] < 0 ? -(double)pack->raw[POWER_PACK_POWER_NOW] : (double)rp;
         if (rate < 0 || (flags & POWER_SCAN_RAW)) {
-            double current = sample_rate(pack, root, name, POWER_PACK_CURRENT_NOW, "current_now");
+            long long rc = sample(pack, root, name, POWER_PACK_CURRENT_NOW, "current_now");
+            double current = pack->raw[POWER_PACK_CURRENT_NOW] < 0 ? -(double)pack->raw[POWER_PACK_CURRENT_NOW] : (double)rc;
             if (rate < 0 && current >= 0 && volts > 0) rate = current * volts / 1e6;
         }
         pack->energy_uwh = now;

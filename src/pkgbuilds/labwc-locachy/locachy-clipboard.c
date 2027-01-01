@@ -39,14 +39,15 @@
 #endif
 
 struct tracked_client {
-    struct wl_client *client;
     pid_t pid;
-    int pidfd, cgroup, current;
+    int pidfd, cgroup;
+    bool attributed; /* had a cgroup at connection time */
     char app[64];
     struct wl_listener destroy;
 };
 struct guard {
-    int client, directory, events, committed, watch, committing;
+    int client, directory, events, watch;
+    enum { GUARD_NEW, GUARD_RESERVED, GUARD_FREEZING, GUARD_FROZEN } phase;
     struct wl_event_source *socket_source, *timer;
     struct wl_event_source *completion;
     struct wl_list link;
@@ -71,16 +72,6 @@ static int read_number(int directory, const char *name)
     if (n <= 0) return -1;
     text[n] = 0;
     return atoi(text);
-}
-
-static int frozen(struct guard *g)
-{
-    char text[256];
-    ssize_t n = pread(g->events, text, sizeof text - 1, 0);
-    if (n <= 0) return -1;
-    text[n] = 0;
-    const char *s = strstr(text, "frozen ");
-    return s ? atoi(s + 7) : -1;
 }
 
 static int same_directory(int a, int b)
@@ -135,35 +126,32 @@ static int process_cgroup(pid_t pid, int pidfd)
     return fd;
 }
 
-static void client_destroy(struct wl_listener *l, void *data)
+static bool app_name(int cgroup, char name[64]);
+
+static void client_event(struct wl_listener *l, void *data)
 {
-    (void)data;
+    if (l == &created) {
+        struct tracked_client *c = calloc(1, sizeof *c);
+        if (!c) { wl_client_post_no_memory(data); return; }
+        struct wl_client *client = data;
+        wl_client_get_credentials(client, &c->pid, NULL, NULL);
+        c->pidfd = c->cgroup = -1;
+        socklen_t size = sizeof c->pidfd;
+        if (getsockopt(wl_client_get_fd(client), SOL_SOCKET, SO_PEERPIDFD, &c->pidfd, &size) == 0) {
+            c->cgroup = process_cgroup(c->pid, c->pidfd);
+            c->attributed = c->cgroup >= 0;
+            app_name(c->cgroup, c->app);
+        }
+        c->destroy.notify = client_event;
+        wl_client_add_destroy_listener(client, &c->destroy);
+        return;
+    }
     struct tracked_client *c = wl_container_of(l, c, destroy);
-    if (sender == c->client) sender = NULL;
+    if (sender == data) sender = NULL;
     wl_list_remove(&c->destroy.link);
     if (c->pidfd >= 0) close(c->pidfd);
     if (c->cgroup >= 0) close(c->cgroup);
-    if (c->current >= 0) close(c->current);
     free(c);
-}
-
-static bool app_name(int cgroup, char name[64]);
-
-static void client_created(struct wl_listener *l, void *data)
-{
-    (void)l;
-    struct tracked_client *c = calloc(1, sizeof *c);
-    if (!c) { wl_client_post_no_memory(data); return; }
-    c->client = data;
-    wl_client_get_credentials(c->client, &c->pid, NULL, NULL);
-    c->pidfd = c->cgroup = c->current = -1;
-    socklen_t size = sizeof c->pidfd;
-    if (getsockopt(wl_client_get_fd(c->client), SOL_SOCKET, SO_PEERPIDFD, &c->pidfd, &size) == 0) {
-        c->cgroup = process_cgroup(c->pid, c->pidfd);
-        app_name(c->cgroup, c->app);
-    }
-    c->destroy.notify = client_destroy;
-    wl_client_add_destroy_listener(c->client, &c->destroy);
 }
 
 static void protocol_message(void *data, enum wl_protocol_logger_type direction,
@@ -193,11 +181,12 @@ static void protocol_message(void *data, enum wl_protocol_logger_type direction,
     request_name = message->message->name;
 }
 
-static void guard_drop(struct guard *g, int rollback)
+static int guard_drop(void *data)
 {
+    struct guard *g = data;
     /* If the helper died after writing freeze but before commit, do not
      * leave its source frozen behind an aborted transaction. */
-    if (rollback && g->directory >= 0) {
+    if (g->phase != GUARD_FROZEN && g->directory >= 0) {
         int fd = openat(g->directory, "cgroup.freeze", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd >= 0) { if (write(fd, "0", 1) < 0) { } close(fd); }
     }
@@ -210,12 +199,6 @@ static void guard_drop(struct guard *g, int rollback)
     if (g->directory >= 0) close(g->directory);
     wl_list_remove(&g->link);
     free(g);
-}
-
-static int deadline(void *data)
-{
-    struct guard *g = data;
-    guard_drop(g, !g->committed);
     return 0;
 }
 
@@ -226,42 +209,24 @@ static int changed(int fd, uint32_t mask, void *data)
     while (read(fd, events, sizeof events) > 0) { }
     struct guard *g, *tmp;
     wl_list_for_each_safe(g, tmp, &guards, link) {
-        if (g->committed && read_number(g->directory, "cgroup.freeze") != 1) guard_drop(g, 0);
+        if (g->phase == GUARD_FROZEN && read_number(g->directory, "cgroup.freeze") != 1) guard_drop(g);
     }
     return 0;
-}
-
-static int directory_valid(int fd)
-{
-    struct stat st;
-    struct statfs fs;
-    if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode) || fstatfs(fd, &fs) < 0 || fs.f_type != CGROUP2_SUPER_MAGIC) return 0;
-    int top = open("/sys/fs/cgroup", O_PATH | O_DIRECTORY | O_CLOEXEC);
-    char link[64], path[4096];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, path, sizeof path - 1);
-    if (n >= 0) path[n] = 0;
-    const char *base = n >= 0 ? strrchr(path, '/') : NULL;
-    int app = base && strncmp(base + 1, "app_", 4) == 0 && base[5] != 0;
-    int valid = app && top >= 0 && !same_directory(top, fd) && beneath(fd, top) &&
-        read_number(fd, "cgroup.freeze") == 0;
-    if (top >= 0) close(top);
-    return valid;
 }
 
 static int finish_commit(void *data)
 {
     struct guard *g = data;
-    if (frozen(g) != 1) {
+    char text[256];
+    ssize_t n = pread(g->events, text, sizeof text - 1, 0);
+    if (n > 0) text[n] = 0;
+    const char *s = n > 0 ? strstr(text, "frozen ") : NULL;
+    if (!s || atoi(s + 7) != 1) {
         wl_event_source_timer_update(g->completion, 10);
         return 0;
     }
-    if (send(g->client, "committed", 9, MSG_DONTWAIT | MSG_NOSIGNAL) != 9) {
-        guard_drop(g, 1);
-        return 0;
-    }
-    g->committed = 1;
-    g->committing = 0;
+    if (send(g->client, "committed", 9, MSG_DONTWAIT | MSG_NOSIGNAL) != 9) return guard_drop(g);
+    g->phase = GUARD_FROZEN;
     if (g->timer) { wl_event_source_remove(g->timer); g->timer = NULL; }
     if (g->completion) { wl_event_source_remove(g->completion); g->completion = NULL; }
     wl_event_source_remove(g->socket_source); g->socket_source = NULL;
@@ -272,17 +237,15 @@ static int finish_commit(void *data)
 static int transaction(int fd, uint32_t mask, void *data)
 {
     struct guard *g = data;
-    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) && !(mask & WL_EVENT_READABLE)) {
-        guard_drop(g, !g->committed); return 0;
-    }
+    int directory = -1;
+    if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) && !(mask & WL_EVENT_READABLE)) goto drop;
     char text[32] = { 0 }, control[CMSG_SPACE(4 * sizeof(int))] = { 0 };
     struct iovec iov = { text, sizeof text - 1 };
     struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1,
         .msg_control = control, .msg_controllen = sizeof control };
     ssize_t n = recvmsg(fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-    if (n < 0) { guard_drop(g, !g->committed); return 0; }
-    int directory = -1;
+    if (n < 0) goto drop;
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&message); h; h = CMSG_NXTHDR(&message, h)) {
         if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
         size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -291,53 +254,66 @@ static int transaction(int fd, uint32_t mask, void *data)
             if (directory < 0) directory = next; else close(next);
         }
     }
-    if (n == 0) {
+    if (!n) goto drop;
+    if (message.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) text[0] = '\0';
+    const char *reply = "error invalid transaction";
+    if (g->phase == GUARD_NEW && directory >= 0 && !strcmp(text, "begin")) {
+        struct stat st;
+        struct statfs fs;
+        if (fstat(directory, &st) < 0 || !S_ISDIR(st.st_mode) ||
+                fstatfs(directory, &fs) < 0 || fs.f_type != CGROUP2_SUPER_MAGIC) goto respond;
+        char link[64], path[4096];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", directory);
+        ssize_t len = readlink(link, path, sizeof path - 1);
+        if (len < 0) goto respond;
+        path[len] = 0;
+        const char *base = strrchr(path, '/');
+        if (!base || strncmp(base + 1, "app_", 4) || !base[5]) goto respond;
+        int top = open("/sys/fs/cgroup", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (top < 0) goto respond;
+        bool valid = !same_directory(top, directory) && beneath(directory, top) &&
+            read_number(directory, "cgroup.freeze") == 0;
+        close(top);
+        if (!valid) goto respond;
+
+        struct guard *other;
+        wl_list_for_each(other, &guards, link) {
+            if (same_directory(other->directory, directory)) {
+                reply = "error freeze already in progress";
+                goto respond;
+            }
+        }
+        g->directory = directory;
+        directory = -1;
+        g->phase = GUARD_RESERVED;
+        g->events = openat(g->directory, "cgroup.events", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (g->events < 0) goto respond;
+        snprintf(path, sizeof path, "%s/cgroup.freeze", link);
+        g->watch = inotify_add_watch(watches, path, IN_MODIFY | IN_DELETE_SELF);
+        if (g->watch < 0) goto respond;
+        if (send(fd, "ready", 5, MSG_DONTWAIT | MSG_NOSIGNAL) == 5) return 0;
+        goto drop;
+    }
+    if (g->phase == GUARD_RESERVED && !strcmp(text, "commit")) {
+        /* Only the compositor commits a freeze while the reservation is live. */
+        int freezer = openat(g->directory, "cgroup.freeze", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (freezer < 0) goto respond;
+        ssize_t written = write(freezer, "1", 1);
+        close(freezer);
+        if (written != 1) goto respond;
+        g->phase = GUARD_FREEZING;
+        g->completion = wl_event_loop_add_timer(server.wl_event_loop, finish_commit, g);
+        if (!g->completion) goto respond;
+        wl_event_source_timer_update(g->completion, 1);
         if (directory >= 0) close(directory);
-        guard_drop(g, !g->committed);
         return 0;
     }
-    const char *reply = "error invalid transaction";
-    if (n > 0 && !(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) {
-        if (strcmp(text, "begin") == 0 && g->directory < 0 && directory >= 0 && directory_valid(directory)) {
-            struct guard *other;
-            int busy = 0;
-            wl_list_for_each(other, &guards, link) {
-                if (other != g && same_directory(other->directory, directory)) busy = 1;
-            }
-            if (!busy) {
-                g->directory = directory; directory = -1;
-                g->events = openat(g->directory, "cgroup.events", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-                if (g->events >= 0) {
-                    char path[64];
-                    snprintf(path, sizeof path, "/proc/self/fd/%d/cgroup.freeze", g->directory);
-                    g->watch = watches >= 0 ? inotify_add_watch(watches, path, IN_MODIFY | IN_DELETE_SELF) : -1;
-                    if (g->watch >= 0) reply = "ready";
-                }
-            } else reply = "error freeze already in progress";
-        } else if (strcmp(text, "commit") == 0 && g->directory >= 0 && !g->committing) {
-            /* The owner of the live gate performs the freezer write. A late
-             * helper cannot freeze after this transaction has timed out. */
-            int freezer = openat(g->directory, "cgroup.freeze", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-            if (freezer >= 0) {
-                ssize_t written = write(freezer, "1", 1);
-                close(freezer);
-                if (written == 1) {
-                    g->committing = 1;
-                    g->completion = wl_event_loop_add_timer(server.wl_event_loop, finish_commit, g);
-                    if (g->completion) {
-                        wl_event_source_timer_update(g->completion, 1);
-                        if (directory >= 0) close(directory);
-                        return 0;
-                    }
-                }
-            }
-        } else if (strcmp(text, "abort") == 0) reply = "aborted";
-    }
+    if (!strcmp(text, "abort")) reply = "aborted";
+respond:
+    send(fd, reply, strlen(reply), MSG_DONTWAIT | MSG_NOSIGNAL);
+drop:
     if (directory >= 0) close(directory);
-    ssize_t sent = send(fd, reply, strlen(reply), MSG_DONTWAIT | MSG_NOSIGNAL);
-    if (strcmp(reply, "ready") == 0 && sent == 5) return 0;
-    guard_drop(g, !g->committed);
-    return 0;
+    return guard_drop(g);
 }
 
 static int accept_transaction(int fd, uint32_t mask, void *data)
@@ -352,15 +328,15 @@ static int accept_transaction(int fd, uint32_t mask, void *data)
     g->client = client; g->directory = g->events = g->watch = -1;
     wl_list_insert(&guards, &g->link);
     g->socket_source = wl_event_loop_add_fd(server.wl_event_loop, client, WL_EVENT_READABLE, transaction, g);
-    g->timer = wl_event_loop_add_timer(server.wl_event_loop, deadline, g);
-    if (!g->socket_source || !g->timer) { guard_drop(g, 1); return 0; }
+    g->timer = wl_event_loop_add_timer(server.wl_event_loop, guard_drop, g);
+    if (!g->socket_source || !g->timer) return guard_drop(g);
     wl_event_source_timer_update(g->timer, 6000);
     return 0;
 }
 
 static struct tracked_client *tracked_client(struct wl_client *client)
 {
-    struct wl_listener *l = wl_client_get_destroy_listener(client, client_destroy);
+    struct wl_listener *l = wl_client_get_destroy_listener(client, client_event);
     struct tracked_client *c;
     return l ? wl_container_of(l, c, destroy) : NULL;
 }
@@ -373,10 +349,10 @@ static int client_cgroup(struct wl_client *client)
      * whose creator exited keeps the last cgroup we pinned for it. */
     int fd = process_cgroup(c->pid, c->pidfd);
     if (fd >= 0) {
-        if (c->current >= 0) close(c->current);
-        c->current = fd;
+        if (c->cgroup >= 0) close(c->cgroup);
+        c->cgroup = fd;
     }
-    return c->current >= 0 ? c->current : c->cgroup;
+    return c->cgroup;
 }
 
 /* Only the top-level app_ group counts, not names an app can create in a
@@ -436,7 +412,7 @@ bool locachy_owner_visible(const struct wl_client *client, const char *interface
     struct wl_client *c = (struct wl_client *)client;
     wl_client_get_credentials(c, NULL, &uid, NULL);
     struct tracked_client *tracked = tracked_client(c);
-    return uid == 0 && tracked && tracked->cgroup >= 0 && !tracked->app[0] &&
+    return uid == 0 && tracked && tracked->attributed && !tracked->app[0] &&
         (!server.security_context_manager_v1 ||
          !wlr_security_context_manager_v1_lookup_client(server.security_context_manager_v1, c));
 }
@@ -455,36 +431,31 @@ static void owner_bind(struct wl_client *client, void *data, uint32_t version, u
     wl_list_insert(&owner_resources, wl_resource_get_link(resource));
 }
 
-static bool check_clipboard_allowed(bool primary)
+bool locachy_clipboard_allowed(bool primary)
 {
-    if (!sender || !request_interface || !request_name) return true;
+    struct wl_client *client = sender;
     const char *interface = primary ? "zwp_primary_selection_device_v1" : "wl_data_device";
-    if (strcmp(request_interface, interface) != 0 || strcmp(request_name, "set_selection") != 0) return true;
-    int fd = client_cgroup(sender);
+    bool selection = request_interface && request_name && !strcmp(request_interface, interface)
+        && !strcmp(request_name, "set_selection");
+    sender = NULL;
+    request_interface = request_name = NULL;
+    if (!client || !selection) return true;
+    int fd = client_cgroup(client);
     if (fd < 0) return false;
     struct guard *g;
     wl_list_for_each(g, &guards, link) {
         if (g->directory >= 0 && beneath(fd, g->directory) &&
-                (!g->committed || read_number(g->directory, "cgroup.freeze") == 1)) return false;
+                (g->phase != GUARD_FROZEN || read_number(g->directory, "cgroup.freeze") == 1)) return false;
     }
     /* The kernel stays authoritative across compositor restarts. */
     return read_number(fd, "cgroup.freeze") == 0;
-}
-
-bool locachy_clipboard_allowed(bool primary)
-{
-    bool allowed = check_clipboard_allowed(primary);
-    sender = NULL;
-    request_interface = NULL;
-    request_name = NULL;
-    return allowed;
 }
 
 void locachy_clipboard_init(void)
 {
     wl_list_init(&guards);
     wl_list_init(&owner_resources);
-    created.notify = client_created;
+    created.notify = client_event;
     wl_display_add_client_created_listener(server.wl_display, &created);
     logger = wl_display_add_protocol_logger(server.wl_display, protocol_message, NULL);
     /* Register before the foreign manager so hosts can bind in wire order. */
@@ -518,7 +489,7 @@ void locachy_clipboard_finish(void)
     if (listener >= 0) close(listener);
     if (socket_path[0]) unlink(socket_path);
     struct guard *g, *gt;
-    wl_list_for_each_safe(g, gt, &guards, link) guard_drop(g, !g->committed);
+    wl_list_for_each_safe(g, gt, &guards, link) guard_drop(g);
     if (logger) wl_protocol_logger_destroy(logger);
     wl_list_remove(&created.link);
     if (watch_source) wl_event_source_remove(watch_source);

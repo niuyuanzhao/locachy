@@ -49,8 +49,6 @@ void syntax_edit(struct syntax *s, const struct syntax_edit *edit);
  * 1 when done, 0 when there is more to do (call it again, with the same
  * text), -1 when the text is past what is highlighted (SYNTAX_LIMIT). */
 int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms);
-/* A parse is under way (syntax_parse returned 0 for it). */
-int syntax_pending(const struct syntax *s);
 /* Font metadata, independently of the existing foreground colours. Bits
  * follow Breeze Dark's default styles and Kate's Markdown overrides.
  * Comment/Documentation are NOT italic in Breeze Dark. */
@@ -59,9 +57,9 @@ enum syntax_style {
     SYNTAX_STYLE_ITALIC = 2,
     SYNTAX_STYLE_UNDERLINE = 4,
 };
-/* Paint both foreground colours and style flags in a single tree-sitter query
- * pass; each output may be NULL. Returns 1 when highlighted from
- * the syntax tree, 0 when only defaults were filled. */
+/* Paint foreground colours, style flags, and capture names ("" when uncaptured)
+ * in a single tree-sitter query pass; each output may be NULL. Returns 1 when
+ * highlighted from the syntax tree, 0 when only defaults were filled. */
 int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
                  uint32_t *colour, unsigned char *styles, const char **names);
 
@@ -84,17 +82,13 @@ struct syntax_fold {
  * This does not parse: call syntax_parse with the UI's normal time budget.
  * No indentation/brace guess is made for Normal or an unavailable grammar. */
 size_t syntax_folds(struct syntax *s, struct buffer *b, const struct syntax_fold **out);
-/* Changes on edit/reset and completed parse, including an empty fold tree.
- * A cached UI index/selection must not survive an epoch change unchecked. */
-uint64_t syntax_epoch(const struct syntax *s);
+/* Epoch changes on edit/reset and completed parse. Pending means a parse
+ * needs work; off, when non-NULL, gives the reason it cannot run. */
+struct syntax_status { uint64_t epoch; int pending; const char *off; };
+struct syntax_status syntax_status(const struct syntax *s);
 /* Innermost region containing a line, or SIZE_MAX; current-node commands
  * use this, while top-level commands select parent == SIZE_MAX. */
 size_t syntax_fold_at(const struct syntax_fold *folds, size_t count, size_t line);
-/* The capture name that gave the colour of byte at ("" if none), for the
- * tests and the status of a theme. */
-const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at);
-/* Why highlighting is off for this document, or NULL. */
-const char *syntax_off(const struct syntax *s);
 
 /* The comment marks of a language, as Kate's syntax definitions give them,
  * for comment and uncomment (Ctrl+D): the single-line one ("//"), whether it

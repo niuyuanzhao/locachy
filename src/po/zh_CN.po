@@ -20855,10 +20855,30 @@ msgstr "文档渲染器已停止：对 %.200s 未保存的更改已丢失。"
 #. TRANSLATORS: %.300s is the file name; s, d and Esc are keys; keep them.
 #: progs/view-pdf-ui.inc
 #, c-format
-msgid ""
-"Do you want to save your changes to \"%.300s\" or discard them? s: Save, d: "
-"Discard, Esc: Cancel"
-msgstr "是否要保存对“%.300s”的更改？s: 保存，d: 放弃，Esc: 取消"
+msgid "Do you want to save your changes to \"%.300s\" or discard them?"
+msgstr "要保存对“%.300s”的更改，还是放弃它们？"
+
+#: progs/view.c
+#, c-format
+msgid "You are about to close %d tab. Are you sure you want to continue?"
+msgid_plural "You are about to close %d tabs. Are you sure you want to continue?"
+msgstr[0] "即将关闭 %d 个标签页。确定要继续吗？"
+
+#: progs/view.c
+msgid "Confirm Close"
+msgstr "确认关闭"
+
+#: progs/view.c
+msgid "Close &Tabs"
+msgstr "关闭标签页(&T)"
+
+#: progs/view.c
+msgid "Close Tabs, &Do Not Warn Again"
+msgstr "关闭标签页，不再提醒(&D)"
+
+#: progs/view.c
+msgid "Warn Before Closing Several Tabs"
+msgstr "关闭多个标签页前提醒"
 
 #: progs/view-pdf-ui.inc
 msgid "The target changed; choose the name again to confirm it."
@@ -20906,6 +20926,22 @@ msgstr "%.200s 不能作为此处的文件名。"
 #, c-format
 msgid "A file named %.300s already exists. Overwrite it? y/N"
 msgstr "已存在名为 %.300s 的文件。是否覆盖？y/N"
+
+#. TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N.
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "Another program has changed %.300s. Saving replaces its changes. Save anyway? y/N"
+msgstr "%.300s 已被其他程序修改，保存会覆盖那些修改。仍要保存吗？y/N"
+
+#. TRANSLATORS: %.300s is the file name.
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "The document renderer is still busy with a change to \"%.300s\" or with saving it."
+msgstr "文档渲染器仍在处理对“%.300s”的更改或保存。"
+
+#: progs/view-pdf-ui.inc
+msgid "Waiting for the Document"
+msgstr "正在等待文档"
 
 #: progs/view-pdf-ui.inc
 msgid "Not saved."

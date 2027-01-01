@@ -109,10 +109,11 @@ $out
 EOF
 }
 
-# The network layers, as locachy_network.py configured() reads them, in one
-# read: rc_tor_on, rc_clash_on (0|1), rc_tor_front (none|mihomo|bridges),
-# rc_clash_mode (tun|proxy). When the reader cannot run, status 1 and the
-# variables are left as they were.
+# The network layers in rc.conf, read in one shot as locachy_network.py
+# configured() reads them: rc_tor_on, rc_clash_on (0|1), rc_tor_front
+# (none|mihomo|bridges), rc_clash_mode (tun|proxy). Status 1 (variables left
+# untouched) when the reader cannot run. With active-front, rc_tor_front is
+# normalized to none whenever Tor is off.
 locachy_read_network_rc() {
     local rc_service_tor rc_service_clash
     locachy_rc_values service_tor service_clash tor_front clash_mode || return 1
@@ -120,13 +121,11 @@ locachy_read_network_rc() {
     [ -n "$rc_service_clash" ] && rc_clash_on=1 || rc_clash_on=0
     case $rc_tor_front in mihomo | bridges) ;; *) rc_tor_front=none ;; esac
     [ "$rc_clash_mode" = proxy ] || rc_clash_mode=tun
-}
-
-# Running clients retain the last snapshot on a reported read failure.
-locachy_read_rc_state() {
-    locachy_read_network_rc || return 0
     [ "${1:-}" != active-front ] || [ "$rc_tor_on" = 1 ] || rc_tor_front=none
 }
+
+# Compatibility for earlier Tor/Clash daemons running during an update window.
+locachy_read_rc_state() { locachy_read_network_rc "$@" || return 0; }
 
 locachy_epoch_now() {
     printf -v "$1" '%(%s)T' -1 2>/dev/null || printf -v "$1" '%s' "$(date +%s)"
@@ -135,12 +134,7 @@ locachy_epoch_now() {
 # True when /run/netns/NS exists and this process is already in that netns
 # (comparing device and inode against /proc/self/ns/net).
 locachy_in_netns() {
-    local ns=${1:-$LOCACHY_NETNS_DEFAULT}
-    local self_id ns_id
-    [ -e "/run/netns/$ns" ] || return 1
-    self_id=$(stat -L -c '%d:%i' /proc/self/ns/net 2>/dev/null) || return 1
-    ns_id=$(stat -L -c '%d:%i' "/run/netns/$ns" 2>/dev/null) || return 1
-    [ -n "$self_id" ] && [ "$self_id" = "$ns_id" ]
+    [[ /proc/self/ns/net -ef /run/netns/${1:-$LOCACHY_NETNS_DEFAULT} ]]
 }
 
 # A FIFO held open by this shell lets the read builtin do bounded waits

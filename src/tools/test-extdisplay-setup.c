@@ -9,7 +9,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "extdisplay-setup.h"
+#include "../progs/extdisplay-setup.c"
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -1330,7 +1330,7 @@ static void pairing_window(void)
     CHECK(s.trust.outcome == TRUST_NO_OUTCOME && !s.trust.code[0]);
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR_CANCEL, -1) == 0 && !strcmp(request(sv[1]), "pair cancel"));
     auto_reply(&a, &s, "pair code 87654321 120", EXTDISPLAY_SETUP_EV_NONE, 80);
-    CHECK(s.trust.state == TRUST_STOPPING && !s.trust.code[0]);
+    CHECK(s.trust.state == TRUST_CLOSING && !s.trust.code[0]);
     auto_reply(&a, &s, "pair closed cancelled", EXTDISPLAY_SETUP_EV_TRUST, 81);
     CHECK(s.trust.state == TRUST_IDLE && s.trust.outcome == TRUST_CLOSED && !strcmp(s.trust.reason, "cancelled"));
 
@@ -1351,7 +1351,7 @@ static void pairing_window(void)
     pair_open(&a, &s, sv[1], 90);
     auto_reply(&a, &s, "pair name Unknown Laptop", EXTDISPLAY_SETUP_EV_TRUST, 91);
     CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR_DECLINE, -1) == 0 && !strcmp(request(sv[1]), "pair decline"));
-    CHECK(s.trust.state == TRUST_REFUSING);
+    CHECK(s.trust.state == TRUST_CLOSING);
     auto_reply(&a, &s, "pair name Another Laptop", EXTDISPLAY_SETUP_EV_NONE, 92);
     auto_reply(&a, &s, "pair closed declined", EXTDISPLAY_SETUP_EV_TRUST, 92);
     CHECK(s.trust.outcome == TRUST_CLOSED && !strcmp(s.trust.reason, "declined") && !strcmp(s.trust.name, "Unknown Laptop"));

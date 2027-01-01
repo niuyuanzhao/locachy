@@ -8,6 +8,7 @@ import argparse
 import contextlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import partial
+from itertools import chain
 from threading import RLock
 import errno
 import fcntl
@@ -259,14 +260,9 @@ def clear_untrusted_keys(path, fingerprint=None):
     if not FINGERPRINT.fullmatch(fingerprint):
         raise ValueError("expected a full source key fingerprint")
     suffix = b" " + fingerprint.upper().encode("ascii")
-
-    def filter_notice(old):
-        if old is None:
-            return locachy_config.UNCHANGED
-        new = b"".join(line for line in old.splitlines(keepends=True) if not line.rstrip(b"\n").endswith(suffix))
-        return locachy_config.UNCHANGED if old == new else new
-
-    locachy_config.transaction(path, filter_notice)
+    locachy_config.transaction(path, lambda old: locachy_config.UNCHANGED if old is None or (
+        new := b"".join(line for line in old.splitlines(keepends=True) if not line.rstrip(b"\n").endswith(suffix))
+    ) == old else new)
 
 
 def refuse_board_key(key, tool, *, notice=None):
@@ -712,8 +708,7 @@ def read_build_evidence(directory, name, plan, *, filename="build.json", rebound
     prepared = Path(directory) / "prepared" / name
     # Build evidence and archives are siblings in the sealed package directory.
     with lsys.owned_fd(os.open(prepared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)) as dirfd:
-        result = read_transaction_record(filename, dir_fd=dirfd, policy=locachy_config.RecordPolicy(
-            MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0))
+        result = read_json(filename, dirfd=dirfd, owner=owner)
         if result.get("name") != name or result.get("source_host_sha256") != plan["host_sha256"]:
             raise TransactionError(f"{name}: prepared result is for a different host")
         aur = plan.get("aur", {})
@@ -1303,11 +1298,9 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
         repo = workspace / "repo"
         repo.mkdir()
         copied = {}
-        for item in results.values():
+        extras = chain.from_iterable(item.get("extra_artifacts", ()) for item in results.values())
+        for item in chain(results.values(), extras):
             _stage_artifact(repo, copied, item)
-        for item in results.values():
-            for extra in item.get("extra_artifacts", ()):
-                _stage_artifact(repo, copied, extra)
         _invoke(run, ["repo-add", str(repo / "locachy-validated.db.tar.gz"),
                       *(str(path) for _, path in copied.values())])
         private_db = workspace / "db"
@@ -1469,15 +1462,19 @@ def _built_closure(built, roots):
     them) that roots need: each root built under its own name, else every built
     provider of it, then every built provider of their depends, transitively.
     Built outputs no root needs (split siblings nobody asked for) stay out."""
-    providers_of = lambda entry: {entry[1]["name"], *(locachy_stack.dep_name(p) for p in entry[1].get("provides", []))}
-    unbuilt = set(roots) - built.keys()
-    selected = (set(roots) & built.keys()) | {cand for cand, entry in built.items() if unbuilt & providers_of(entry)}
-    todo = list(selected)
-    for cur in todo:
-        deps = {locachy_stack.dep_name(dep) for dep in built[cur][1].get("depend", ())}
-        pending = {cand for cand in built.keys() - selected if deps & providers_of(built[cand])}
-        selected.update(pending)
-        todo.extend(pending)
+    providers = {}
+    for name, (_, info) in built.items():
+        for capability in chain((info["name"],), map(locachy_stack.dep_name, info.get("provides", ()))):
+            providers.setdefault(capability, set()).add(name)
+    todo = {name for root in roots for name in ((root,) if root in built else providers.get(root, ()))}
+    selected = set()
+    while todo:
+        name = todo.pop()
+        selected.add(name)
+        # Pop each capability once: its providers are queued or selected after that.
+        for dep in map(locachy_stack.dep_name, built[name][1].get("depend", ())):
+            if matches := providers.pop(dep, None):
+                todo.update(matches - selected)
     return selected
 
 
@@ -1575,20 +1572,18 @@ def _missing_pkg_deps(built_dir, names, extra=()):
     built or extra archive satisfies. Unrequested split outputs add none."""
     import locachy_aur
     built = package_outputs([built_dir], newest=True, strict=False)
-    available = package_outputs([*extra, built_dir], newest=True, strict=False)
+    available = package_outputs([*extra, built_dir], newest=True, strict=False) if extra else built
     needed = _built_closure(built, names) if names else set(built)
+    dependencies = dict.fromkeys(dep for name, (_, info) in built.items() if name in needed
+                                 for dep in info.get("depend", ()))
     missing = []
-    for _, info in (entry for name, entry in built.items() if name in needed):
-        for dep in info.get("depend", ()):
-            if dep in missing:
-                continue
-            if any(locachy_aur.dep_satisfied_by(dep, o["name"], o["version"], o.get("provides", ()))
-                   for _, o in available.values()):
-                continue
-            if any(locachy_aur.pacman_found(a, dep) for a in ("-T", "-Sp")):
-                continue
-            missing.append(dep)
-    sys.stdout.writelines(f"{dep}\n" for dep in missing)
+    for dep in dependencies:
+        if any(locachy_aur.dep_satisfied_by(dep, o["name"], o["version"], o.get("provides", ()))
+               for _, o in available.values()):
+            continue
+        if not any(locachy_aur.pacman_found(a, dep) for a in ("-T", "-Sp")):
+            missing.append(f"{dep}\n")
+    sys.stdout.writelines(missing)
     return 0
 
 

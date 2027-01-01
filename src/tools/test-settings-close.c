@@ -94,12 +94,12 @@ int auth_answer(struct auth *a, const char *text) { (void)a; (void)text; return 
 void auth_stop(struct auth *a) { (void)a; }
 #undef main
 
-static int kept;
+static int kept, unanswered;
 static const int *keys_in;
 static int poll_key;
 
-void key_close_kept(void) { kept++; }
-int key_get(void) { return *keys_in++; }
+void key_close_kept(void) { kept += unanswered; unanswered = 0; } /* as the window's: only a close that was read */
+int key_get(void) { unanswered |= *keys_in == K_CLOSE; return *keys_in++; }
 void say(const char *fmt, ...) { (void)fmt; }
 int rc_set(const char *name, const char *value) { (void)name; (void)value; return 0; }
 
@@ -150,6 +150,7 @@ int main(void)
 {
     /* No job: the close is q's. */
     assert(close_read('q') == 0 && !closing);
+    unanswered = 1;
     assert(close_read(K_CLOSE) == 1 && closing && kept == 0);
     puts("PASS with no job running the close leaves at once, as q does");
 
@@ -159,10 +160,12 @@ int main(void)
     jobs_double_ended = 0;
     start_pkg_job("install", "tailscale");
     assert(pkg_job == 7001 && !strcmp(jobs_double_last, "pkg-install tailscale"));
+    unanswered = 1;
     assert(close_read(K_CLOSE) && closing && kept == 0);
     poll_settings_jobs(&pkg_job);
     assert(pkg_job == 7001); /* still running: it is the queue's, not the window's */
     closing = 0;
+    unanswered = 1;
     assert(ui_app_step(&settings_ui, K_CLOSE, 0) == UI_APP_QUIT && kept == 0 && pkg_job == 7001);
     puts("PASS a package job does not hold the close: settings leaves, the job is the queue's");
 
@@ -233,7 +236,7 @@ int main(void)
     puts("PASS reopened, settings follows the jobs it asked for again, and says how they ended");
 
     /* A question that reads the close: cancelled as Esc, under a job too. */
-    closing = kept = 0;
+    closing = kept = unanswered = 0;
     jobs_double_ended = 0;
     start_pkg_job("remove", "tailscale");
     char text[64] = "abc";

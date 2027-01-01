@@ -21,7 +21,8 @@ int screen_char_cells(uint32_t cp)
 static struct syntax *document(struct buffer *b, const char *language, const char *text)
 {
     char why[640];
-    CHECK(buffer_init(b) == 0 && buffer_set(b, text, strlen(text), 0) == 0);
+    *b = (struct buffer){0};
+    CHECK(buffer_set(b, text, strlen(text), 0) == 0);
     int lang = syntax_by_name(language);
     CHECK(lang >= 0);
     struct syntax *s = syntax_new(lang, why, sizeof why);
@@ -139,13 +140,13 @@ static void incremental(void)
     struct syntax *s = document(&b, "C", "void f() {\n  if (1) {\n    x();\n  }\n}\n");
     const struct syntax_fold *f;
     CHECK(folds(s, &b, &f) == 2);
-    uint64_t epoch = syntax_epoch(s);
+    uint64_t epoch = syntax_status(s).epoch;
     CHECK(buffer_splice(&b, 0, 0, "// prefix\n", 10) == 0);
     syntax_edit(s, &(struct syntax_edit){0, 0, 10, 0, 0, 0, 0, 1, 0});
-    CHECK(syntax_epoch(s) != epoch && syntax_pending(s));
+    CHECK(syntax_status(s).epoch != epoch && syntax_status(s).pending);
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
-    epoch = syntax_epoch(s);
-    CHECK(syntax_parse(s, &b, 0) == 1 && syntax_epoch(s) != epoch);
+    epoch = syntax_status(s).epoch;
+    CHECK(syntax_parse(s, &b, 0) == 1 && syntax_status(s).epoch != epoch);
     size_t n = folds(s, &b, &f);
     range(f, n, 1, 5);
     range(f, n, 2, 4);
@@ -162,10 +163,10 @@ static void incremental(void)
     range(f, n, 1, 2);
     /* A malformed document is still parsed: no invalid/crossing exported
      * ranges, and reset immediately destroys even a valid old fold index. */
-    epoch = syntax_epoch(s);
+    epoch = syntax_status(s).epoch;
     CHECK(buffer_set(&b, "void f( {\n  if ( {\n", 19, 0) == 0);
     syntax_edit(s, NULL);
-    CHECK(syntax_epoch(s) != epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
+    CHECK(syntax_status(s).epoch != epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
     CHECK(syntax_parse(s, &b, 0) == 1);
     folds(s, &b, &f);
     CHECK(buffer_set(&b, "int x;\n", 7, 0) == 0);
@@ -200,7 +201,7 @@ static void syntax_not_braces(void)
     syntax_free(s);
     buffer_free(&b);
     f = (void *)1;
-    CHECK(syntax_folds(NULL, NULL, &f) == 0 && f == NULL && syntax_epoch(NULL) == 0);
+    CHECK(syntax_folds(NULL, NULL, &f) == 0 && f == NULL && syntax_status(NULL).epoch == 0);
     CHECK(syntax_fold_at(NULL, 0, 0) == SIZE_MAX);
     puts("PASS braces in strings are not folds, multi-line comment is one syntax region; no fake Normal folds");
 }
@@ -219,10 +220,11 @@ static void style(const char *lang, const char *text, const char *word, uint8_t 
     syntax_paint(s, &b, 0, len, after, NULL, NULL);
     CHECK(memcmp(before, after, len * sizeof *before) == 0 && all[0] == 0xAD && all[len + 1] == 0xAD);
     uint8_t one = 0xFF;
-    syntax_paint(s, &b, at, at + 1, NULL, &one, NULL);
+    const char *cap = "";
+    syntax_paint(s, &b, at, at + 1, NULL, &one, &cap);
     if (all[at + 1] != want || one != want) {
         fprintf(stderr, "FAIL %s '%s' @%s flags=%u (one=%u), expected %u\n", lang, word,
-                syntax_capture_at(s, &b, at), all[at + 1], one, want);
+                cap, all[at + 1], one, want);
         exit(1);
     }
     syntax_paint(s, &b, at, at, NULL, &one, NULL);
@@ -257,8 +259,7 @@ static void styles(void)
 
 static void budget_and_off(void)
 {
-    struct buffer b;
-    CHECK(buffer_init(&b) == 0);
+    struct buffer b = {0};
     const char *unit = "void f() {\n  if (1) {\n    x();\n  }\n}\n";
     size_t u = strlen(unit), count = (1u << 20) / u, len = count * u;
     char *text = malloc(len + 1);
@@ -271,16 +272,16 @@ static void budget_and_off(void)
     struct syntax *s = syntax_new(syntax_by_name("C"), why, sizeof why);
     CHECK(s);
     const struct syntax_fold *f;
-    uint64_t epoch = syntax_epoch(s);
+    uint64_t epoch = syntax_status(s).epoch;
     int r = syntax_parse(s, &b, 1);
-    CHECK(r == 0 && syntax_pending(s)); /* large actual C parse is sliced */
-    CHECK(syntax_epoch(s) == epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
+    CHECK(r == 0 && syntax_status(s).pending); /* large actual C parse is sliced */
+    CHECK(syntax_status(s).epoch == epoch && syntax_folds(s, &b, &f) == 0 && f == NULL);
     int slices = 1;
     while (r == 0 && slices < 10000) {
         r = syntax_parse(s, &b, 5);
         slices++;
     }
-    CHECK(r == 1 && !syntax_pending(s) && syntax_epoch(s) != epoch);
+    CHECK(r == 1 && !syntax_status(s).pending && syntax_status(s).epoch != epoch);
     CHECK(folds(s, &b, &f) == count * 2);
     printf("PASS actual 1 MiB C parse uses %d budget slices; no stale/incomplete fold ranges\n", slices);
     /* Cancelling a partial parse with a second edit resets its parser state. */
@@ -296,7 +297,7 @@ static void budget_and_off(void)
     memset(text, 'x', len);
     CHECK(buffer_set(&b, text, len, 1) == 0);
     syntax_edit(s, NULL);
-    CHECK(syntax_parse(s, &b, 1) == -1 && syntax_off(s) && !syntax_pending(s));
+    CHECK(syntax_parse(s, &b, 1) == -1 && syntax_status(s).off && !syntax_status(s).pending);
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     uint8_t flags = 99;
     syntax_paint(s, &b, 0, 1, NULL, &flags, NULL);
@@ -315,9 +316,9 @@ static void fixture_query(void)
     CHECK(folds(s, &b, &f) == 1);
     range(f, 1, 3, 5);
     size_t at = buffer_line_start(&b, 3) + 3;
-    CHECK(strcmp(syntax_capture_at(s, &b, at), "comment.documentation") == 0);
+    const char *cap = "";
     uint8_t flags = 99;
-    syntax_paint(s, &b, at, at + 1, NULL, &flags, NULL);
+    CHECK(syntax_paint(s, &b, at, at + 1, NULL, &flags, &cap) == 1 && strcmp(cap, "comment.documentation") == 0);
     CHECK(flags == 0); /* verified Breeze Documentation is not italic */
     syntax_free(s);
     buffer_free(&b);

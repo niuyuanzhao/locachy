@@ -186,27 +186,24 @@ int main(void)
         vl_layout_crop(&p, 1, pw, ph, NULL, it, &fw, &fh);
         assert(near(it[0].zoom, 994.0 / (turned ? 792 : 612), 1e-9));
     }
-    float w, h;
-    vl_rotated(270, 612, 792, &w, &h);
-    assert(w == 792 && h == 612);
     puts("PASS rotation: 90 and 270 swap width and height, also in fit width");
 
     /* A page's point to its item and back, each rotation: the page's top
      * left corner goes where a clockwise turn takes it. */
     double x, y, px, py;
-    vl_point_to_item(0, 612, 792, 2, 0, 0, &x, &y);
+    vl_point(VL_TO_ITEM, 0, 612, 792, 2, 0, 0, &x, &y);
     assert(x == 0 && y == 0);
-    vl_point_to_item(90, 612, 792, 2, 0, 0, &x, &y);
+    vl_point(VL_TO_ITEM, 90, 612, 792, 2, 0, 0, &x, &y);
     assert(x == 792 * 2 && y == 0); /* the top right */
-    vl_point_to_item(180, 612, 792, 2, 0, 0, &x, &y);
+    vl_point(VL_TO_ITEM, 180, 612, 792, 2, 0, 0, &x, &y);
     assert(x == 612 * 2 && y == 792 * 2); /* the bottom right */
-    vl_point_to_item(270, 612, 792, 2, 0, 0, &x, &y);
+    vl_point(VL_TO_ITEM, 270, 612, 792, 2, 0, 0, &x, &y);
     assert(x == 0 && y == 612 * 2); /* the bottom left */
-    vl_point_to_item(90, 612, 792, 2, 100, 50, &x, &y);
+    vl_point(VL_TO_ITEM, 90, 612, 792, 2, 100, 50, &x, &y);
     assert(x == (792 - 50) * 2 && y == 100 * 2);
     for (int r = 0; r < 360; r += 90) {
-        vl_point_to_item(r, 612, 792, 1.75, 123.5, 456.25, &x, &y);
-        vl_item_to_point(r, 612, 792, 1.75, x, y, &px, &py);
+        vl_point(VL_TO_ITEM, r, 612, 792, 1.75, 123.5, 456.25, &x, &y);
+        vl_point(VL_TO_PAGE, r, 612, 792, 1.75, x, y, &px, &py);
         assert(near(px, 123.5, 1e-9) && near(py, 456.25, 1e-9));
     }
     /* Screen pixels to a page and back: the area at (300, 50), scrolled. */
@@ -235,12 +232,12 @@ int main(void)
     int out[16], nvis, n;
     p = params(800, 600, 0, 0, VL_FIXED, 1.0);
     vl_layout_crop(&p, N, pw, ph, NULL, it, &fw, &fh);
-    n = vl_visible(N, it, 0, 804, 800, 600, out, 16);
-    assert(n == 1 && out[0] == 1);
-    n = vl_visible(N, it, 0, 1300, 800, 600, out, 16);
-    assert(n == 2 && out[0] == 1 && out[1] == 2); /* centre 1600: page 1's 1206, page 2's 2010 */
-    n = vl_visible(N, it, 0, 1500, 800, 600, out, 16);
-    assert(n == 2 && out[0] == 2 && out[1] == 1);
+    vl_priority(N, it, 1, 0, 804, 800, 600, out, 16, &nvis);
+    assert(nvis == 1 && out[0] == 1);
+    vl_priority(N, it, 1, 0, 1300, 800, 600, out, 16, &nvis);
+    assert(nvis == 2 && out[0] == 1 && out[1] == 2); /* centre 1600: page 1's 1206, page 2's 2010 */
+    vl_priority(N, it, 1, 0, 1500, 800, 600, out, 16, &nvis);
+    assert(nvis == 2 && out[0] == 2 && out[1] == 1);
     n = vl_priority(N, it, 1, 0, 1300, 800, 600, out, 16, &nvis);
     assert(nvis == 2 && n == 4 && out[2] == 0 && out[3] == 3);
     n = vl_priority(N, it, 1, 0, 0, 800, 600, out, 16, &nvis);

@@ -1276,9 +1276,7 @@ static void run_on_screen(char *const argv[])
 static struct ui_app app;
 static int quit_setup(void *arg);
 static void help_screen(void *arg);
-static int confirmation_open;
-
-
+static char confirmation_help;
 /* A line typed at the bottom via ui_prompt_ask: 1 with Enter, 0 with Esc. */
 static int prompt(const char *label, char *text, size_t size, int hidden)
 {
@@ -1286,19 +1284,9 @@ static int prompt(const char *label, char *text, size_t size, int hidden)
         .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY | UI_EDIT_RANGE | UI_EDIT_PASTE,
     };
     struct ui_prompt p = {
-        .edit = hidden ? &secret_edit : NULL, .on_help = help_screen, .on_quit = quit_setup,
+        .edit = hidden ? &secret_edit : NULL, .modal.parent = &app,
     };
     return ui_prompt_ask(&p, label, text, size, 0) == 1;
-}
-
-/* One of n items, filtered by what is typed: index, or -1 (Esc). */
-static int pick(const char *title, const char *const *items, int n, int current)
-{
-    struct ui_pick p = {
-        .bar_title = _("installer"), .empty = _("Nothing has that in its name."),
-        .filterable = 1, .modal.parent = &app,
-    };
-    return ui_pick_strings(&p, title, items, n, current);
 }
 
 /* Pick a partition across all disks, or an attachable one on a single disk. */
@@ -1328,7 +1316,11 @@ static int pick_part(const char *title, char *out, size_t size, int none, const 
         else ui_notice_set(&installer_notice, THEME_ERROR, "%s", _("No partitions were found: make them in the terminal, then look again."));
         return 0;
     }
-    int got = pick(title, items, n, current);
+    struct ui_pick p = {
+        .bar_title = _("installer"), .empty = _("Nothing has that in its name."),
+        .filterable = 1, .modal.parent = &app,
+    };
+    int got = ui_pick_strings(&p, title, items, n, current);
     if (got < 0) return 0;
     base_copy_z(out, size, parts[got] ? parts[got]->path : "");
     return 1;
@@ -1344,12 +1336,10 @@ static int ask_explicit(const char *bar_title, const char *title, const char *bo
     snprintf(qline, sizeof qline, "%s [y/N]", question);
     if (body && body[0]) snprintf(text, sizeof text, "%s\n%s", body, qline);
     else base_copy_z(text, sizeof text, qline);
-    confirmation_open = 1;
     int r = ui_ask_yes_run(&(struct ui_yes_spec){
         .bar_title = bar_title, .title = title ? title : qline, .text = title ? text : "",
-        .on_help = help_screen,
+        .on_help = help_screen, .arg = &confirmation_help,
     });
-    confirmation_open = 0;
     if (r == UI_FORM_QUIT) key_close_kept();
     return r == 1;
 }
@@ -1769,24 +1759,15 @@ static int command_offered(size_t i)
     return (commands[i].modes & (1u << mode)) && (commands[i].id != IBTN_BACK_SUM || mode == M_FAILED || untouched);
 }
 
-static int command_key(int key)
-{
-    for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
-        if (command_offered(i) && (commands[i].key == key || commands[i].alternate == key))
-            return key ? commands[i].id : 0;
-    return 0;
-}
-
 static void help_screen(void *arg)
 {
-    (void)arg;
     struct ui_help_line lines[sizeof commands / sizeof *commands + 1];
     size_t n = 0;
     for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
         if (commands[i].help.keys && command_offered(i)) lines[n++] = commands[i].help;
     lines[n] = (struct ui_help_line){0};
     if (ui_help(_("Installer keys"), lines) == ACT_QUIT) {
-        if (confirmation_open) key_close_kept(); /* no recursive quit from a confirmation */
+        if (arg == &confirmation_help) key_close_kept(); /* no recursive quit from a confirmation */
         else quit_setup(NULL);
     }
     ui_app_draw(&app);
@@ -1850,14 +1831,12 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
     int r = area.row + PAGE_TOP - 1;
     if (r >= bottom) return;
     double until = job ? base_monotonic() : ended;
-    int sec = (int)(until - started);
-    if (sec >= 3600) snprintf(t, sizeof t, "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
-    else snprintf(t, sizeof t, "%d:%02d", sec / 60, sec % 60);
-    if (mode == M_RUN) {
-        snprintf(line, sizeof line, resumed_run ? _("Continuing the installation   %s") : _("Installing LOCachy   %s"), t);
-        textsel_put(2, r, line, ACCENT_TEXT, BG);
-    } else if (mode == M_DONE) {
-        snprintf(line, sizeof line, _("LOCachy is installed (%s). Take the installation medium out, then reboot."), t);
+    if (mode == M_RUN || mode == M_DONE) {
+        int sec = (int)(until - started);
+        if (sec >= 3600) snprintf(t, sizeof t, "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
+        else snprintf(t, sizeof t, "%d:%02d", sec / 60, sec % 60);
+        snprintf(line, sizeof line, mode == M_DONE ? _("LOCachy is installed (%s). Take the installation medium out, then reboot.") :
+                 resumed_run ? _("Continuing the installation   %s") : _("Installing LOCachy   %s"), t);
         textsel_put(2, r, line, ACCENT_TEXT, BG);
     } else if (mode == M_TRUST || mode == M_PROVIDERS) {
         struct ui_rect banner = { area.col, r, area.cols, bottom - r };
@@ -2244,7 +2223,7 @@ static void act(int id, int key)
         }
         }
         enum ui_field_event event = key == K_LEFT ? UI_FIELD_ADJUST_LEFT : key == K_RIGHT ? UI_FIELD_ADJUST_RIGHT : UI_FIELD_ENTER;
-        ui_field_step(&field, event, NULL, &(struct ui_prompt){ .on_help = help_screen, .on_quit = quit_setup });
+        ui_field_step(&field, event, NULL, &(struct ui_prompt){ .modal.parent = &app });
         if (id == R_IME) c.ime_touched = 1;
         if (id == R_ARR_ROLE && !strcmp(vocab_word(&storage_roles, c.array_role), "data")) c.array_compute_storage = 0;
         if (id == R_ARR_COMPUTE && c.array_compute_storage)
@@ -2267,12 +2246,13 @@ static void act(int id, int key)
         break;
     case R_START_KEYMAP: {
         /* The layout chosen: installer, disk passphrase prompt and rescue terminal type with it. */
-        static const char *items[MAX_LIST];
         char next[512], out[512];
         if (!described) reread();
-        for (int i = 0; i < nkeymaps; i++) items[i] = keymaps[i];
-        int got = pick(_("Keyboard layout: this installer, the disk passphrase at boot and the system type with it"),
-                       items, nkeymaps, base_text_index(keymaps, sizeof keymaps[0], nkeymaps, c.keymap));
+        int got = ui_pick_strings(&(struct ui_pick){
+            .bar_title = _("installer"), .empty = _("Nothing has that in its name."),
+            .filterable = 1, .string_stride = sizeof keymaps[0], .modal.parent = &app,
+        }, _("Keyboard layout: this installer, the disk passphrase at boot and the system type with it"),
+        (const char *const *)keymaps, nkeymaps, base_text_index(keymaps, sizeof keymaps[0], nkeymaps, c.keymap));
         if (got < 0 || strcmp(keymaps[got], c.keymap) == 0) break;
         snprintf(next, sizeof next, "%s.next", KEYMAP_TABLE);
         char *const argv[] = { KEYTABLE, keymaps[got], next, NULL };
@@ -2316,12 +2296,12 @@ static void act(int id, int key)
         if (described) go_page(M_STEPS, S_NETWORK, UI_FOCUS_LIST);
         break;
     case R_START_RESCUE: run_on_screen((char *const[]){ RESCUE_CMD, NULL }); break;
-    case R_START_TERM:
-    case R_TERMINAL: run_on_screen((char *const[]){ TERM_CMD, NULL }); reread(); break;
-    case R_START_REBOOT: power(1); break;
-    case R_START_OFF: power(0); break;
+    case R_START_TERM: case R_TERMINAL: case R_NET_SETUP:
+        run_on_screen((char *const[]){ TERM_CMD, id == R_NET_SETUP ? NMTUI : NULL, NULL });
+        reread();
+        break;
+    case R_START_REBOOT: case R_START_OFF: power(id == R_START_REBOOT); break;
     case R_NEXT: go_page(M_STEPS, step + 1, UI_FOCUS_LIST); break;
-    case R_NET_SETUP: run_on_screen((char *const[]){ TERM_CMD, NMTUI, NULL }); reread(); break;
     case R_SWAP:
         snprintf(text, sizeof text, "%d", c.swap_gib);
         if (prompt(_("Swap in GiB (0: none):"), text, sizeof text, 0)) c.swap_gib = atoi(text);
@@ -2394,7 +2374,10 @@ static void act(int id, int key)
     case R_TZ: {
         static const char *items[MAX_LIST];
         for (int i = 0; i < nzones; i++) items[i] = !strcmp(zones[i], "auto") ? _("automatic (from the network)") : zones[i];
-        int got = pick(_("Time zone"), items, nzones, base_text_index(zones, sizeof zones[0], nzones, c.timezone));
+        int got = ui_pick_strings(&(struct ui_pick){
+            .bar_title = _("installer"), .empty = _("Nothing has that in its name."),
+            .filterable = 1, .modal.parent = &app,
+        }, _("Time zone"), items, nzones, base_text_index(zones, sizeof zones[0], nzones, c.timezone));
         if (got >= 0) base_copy_z(c.timezone, sizeof c.timezone, zones[got]);
         break;
     }
@@ -2504,6 +2487,7 @@ static int save_provider_cb(const char *cap, const char *pkg, char *err, size_t 
 
 static void choose_providers(int focus_idx)
 {
+    textsel_clear();
     ui_aur_pause_pick_providers_notice(&(struct ui_aur_prov_pick){
         .bar_title = _("installer"), .list = &pause_state.providers, .focus_idx = focus_idx,
         .save = save_provider_cb, .refresh = refresh_providers, .modal.parent = &app,
@@ -2543,7 +2527,7 @@ static void outcome_command(int id, int key)
     if (id == IC_PROV_MOVE && pause_state.providers.count > 0)
         prov_sel = base_clamp(prov_sel + (key == K_UP ? -1 : 1), 0, pause_state.providers.count - 1);
     else if (id == IBTN_PROVIDERS || (id == IC_PROV_OPEN && pause_state.providers.count > 0)) {
-        textsel_clear(); choose_providers(id == IC_PROV_OPEN ? prov_sel : -1);
+        choose_providers(id == IC_PROV_OPEN ? prov_sel : -1);
     } else if (id == IBTN_TERM) {
         run_on_screen((char *const[]){ TERM_CMD, NULL });
         if (mode == M_PROVIDERS) refresh_providers(NULL);
@@ -2576,14 +2560,14 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
     case UI_APP_EV_SIDEBAR:
         go_page(M_STEPS, index, a->focus);
         return UI_APP_REDRAW;
-    case UI_APP_EV_SELECT:
-        if (index >= 0 && index < nentries) selected = entries[index].id;
-        for (int k = 0; k < nentries; k++) {
-            if (!entry_is_title(k, NULL)) { if (index == k) a->list_top = 0; break; }
+    case UI_APP_EV_SELECT: case UI_APP_EV_ACTIVATE:
+        if (index >= 0 && index < nentries) {
+            selected = entries[index].id;
+            if (ev == UI_APP_EV_ACTIVATE) act(selected, '\n');
+            else for (int k = 0; k < nentries; k++) {
+                if (!entry_is_title(k, NULL)) { if (index == k) a->list_top = 0; break; }
+            }
         }
-        return UI_APP_REDRAW;
-    case UI_APP_EV_ACTIVATE:
-        if (index >= 0 && index < nentries) { selected = entries[index].id; act(selected, '\n'); }
         return UI_APP_REDRAW;
     case UI_APP_EV_CANCEL:
         if (!((1u << mode) & I_OUTCOME)) return UI_APP_CONT;
@@ -2591,26 +2575,32 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         return UI_APP_REDRAW;
     case UI_APP_EV_BACK:
         if (mode != M_STEPS) return UI_APP_CONT;
-        go_page(M_START, 0, UI_FOCUS_LIST);
-        return UI_APP_REDRAW;
-    case UI_APP_EV_BUTTON: {
+        index = IBTN_START;
+        /* fall through */
+    case UI_APP_EV_BUTTON:
         if (index >= IBTN_TERM && index <= IBTN_PROVIDERS) outcome_command(index, 0);
         else if (index == IBTN_CHOOSE) act(selected, '\n');
         else if (index == IBTN_QUIT) quit_setup(NULL);
-        else if (index == IBTN_STEPS && mode == M_STEPS)
-            a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
-        else if ((index == IBTN_PREV || index == IBTN_NEXT) && mode == M_STEPS)
-            go_page(M_STEPS, step + (index == IBTN_PREV ? -1 : 1), UI_FOCUS_LIST);
         else if (index == IBTN_START) go_page(M_START, 0, UI_FOCUS_LIST);
+        else if (mode == M_STEPS) {
+            if (index == IBTN_STEPS) a->focus = a->focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
+            else if (index == IBTN_PREV || index == IBTN_NEXT)
+                go_page(M_STEPS, step + (index == IBTN_PREV ? -1 : 1), UI_FOCUS_LIST);
+        }
         return UI_APP_REDRAW;
-    }
     case UI_APP_EV_KEY: {
+        int modified = key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META));
         if ((1u << mode) & I_OUTCOME) {
-            int id = key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META)) ? 0 : command_key(key);
+            int id = 0;
+            for (size_t i = 0; key && !modified && i < sizeof commands / sizeof *commands; i++)
+                if (command_offered(i) && (commands[i].key == key || commands[i].alternate == key)) {
+                    id = commands[i].id;
+                    break;
+                }
             outcome_command(id, key);
             return UI_APP_REDRAW;
         }
-        if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) return UI_APP_CONT;
+        if (modified) return UI_APP_CONT;
         if (mode == M_STEPS && app.focus != UI_FOCUS_LIST) {
             if (key == ' ') { a->focus = UI_FOCUS_LIST; return UI_APP_REDRAW; }
             return UI_APP_CONT;
@@ -2636,7 +2626,6 @@ static int installer_tick(struct ui_app *a, void *arg)
     else if (mode == M_PROVIDERS) refresh_providers(NULL);
     if (mode == M_PROVIDERS && !prov_prompted && aur_prov_unresolved(&pause_state.providers) > 0) {
         prov_prompted = 1;
-        textsel_clear();
         choose_providers(-1);
     }
     return UI_APP_REDRAW;
@@ -2662,7 +2651,6 @@ static int installer_input(struct ui_app *a, const struct ui_input *in, void *ar
     int on_prov = mode == M_PROVIDERS && hit >= IHIT_PROV_BASE && hit < IHIT_PROV_BASE + pause_state.providers.count;
     if (on_prov && e->button == BTN_LEFT && e->pressed) {
         prov_sel = hit - IHIT_PROV_BASE;
-        textsel_clear();
         choose_providers(prov_sel);
         return UI_APP_REDRAW;
     }

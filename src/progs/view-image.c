@@ -42,9 +42,11 @@ const char *magick_coder(const unsigned char *m, size_t n, const char *suffix)
     return match;
 }
 
-int magick_start(void)
+unsigned char *magick_rgba(const void *data, size_t n, const char *coder, uint64_t max_pixels, int *w, int *h,
+                           char *why, size_t why_size)
 {
     static int state; /* 1 started, -1 without its policy */
+    snprintf(why, why_size, "cannot read it");
     if (!state) {
         MagickWandGenesis(); /* Does not replace view-render's signal handlers. */
         /* The last matching policy wins. */
@@ -71,14 +73,7 @@ int magick_start(void)
         MagickSetResourceLimit(TimeResource, 30);
         MagickSetResourceLimit(ThreadResource, 1);
     }
-    return state > 0;
-}
-
-unsigned char *magick_rgba(const void *data, size_t n, const char *coder, uint64_t max_pixels, int *w, int *h,
-                           char *why, size_t why_size)
-{
-    snprintf(why, why_size, "cannot read it");
-    if (!magick_start()) {
+    if (state <= 0) {
         snprintf(why, why_size, "ImageMagick's security policy could not be set");
         return NULL;
     }

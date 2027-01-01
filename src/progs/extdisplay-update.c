@@ -8,10 +8,10 @@
 #include "file-io.h"
 #include "jobs.h"
 #include "json-helpers.h"
+#include "peers.h"
 #include "sandbox.h"
 #include "tls.h"
 #include "update-state.h"
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -42,7 +42,8 @@ struct update_session {
     struct base_tx_queue tx;
     enum intent intent;
     int notify, watch, jobs_wd, jobs_ok, locked, pending, checked, plan_loaded;
-    int pause_id, pause_bad, nkeys, key_cap, applied, scanning;
+    int pause_id, pause_bad, nkeys, key_cap;
+    enum { APPLY_IDLE, APPLY_SCANNING, APPLY_DONE } apply;
     unsigned changes;
     const char *progress;
     char error[512], detail[512], log[512];
@@ -60,48 +61,42 @@ static int stale_frontend(const char *p)
     return 0;
 }
 
-static int can_reload(const struct update_session *s)
-{ return s->jobs_ok && !s->active.id; }
-
-static void pause_read(struct update_session *s, unsigned flags)
-{
-    s->pause_id = s->last.id;
-    s->pause_bad = s->nkeys = s->choices.count = 0;
-    free(s->owners);
-    s->owners = NULL;
-    char path[sizeof JOBS_DIR + 32];
-    jobs_log_path(s->last.id, path, sizeof path);
-    FILE *f = fopen(path, "re");
-    if (!f) { s->pause_bad = 1; return; }
-    char *line = NULL;
-    size_t cap = 0;
-    int at = -1, owners_cap = 0;
-    while (getline(&line, &cap, f) >= 0) {
-        if (flags & JOBS_STATE_CHOICES) { aur_prov_feed(&s->choices, line); continue; }
-        int n = aur_key_feed(&s->keys, &s->nkeys, &s->key_cap, line);
-        if (n < 0) { s->pause_bad = 1; break; }
-        if (n > 0) {
-            if (!base_grow(&s->owners, &owners_cap, (size_t)s->nkeys, sizeof *s->owners)) { s->pause_bad = 1; break; }
-            at = s->nkeys - 1;
-            s->owners[at][0] = '\0';
-        } else if (at >= 0 && strncmp(line, "  ", 2)) at = -1;
-        else if (at >= 0) {
-            (void)sscanf(line, "  owner: %199[^\r\n]", s->owners[at]);
-            (void)sscanf(line, "  check it at: %599[^\r\n]", s->keys[at].origin);
-        }
-    }
-    s->pause_bad |= ferror(f);
-    free(line);
-    if (fclose(f) < 0) s->pause_bad = 1;
-    if (flags & JOBS_STATE_CHOICES) {
-        int found = s->choices.count;
-        if (!found || aur_prov_finalize(&s->choices, AUR_PROVIDERS) != found) s->pause_bad = 1;
-    } else if (!s->nkeys) s->pause_bad = 1;
-}
-
 static int pause_refresh(struct update_session *s, unsigned flags)
 {
-    if (s->last.id != s->pause_id) pause_read(s, flags);
+    if (s->last.id != s->pause_id) {
+        s->pause_id = s->last.id;
+        s->pause_bad = s->nkeys = s->choices.count = 0;
+        free(s->owners);
+        s->owners = NULL;
+        char path[sizeof JOBS_DIR + 32];
+        jobs_log_path(s->last.id, path, sizeof path);
+        FILE *f = fopen(path, "re");
+        if (!f) { s->pause_bad = 1; return -1; }
+        char *line = NULL;
+        size_t cap = 0;
+        int at = -1, owners_cap = 0;
+        while (getline(&line, &cap, f) >= 0) {
+            if (flags & JOBS_STATE_CHOICES) { aur_prov_feed(&s->choices, line); continue; }
+            int n = aur_key_feed(&s->keys, &s->nkeys, &s->key_cap, line);
+            if (n < 0) { s->pause_bad = 1; break; }
+            if (n > 0) {
+                if (!base_grow(&s->owners, &owners_cap, (size_t)s->nkeys, sizeof *s->owners)) { s->pause_bad = 1; break; }
+                at = s->nkeys - 1;
+                s->owners[at][0] = '\0';
+            } else if (at >= 0 && strncmp(line, "  ", 2)) at = -1;
+            else if (at >= 0) {
+                (void)sscanf(line, "  owner: %199[^\r\n]", s->owners[at]);
+                (void)sscanf(line, "  check it at: %599[^\r\n]", s->keys[at].origin);
+            }
+        }
+        s->pause_bad |= ferror(f);
+        free(line);
+        if (fclose(f) < 0) s->pause_bad = 1;
+        if (flags & JOBS_STATE_CHOICES) {
+            int found = s->choices.count;
+            if (!found || aur_prov_finalize(&s->choices, NULL) != found) s->pause_bad = 1;
+        } else if (!s->nkeys) s->pause_bad = 1;
+    }
     if (s->pause_bad) return -1;
     if (flags & JOBS_STATE_CHOICES) {
         aur_prov_refresh(&s->choices, AUR_PROVIDERS);
@@ -163,15 +158,12 @@ static void submit(struct update_session *s, const char *kind)
     base_copy_z(s->active.kind, sizeof s->active.kind, kind);
     base_copy_z(s->active.state, sizeof s->active.state, position ? "queued" : "running");
     s->progress = NULL;
-    s->applied = s->scanning = 0;
+    s->apply = APPLY_IDLE;
 }
 
 static int tx_frame(struct update_session *s, const char *text, unsigned tag)
 {
-    size_t len = strlen(text);
-    if (!len || len > EXTDISPLAY_CONTROL_MAX || s->tx.count >= 8) { errno = EMSGSIZE; return -1; }
-    uint32_t header = htonl((uint32_t)len);
-    return base_tx_push(&s->tx, &header, sizeof header, text, len, tag);
+    return extdisplay_tx_push(&s->tx, text, strlen(text), s->tx.count < 8 ? EXTDISPLAY_CONTROL_MAX : 0, tag);
 }
 
 static int reload_request(struct update_session *s)
@@ -193,13 +185,9 @@ static void host_read(struct update_session *s)
     s->locked = access(UPDATE_LOCKED, F_OK) == 0 || errno != ENOENT;
     if (base_update_state(UPDATE_STATE_FILE, &s->host) < 0)
         snprintf(s->error, sizeof s->error, "%s: %s", _("Cannot read update state"), strerror(errno));
-    struct stat now, *old = &s->before_apply;
-    if (s->scanning && !s->active.id && stat(UPDATE_STATE_FILE, &now) == 0 &&
-        (now.st_dev != old->st_dev || now.st_ino != old->st_ino || now.st_mtim.tv_sec != old->st_mtim.tv_sec ||
-         now.st_mtim.tv_nsec != old->st_mtim.tv_nsec)) {
-        s->scanning = 0;
-        s->applied = 1;
-    }
+    struct stat now;
+    if (s->apply == APPLY_SCANNING && !s->active.id && stat(UPDATE_STATE_FILE, &now) == 0 &&
+        !base_stat_matches(&now, &s->before_apply, BASE_STAT_MTIME)) s->apply = APPLY_DONE;
 }
 
 static void jobs_read(struct update_session *s)
@@ -230,8 +218,7 @@ static void jobs_read(struct update_session *s)
         else if (!strcmp(last.kind, "pkg-apply")) {
             s->pending = 0;
             s->plan_loaded = 1;
-            s->scanning = last.id == watched;
-            s->applied = !s->scanning;
+            s->apply = last.id == watched ? APPLY_SCANNING : APPLY_DONE;
         }
     }
     s->last = last;
@@ -266,12 +253,12 @@ static struct json_object *state_json(struct update_session *s)
         detail = s->pause_bad ? _("The job did not report usable details. Check its log on this computer.") : s->last.last;
     } else if ((ended & JOBS_STATE_FAILED) || s->host.step == UPDATE_FAILED || s->host.step == UPDATE_UNREADABLE) {
         phase = "failed"; summary = _("Update did not complete"); detail = *s->host.error ? s->host.error : s->last.last;
-    } else if (s->scanning) { phase = "applying"; summary = _("Waiting for the system to check what can take effect"); }
-    else if (can_reload(s) && stale_frontend(s->host.stale_programs)) {
+    } else if (s->apply == APPLY_SCANNING) { phase = "applying"; summary = _("Waiting for the system to check what can take effect"); }
+    else if (s->jobs_ok && !s->active.id && stale_frontend(s->host.stale_programs)) {
         phase = "reconnect_to_apply"; summary = _("Reconnect to use the new Extended Display");
     } else if (s->host.step == UPDATE_WAITING_RESTART || s->host.step == UPDATE_SWAPPING) {
         phase = "restart_needed"; summary = _("Restart required");
-    } else if (s->applied || s->host.step == UPDATE_SERVICES || s->host.step == UPDATE_WAITING_INIT) {
+    } else if (s->apply == APPLY_DONE || s->host.step == UPDATE_SERVICES || s->host.step == UPDATE_WAITING_INIT) {
         phase = "applied_live"; summary = _("Updates applied");
     } else if (s->pending) summary = _("Updates available");
     else if (s->checked) summary = _("Up to date");
@@ -319,7 +306,7 @@ static struct json_object *state_json(struct update_session *s)
     json_object_object_add(state, "choices", choices);
     json_object_object_add(state, "pendingCount", json_object_new_int(s->pending));
     json_object_object_add(state, "locked", json_object_new_boolean(s->locked));
-    json_object_object_add(state, "canReload", json_object_new_boolean(can_reload(s)));
+    json_object_object_add(state, "canReload", json_object_new_boolean(s->jobs_ok && !s->active.id));
     json_object_object_add(state, "canCancel", json_object_new_boolean(s->jobs_ok && (active & (JOBS_STATE_RUNNING | JOBS_STATE_QUEUED))));
     return state;
 fail:
@@ -351,15 +338,12 @@ static int command(struct update_session *s, const char *text, size_t len)
 {
     static const char *const verbs[] = { "status", "check", "update", "cancel", "reload", "ping" };
     struct json_object *obj = jobj_parse_strict(text, len, 6, 1);
-    const char *type = jobj_str_strict(obj, "type");
-    unsigned cmd = 0;
-    while (type && cmd < sizeof verbs / sizeof *verbs && strcmp(verbs[cmd], type)) cmd++;
-    if (!type || cmd == sizeof verbs / sizeof *verbs) { json_object_put(obj); return -1; }
+    int cmd = base_text_index(verbs, 0, sizeof verbs / sizeof *verbs, jobj_str_strict(obj, "type"));
+    if (cmd < 0) { json_object_put(obj); return -1; }
     if (cmd == PING) {
         int64_t stamp;
         char pong[80] = "{\"type\":\"pong\"}";
-        struct json_object *value;
-        if (json_object_object_get_ex(obj, "t", &value)) {
+        if (json_object_object_get_ex(obj, "t", NULL)) {
             if (jobj_int_range(obj, "t", 0, INT64_MAX, &stamp) < 0) { json_object_put(obj); return -1; }
             snprintf(pong, sizeof pong, "{\"type\":\"pong\",\"t\":%lld}", (long long)stamp);
         }
@@ -392,7 +376,7 @@ static int command(struct update_session *s, const char *text, size_t len)
         }
         break;
     case RELOAD:
-        if (can_reload(s)) return reload_request(s);
+        if (s->jobs_ok && !s->active.id) return reload_request(s);
         base_copy_z(s->detail, sizeof s->detail, _("Extended Display cannot reload while an update job is running."));
         break;
     case STATUS: case PING: break;
@@ -404,7 +388,7 @@ enum { UPD_WATCH_LOST = 1, UPD_WATCH_JOBS = 2, UPD_WATCH_HOST = 4, UPD_WATCH_LOG
 static void update_event(const struct inotify_event *e, void *arg)
 {
     struct update_session *s = arg;
-    if (e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) s->changes |= UPD_WATCH_LOST;
+    if (base_inotify_watch_lost(e, NULL, NULL)) s->changes |= UPD_WATCH_LOST;
     if (!e->len) return;
     if (e->wd == s->jobs_wd) {
         const char *suffix = strrchr(e->name, '.');
@@ -424,22 +408,6 @@ static int watch_open(struct update_session *s)
     if (s->watch < 0) return -1;
     s->jobs_wd = inotify_add_watch(s->watch, JOBS_DIR, WATCH_MASK | IN_MODIFY);
     return s->jobs_wd >= 0 || errno == ENOENT ? 0 : -1;
-}
-
-static void read_log(struct update_session *s)
-{
-    char log[JOBS_LOG_TAIL];
-    if (!s->active.id) return;
-    if (jobs_log(s->active.id, log, sizeof log) < 0) { base_copy_z(s->log, sizeof s->log, log); return; }
-    for (char *line = log, *next; *line; line = next + 1) {
-        next = strchr(line, '\n');
-        if (next) *next = '\0';
-        if (strcasestr(line, "downloading") || strcasestr(line, "retrieving packages")) s->progress = "downloading";
-        else if (strcasestr(line, "building") || strstr(line, "==> Starting build()")) s->progress = "building";
-        else if (strcasestr(line, "installing") || strcasestr(line, "upgrading")) s->progress = "applying";
-        if (*line) base_copy_z(s->log, sizeof s->log, line);
-        if (!next) break;
-    }
 }
 
 static int update_loop(int stream, int notify)
@@ -480,15 +448,36 @@ static int update_loop(int stream, int notify)
                 (void)base_tx_drain(&s->tx, &io, NULL, NULL);
                 break;
             }
-            if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS)) { jobs_read(s); dirty = 1; }
+            if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS)) jobs_read(s);
             if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS | UPD_WATCH_HOST)) { host_read(s); dirty = 1; }
             if ((s->changes & UPD_WATCH_LOG) && !log_due) log_due = last_log + LOG_MS;
         }
         int64_t now = base_monotonic_ms();
-        if (log_due && now >= log_due) { read_log(s); last_log = now; log_due = 0; dirty = 1; }
+        if (log_due && now >= log_due) {
+            if (s->active.id) {
+                char log[JOBS_LOG_TAIL];
+                if (jobs_log(s->active.id, log, sizeof log) < 0) base_copy_z(s->log, sizeof s->log, log);
+                else {
+                    const char *last = NULL;
+                    for (char *line = log, *next; *line; line = next + 1) {
+                        next = strchr(line, '\n');
+                        if (next) *next = '\0';
+                        if (strcasestr(line, "downloading") || strcasestr(line, "retrieving packages")) s->progress = "downloading";
+                        else if (strcasestr(line, "building") || strstr(line, "==> Starting build()")) s->progress = "building";
+                        else if (strcasestr(line, "installing") || strcasestr(line, "upgrading")) s->progress = "applying";
+                        if (*line) last = line;
+                        if (!next) break;
+                    }
+                    if (last) base_copy_z(s->log, sizeof s->log, last);
+                }
+            }
+            last_log = now;
+            log_due = 0;
+            dirty = 1;
+        }
         if (s->tx.head && base_tx_drain(&s->tx, &io, tx_sent, s) < 0) break;
-        if (s->tx.count < 8 && s->intent == AUTO_RELOAD && !s->scanning && s->applied &&
-            can_reload(s) && stale_frontend(s->host.stale_programs)) {
+        if (s->tx.count < 8 && s->intent == AUTO_RELOAD && s->apply == APPLY_DONE &&
+            s->jobs_ok && !s->active.id && stale_frontend(s->host.stale_programs)) {
             if (reload_request(s) < 0) break;
         } else if (dirty && s->tx.count < 8) {
             if (push_state(s, 0) < 0) break;

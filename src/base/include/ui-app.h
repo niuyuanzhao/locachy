@@ -56,6 +56,13 @@ struct ui_app_button {
     int accent;
 };
 
+/* One fitted header line. NULL text skips the row. */
+struct ui_app_header_line {
+    const char *text;
+    uint32_t fg, bg;
+    int left, right, fill;
+};
+
 struct ui_app_layout {
     int cols, rows;
     struct ui_rect sidebar, tabs, header, body, pane_bar, pane, notice, footer;
@@ -76,6 +83,7 @@ struct ui_app {
     /* Optional header lines above body (0..3). */
     int header_rows;
     void (*draw_header)(struct ui_rect area, void *arg);
+    const struct ui_app_header_line *header_lines; /* header_rows entries, painted before draw_header */
 
     /* Main list (used when draw_body == NULL) OR custom body renderer. */
     int list_count, list_sel, list_top;
@@ -160,10 +168,17 @@ struct ui_app {
     struct ui_rect (*pane_prepare)(struct ui_app *, struct ui_rect, void *);
 };
 
+/* Draw up to area.rows fitted lines, filling each background when requested. */
+void ui_app_draw_header(struct ui_rect area, const struct ui_app_header_line *lines, int n);
+/* Set the list count and viewport; return the clamped selected index (0 if empty). */
+int ui_app_set_list(struct ui_app *app, int count, int selected, int top);
 /* Compute layout rectangles for (cols, rows) without drawing. */
 void ui_app_layout_calc(struct ui_app *app, int cols, int rows);
 /* Draw one full frame and flush the screen. */
 void ui_app_draw(struct ui_app *app);
+/* Open configured help. Return ACT_QUIT on a quit request; ACT_HELP after
+ * any other dismissal, or ACT_NONE when no help was configured. */
+int ui_app_help(const struct ui_app *app);
 /* Repaint the active output behind a modal. The modal flushes the result. */
 void ui_app_underlay(void *app);
 /* Format a log row; pass the ui_log as the pane's arg. */

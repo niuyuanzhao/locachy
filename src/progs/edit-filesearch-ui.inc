@@ -87,12 +87,7 @@ static int filesearch_start_ui(void *arg)
     } else if (f->scope == 0 && *root) {
         /* startSearch: a folder that is not there is not searched (bug 489581). */
         struct stat st;
-        int there = 0;
-        if (file_as_user(1) == 0) {
-            there = stat(root, &st) == 0 && S_ISDIR(st.st_mode);
-            if (file_as_user(0) < 0) there = 0;
-        }
-        if (!there) {
+        if (base_user_stat(root, &st, 0) < 0 || !S_ISDIR(st.st_mode)) {
             char text[PATH_MAX + 128];
             snprintf(text, sizeof text, _("Search was not started as directory '%.*s' to search in doesn't exist."), (int)ui_cut(root, INT_MAX, PATH_MAX), root);
             free(sources); error_box(text); return 0;
@@ -158,10 +153,10 @@ static void filesearch_replace_checked(void)
         char error[512];
         int e = edit_filesearch_prepare(search, m->path, filesearch_ui.replace, text, length, &plan, error, sizeof error);
         if (e) { error_box(error); break; }
-        e = edit_filesearch_plan_validate(&plan, text, length);
+        e = edit_filesearch_prepare(NULL, NULL, NULL, text, length, &plan, NULL, 0);
         if (!e && d) {
             uint8_t normalized[DIGEST_SIZE];
-            file_blob_digest(buffer_text(&d->buf), buffer_length(&d->buf), normalized);
+            file_blob_digest(buffer_text(&d->buf), buffer_length(&d->buf), NULL, normalized);
             if (memcmp(normalized, plan.text_digest, DIGEST_SIZE)) e = ESTALE;
         }
         if (!e && d) {
@@ -238,25 +233,21 @@ static void filesearch_results_ui(void)
     struct ui_pick picker = { .bounds = { 1, 3, -1, -1 }, .single_click = 1, .arg = &r, .wheel_rows = 1,
         .flags = UI_PICK_BARE_OVERLAY | UI_PICK_WRAP_ARROWS | UI_PICK_TAB_DOWN | UI_PICK_LIMIT_POINTER,
         .count_fn = filesearch_result_count, .label = filesearch_result_label, .id = filesearch_result_id,
-        .initial = 1, .modal = { .wait = edit_modal_wait, .underlay = modal_underlay } };
+        .initial = 1, .modal = edit_modal(modal_underlay) };
     for (;;) {
         filesearch_tick();
         size_t first = filesearch_ui.selected / FS_PAGE * FS_PAGE;
         r.first = first;
         int picked;
-        if (!edit_pick_run(&picker, &picked) || !picked) return;
+        if (ui_pick_run(&picker, &picked) != 1 || !picked) return;
         picker.initial = picked;
         if (picked <= r.rows) {
             size_t i = filesearch_ui.selected = first + (size_t)picked - 1;
-            static const struct ui_command actions[] = {
-                { .id = 1, .projections = UI_CMD_MENU, .name = N_("Open result") },
-                { .id = 2, .projections = UI_CMD_MENU, .name = N_("Toggle checked") },
-                { .id = 3, .projections = UI_CMD_MENU, .name = N_("Cancel") },
-            };
-            int act = edit_menu_run(&(struct ui_command_set){ actions, G_N_ELEMENTS(actions), menu_select, NULL }, 2, 3);
+            const char *const actions[] = { _("Open result"), _("Toggle checked"), _("Cancel"), NULL };
+            int act = edit_menu_run(NULL, actions, 2, 3);
             if (quit_requested) return;
-            if (act == 1) { filesearch_open_match(&search->matches[i]); return; }
-            if (act == 2) search->matches[i].checked = !search->matches[i].checked;
+            if (act == 0) { filesearch_open_match(&search->matches[i]); return; }
+            if (act == 1) search->matches[i].checked = !search->matches[i].checked;
         } else switch (FS_PAGE + picked - r.rows) {
         case FS_CLOSE: return;
         case FS_PREV: filesearch_ui.selected = first >= FS_PAGE ? first - FS_PAGE : 0; break;
@@ -353,7 +344,6 @@ static void filesearch_menu(void)
         .modes = { _(mode_names[0]), _(mode_names[1]), _(mode_names[2]), _(mode_names[3]) },
     };
 
-    edit_modal_begin();
     ime_set_focus(1);
     struct ui_form form = {
         .bar_title = "edit",
@@ -362,12 +352,11 @@ static void filesearch_menu(void)
         .rebuild = filesearch_form_rebuild,
         .on_action = filesearch_form_action,
         .on_submit = filesearch_start_ui,
-        .modal.wait = edit_modal_wait,
+        .modal = edit_modal(NULL),
         .tab_nav = 1,
         .arg = &f,
     };
     int r = ui_form_run(&form);
-    edit_modal_result(r);
     if (r != UI_FORM_QUIT && f.open_results) filesearch_results_ui();
     draw();
 }

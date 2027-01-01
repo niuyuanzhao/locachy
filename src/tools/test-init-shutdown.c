@@ -490,17 +490,17 @@ int main(int argc, char **argv)
         person_asked(RB_AUTOBOOT);
     }
     assert(reboots == 0 && restart_asked && shutdown_how < 0);
-    keyboard_action('x'); /* any other key waits */
-    keyboard_action(K_HOME);
+    key_action_from('x', 0); /* any other key waits */
+    key_action_from(K_HOME, 0);
     assert(reboots == 0 && restart_asked && shutdown_how < 0);
-    keyboard_action('n'); /* no: nothing restarts, the programs' screens come back */
+    key_action_from('n', 0); /* no: nothing restarts, the programs' screens come back */
     assert(reboots == 0 && !restart_asked && shutdown_how < 0 && logged("init: restart: no, staying"));
     puts("PASS Ctrl+Alt+Del asks first, on process 1's screen: a held Delete is one question, other keys wait, "
          "n stays");
 
     reset_case(); job(7, 1);
     person_asked(RB_AUTOBOOT);
-    keyboard_action('y'); /* yes: the restart waits for the job, as it did before */
+    key_action_from('y', 0); /* yes: the restart waits for the job, as it did before */
     assert(reboots == 0 && !restart_asked && shutdown_how == RB_AUTOBOOT && logged("init: restart: yes"));
     shutdown_look();
     assert(shown("LOCachy: restart the computer now?") == 0 && reboots == 0);
@@ -516,11 +516,11 @@ int main(int argc, char **argv)
     assert(shown("LOCachy: power button pressed.") &&
            shown("S: sleep  P: power off  R: restart  N or Esc: stay"));
     assert(shown("System job 7 runs: pkg-install: power off or restart waits for it to end."));
-    keyboard_action(27); /* Esc stays */
+    key_action_from(27, 0); /* Esc stays */
     assert(reboots == 0 && !restart_asked && shutdown_how < 0 && logged("init: power button: stay"));
     mono_s += 1.5;
     person_asked(PERSON_ASK);
-    keyboard_action('p'); /* P powers off through the job wait */
+    key_action_from('p', 0); /* P powers off through the job wait */
     assert(reboots == 0 && !restart_asked && shutdown_how == RB_POWER_OFF && logged("init: power button: power off"));
     shutdown_request(RB_POWER_OFF, 1, -1);
     assert(reboots == 1 && last_how == RB_POWER_OFF);

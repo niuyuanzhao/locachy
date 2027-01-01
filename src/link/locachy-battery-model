@@ -304,13 +304,11 @@ def main(argv=None):
                 tfd, tmp = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=mdir)
                 staged.append((Path(tmp), mdir / spec["filename"]))
                 try:
-                    try:
+                    with lsys.owned_fd(tfd):
                         locachy_network.stream_https(spec["url"], tfd, policy=policy, expected_size=spec["size"],
                                                      digest=("sha512", spec["sha512"]))
                         os.fchmod(tfd, 0o644)
                         os.fsync(tfd)
-                    finally:
-                        os.close(tfd)
                 except (OSError, locachy_network.TransferError) as exc:
                     raise Failure(f"{key}: {exc}") from exc
             for tmp, final in staged:

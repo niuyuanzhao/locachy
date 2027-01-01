@@ -683,7 +683,7 @@ def check_trusted_path(path, *, want_dir=False, owners=(0,), forbid_mode=0o022, 
             mode=mode, mask=forbid_mode)
     else:
         return info
-    raise err_cls(diagnostic(info) if diagnostic else f"{label} {path}: {reason}")
+    raise err_cls(diagnostic(info) if diagnostic else f"{label}: {reason}" if isinstance(path, int) else f"{label} {path}: {reason}")
 
 
 def remove_path(path, *, missing_ok=True):
@@ -1047,6 +1047,14 @@ def secret_pipe(secret):
         os.close(reader)
 
 
+FIRMWARE_ATTRIBUTES = Path("/sys/class/firmware-attributes")
+
+
+def firmware_attribute_dirs(root=FIRMWARE_ATTRIBUTES):
+    """List Linux firmware-attributes drivers in order; inspect their directories lazily."""
+    return (attrs for driver in sorted(root.iterdir()) if (attrs := driver / "attributes").is_dir())
+
+
 def read_text_or(path: Union[str, os.PathLike[str]], default: str = "") -> str:
     """Read and strip a small UTF-8 file, returning default on OSError."""
     try:
@@ -1055,8 +1063,8 @@ def read_text_or(path: Union[str, os.PathLike[str]], default: str = "") -> str:
         return default
 
 
-def detect_gpu_pci(vendor=None, pci_dir="/sys/bus/pci/devices") -> list[dict[str, str]]:
-    """Scan pci_dir for display/3D controllers, optionally filtering by PCI vendor ID."""
+def detect_nvidia_pci(pci_dir="/sys/bus/pci/devices") -> list[dict[str, str]]:
+    """Scan pci_dir for NVIDIA (0x10de) display/3D controllers."""
     pci = Path(pci_dir)
     if not pci.is_dir():
         return []
@@ -1069,14 +1077,11 @@ def detect_gpu_pci(vendor=None, pci_dir="/sys/bus/pci/devices") -> list[dict[str
             vendor_id, device, cls = ((dev / f).read_text(encoding="utf-8").strip().lower() for f in ("vendor", "device", "class"))
         except OSError:
             continue
-        if (vendor is None or vendor_id == vendor) and cls.startswith("0x03"):
+        if vendor_id == "0x10de" and cls.startswith("0x03"):
             drv_link = dev / "driver"
             gpus.append({"bdf": bdf, "vendor": vendor_id, "device": device, "class": cls,
                          "driver": os.path.basename(os.readlink(drv_link)) if drv_link.is_symlink() else ""})
     return gpus
-
-
-detect_nvidia_pci = partial(detect_gpu_pci, "0x10de")
 
 
 def valid_branch_name(name: str) -> bool:
@@ -1129,6 +1134,14 @@ def findmnt_json(columns, *, mountpoint=None, output=None):
     args = ["findmnt", "--json", *(["--list"] if mountpoint is None else ["--mountpoint", str(mountpoint)]),
             "--output", columns]
     return json.loads(output(args) if output is not None else capture_tool(args, timeout=30).stdout)
+
+
+def findmnt_mount(path, *, output=None, err_cls=RuntimeError):
+    """Return exactly one explicit mount, never an ancestor or ambiguous stack."""
+    mounts = findmnt_json("TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN", mountpoint=path, output=output).get("filesystems", [])
+    if len(mounts) != 1 or Path(mounts[0]["target"]) != path:
+        raise err_cls(f"{path}: an explicit filesystem mount is required")
+    return mounts[0]
 
 
 def luks_dump_json(device, *, run=None, default=None):

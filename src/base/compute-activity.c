@@ -71,7 +71,9 @@ static int ends_with(const char *s, const char *suf)
 
 static void trim_scalar(char *s)
 {
-    while (*s && isspace((unsigned char)*s)) memmove(s, s + 1, strlen(s));
+    const char *start = s;
+    while (isspace((unsigned char)*start)) start++;
+    if (start != s) memmove(s, start, strlen(start) + 1);
     size_t len = strlen(s);
     if (len >= 2 && ((s[0] == '"' && s[len - 1] == '"') || (s[0] == '\'' && s[len - 1] == '\''))) {
         memmove(s, s + 1, len - 2);
@@ -125,44 +127,31 @@ static int json_next_str(const char **pp, char *out, size_t size)
 static void cdi_parse(struct gpu_devs *g, const struct compute_probe_paths *p, const char *text, int is_json)
 {
     if (is_json) {
-        int is_gpu = 0;
-        for (const char *s = text; *s;) {
-            if (*s != '"') { s++; continue; }
-            char key[64];
-            if (!json_next_str(&s, key, sizeof key)) break;
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (*s != ':') continue;
-            s++;
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (!strcmp(key, "kind") && *s == '"') {
-                char val[128];
-                if (json_next_str(&s, val, sizeof val) && ends_with(val, "/gpu")) { is_gpu = 1; break; }
-            }
-        }
-        if (!is_gpu) return;
-        for (const char *s = text; *s;) {
-            if (*s != '"') { s++; continue; }
-            char key[64];
-            if (!json_next_str(&s, key, sizeof key)) break;
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (*s != ':') continue;
-            s++;
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (strcmp(key, "deviceNodes") != 0 || *s != '[') continue;
-            int depth = 1;
-            for (s++; *s && depth > 0;) {
-                if (*s == '[') { depth++; s++; continue; }
-                if (*s == ']') { depth--; s++; continue; }
+        /* Find the kind first, since it may appear after the node arrays. */
+        for (int scan_nodes = 0, gpu = 0; scan_nodes <= 1; scan_nodes++) {
+            if (scan_nodes && !gpu) break;
+            int depth = 0;
+            for (const char *s = text; *s;) {
+                if (depth && *s == '[') { depth++; s++; continue; }
+                if (depth && *s == ']') { depth--; s++; continue; }
                 if (*s != '"') { s++; continue; }
-                char fk[64], val[GPU_MAX_PATH];
-                if (!json_next_str(&s, fk, sizeof fk)) break;
+                char key[64];
+                if (!json_next_str(&s, key, sizeof key)) break;
                 while (*s && isspace((unsigned char)*s)) s++;
                 if (*s != ':') continue;
                 s++;
                 while (*s && isspace((unsigned char)*s)) s++;
-                if (*s == '"' && json_next_str(&s, val, sizeof val) &&
-                    (!strcmp(fk, "path") || !strcmp(fk, "hostPath")) && !strncmp(val, "/dev/", 5))
-                    gpu_add_path(g, p, val);
+                if (!scan_nodes && !strcmp(key, "kind")) {
+                    char val[128];
+                    if (json_next_str(&s, val, sizeof val) && ends_with(val, "/gpu")) { gpu = 1; break; }
+                } else if (depth) {
+                    char val[GPU_MAX_PATH];
+                    if (json_next_str(&s, val, sizeof val) && (!strcmp(key, "path") || !strcmp(key, "hostPath")))
+                        gpu_add_path(g, p, val);
+                } else if (scan_nodes && !strcmp(key, "deviceNodes") && *s == '[') {
+                    s++;
+                    depth = 1;
+                }
             }
         }
         return;
@@ -274,10 +263,12 @@ static void gpu_devs_collect(const struct compute_probe_paths *p, struct gpu_dev
 
 /* ---- Recursive cgroup process traversal ---- */
 
+enum proc_mode { PROC_COUNT, PROC_SSH, PROC_GPU, PROC_SHELL, PROC_FIRST };
+enum { PROC_DIRECT = -1 };
 struct proc_walk {
     const struct compute_probe_paths *paths;
     const struct gpu_devs *gpu;
-    int mode; /* 0: count procs, 1: detect sshd, 2: detect GPU fd, 3: non-conmon, 4: first pid */
+    enum proc_mode mode;
     int count, found, unreadable, scanned;
     pid_t first;
 };
@@ -286,20 +277,20 @@ static int visit_pid(pid_t pid, void *arg)
 {
     struct proc_walk *w = arg;
     w->count++;
-    if (w->mode == 4) { w->first = pid; return 1; }
-    if (w->mode == 1 || w->mode == 3) {
+    if (w->mode == PROC_FIRST) { w->first = pid; return 1; }
+    if (w->mode == PROC_SSH || w->mode == PROC_SHELL) {
         char path[PATH_MAX], comm[32];
         if (snprintf(path, sizeof path, "%s/%d/comm", w->paths->proc_root, (int)pid) >= (int)sizeof path ||
             base_read_line(path, comm, sizeof comm) < 0)
             return 0;
-        if (w->mode == 1 && (!strcmp(comm, "sshd-session") || !strcmp(comm, "sshd"))) {
+        if (w->mode == PROC_SSH && (!strcmp(comm, "sshd-session") || !strcmp(comm, "sshd"))) {
             w->found = 1;
             return 1;
         }
-        if (w->mode == 3 && strcmp(comm, "conmon") != 0) w->found++;
+        if (w->mode == PROC_SHELL && strcmp(comm, "conmon") != 0) w->found++;
         return 0;
     }
-    if (w->mode != 2) return 0;
+    if (w->mode != PROC_GPU) return 0;
     if (w->found || w->scanned >= GPU_SCAN_MAX_PIDS) return 1;
     w->scanned++;
     char fddir[PATH_MAX];
@@ -337,19 +328,22 @@ static int visit_pid(pid_t pid, void *arg)
     return w->found ? 1 : 0;
 }
 
-static void walk_cgroup_procs(const char *dir, int depth, struct proc_walk *w)
+static int walk_cgroup_procs(const char *dir, int depth, struct proc_walk *w)
 {
-    if (depth > 8 || (w->mode == 1 && w->found) || (w->mode == 2 && (w->found || w->scanned >= GPU_SCAN_MAX_PIDS)))
-        return;
+    if (depth > 8 || (w->mode == PROC_SSH && w->found) || (w->mode == PROC_GPU && (w->found || w->scanned >= GPU_SCAN_MAX_PIDS)))
+        return 0;
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return;
+    if (dfd < 0) return 0;
     (void)cgroup_procs_each(dfd, "cgroup.procs", visit_pid, w);
-    if (depth < 0) { base_close(dfd); return; } /* depth < 0: direct procs only */
+    if (depth < 0) { /* direct procs only */
+        base_close(dfd);
+        return w->mode == PROC_SHELL ? w->found : w->count;
+    }
     DIR *d = fdopendir(dfd);
-    if (!d) { base_close(dfd); return; }
+    if (!d) { base_close(dfd); return w->count; }
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
         if (e->d_name[0] == '.') continue;
-        if ((w->mode == 1 || w->mode == 2) && w->found) break;
+        if ((w->mode == PROC_SSH || w->mode == PROC_GPU) && w->found) break;
         struct stat st;
         if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) continue;
         char sub[PATH_MAX];
@@ -357,14 +351,7 @@ static void walk_cgroup_procs(const char *dir, int depth, struct proc_walk *w)
             walk_cgroup_procs(sub, depth + 1, w);
     }
     closedir(d);
-}
-
-static int direct_procs(const char *dir, const struct compute_probe_paths *p, int mode, pid_t *first_out)
-{
-    struct proc_walk w = { .paths = p, .mode = mode };
-    walk_cgroup_procs(dir, -1, &w);
-    if (first_out) *first_out = w.first;
-    return mode == 3 ? w.found : w.count;
+    return w->count;
 }
 
 /* ---- Guest systemd-inhibit lock inspection ---- */
@@ -431,76 +418,69 @@ static int populated_children(const char *slice_dir)
     return count > 0 ? count : 1;
 }
 
-static void scan_slices(const struct compute_probe_paths *p, const char *ctr, struct compute_activity *out)
-{
-    char user_slice[PATH_MAX], sys_slice[PATH_MAX];
-    if (snprintf(user_slice, sizeof user_slice, "%s/user.slice", ctr) < (int)sizeof user_slice &&
-        dir_state(user_slice, 1)) {
-        if (direct_procs(user_slice, p, 0, NULL) > 0) out->detached++;
-        DIR *ud = opendir(user_slice);
-        for (struct dirent *ue; ud && (ue = readdir(ud)) != NULL;) {
-            if (ue->d_name[0] == '.') continue;
-            char udir[PATH_MAX];
-            if (snprintf(udir, sizeof udir, "%s/%s", user_slice, ue->d_name) >= (int)sizeof udir || !dir_state(udir, 1))
-                continue;
-            if (strncmp(ue->d_name, "user-", 5) != 0) { out->detached++; continue; }
-            if (direct_procs(udir, p, 0, NULL) > 0) out->detached++;
-            DIR *sd = opendir(udir);
-            for (struct dirent *se; sd && (se = readdir(sd)) != NULL;) {
-                if (se->d_name[0] == '.') continue;
-                char sdir[PATH_MAX];
-                if (snprintf(sdir, sizeof sdir, "%s/%s", udir, se->d_name) >= (int)sizeof sdir || !dir_state(sdir, 1))
-                    continue;
-                if (!strncmp(se->d_name, "session-", 8) && ends_with(se->d_name, ".scope")) {
-                    struct proc_walk w = { .paths = p, .mode = 1 };
-                    walk_cgroup_procs(sdir, 0, &w);
-                    if (w.found) out->ssh_sessions++;
-                    else out->detached++;
-                } else if (!strncmp(se->d_name, "user@", 5) && ends_with(se->d_name, ".service")) {
-                    if (direct_procs(sdir, p, 0, NULL) > 0) out->user_services++;
-                    DIR *md = opendir(sdir);
-                    for (struct dirent *me; md && (me = readdir(md)) != NULL;) {
-                        if (me->d_name[0] == '.' || !strcmp(me->d_name, "init.scope")) continue;
-                        char mdir[PATH_MAX];
-                        if (snprintf(mdir, sizeof mdir, "%s/%s", sdir, me->d_name) < (int)sizeof mdir &&
-                            dir_state(mdir, 1))
-                            out->user_services += ends_with(me->d_name, ".slice") ? populated_children(mdir) : 1;
-                    }
-                    if (md) closedir(md);
-                } else {
-                    out->detached++;
-                }
-            }
-            if (sd) closedir(sd);
-        }
-        if (ud) closedir(ud);
-    }
+enum user_group { USER_SLICE, USER_UID, USER_SESSION, USER_MANAGER, USER_SERVICE, USER_OTHER };
+static const uint32_t group_watch_mask = IN_CREATE | IN_DELETE | IN_ONLYDIR;
+static const uint32_t events_watch_mask = IN_MODIFY | IN_DELETE_SELF;
 
-    if (snprintf(sys_slice, sizeof sys_slice, "%s/system.slice", ctr) >= (int)sizeof sys_slice) return;
-    static const char *const units[] = { "ssh.service", "sshd.service" };
-    for (size_t i = 0; i < sizeof units / sizeof *units; i++) {
-        char udir[PATH_MAX];
-        if (snprintf(udir, sizeof udir, "%s/%s", sys_slice, units[i]) >= (int)sizeof udir || !dir_state(udir, 0))
-            continue;
-        struct proc_walk w = { .mode = 0 };
-        walk_cgroup_procs(udir, 0, &w);
-        if (w.count > 1) out->ssh_sessions += w.count - 1;
+/* The same user hierarchy is probed for activity and watched for changes.
+ * Watch empty groups too, and children of unexpected UID groups. */
+static void user_group_walk(const struct compute_probe_paths *p, const char *dir, const char *name,
+                            enum user_group group, struct compute_activity *out, int watch_fd)
+{
+    if (out) {
+        if (!dir_state(dir, 1)) return;
+        switch (group) {
+        case USER_SESSION: {
+            struct proc_walk w = { .paths = p, .mode = PROC_SSH };
+            walk_cgroup_procs(dir, 0, &w);
+            if (w.found) out->ssh_sessions++;
+            else out->detached++;
+            return;
+        }
+        case USER_OTHER: out->detached++; return;
+        case USER_SERVICE:
+            out->user_services += ends_with(name, ".slice") ? populated_children(dir) : 1;
+            return;
+        default: {
+            int *n = group == USER_MANAGER ? &out->user_services : &out->detached;
+            *n += walk_cgroup_procs(dir, PROC_DIRECT, &(struct proc_walk){ 0 }) > 0;
+            break;
+        }
+        }
+    } else {
+        if (group != USER_SLICE && !dir_state(dir, 0)) return;
+        char path[PATH_MAX];
+        if (group != USER_SESSION && group != USER_OTHER)
+            (void)inotify_add_watch(watch_fd, dir, group_watch_mask);
+        if (base_path_join(path, sizeof path, dir, "cgroup.events") == 0)
+            (void)inotify_add_watch(watch_fd, path, events_watch_mask);
+        if (group == USER_SESSION || group == USER_OTHER || group == USER_SERVICE) return;
     }
-    static const char *const slices[] = { "system-ssh.slice", "system-sshd.slice" };
-    for (size_t i = 0; i < sizeof slices / sizeof *slices; i++) {
-        char sdir[PATH_MAX];
-        if (snprintf(sdir, sizeof sdir, "%s/%s", sys_slice, slices[i]) < (int)sizeof sdir && dir_state(sdir, 1))
-            out->ssh_sessions += populated_children(sdir);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        const char *child = e->d_name;
+        if (child[0] == '.' || (group == USER_MANAGER && !strcmp(child, "init.scope"))) continue;
+        enum user_group next = USER_OTHER;
+        if (group == USER_SLICE) {
+            if (!out || !strncmp(child, "user-", 5)) next = USER_UID;
+        } else if (group == USER_MANAGER) next = USER_SERVICE;
+        else if (!strncmp(child, "session-", 8) && ends_with(child, ".scope")) next = USER_SESSION;
+        else if (!strncmp(child, "user@", 5) && ends_with(child, ".service")) next = USER_MANAGER;
+        char sub[PATH_MAX];
+        if (base_path_join(sub, sizeof sub, dir, child) == 0)
+            user_group_walk(p, sub, child, next, out, watch_fd);
     }
+    closedir(d);
 }
 
 static int find_structured_container(const char *env_dir, char *ctr_out, size_t size)
 {
-    if (direct_procs(env_dir, NULL, 0, NULL) > 0) return 0;
+    if (walk_cgroup_procs(env_dir, PROC_DIRECT, &(struct proc_walk){ 0 }) > 0) return 0;
     char podman[PATH_MAX];
     if (snprintf(podman, sizeof podman, "%s/podman", env_dir) >= (int)sizeof podman || !dir_state(podman, 0))
         return 0;
-    if (direct_procs(podman, NULL, 0, NULL) > 0) return 0;
+    if (walk_cgroup_procs(podman, PROC_DIRECT, &(struct proc_walk){ 0 }) > 0) return 0;
     DIR *d = opendir(podman);
     if (!d) return 0;
     char found[PATH_MAX] = "";
@@ -543,18 +523,35 @@ int compute_activity_probe(const struct compute_probe_paths *paths, const char *
     out->structured = 1;
 
     char sub[PATH_MAX];
-    if (snprintf(sub, sizeof sub, "%s/podman/launcher", env_dir) < (int)sizeof sub)
-        out->local_exec += direct_procs(sub, &p, 3, NULL);
-    out->local_exec += direct_procs(out->container_dir, &p, 0, NULL);
-    if (snprintf(sub, sizeof sub, "%s/init.scope", out->container_dir) < (int)sizeof sub)
-        (void)direct_procs(sub, &p, 4, &out->init_pid);
+    if (base_path_join(sub, sizeof sub, env_dir, "podman/launcher") == 0)
+        out->local_exec += walk_cgroup_procs(sub, PROC_DIRECT, &(struct proc_walk){ .paths = &p, .mode = PROC_SHELL });
+    out->local_exec += walk_cgroup_procs(out->container_dir, PROC_DIRECT, &(struct proc_walk){ 0 });
+    if (base_path_join(sub, sizeof sub, out->container_dir, "init.scope") == 0) {
+        struct proc_walk w = { .mode = PROC_FIRST };
+        walk_cgroup_procs(sub, PROC_DIRECT, &w);
+        out->init_pid = w.first;
+    }
 
-    scan_slices(&p, out->container_dir, out);
+    if (base_path_join(sub, sizeof sub, out->container_dir, "user.slice") == 0)
+        user_group_walk(&p, sub, NULL, USER_SLICE, out, -1);
+    static const struct { const char *name; int slice; } ssh[] = {
+        { "system.slice/ssh.service", 0 }, { "system.slice/sshd.service", 0 },
+        { "system.slice/system-ssh.slice", 1 }, { "system.slice/system-sshd.slice", 1 },
+    };
+    for (size_t i = 0; i < sizeof ssh / sizeof *ssh; i++) {
+        if (base_path_join(sub, sizeof sub, out->container_dir, ssh[i].name) != 0 || !dir_state(sub, ssh[i].slice))
+            continue;
+        if (ssh[i].slice) out->ssh_sessions += populated_children(sub);
+        else {
+            int count = walk_cgroup_procs(sub, 0, &(struct proc_walk){ 0 });
+            if (count > 1) out->ssh_sessions += count - 1;
+        }
+    }
     inhibit_scan(&p, out->init_pid, out);
 
     struct gpu_devs gpu;
     gpu_devs_collect(&p, &gpu);
-    struct proc_walk gw = { .paths = &p, .gpu = &gpu, .mode = 2 };
+    struct proc_walk gw = { .paths = &p, .gpu = &gpu, .mode = PROC_GPU };
     walk_cgroup_procs(out->container_dir, 0, &gw);
     out->gpu_procs = gw.found ? 1 : 0;
     out->gpu_unreadable = gw.unreadable;
@@ -573,54 +570,15 @@ void compute_activity_watch(const struct compute_probe_paths *paths, const char 
     struct compute_probe_paths p = resolve_paths(paths);
     char path[PATH_MAX];
     if (snprintf(path, sizeof path, "%s/%s/cgroup.events", p.cgroup_root, entry) < (int)sizeof path)
-        (void)inotify_add_watch(watch_fd, path, IN_MODIFY | IN_DELETE_SELF);
+        (void)inotify_add_watch(watch_fd, path, events_watch_mask);
     if (strncmp(entry, "env-", 4) != 0) return;
     if (snprintf(path, sizeof path, "%s/%s/podman", p.cgroup_root, entry) < (int)sizeof path)
-        (void)inotify_add_watch(watch_fd, path, IN_CREATE | IN_DELETE | IN_ONLYDIR);
+        (void)inotify_add_watch(watch_fd, path, group_watch_mask);
     if (!act || !act->structured || !act->container_dir[0]) return;
-    (void)inotify_add_watch(watch_fd, act->container_dir, IN_CREATE | IN_DELETE | IN_ONLYDIR);
+    (void)inotify_add_watch(watch_fd, act->container_dir, group_watch_mask);
 
-    char user_slice[PATH_MAX];
-    if (snprintf(user_slice, sizeof user_slice, "%s/user.slice", act->container_dir) < (int)sizeof user_slice) {
-        (void)inotify_add_watch(watch_fd, user_slice, IN_CREATE | IN_DELETE | IN_ONLYDIR);
-        if (snprintf(path, sizeof path, "%s/cgroup.events", user_slice) < (int)sizeof path)
-            (void)inotify_add_watch(watch_fd, path, IN_MODIFY | IN_DELETE_SELF);
-        DIR *ud = opendir(user_slice);
-        for (struct dirent *ue; ud && (ue = readdir(ud)) != NULL;) {
-            if (ue->d_name[0] == '.') continue;
-            char udir[PATH_MAX];
-            if (snprintf(udir, sizeof udir, "%s/%s", user_slice, ue->d_name) >= (int)sizeof udir || !dir_state(udir, 0))
-                continue;
-            (void)inotify_add_watch(watch_fd, udir, IN_CREATE | IN_DELETE | IN_ONLYDIR);
-            if (snprintf(path, sizeof path, "%s/cgroup.events", udir) < (int)sizeof path)
-                (void)inotify_add_watch(watch_fd, path, IN_MODIFY | IN_DELETE_SELF);
-            DIR *sd = opendir(udir);
-            for (struct dirent *se; sd && (se = readdir(sd)) != NULL;) {
-                if (se->d_name[0] == '.') continue;
-                char sdir[PATH_MAX];
-                if (snprintf(sdir, sizeof sdir, "%s/%s", udir, se->d_name) >= (int)sizeof sdir || !dir_state(sdir, 0))
-                    continue;
-                if (snprintf(path, sizeof path, "%s/cgroup.events", sdir) < (int)sizeof path)
-                    (void)inotify_add_watch(watch_fd, path, IN_MODIFY | IN_DELETE_SELF);
-                if (!strncmp(se->d_name, "user@", 5) && ends_with(se->d_name, ".service")) {
-                    (void)inotify_add_watch(watch_fd, sdir, IN_CREATE | IN_DELETE | IN_ONLYDIR);
-                    DIR *md = opendir(sdir);
-                    for (struct dirent *me; md && (me = readdir(md)) != NULL;) {
-                        if (me->d_name[0] == '.' || !strcmp(me->d_name, "init.scope")) continue;
-                        char mdir[PATH_MAX];
-                        if (snprintf(mdir, sizeof mdir, "%s/%s", sdir, me->d_name) >= (int)sizeof mdir || !dir_state(mdir, 0))
-                            continue;
-                        (void)inotify_add_watch(watch_fd, mdir, IN_CREATE | IN_DELETE | IN_ONLYDIR);
-                        if (snprintf(path, sizeof path, "%s/cgroup.events", mdir) < (int)sizeof path)
-                            (void)inotify_add_watch(watch_fd, path, IN_MODIFY | IN_DELETE_SELF);
-                    }
-                    if (md) closedir(md);
-                }
-            }
-            if (sd) closedir(sd);
-        }
-        if (ud) closedir(ud);
-    }
+    if (base_path_join(path, sizeof path, act->container_dir, "user.slice") == 0)
+        user_group_walk(NULL, path, NULL, USER_SLICE, NULL, watch_fd);
 
     if (act->init_pid > 0 &&
         snprintf(path, sizeof path, "%s/%d/root/run/systemd/inhibit", p.proc_root, (int)act->init_pid) < (int)sizeof path)

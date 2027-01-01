@@ -934,10 +934,11 @@ static void test_default_tool_view(void)
         make_dir("home");
         snprintf(kate_test_home, sizeof kate_test_home, "%s", at_dir("home"));
         snprintf(session_name, sizeof session_name, "default");
-        session_enabled = session_blocked = session_last_error = 0;
+        session_recording = SESSION_OFF;
+        session_last_error = 0;
         session_digest[0] = '\0';
         session_startup(); /* main's: no session yet */
-        CHECK(!session_blocked && session_enabled && ndocs == 0);
+        CHECK(session_recording == SESSION_RECORDING && ndocs == 0);
     }
     CHECK(sidebar && side_view == SIDE_DOCUMENTS && editor_focus != FOCUS_TREE);
     struct tab *t = open_text("first.txt", "first start\n");
@@ -954,21 +955,21 @@ static void test_default_tool_view(void)
         reset();
         sidebar = edit_defaults_sidebar;
         side_view = edit_defaults_side_view;
-        session_enabled = 0;
+        session_recording = SESSION_OFF;
         session_digest[0] = '\0';
         session_startup();
-        CHECK(!session_blocked && ndocs == 1 && !sidebar);
+        CHECK(session_recording == SESSION_RECORDING && ndocs == 1 && !sidebar);
         /* Shown again from View > Tool Views: so at the next start. */
         editor_dispatch(EA_DOCUMENTS, active, 0);
         CHECK(sidebar && side_view == SIDE_DOCUMENTS && ask_quit(0));
         reset();
         sidebar = 0; /* whatever it was: the session's applies */
         side_view = edit_defaults_side_view;
-        session_enabled = 0;
+        session_recording = SESSION_OFF;
         session_digest[0] = '\0';
         session_startup();
-        CHECK(!session_blocked && ndocs == 1 && sidebar && side_view == SIDE_DOCUMENTS);
-        session_enabled = 0;
+        CHECK(session_recording == SESSION_RECORDING && ndocs == 1 && sidebar && side_view == SIDE_DOCUMENTS);
+        session_recording = SESSION_OFF;
         kate_test_home[0] = '\0';
     }
     reset();

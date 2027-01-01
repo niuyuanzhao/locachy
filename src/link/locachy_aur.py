@@ -70,19 +70,16 @@ def set_provider(capability, package, path=None):
     locachy_config.update(path or locachy_config.AUR_PROVIDERS, {capability: package}, plain=True)
 
 
-def configured_packages():
-    """The packages the app configurations name: a person or a preset has chosen them."""
-    import locachy_apps
-    return {name for path in Path(locachy_config.APP_CONFIGS).glob("*.conf")
-            for name in locachy_apps.packages(locachy_config.read_conf_file(path)).split()}
-
-
 def chosen_provider(capability, names, choices):
     """Which of names provides capability: the recorded choice, the only one, or the
     only one an app's configuration names. None where a person has to choose."""
     if picked := choices.get(capability):
         return picked if picked in names else None
-    left = list(names) if len(names) == 1 else configured_packages().intersection(names)
+    if len(names) == 1:
+        return next(iter(names))
+    import locachy_apps
+    left = {name for path in Path(locachy_config.APP_CONFIGS).glob("*.conf")
+            for name in locachy_apps.packages(locachy_config.read_conf_file(path)).split() if name in names}
     return next(iter(left)) if len(left) == 1 else None
 
 
@@ -297,13 +294,13 @@ def resolve_deps(names, *, providers=None, view=(), include_roots=False, net=Non
     """Resolve transitive AUR dependencies of names in topological dependency-first order."""
     choices = read_providers() if providers is None else dict(providers)
     roots = {name: {name} for name in names}
-    excluded = exact_roots = set() if include_roots else set(names)
-    packages, _ = dependency_closure(
+    excluded = set() if include_roots else set(names)
+    packages, _owners = dependency_closure(
         roots,
         lambda dep: (dep, True) if not any(pacman_found(a, dep, view) for a in ("-T", "-Sp")) else None,
         strict=include_roots,
         providers=choices,
-        exact_roots=exact_roots,
+        exact_roots=excluded,
         net=net,
         get=get,
     )
@@ -378,7 +375,7 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
             if path and (path / "upstream.json").is_file() and not upstream.is_git_tracked(path):
                 if recipe_name in local:
                     continue
-                package = json.loads((path / "upstream.json").read_text())["package"]
+                package = locachy_config.read_json(path / "upstream.json", locachy_config.RAISE_IF_MISSING)["package"]
                 # Raw extra preserves the stable authority even if optimized wins.
                 details = repo_info("extra/" + package, ["--config", config, "--dbpath", str(Path(db).parent / "raw")], check=True)
                 if not (version := details.get("Version")):

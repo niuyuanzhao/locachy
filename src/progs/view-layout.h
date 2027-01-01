@@ -36,8 +36,8 @@ struct vl_item {
 
 struct vl_grid { int cols, offset, rows; };
 struct vl_grid vl_grid(struct vl_params p, int pages);
-int vl_page_row(struct vl_grid g, int page);
-int vl_row_page(struct vl_grid g, int row, int pages);
+/* Row index of page (pages <= 0), or first page of row index clamped to 0..pages-1. */
+int vl_grid_step(struct vl_grid g, int index, int pages);
 
 struct vl_crop { double x0, y0, x1, y1; };
 /* Okular updateItemSize: rotate the normalized bounds, expand margins by
@@ -55,13 +55,11 @@ int vl_layout_crop(const struct vl_params *p, int n, const float *pw, const floa
 struct vl_fit { int w; double width, page, automatic; };
 struct vl_fit vl_fit(const struct vl_params *p, int cols, float w, float h);
 
-/* A page's size turned by rotate: *w by *h points. */
-void vl_rotated(int rotate, float pw, float ph, float *w, float *h);
-
 /* A point of a page (pw by ph points, unrotated) and the pixels of its item
  * drawn at zoom z turned by rotate, both ways. */
-void vl_point_to_item(int rotate, float pw, float ph, double z, double px, double py, double *x, double *y);
-void vl_item_to_point(int rotate, float pw, float ph, double z, double x, double y, double *px, double *py);
+enum vl_direction { VL_TO_ITEM, VL_TO_PAGE };
+void vl_point(enum vl_direction direction, int rotate, float pw, float ph, double z,
+              double x, double y, double *ox, double *oy);
 
 /* The item content pixel (x, y) is on, or -1; nearest: the nearest item
  * instead (in rows, then columns). */
@@ -78,12 +76,9 @@ int vl_screen_to_page(const struct vl_params *p, int n, const struct vl_item *it
 void vl_page_to_screen(const struct vl_params *p, const struct vl_item *it, float pw, float ph, int ax, int ay,
                        int sx, int sy, double px, double py, double *X, double *Y);
 
-/* The pages with a pixel in the view's rectangle (sx, sy, vw, vh), nearest
- * its middle first: up to max into out, how many. */
-int vl_visible(int n, const struct vl_item *items, int sx, int sy, int vw, int vh, int *out, int max);
-/* The order they are rendered in: the visible ones (as vl_visible), then
- * the row before and the row after them (cols pages a row), each once. *nvisible:
- * how many of out are visible. */
+/* Render order: the visible pages nearest the viewport center first, then
+ * the row before and after (cols pages per row). *nvisible is the length of
+ * the visible prefix. */
 int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, int vw, int vh, int *out,
                 int max, int *nvisible);
 

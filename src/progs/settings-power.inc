@@ -49,12 +49,21 @@ static void power_refresh_charge_status(void)
         power_ac.system != POWER_AC_ONLINE || rc_bat_full_until <= bat_now_ts()) power_full_pending = 0;
 }
 
-static int power_charge_slot_for(const struct bat_device *b)
+static int power_charge_slot_for(const struct bat_device *b, const char *s1, const char *s2)
 {
     if (!power_charge_known) return -1;
-    for (int i = 0; i < power_charge.nslots; i++)
-        if (!strcmp(power_charge.slots[i].slot, b->name) && !strcmp(power_charge.slots[i].pack_id, b->pack_id))
-            return i;
+    if (b) {
+        for (int i = 0; i < power_charge.nslots; i++)
+            if (!strcmp(power_charge.slots[i].slot, b->name) && !strcmp(power_charge.slots[i].pack_id, b->pack_id))
+                return i;
+        return -1;
+    }
+    for (int i = 0; i < npower_devs; i++) {
+        const struct bat_device *d = &power_devs[i];
+        if (d->is_peripheral || d->is_offline_pack) continue;
+        int si = power_charge_slot_for(d, NULL, NULL);
+        if (si >= 0 && (!strcmp(power_charge.slots[si].state, s1) || (s2 && !strcmp(power_charge.slots[si].state, s2)))) return si;
+    }
     return -1;
 }
 
@@ -95,28 +104,19 @@ static int power_thresh_count(void)
     return power_start_control + power_end_control;
 }
 
-static int power_thresh_is_end(const struct bat_device *b, int which)
-{
-    return !b || which == 1 || !power_start_control;
-}
+enum power_full_state { FULL_AVAILABLE, FULL_UNSUPPORTED, FULL_OFF_AC, FULL_ACTIVE, FULL_PENDING };
+static const char *const power_full_text[] = {
+    [FULL_AVAILABLE] = N_("Enter: request full charge"), [FULL_UNSUPPORTED] = N_("Charging control unsupported"),
+    [FULL_OFF_AC] = N_("Plug in AC power first"), [FULL_ACTIVE] = N_("Full charge override active"),
+    [FULL_PENDING] = N_("Waiting for battery service"),
+};
 
-static const char *power_full_unavailable(void)
+static enum power_full_state power_full_status(void)
 {
-    if (!power_end_control) return _("Charging control unsupported");
-    if (power_ac.system != POWER_AC_ONLINE) return _("Plug in AC power first");
-    return NULL;
-}
-
-static int power_charge_has_state(const char *s1, const char *s2)
-{
-    for (int i = 0; power_charge_known && i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral || b->is_offline_pack) continue;
-        int si = power_charge_slot_for(b);
-        if (si >= 0 && (!strcmp(power_charge.slots[si].state, s1) ||
-                        (s2 && !strcmp(power_charge.slots[si].state, s2)))) return 1;
-    }
-    return 0;
+    if (!power_end_control) return FULL_UNSUPPORTED;
+    if (power_ac.system != POWER_AC_ONLINE) return FULL_OFF_AC;
+    if (power_charge_known && power_charge.full_until > bat_now_ts() && power_charge_slot_for(NULL, "full", NULL) >= 0) return FULL_ACTIVE;
+    return power_full_pending ? FULL_PENDING : FULL_AVAILABLE;
 }
 
 /* Format local time, with a date when the interval spans multiple days. */
@@ -127,59 +127,6 @@ static size_t power_fmt_ts(int64_t ts, int with_date, char *out, size_t size)
     out[0] = '\0';
     return (int64_t)tt == ts && localtime_r(&tt, &tmv) ?
         strftime(out, size, with_date ? "%m-%d %H:%M" : "%H:%M", &tmv) : 0;
-}
-
-static void power_charge_notes(void)
-{
-    static const struct base_label state_tbl[] = {
-        { "manual", N_("Manual charging") }, { "on-battery", N_("Running on battery") },
-        { "learning", N_("Learning usage") }, { "hold", N_("Holding charge") },
-        { "top-up", N_("Topping up before unplugging") }, { "full", N_("Full charge override active") },
-        { "model-missing", N_("Model not downloaded") }, { "model-invalid", N_("Model verification failed") },
-        { "inactive", N_("Adaptive standby") }, { "unsupported", N_("Charging control unsupported") },
-        { "error", N_("Could not apply charging limits") },
-        { "suspended", N_("Charging control paused for sleep") },
-    };
-    int any_sw = 0, nslots = 0;
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral || b->is_offline_pack) continue;
-        if (b->control.backend >= POWER_CHARGE_BEHAVIOUR) any_sw = 1;
-        int si = power_charge_slot_for(b);
-        if (si < 0) continue;
-        nslots++;
-        const struct bat_charge_slot_status *s = &power_charge.slots[si];
-        const char *state = _(base_label_lookup(state_tbl, sizeof state_tbl / sizeof *state_tbl, s->state, N_("Charging status unavailable")));
-        if (b->control.backend == POWER_CHARGE_CURRENT && (!strcmp(s->state, "full") || !strcmp(s->state, "top-up")))
-            state = _("Charging allowed at the restored current");
-        char line[128];
-        if (s->actual_end > 0 && s->requested_end > 0 && s->actual_end != s->requested_end)
-            snprintf(line, sizeof line, _("%s: %s (limit %d%%, requested %d%%)"), b->name, state,
-                     s->actual_end, s->requested_end);
-        else if (s->actual_end > 0)
-            snprintf(line, sizeof line, _("%s: %s (limit %d%%)"), b->name, state, s->actual_end);
-        else if (s->requested_end > 0)
-            snprintf(line, sizeof line, _("%s: %s (requested %d%%, not confirmed)"), b->name, state, s->requested_end);
-        else
-            snprintf(line, sizeof line, "%s: %s", b->name, state);
-        add_entry(E_NOTE, line);
-        if (!strcmp(s->state, "model-missing") || !strcmp(s->state, "model-invalid")) {
-            /* TRANSLATORS: r is the r key; keep it. */
-            add_entry(E_NOTE, _("Press r on Adaptive Charging to download the model."));
-        }
-        int64_t now = bat_now_ts();
-        if (rc_bat_adaptive && power_charge.adaptive && !power_full_pending &&
-            power_ac.system == POWER_AC_ONLINE && !strcmp(s->state, "hold") &&
-            power_charge_supported && now > 0 && s->release_ts > now && s->release_ts - now <= 24 * 60 * 60) {
-            char when[24];
-            if (power_fmt_ts(s->release_ts, 1, when, sizeof when)) {
-                snprintf(line, sizeof line, _("Expected to resume charging to full at %s"), when);
-                add_entry(E_NOTE, line);
-            }
-        }
-    }
-    if (!nslots && power_thresh_bat) add_entry(E_NOTE, _("Charging status unavailable"));
-    if (any_sw) add_entry(E_NOTE, _("Software limit: applies while running; charging resumes in sleep or off."));
 }
 
 static int power_charge_managed(void)
@@ -217,49 +164,101 @@ static void power_format_handoff(const struct bat_handoff_event *ev, char *out, 
     } else snprintf(out, size, "%s %s %s", tstr, ev->kind, ev->slot);
 }
 
-static void add_power_category_notes(void)
+static void power_category_notes(int charge)
 {
-    if (!power_loaded) power_refresh_devices();
-    char line[128];
-    int any = 0;
+    if (!charge) {
+        if (!power_loaded) power_refresh_devices();
+        char line[128];
+        int any = 0;
+        for (int i = 0; i < npower_devs; i++) {
+            const struct bat_device *b = &power_devs[i];
+            if (b->is_peripheral) continue;
+            any = 1;
+            char model[64] = "";
+            if (b->vendor[0] && b->model[0]) snprintf(model, sizeof model, "%.20s %.24s", b->vendor, b->model);
+            else snprintf(model, sizeof model, "%.40s", b->model[0] ? b->model : b->vendor[0] ? b->vendor :
+                          b->technology[0] ? b->technology : _("Battery"));
+            const char *where = b->is_offline_pack ? _("Spare (removed)") : b->name;
+            if (b->health_pct > 0 && b->energy_full_wh > 0 && b->energy_design_wh > 0) {
+                if (b->cycles > 0)
+                    snprintf(line, sizeof line, _("%s [%s]: health %.1f%% (%.1f / %.1f Wh), %d cycles"),
+                             where, model, b->health_pct, b->energy_full_wh, b->energy_design_wh, b->cycles);
+                else
+                    snprintf(line, sizeof line, _("%s [%s]: health %.1f%% (%.1f / %.1f Wh)"),
+                             where, model, b->health_pct, b->energy_full_wh, b->energy_design_wh);
+            } else {
+                snprintf(line, sizeof line, _("%s [%s]: %d%%, %s"), where, model, b->capacity_pct,
+                         power_state_label(b->status));
+            }
+            add_entry(E_NOTE, line);
+        }
+        if (!power_handoff_loaded) {
+            power_handoff_loaded = 1;
+            struct bat_handoff_event evs[4];
+            int nev = bat_load_handoffs(0, evs, 4);
+            if (nev > 0) {
+                char htxt[256];
+                power_format_handoff(&evs[nev - 1], htxt, sizeof htxt);
+                snprintf(power_last_handoff, sizeof power_last_handoff, _("Last handoff: %.104s"), htxt);
+            }
+        }
+        if (power_last_handoff[0]) add_entry(E_NOTE, power_last_handoff);
+        if (!any) add_entry(E_NOTE, power_ac.online ?
+            _("Running on AC adapter; no system battery is reported in /sys/class/power_supply.") :
+            _("No system battery is reported in /sys/class/power_supply."));
+        return;
+    }
+    static const struct base_label state_tbl[] = {
+        { "manual", N_("Manual charging") }, { "on-battery", N_("Running on battery") },
+        { "learning", N_("Learning usage") }, { "hold", N_("Holding charge") },
+        { "top-up", N_("Topping up before unplugging") }, { "full", N_("Full charge override active") },
+        { "model-missing", N_("Model not downloaded") }, { "model-invalid", N_("Model verification failed") },
+        { "inactive", N_("Adaptive standby") }, { "unsupported", N_("Charging control unsupported") },
+        { "error", N_("Could not apply charging limits") },
+        { "suspended", N_("Charging control paused for sleep") },
+    };
+    int any_sw = 0, nslots = 0;
     for (int i = 0; i < npower_devs; i++) {
         const struct bat_device *b = &power_devs[i];
-        if (b->is_peripheral) continue;
-        any = 1;
-        char model[64] = "";
-        if (b->vendor[0] && b->model[0]) snprintf(model, sizeof model, "%.20s %.24s", b->vendor, b->model);
-        else snprintf(model, sizeof model, "%.40s", b->model[0] ? b->model : b->vendor[0] ? b->vendor :
-                      b->technology[0] ? b->technology : _("Battery"));
-
-        const char *where = b->is_offline_pack ? _("Spare (removed)") : b->name;
-        if (b->health_pct > 0 && b->energy_full_wh > 0 && b->energy_design_wh > 0) {
-            if (b->cycles > 0)
-                snprintf(line, sizeof line, _("%s [%s]: health %.1f%% (%.1f / %.1f Wh), %d cycles"),
-                         where, model, b->health_pct, b->energy_full_wh, b->energy_design_wh, b->cycles);
-            else
-                snprintf(line, sizeof line, _("%s [%s]: health %.1f%% (%.1f / %.1f Wh)"),
-                         where, model, b->health_pct, b->energy_full_wh, b->energy_design_wh);
-        } else {
-            snprintf(line, sizeof line, _("%s [%s]: %d%%, %s"), where, model, b->capacity_pct,
-                     power_state_label(b->status));
-        }
+        if (b->is_peripheral || b->is_offline_pack) continue;
+        if (b->control.backend >= POWER_CHARGE_BEHAVIOUR) any_sw = 1;
+        int si = power_charge_slot_for(b, NULL, NULL);
+        if (si < 0) continue;
+        nslots++;
+        const struct bat_charge_slot_status *s = &power_charge.slots[si];
+        const char *state = _(base_label_lookup(state_tbl, sizeof state_tbl / sizeof *state_tbl, s->state, N_("Charging status unavailable")));
+        if (b->control.backend == POWER_CHARGE_CURRENT && (!strcmp(s->state, "full") || !strcmp(s->state, "top-up")))
+            state = _("Charging allowed at the restored current");
+        char line[128];
+        if (s->actual_end > 0 && s->requested_end > 0 && s->actual_end != s->requested_end)
+            snprintf(line, sizeof line, _("%s: %s (limit %d%%, requested %d%%)"), b->name, state,
+                     s->actual_end, s->requested_end);
+        else if (s->actual_end > 0)
+            snprintf(line, sizeof line, _("%s: %s (limit %d%%)"), b->name, state, s->actual_end);
+        else if (s->requested_end > 0)
+            snprintf(line, sizeof line, _("%s: %s (requested %d%%, not confirmed)"), b->name, state, s->requested_end);
+        else
+            snprintf(line, sizeof line, "%s: %s", b->name, state);
         add_entry(E_NOTE, line);
-    }
-    if (!power_handoff_loaded) {
-        power_handoff_loaded = 1;
-        struct bat_handoff_event evs[4];
-        int nev = bat_load_handoffs(0, evs, 4);
-        if (nev > 0) {
-            char htxt[256];
-            power_format_handoff(&evs[nev - 1], htxt, sizeof htxt);
-            snprintf(power_last_handoff, sizeof power_last_handoff, _("Last handoff: %.104s"), htxt);
+        if (!strcmp(s->state, "model-missing") || !strcmp(s->state, "model-invalid")) {
+            /* TRANSLATORS: r is the r key; keep it. */
+            add_entry(E_NOTE, _("Press r on Adaptive Charging to download the model."));
+        }
+        int64_t now = bat_now_ts();
+        if (rc_bat_adaptive && power_charge.adaptive && !power_full_pending &&
+            power_ac.system == POWER_AC_ONLINE && !strcmp(s->state, "hold") &&
+            power_charge_supported && now > 0 && s->release_ts > now && s->release_ts - now <= 24 * 60 * 60) {
+            char when[24];
+            if (power_fmt_ts(s->release_ts, 1, when, sizeof when)) {
+                snprintf(line, sizeof line, _("Expected to resume charging to full at %s"), when);
+                add_entry(E_NOTE, line);
+            }
         }
     }
-    if (power_last_handoff[0]) add_entry(E_NOTE, power_last_handoff);
-    if (!any) add_entry(E_NOTE, power_ac.online ?
-        _("Running on AC adapter; no system battery is reported in /sys/class/power_supply.") :
-        _("No system battery is reported in /sys/class/power_supply."));
+    if (!nslots && power_thresh_bat) add_entry(E_NOTE, _("Charging status unavailable"));
+    if (any_sw) add_entry(E_NOTE, _("Software limit: applies while running; charging resumes in sleep or off."));
 }
+
 
 static int power_notify_charge(const char *success)
 {
@@ -278,9 +277,7 @@ enum power_model_state { MODEL_UNKNOWN, MODEL_MISSING, MODEL_RESIDUAL, MODEL_REA
 static enum power_model_state power_model_status(void)
 {
     char buf[4096];
-    char *const argv[] = { LOCACHY_BATTERY_MODEL, "status", "--json", NULL };
-    struct json_object *root = access(argv[0], X_OK) == 0 &&
-        settings_run(argv, NULL, buf, sizeof buf, NULL, 0, 5000, RUN_MERGED) == 0 ? jobj_parse_object(buf) : NULL;
+    struct json_object *root = status_json(LOCACHY_BATTERY_MODEL, buf, sizeof buf, 1);
     const char *state = jobj_str(root, "state", "");
     enum power_model_state status = !strcmp(state, "ready") ? MODEL_READY :
                                     !strcmp(state, "missing") ? MODEL_MISSING :
@@ -289,8 +286,10 @@ static enum power_model_state power_model_status(void)
     return status;
 }
 
-static void power_model_job(int remove)
+static void power_model_job(int slot, int key)
 {
+    (void)slot;
+    int remove = key == K_DEL;
     if (!remove) {
         power_refresh_devices();
         if (!power_charge_supported) { set_notice(_("Charging control unsupported")); return; }
@@ -311,7 +310,7 @@ static void power_model_job(int remove)
     if (remove && !repeat_confirm(REP_BAT_MODEL_REMOVE, "bat-model", NULL, status == MODEL_UNKNOWN ?
                                  _("Model status unknown. Delete again to attempt removal.") :
                                  _("Delete again: remove the downloaded adaptive charging model."))) return;
-    if (!remove && status == MODEL_READY && !power_charge_has_state("model-missing", "model-invalid")) {
+    if (!remove && status == MODEL_READY && power_charge_slot_for(NULL, "model-missing", "model-invalid") < 0) {
         set_notice(_("Adaptive charging model is already installed."));
         return;
     }
@@ -327,12 +326,8 @@ static void power_model_job(int remove)
 static void charge_to_full_now(void)
 {
     power_refresh_devices();
-    const char *why = power_full_unavailable();
-    if (why) { set_notice(why); return; }
-    if (power_charge_known && power_charge.full_until > bat_now_ts() && power_charge_has_state("full", NULL)) {
-        set_notice(_("Full charge override active"));
-        return;
-    }
+    enum power_full_state state = power_full_status();
+    if (state != FULL_AVAILABLE && state != FULL_PENDING) { set_notice(_(power_full_text[state])); return; }
     int64_t until = bat_now_ts() + BAT_CHARGE_FULL_SECONDS;
     char val[32];
     snprintf(val, sizeof val, "%lld", (long long)until);
@@ -342,32 +337,29 @@ static void charge_to_full_now(void)
     power_notify_charge(_("Full charge requested until unplugged or for up to 24 hours."));
 }
 
-static void adjust_power_threshold(int which, int dir)
+static void adjust_power_threshold(int which, int key)
 {
+    int dir = key == K_LEFT ? -1 : 1;
     if (!power_loaded) power_refresh_devices();
     power_refresh_charge_status();
     if (power_charge_managed())
         { set_notice(_("Manual thresholds are saved but not applied while charging is managed.")); return; }
     const struct bat_device *b = power_thresh_bat;
     if (!b) return;
+    int is_end = !b || which == 1 || !power_start_control, next;
     if (b->control.backend == POWER_CHARGE_PROFILE) {
-        int next = dir < 0 ? 80 : 100;
-        if ((rc_bat_end < 100) != (next < 100) || rc_bat_end < 0) {
-            if (rc_save_int("battery_charge_end", next) < 0) return;
-            rc_bat_end = next;
-            power_notify_charge(_("Waiting for battery service"));
-        }
-        return;
+        is_end = 1;
+        next = dir < 0 ? 80 : 100;
+        if (rc_bat_end >= 0 && (rc_bat_end < 100) == (next < 100)) return;
+    } else {
+        int is_sw = b->control.backend >= POWER_CHARGE_BEHAVIOUR;
+        int end = rc_bat_end >= 0 ? rc_bat_end : (is_sw ? 100 : b->end_thresh);
+        int start = rc_bat_start >= 0 ? rc_bat_start : (is_sw || !b->has_start_thresh ? bat_default_start(end) : b->start_thresh);
+        int lo = is_end ? (power_start_control && (b->has_start_thresh || rc_bat_start >= 0) && start + 5 > 20 ? start + 5 : 20) : 0;
+        int hi = is_end ? 100 : end - 5, current = is_end ? end : start;
+        if (lo > hi || (next = base_clamp(current + dir * 5, lo, hi)) == current) return;
     }
-    int is_sw = b->control.backend >= POWER_CHARGE_BEHAVIOUR, is_end = power_thresh_is_end(b, which);
-    int end = rc_bat_end >= 0 ? rc_bat_end : (is_sw ? 100 : b->end_thresh);
-    int start = rc_bat_start >= 0 ? rc_bat_start : (is_sw || !b->has_start_thresh ? bat_default_start(end) : b->start_thresh);
-    int current = is_end ? end : start;
-    int lo = is_end ? (power_start_control && (b->has_start_thresh || rc_bat_start >= 0) && start + 5 > 20 ? start + 5 : 20) : 0;
-    int hi = is_end ? 100 : end - 5;
-    if (lo > hi) return;
-    int next = base_clamp(current + dir * 5, lo, hi);
-    if (next == current || rc_save_int(is_end ? "battery_charge_end" : "battery_charge_start", next) < 0) return;
+    if (rc_save_int(is_end ? "battery_charge_end" : "battery_charge_start", next) < 0) return;
     *(is_end ? &rc_bat_end : &rc_bat_start) = next;
     power_notify_charge(_("Waiting for battery service"));
 }
@@ -401,12 +393,13 @@ static int power_pill(int x, int row, int limit, const char *label, int hit_id, 
     return x + w + 1;
 }
 
-enum power_reload { POWER_NO_RELOAD, POWER_HISTORY_ONLY, POWER_RESCAN, POWER_REFRESH };
+enum power_reload { POWER_NO_RELOAD, POWER_HISTORY_ONLY, POWER_RESCAN, POWER_OPEN, POWER_REFRESH };
 
 static void power_load_selected_history(enum power_reload reload)
 {
     if (reload == POWER_NO_RELOAD) return;
     if (reload >= POWER_RESCAN) power_refresh_devices();
+    if (reload == POWER_OPEN && power_sel_dev >= npower_devs) power_sel_dev = 0;
     if (reload == POWER_REFRESH) set_notice(_("Battery readings refreshed."));
     int64_t now = power_now_override > 0 ? power_now_override : (int64_t)time(NULL);
     int64_t since = now - power_spans[power_span].secs;
@@ -556,7 +549,7 @@ static void power_effective_limits(const struct bat_device *b, enum power_limit_
 {
     int hi = rc_bat_end >= 20 ? rc_bat_end : 100;
     if (ctx != POWER_LIMIT_MANUAL) {
-        int slot = power_charge_slot_for(b);
+        int slot = power_charge_slot_for(b, NULL, NULL);
         int actual = slot >= 0 ? power_charge.slots[slot].actual_end : 0;
         if (actual > 0) hi = actual;
         else if (ctx == POWER_LIMIT_ESTIMATE) hi = 100;
@@ -565,33 +558,7 @@ static void power_effective_limits(const struct bat_device *b, enum power_limit_
     *end = hi;
 }
 
-static const char *power_profile_label(int long_life)
-{
-    return long_life ? _("Battery longevity") : _("Standard charging");
-}
-
-static const char *power_thresh_label(const struct bat_device *b, int end)
-{
-    if (b && b->control.backend == POWER_CHARGE_PROFILE) return _("Charging profile");
-    return end ? _("Charge stop threshold") : _("Charge start threshold");
-}
-
-static void power_thresh_value(const struct bat_device *b, int end, char *out, size_t size)
-{
-    int saved = end ? rc_bat_end : rc_bat_start;
-    if (b && b->control.backend == POWER_CHARGE_PROFILE) {
-        if (saved >= 0) base_copy_z(out, size, power_profile_label(saved < 100));
-        else base_copy_z(out, size, _("not set for manual charging"));
-    } else if (power_charge_managed()) {
-        if (saved < 0) base_copy_z(out, size, _("not set for manual charging"));
-        else snprintf(out, size, _("%d%% saved for manual charging"), saved);
-    } else {
-        int start = b ? b->start_thresh : 95, stop = b ? b->end_thresh : 100;
-        if (b && !b->has_end_thresh && !b->has_start_thresh) power_effective_limits(b, POWER_LIMIT_MANUAL, &start, &stop);
-        else if (b && !b->has_start_thresh) start = rc_bat_start >= 0 ? rc_bat_start : bat_default_start(stop);
-        snprintf(out, size, "%d%%", end ? stop : start);
-    }
-}
+static const char *const power_profiles[] = { N_("Standard charging"), N_("Battery longevity") };
 
 static void power_build_details(struct power_details *d, const struct bat_device *b)
 {
@@ -660,11 +627,11 @@ static void power_build_details(struct power_details *d, const struct bat_device
         int ok = power_charge_read(b->name, &b->control, &value) == 0;
         const char *hold = power_charge_mode(b->control.backend, 1);
         const char *normal = power_charge_mode(b->control.backend, 0);
-        const char *profile = !ok ? "" : !strcmp(value.mode, hold) ? power_profile_label(1) :
-                              !strcmp(value.mode, normal) ? power_profile_label(0) : value.mode;
+        const char *profile = !ok ? "" : !strcmp(value.mode, hold) ? _(power_profiles[1]) :
+                              !strcmp(value.mode, normal) ? _(power_profiles[0]) : value.mode;
         power_kv_add(d, _("Charging profile"), ok, THEME_FG, "%s", profile);
     } else if (b->control.backend == POWER_CHARGE_EC_IDLE || b->control.backend == POWER_CHARGE_CURRENT) {
-        int slot = power_charge_slot_for(b);
+        int slot = power_charge_slot_for(b, NULL, NULL);
         const struct bat_charge_slot_status *s = slot >= 0 ? &power_charge.slots[slot] : NULL;
         int requested = s ? s->requested_end : -1;
         if (s && s->actual_end > 0) power_kv_add(d, _("Charge limits"), 1, THEME_FG, _("stop %d%%"), s->actual_end);
@@ -686,36 +653,6 @@ static void power_build_details(struct power_details *d, const struct bat_device
         power_kv_add(d, _("Last handoff"), 1, THEME_ACCENT_TEXT, "%s", h);
     } else power_kv_add(d, _("Last handoff"), 1, THEME_DIM, "%s", _("none in window"));
     power_kv_add(d, _("Pack ID"), 1, THEME_DIM, "%.44s", b->pack_id);
-}
-
-static void power_copy_report(void)
-{
-    char *text = NULL;
-    size_t size = 0;
-    const char *err_fmt = _("Could not copy report: %s");
-    FILE *report = open_memstream(&text, &size);
-    if (!report) { noticef(err_fmt, strerror(errno)); return; }
-    fprintf(report, "=== Power & Battery ===\nAC adapter: %s", power_ac.online ? "online" : "offline");
-    if (power_ac.voltage_v > 0) fprintf(report, " (%.2f V)", power_ac.voltage_v);
-    for (int i = 0; i < npower_devs; i++) {
-        const struct bat_device *b = &power_devs[i];
-        struct power_details d;
-        power_build_details(&d, b);
-        fprintf(report, "\n\n[%s — %s]%s", b->is_offline_pack ? "Spare" : b->name, b->pack_id,
-                b->is_peripheral ? " (peripheral)" : b->is_offline_pack ? " (removed)" : "");
-        for (int j = 0; j < d.n; j++) fprintf(report, "\n  %s: %s", d.rows[j].k, d.rows[j].v);
-    }
-    if (npower_handoffs) fputs("\n\nRecent handoffs:", report);
-    for (int i = base_clamp(npower_handoffs - 5, 0, npower_handoffs); i < npower_handoffs; i++) {
-        char h[256]; power_format_handoff(&power_handoffs[i], h, sizeof h);
-        fprintf(report, "\n  %.140s", h);
-    }
-    fputc('\n', report);
-    int failed = ferror(report), saved = errno;
-    int closed = fclose(report);
-    if (failed || closed != 0) noticef(err_fmt, strerror(failed ? saved : errno));
-    else settings_copy_clipboard(text, size, _("Copied battery report to clipboard."));
-    free(text);
 }
 
 static void power_curves_body(struct ui_rect area, int focused, void *arg)
@@ -902,7 +839,8 @@ static int power_curves_wake(struct ui_app *app, enum ui_wake_reason why, const 
 static int power_curves_input(struct ui_app *app, const struct ui_input *in, void *arg)
 {
     (void)app; (void)arg;
-    int key = in->key, act = in->action;
+    int key = in->key, act = in->action, span = -1, device = -1, mode = -1;
+    int copy = 0;
     enum power_reload reload = POWER_NO_RELOAD;
     if (key == K_SHOWN) reload = POWER_RESCAN;
     else if (key == K_POINTER) {
@@ -911,9 +849,10 @@ static int power_curves_input(struct ui_app *app, const struct ui_input *in, voi
         if (!ptr.event) return UI_APP_TAKEN;
         if (ptr.hit == UI_APP_HIT_BUTTON && ptr.event->pressed && ptr.event->button == BTN_LEFT) return UI_APP_PASS;
         if (kind == UI_POINTER_SCROLL && ptr.event->wheel) {
-            int old = power_detail_scroll;
-            power_detail_scroll = base_clamp(old - ptr.event->wheel, 0, power_detail_max);
-            return old == power_detail_scroll ? UI_APP_TAKEN : UI_APP_REDRAW;
+            int next = base_clamp(power_detail_scroll - ptr.event->wheel, 0, power_detail_max);
+            if (next == power_detail_scroll) return UI_APP_TAKEN;
+            power_detail_scroll = next;
+            return UI_APP_REDRAW;
         }
         if (ptr.hit == PHIT_GRAPH) {
             int nc;
@@ -926,29 +865,24 @@ static int power_curves_input(struct ui_app *app, const struct ui_input *in, voi
             return UI_APP_REDRAW;
         }
         if (kind != UI_POINTER_CLICK && kind != UI_POINTER_DOUBLE) return UI_APP_TAKEN;
-        if (ptr.hit >= PHIT_DEV && ptr.hit < PHIT_DEV + npower_devs) {
-            power_sel_dev = ptr.hit - PHIT_DEV; power_cursor = -1; reload = POWER_HISTORY_ONLY;
-        } else if (ptr.hit >= PHIT_MODE && ptr.hit < PHIT_MODE + 2) power_mode = ptr.hit - PHIT_MODE;
-        else if (ptr.hit >= PHIT_SPAN && ptr.hit < PHIT_SPAN + NPSPANS) { power_span = ptr.hit - PHIT_SPAN; reload = POWER_HISTORY_ONLY; }
+        if (ptr.hit >= PHIT_DEV && ptr.hit < PHIT_DEV + npower_devs) device = ptr.hit - PHIT_DEV;
+        else if (ptr.hit >= PHIT_MODE && ptr.hit < PHIT_MODE + 2) mode = ptr.hit - PHIT_MODE;
+        else if (ptr.hit >= PHIT_SPAN && ptr.hit < PHIT_SPAN + NPSPANS) span = ptr.hit - PHIT_SPAN;
         else if (ptr.hit == PHIT_REFRESH) reload = POWER_REFRESH;
-        else if (ptr.hit == PHIT_COPY) power_copy_report();
+        else if (ptr.hit == PHIT_COPY) copy = 1;
         else return UI_APP_TAKEN;
-    } else {
-        if (act == ACT_CANCEL || act == ACT_HELP) return UI_APP_PASS;
-        if (act == ACT_COPY) { power_copy_report(); return UI_APP_REDRAW; }
+    } else if (act == ACT_CANCEL || act == ACT_HELP) return UI_APP_PASS;
+    else if (act == ACT_COPY) copy = 1;
+    else {
         if (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD) key = '\t';
         else if ((act != ACT_NONE && act != ACT_DELETE) ||
                  (key >= ' ' && key < 0x7f && (in->mods & (KEYS_ALT | KEYS_META)))) return UI_APP_TAKEN;
-
-        int plot_w = screen_cols() < 24 ? 10 : screen_cols() - 14;
-        if (key == 'm' || key == 'M') power_mode = !power_mode;
-        else if ((key >= '1' && key < '1' + NPSPANS) || (key > 0 && key < 0x80 && strchr("-[]+=", key))) {
-            int next = key >= '1' && key < '1' + NPSPANS ? key - '1' : power_span + (key == '-' || key == '[' ? -1 : 1);
-            power_span = (next + NPSPANS) % NPSPANS; reload = POWER_HISTORY_ONLY;
-        } else if (key == '\t' && npower_devs > 1) {
-            power_sel_dev = (power_sel_dev + (act == ACT_PREV_FIELD ? npower_devs - 1 : 1)) % npower_devs;
-            power_cursor = -1; reload = POWER_HISTORY_ONLY;
-        } else if (key == K_LEFT || key == K_RIGHT) {
+        if (key == 'm' || key == 'M') mode = !power_mode;
+        else if (key >= '1' && key < '1' + NPSPANS) span = key - '1';
+        else if (key > 0 && key < 0x80 && strchr("-[]+=", key)) span = step_wrap(power_span, NPSPANS, key == '-' || key == '[' ? -1 : 1);
+        else if (key == '\t' && npower_devs > 1) device = step_wrap(power_sel_dev, npower_devs, act == ACT_PREV_FIELD ? -1 : 1);
+        else if (key == K_LEFT || key == K_RIGHT) {
+            int plot_w = screen_cols() < 24 ? 10 : screen_cols() - 14;
             int next = power_cursor < 0 ? (key == K_LEFT ? plot_w - 1 : 0) : power_cursor + (key == K_LEFT ? -1 : 1);
             if (next < 0 || next >= plot_w) return UI_APP_TAKEN;
             power_cursor = next;
@@ -958,6 +892,38 @@ static int power_curves_input(struct ui_app *app, const struct ui_input *in, voi
         else if (key == 'r' || key == 'R') reload = POWER_REFRESH;
         else return UI_APP_TAKEN;
     }
+    if (copy) {
+        char *text = NULL;
+        size_t size = 0;
+        const char *err_fmt = _("Could not copy report: %s");
+        FILE *report = open_memstream(&text, &size);
+        if (!report) noticef(err_fmt, strerror(errno));
+        else {
+            fprintf(report, "=== Power & Battery ===\nAC adapter: %s", power_ac.online ? "online" : "offline");
+            if (power_ac.voltage_v > 0) fprintf(report, " (%.2f V)", power_ac.voltage_v);
+            for (int i = 0; i < npower_devs; i++) {
+                const struct bat_device *b = &power_devs[i];
+                struct power_details d;
+                power_build_details(&d, b);
+                fprintf(report, "\n\n[%s — %s]%s", b->is_offline_pack ? "Spare" : b->name, b->pack_id,
+                        b->is_peripheral ? " (peripheral)" : b->is_offline_pack ? " (removed)" : "");
+                for (int j = 0; j < d.n; j++) fprintf(report, "\n  %s: %s", d.rows[j].k, d.rows[j].v);
+            }
+            if (npower_handoffs) fputs("\n\nRecent handoffs:", report);
+            for (int i = base_clamp(npower_handoffs - 5, 0, npower_handoffs); i < npower_handoffs; i++) {
+                char h[256]; power_format_handoff(&power_handoffs[i], h, sizeof h);
+                fprintf(report, "\n  %.140s", h);
+            }
+            fputc('\n', report);
+            int failed = ferror(report), saved = errno, closed = fclose(report);
+            if (failed || closed != 0) noticef(err_fmt, strerror(failed ? saved : errno));
+            else settings_copy_clipboard(text, size, _("Copied battery report to clipboard."));
+            free(text);
+        }
+    }
+    if (mode >= 0) power_mode = mode;
+    if (span >= 0) { power_span = span; reload = POWER_HISTORY_ONLY; }
+    if (device >= 0) { power_sel_dev = device; power_cursor = -1; reload = POWER_HISTORY_ONLY; }
     power_load_selected_history(reload);
     return UI_APP_REDRAW;
 }
@@ -967,13 +933,9 @@ static void power_curves_page(void)
     power_cursor = -1;
     power_detail_scroll = 0;
     notice[0] = '\0';
-    power_refresh_devices();
-    if (power_sel_dev >= npower_devs) power_sel_dev = 0;
-    power_load_selected_history(POWER_HISTORY_ONLY);
-    const struct ui_app_button back = { 27, _("Esc: back"), 0 };
+    power_load_selected_history(POWER_OPEN);
     struct ui_app app = { .bar_title = _("settings — Power & Battery"), .content_top = 2, .reserve_notice = 1,
-        .esc_back = 1, .timeout_ms = 5000, .draw_body = power_curves_body, .notice = notice,
-        .buttons = &back, .nbuttons = 1, .on_input = power_curves_input, .on_wake = power_curves_wake,
-        .button_back = 27 };
+        .esc_back = 1, .timeout_ms = 5000, .draw_body = power_curves_body,
+        .on_input = power_curves_input, .on_wake = power_curves_wake };
     if (settings_app_run(&app) != UI_APP_QUIT && !closing) notice[0] = '\0';
 }

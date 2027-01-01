@@ -117,6 +117,9 @@ start() {
         # A step that is a function here only compiles: timeout(1) runs programs.
         [[ $(type -t -- "${words[0]}") = function ]] || words=(timeout -k 30 "$step_limit" "${words[@]}")
         "${words[@]}"
+        # Never ended by the step's signal itself (timeout raises it again): the
+        # shell counts such a process as told about, and wait -n misses it.
+        exit $?
     ) </dev/null >"$log" 2>&1 &
     running[$!]=$i
 }
@@ -210,11 +213,10 @@ lock_serial() {
 reap() {
     local pid status
     while :; do
-        pid=
-        wait -n -p pid
+        wait -n -p pid # unset when there is none
         status=$?
-        [[ -z $pid || -z ${running[$pid]-} ]] || break
-        [[ -n $pid ]] || { printf 'FAIL runner: no step left to wait for (wait status %s)\n' "$status"; exit 2; }
+        [[ -z ${pid-} || -z ${running[$pid]-} ]] || break
+        [[ -n ${pid-} ]] || { printf 'FAIL runner: no step left to wait for (wait status %s)\n' "$status"; exit 2; }
     done
     local i=${running[$pid]}
     unset "running[$pid]"

@@ -3,9 +3,11 @@
 #define _GNU_SOURCE
 #endif
 #include "../progs/edit-session.h"
+#include "file-io.h"
 #include <json-glib/json-glib.h>
 #include <dirent.h>
 #include <errno.h>
+#include <glib.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <stdint.h>
@@ -122,7 +124,7 @@ static char *checkpoint_path(const char *name)
 static char *read_raw(const char *name, size_t *len)
 {
     char *p = checkpoint_path(name);
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     int fd = open(p, O_RDONLY | O_NOFOLLOW);
     free(p);
     CHECK(fd >= 0);
@@ -137,7 +139,7 @@ static char *read_raw(const char *name, size_t *len)
         at += (size_t)n;
     }
     CHECK(!close(fd));
-    CHECK(file_as_user(0) == 0);
+    CHECK(base_as_user(0) == 0);
     data[at] = 0;
     *len = at;
     return data;
@@ -145,13 +147,13 @@ static char *read_raw(const char *name, size_t *len)
 static void write_raw(const char *name, const char *data, size_t len)
 {
     char *p = checkpoint_path(name);
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     free(p);
     CHECK(fd >= 0);
     CHECK(write(fd, data, len) == (ssize_t)len);
     CHECK(!close(fd));
-    CHECK(file_as_user(0) == 0);
+    CHECK(base_as_user(0) == 0);
 }
 static void same_checkpoint(const char *name, const char *bytes, size_t length)
 {
@@ -207,25 +209,25 @@ static void legacy_roundtrip(void)
     static const char selection[] = "{\"version\":1,\"name\":\"legacy\"}";
     char path[sizeof directory + 16];
     snprintf(path, sizeof path, "%s/.selected", directory);
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     int fd = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW);
     CHECK(fd >= 0 && write(fd, selection, sizeof selection - 1) == (ssize_t)sizeof selection - 1 && !close(fd));
-    CHECK(file_as_user(0) == 0);
+    CHECK(base_as_user(0) == 0);
     char *name = NULL;
-    CHECK(edit_session_selected(&name) == 0 && !strcmp(name, "legacy"));
-    CHECK(edit_session_select(name) == 0);
+    CHECK(edit_session_selection(NULL, &name) == 0 && !strcmp(name, "legacy"));
+    CHECK(edit_session_selection(name, NULL) == 0);
     free(name);
-    CHECK(edit_session_selected(&name) == 0 && !strcmp(name, "legacy"));
+    CHECK(edit_session_selection(NULL, &name) == 0 && !strcmp(name, "legacy"));
     free(name);
     /* A sparse, private record larger than the selection-specific limit. */
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     fd = open(path, O_WRONLY | O_NOFOLLOW);
     CHECK(fd >= 0 && !ftruncate(fd, 1025) && !close(fd));
-    CHECK(file_as_user(0) == 0);
-    CHECK(edit_session_selected(&name) == EFBIG && !name);
-    CHECK(edit_session_select("legacy") == EFBIG);
+    CHECK(base_as_user(0) == 0);
+    CHECK(edit_session_selection(NULL, &name) == EFBIG && !name);
+    CHECK(edit_session_selection("legacy", NULL) == EFBIG);
     struct stat st; CHECK(!stat(path, &st) && st.st_size == 1025);
-    CHECK(!unlink(path) && edit_session_select("legacy") == 0);
+    CHECK(!unlink(path) && edit_session_selection("legacy", NULL) == 0);
     puts("PASS v1 checkpoint and .selected fixtures round-trip; oversized selections are refused before reading or replacement");
 }
 
@@ -247,7 +249,7 @@ static void roundtrips(struct edit_session_state *s)
     CHECK(edit_session_save("\xe4\xb8\xad\xe6\x96\x87 session", s, 1, 0) == 0);
     CHECK(edit_session_list(&names, &count) == 0 && count == 3);
     CHECK(!strcmp(names[0], "default") && !strcmp(names[1], "work") && !strcmp(names[2], "\xe4\xb8\xad\xe6\x96\x87 session"));
-    edit_session_list_free(names, count);
+    g_strfreev(names);
     char *original = s->documents[2].path;
     s->documents[2].path = strdup("/home/tester/literal\\u0000.txt");
     CHECK(s->documents[2].path && edit_session_save("literal", s, 1, 0) == 0);
@@ -277,13 +279,13 @@ static void roundtrips(struct edit_session_state *s)
     edit_session_free(&loaded);
     CHECK(edit_session_remove("empty") == 0);
     char *selected = NULL;
-    CHECK(edit_session_selected(&selected) == ENOENT && !selected);
-    CHECK(edit_session_select("default") == 0);
-    CHECK(edit_session_selected(&selected) == 0 && !strcmp(selected, "default"));
+    CHECK(edit_session_selection(NULL, &selected) == ENOENT && !selected);
+    CHECK(edit_session_selection("default", NULL) == 0);
+    CHECK(edit_session_selection(NULL, &selected) == 0 && !strcmp(selected, "default"));
     free(selected);
-    CHECK(edit_session_select("../unsafe") == EINVAL);
-    CHECK(edit_session_select("work") == 0);
-    CHECK(edit_session_selected(&selected) == 0 && !strcmp(selected, "work"));
+    CHECK(edit_session_selection("../unsafe", NULL) == EINVAL);
+    CHECK(edit_session_selection("work", NULL) == 0);
+    CHECK(edit_session_selection(NULL, &selected) == 0 && !strcmp(selected, "work"));
     free(selected);
     puts("PASS clean/unclean, named/empty sessions, complete byte-counted recovery, views/font/layout/encoding/EOL, private uid1000 state");
 }
@@ -294,51 +296,51 @@ static void roundtrips(struct edit_session_state *s)
 static void owners(struct edit_session_state *s)
 {
     int first = -1, second = 7;
-    CHECK(edit_session_own("owned", &first) == 0 && first >= 0);
-    CHECK(edit_session_own("owned", &second) == EBUSY && second == -1);
+    CHECK(edit_session_lock("owned", 1, &first) == 0 && first >= 0);
+    CHECK(edit_session_lock("owned", 1, &second) == EBUSY && second == -1);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
         int fd = 7;
-        _exit(edit_session_own("owned", &fd) == EBUSY && fd == -1 ? 0 : 1);
+        _exit(edit_session_lock("owned", 1, &fd) == EBUSY && fd == -1 ? 0 : 1);
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     /* Another session is independent. */
-    CHECK(edit_session_own(NULL, &second) == 0);
-    edit_session_disown(second);
+    CHECK(edit_session_lock(NULL, 1, &second) == 0);
+    edit_session_lock(NULL, 0, &second);
     /* The lock file is private, kept, and never a session. */
     CHECK(edit_session_save("owned", s, 0, 0) == 0);
     char **names = NULL;
     size_t count = 0;
     CHECK(edit_session_list(&names, &count) == 0 && count == 2);
     CHECK(!strcmp(names[0], "default") && !strcmp(names[1], "owned"));
-    edit_session_list_free(names, count);
+    g_strfreev(names);
     char lock[4200];
     snprintf(lock, sizeof lock, "%s/.owned.owner", directory);
     struct stat st;
     CHECK(!lstat(lock, &st) && S_ISREG(st.st_mode) && st.st_uid == EDIT_USER && (st.st_mode & 0777) == 0600);
-    edit_session_disown(first);
-    CHECK(edit_session_own("owned", &second) == 0);
+    edit_session_lock(NULL, 0, &first);
+    CHECK(edit_session_lock("owned", 1, &second) == 0);
     pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
         int fd = 7;
-        _exit(edit_session_own("owned", &fd) == EBUSY && fd == -1 ? 0 : 1);
+        _exit(edit_session_lock("owned", 1, &fd) == EBUSY && fd == -1 ? 0 : 1);
     }
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    edit_session_disown(second);
+    edit_session_lock(NULL, 0, &second);
     CHECK(!lstat(lock, &st));
     /* Unsafe names and lock files are refused, never followed. */
-    CHECK(edit_session_own("../owned", &second) == EINVAL && second == -1);
-    CHECK(edit_session_own(".owned", &second) == EINVAL && second == -1);
+    CHECK(edit_session_lock("../owned", 1, &second) == EINVAL && second == -1);
+    CHECK(edit_session_lock(".owned", 1, &second) == EINVAL && second == -1);
     CHECK(!chmod(lock, 0644));
-    CHECK(edit_session_own("owned", &second) == EACCES && second == -1);
+    CHECK(edit_session_lock("owned", 1, &second) == EACCES && second == -1);
     CHECK(!chmod(lock, 0600));
     char linked[4200];
     snprintf(linked, sizeof linked, "%s/.linked.owner", directory);
     CHECK(!symlink(lock, linked) && !lchown(linked, EDIT_USER, EDIT_USER));
-    CHECK(edit_session_own("linked", &second) == ELOOP && second == -1);
+    CHECK(edit_session_lock("linked", 1, &second) == ELOOP && second == -1);
     CHECK(!unlink(linked));
     CHECK(edit_session_remove("owned") == 0);
     puts("PASS one owner per session: a second claim (same process or another) is EBUSY until released; private lock file, kept, never listed");
@@ -462,10 +464,10 @@ static void malformed(struct edit_session_state *s)
     over[sizeof(over) - 1] = 0;
     CHECK(edit_session_save(over, s, 0, 0) == EINVAL);
     char *path = checkpoint_path("bad");
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
     CHECK(fd >= 0 && !ftruncate(fd, (off_t)EDIT_SESSION_MAX_FILE + 1) && !close(fd));
-    CHECK(file_as_user(0) == 0);
+    CHECK(base_as_user(0) == 0);
     CHECK(edit_session_load("bad", &loaded) == EFBIG && edit_session_save("bad", s, 0, 0) == EFBIG);
     CHECK(edit_session_remove("bad") == 0);
     free(path);
@@ -565,12 +567,12 @@ static void failures(struct edit_session_state *s)
      * load (no EWOULDBLOCK between windows of different sessions). */
     char other_lock[sizeof directory + 32];
     snprintf(other_lock, sizeof other_lock, "%s/.other.json.lock", directory);
-    CHECK(file_as_user(1) == 0);
+    CHECK(base_as_user(1) == 0);
     int other = open(other_lock, O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
     int dirlock = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(other >= 0 && flock(other, LOCK_EX | LOCK_NB) == 0);
     CHECK(dirlock >= 0 && flock(dirlock, LOCK_EX | LOCK_NB) == 0);
-    CHECK(file_as_user(0) == 0);
+    CHECK(base_as_user(0) == 0);
     CHECK(edit_session_save(NULL, s, 0, 0) == 0);
     CHECK(edit_session_load(NULL, &loaded) == 0 && loaded.sidebar_width == oldwidth);
     edit_session_free(&loaded);

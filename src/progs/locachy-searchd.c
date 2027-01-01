@@ -29,6 +29,7 @@
 
 #include "search-index.h"
 #include "base.h"
+#include "config.h"
 #include "exec.h"
 #include "file-io.h"
 #include "power-supply.h"
@@ -173,15 +174,14 @@ static struct dir_entry *dir_find(struct dir_list *l, int by_wd, int64_t key)
 /* Entry i out of l (its inotify watch too, when fd >= 0 and it has one), or all entries when i == SIZE_MAX. */
 static void dir_drop(struct dir_list *l, size_t i, int fd)
 {
-    if (i == SIZE_MAX) {
-        while (l->n > 0) dir_drop(l, l->n - 1, fd);
-        free(l->v);
-        *l = (struct dir_list){ 0 };
-        return;
+    size_t first = i == SIZE_MAX ? 0 : i;
+    for (size_t n = i == SIZE_MAX ? l->n : i + 1; n > first;) {
+        struct dir_entry *entry = &l->v[--n];
+        if (fd >= 0 && entry->wd >= 0) inotify_rm_watch(fd, entry->wd);
+        free(entry->path);
     }
-    if (fd >= 0 && l->v[i].wd >= 0) inotify_rm_watch(fd, l->v[i].wd);
-    free(l->v[i].path);
-    l->v[i] = l->v[--l->n];
+    if (i != SIZE_MAX) l->v[i] = l->v[--l->n];
+    else { free(l->v); *l = (struct dir_list){0}; }
 }
 
 /* Search excludes even device-backed FUSE and explicitly excludes legacy
@@ -196,9 +196,7 @@ static int on_search_mount(const struct base_mount_entry *e, void *arg)
                 : makedev(e->major, e->minor) != c->dev) return 0;
     const char *fs = e->fstype;
     return (base_mount_kind(e) != BASE_MOUNT_LOCAL && strcmp(fs, "overlay") != 0) ||
-           !strncmp(fs, "fuse", 4) || !strncmp(fs, "nfs", 3) || !strncmp(fs, "cifs", 4) ||
-           !strncmp(fs, "smb", 3) || !strcmp(fs, "sshfs") || !strcmp(fs, "davfs") ||
-           !strcmp(fs, "debugfs") || !strcmp(fs, "tracefs");
+           !strncmp(fs, "fuse", 4) || !strncmp(fs, "cifs", 4) || !strncmp(fs, "smb", 3);
 }
 
 /* Check the path before touching it; the device check also rejects aliases.
@@ -230,9 +228,7 @@ static int skip_name(const struct search_config *cfg, const char *parent, const 
     size_t plen = strlen(parent);
     if (!strcmp(name, "node_modules") || !strcmp(name, "__pycache__") ||
         (!strcmp(name, "Trash") && plen >= 13 && !strcmp(parent + plen - 13, "/.local/share"))) return 1;
-    for (size_t i = 0; !strcmp(name, "Drives") && i < cfg->root_count; i++)
-        if (!strcmp(parent, cfg->roots[i])) return 1;
-    return 0;
+    return !strcmp(name, "Drives") && base_text_index(cfg->roots, sizeof *cfg->roots, (int)cfg->root_count, parent) >= 0;
 }
 
 /* --- Inotify watches and unwatched directories --- */
@@ -290,9 +286,9 @@ struct doc_worker {
 struct client_conn {
     int    fd;
     char   inbuf[SEARCH_REQ_LINE_MAX + 1];
-    size_t inlen, outlen, outoff, outcap;
+    size_t inlen, outoff;
     int64_t deadline_ms;
-    char *outbuf;
+    struct conf_buf out;
     int eof;
 };
 
@@ -328,14 +324,14 @@ struct daemon_state {
 static int tx_step(struct daemon_state *ds, int flush)
 {
     if (flush) {
-        if (search_index_in_tx(ds->idx) && search_index_tx(ds->idx, SEARCH_TX_COMMIT) != SEARCH_OK) {
+        if (ds->tx_deadline_ms && search_index_tx(ds->idx, SEARCH_TX_COMMIT) != SEARCH_OK) {
             say("locachy-searchd: commit tx failed: %s", search_index_errmsg(ds->idx));
             (void)search_index_tx(ds->idx, SEARCH_TX_ROLLBACK);
         }
         ds->tx_deadline_ms = 0;
         return 0;
     }
-    if (!search_index_in_tx(ds->idx)) {
+    if (!ds->tx_deadline_ms) {
         if (search_index_tx(ds->idx, SEARCH_TX_BEGIN) != SEARCH_OK) {
             say("locachy-searchd: begin tx failed: %s", search_index_errmsg(ds->idx));
             return -1;
@@ -363,7 +359,7 @@ static void index_file(struct daemon_state *ds, int64_t dir_id, const char *name
                      ? SEARCH_TEXT_PENDING : SEARCH_TEXT_SKIPPED;
     if (tx_step(ds, 0) != 0) return;
     int64_t id = search_index_upsert_file(ds->idx, dir_id, name, size, (int64_t)st->st_mtime, kind,
-                                          search_index_current_gen(ds->idx), text_state);
+                                          text_state);
     if (id <= 0) say("locachy-searchd: cannot index %s: %s", name, search_index_errmsg(ds->idx));
     else if (text_state == SEARCH_TEXT_PENDING && ds->doc_count < 0) ds->doc_count = 0;
 }
@@ -402,7 +398,7 @@ static int64_t scan_dir(struct daemon_state *ds, const char *path, dev_t root_de
                    !blocked_mount(&ds->mounts, child, 0)) {
             int64_t mtime = 0;
             if (reconcile && search_index_find(ds->idx, 1, dir_id, e->d_name, &mtime) > 0)
-                (void)search_index_upsert_dir(ds->idx, dir_id, e->d_name, mtime, search_index_current_gen(ds->idx));
+                (void)search_index_upsert_dir(ds->idx, dir_id, e->d_name, mtime);
             else
                 (void)dir_push(&ds->crawl.items, &(struct dir_entry){ .wd = -1, .dir_id = dir_id,
                                                                     .root_dev = root_dev, .path = child });
@@ -576,19 +572,8 @@ static enum doc_readiness doc_state(const struct daemon_state *ds)
 /* Only the poll loop sends bytes, one bounded response at a time. */
 static int client_queue(struct client_conn *c, const char *buf, size_t len)
 {
-    if (len > SEARCH_RESPONSE_MAX - c->outlen) { errno = ENOBUFS; return -1; }
-    if (len > c->outcap - c->outlen) {
-        size_t cap = c->outcap ? c->outcap * 2 : 512;
-        while (cap < c->outlen + len) cap *= 2;
-        if (cap > SEARCH_RESPONSE_MAX) cap = SEARCH_RESPONSE_MAX;
-        char *p = realloc(c->outbuf, cap);
-        if (!p) return -1;
-        c->outbuf = p;
-        c->outcap = cap;
-    }
-    memcpy(c->outbuf + c->outlen, buf, len);
-    c->outlen += len;
-    return 0;
+    if (len > SEARCH_RESPONSE_MAX - c->out.len) { errno = ENOBUFS; return -1; }
+    return conf_buf_add(&c->out, buf, len);
 }
 
 /* One request line: "S" (the status line), or "Q <names|content|all> <query>"
@@ -658,20 +643,20 @@ static int handle_query_line(struct daemon_state *ds, struct client_conn *c, siz
 static int client_step(struct daemon_state *ds, struct client_conn *c, short events)
 {
     if (base_monotonic_ms() >= c->deadline_ms || (events & (POLLERR | POLLNVAL))) return -1;
-    if (c->outoff < c->outlen && (events & (POLLOUT | POLLHUP))) {
-        ssize_t n = send(c->fd, c->outbuf + c->outoff, c->outlen - c->outoff, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (c->outoff < c->out.len && (events & (POLLOUT | POLLHUP))) {
+        ssize_t n = send(c->fd, c->out.data + c->outoff, c->out.len - c->outoff, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n > 0) {
             c->outoff += (size_t)n;
             c->deadline_ms = base_monotonic_ms() + SEARCH_CLIENT_IDLE_MS;
-            if (c->outoff == c->outlen) {
-                c->outoff = c->outlen = c->outcap = 0;
-                free(c->outbuf);
-                c->outbuf = NULL;
+            if (c->outoff == c->out.len) {
+                c->outoff = 0;
+                free(c->out.data);
+                c->out = (struct conf_buf){0};
             }
         } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) ||
                    (events & POLLHUP)) return -1;
     }
-    if (c->outlen) return 0; /* Backpressure: finish the current reply first. */
+    if (c->out.len) return 0; /* Backpressure: finish the current reply first. */
     if (c->eof) return -1;
     char *end = memchr(c->inbuf, '\n', c->inlen);
     if (!end && (events & (POLLIN | POLLHUP)) && c->inlen < sizeof c->inbuf) {
@@ -785,9 +770,8 @@ int main(void)
                 struct stat st;
                 if (!blocked_mount(&ds.mounts, item.path, 0) && lstat(item.path, &st) == 0 && S_ISDIR(st.st_mode) &&
                     st.st_dev == item.root_dev && !blocked_mount(&ds.mounts, NULL, st.st_dev) && tx_step(&ds, 0) == 0) {
-                    const char *name = item.dir_id == 0 ? item.path : strrchr(item.path, '/') + 1;
-                    int64_t dir_id = search_index_upsert_dir(ds.idx, item.dir_id, name, (int64_t)st.st_mtime,
-                                                             search_index_current_gen(ds.idx));
+                    const char *name = item.dir_id == 0 ? item.path : base_path_name(item.path);
+                    int64_t dir_id = search_index_upsert_dir(ds.idx, item.dir_id, name, (int64_t)st.st_mtime);
                     if (dir_id <= 0) {
                         say("locachy-searchd: cannot index %s: %s", item.path, search_index_errmsg(ds.idx));
                     } else {
@@ -822,7 +806,7 @@ int main(void)
             if (i < SEARCH_CRAWL_SLICE_DIRS) {
                 if (cq->full && tx_step(&ds, 0) == 0) {
                     int64_t df = 0, dd = 0;
-                    if (search_index_sweep_gen(ds.idx, search_index_current_gen(ds.idx), &df, &dd) != SEARCH_OK)
+                    if (search_index_sweep_gen(ds.idx, &df, &dd) != SEARCH_OK)
                         say("locachy-searchd: generation sweep failed: %s", search_index_errmsg(ds.idx));
                     tx_step(&ds, 1);
                     if ((df > 0 || dd > 0) &&
@@ -934,7 +918,7 @@ int main(void)
         size_t polled_clients = ds.client_count, nchild = 0;
         for (size_t i = 0; i < polled_clients; i++) {
             const struct client_conn *c = &ds.clients[i];
-            pfds[FIXED_FDS + i] = (struct pollfd){ .fd = c->fd, .events = c->outlen ? POLLOUT : POLLIN };
+            pfds[FIXED_FDS + i] = (struct pollfd){ .fd = c->fd, .events = c->out.len ? POLLOUT : POLLIN };
         }
         struct pollfd *child_fds = pfds + FIXED_FDS + polled_clients;
 
@@ -1010,7 +994,7 @@ int main(void)
             struct client_conn *c = &ds.clients[ci];
             if (client_step(&ds, c, pfds[FIXED_FDS + ci].revents) == 0) continue;
             close(c->fd);
-            free(c->outbuf);
+            free(c->out.data);
             *c = ds.clients[--ds.client_count];
         }
         if (pfds[1].revents & POLLIN) {
@@ -1042,7 +1026,7 @@ int main(void)
     tx_step(&ds, 1);
     for (size_t i = 0; i < ds.client_count; i++) {
         close(ds.clients[i].fd);
-        free(ds.clients[i].outbuf);
+        free(ds.clients[i].out.data);
     }
     close(ds.listen_fd);
     (void)unlink(sock_path);

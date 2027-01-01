@@ -278,6 +278,7 @@ static void poll_extra(struct pollfd *extra, size_t count, int ms)
 }
 
 static int was_rendering;
+#define PATIENT 30000 /* no question while the renderer is slow under a sanitizer */
 
 int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
 {
@@ -289,8 +290,11 @@ int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
     if (at_step >= nsteps) {
         /* A question left open (unsaved changes) would ask for ever. */
         static int quits;
-        assert(++quits < 1000);
-        poll_extra(extra, count, 10); /* a save asked for at Ctrl+Q is answered */
+        if (++quits == 1000 && !on_screen("\1")) /* looked for to end every row */
+            for (int r = 0; r < ROWS; r++) fprintf(stderr, "%2d|%s\n", r, grid[r]);
+        assert(quits < 1000);
+        poll_extra(extra, count, 10);
+        if (on_screen("Are you sure you want to continue?")) { mods_now = 0; return '\n'; } /* several tabs: close them */
         mods_now = KEYS_CTRL;
         return 17; /* Ctrl+Q */
     }
@@ -342,6 +346,8 @@ int key_poll_timeout(int fd, int timeout_ms)
     struct pollfd p = { fd, POLLIN, 0 };
     return key_poll_many(&p, fd >= 0 ? 1 : 0, timeout_ms);
 }
+
+int key_get(void) { return key_poll_timeout(-1, -1); } /* a dialog's */
 
 static const char *samples;
 static char home[PATH_MAX - 128], out_dir[PATH_MAX - 64];
@@ -434,7 +440,7 @@ static struct pos place_before;
 static void opened_pdf(void)
 {
     assert(doc.open && doc.pages == 2 && strcmp(doc.format, "PDF") == 0);
-    assert(doc.page[0].known && doc.pw[0] == 612 && doc.ph[0] == 792);
+    assert(doc.page[0].query[PG_SIZE] == QUERY_READY && doc.pw[0] == 612 && doc.ph[0] == 792);
     /* Fit width (Okular's default): the page is the area's width less 6. */
     assert(v.mode == VL_FIT_WIDTH && doc.item[0].w == aw - 6);
     int X = ax - v.sx + doc.item[0].x, Y = ay - v.sy + doc.item[0].y;
@@ -976,7 +982,7 @@ static void zoom_box(void)
 static void square_in_middle(void)
 {
     double ix, iy;
-    vl_point_to_item(v.rotate, 612, 792, doc.item[0].zoom, 450, 142, &ix, &iy);
+    vl_point(VL_TO_ITEM, v.rotate, 612, 792, doc.item[0].zoom, 450, 142, &ix, &iy);
     v.sx = doc.item[0].x + (int)ix - aw / 2;
     v.sy = doc.item[0].y + (int)iy - ah / 2;
     clamp_scroll();
@@ -986,7 +992,7 @@ static void square_in_middle(void)
 static void tiles(void)
 {
     double ix, iy;
-    vl_point_to_item(v.rotate, 612, 792, doc.item[0].zoom, 450, 142, &ix, &iy);
+    vl_point(VL_TO_ITEM, v.rotate, 612, 792, doc.item[0].zoom, 450, 142, &ix, &iy);
     float z = (float)doc.item[0].zoom;
     int c = pix_find(0, 0, v.rotate, z, (int)ix / TILE, (int)iy / TILE), n = 0;
     for (int k = 0; k < ncache; k++) n += cache[k].used && cache[k].zoom == z && cache[k].page == 0 && cache[k].tx >= 0;
@@ -1014,7 +1020,7 @@ static void state_written(void)
     char line[PATH_MAX + 64];
     snprintf(line, sizeof line, "mode=0 zoom=1.0000 rotate=0 facing=0 em=11.0\t%s\n", sample("sample.pdf"));
     if (!strstr(buf, line) || !strstr(buf, "page=1 ")) printf("state file:\n%s(wanted: %s)\n", buf, line);
-    assert(strstr(buf, "page=1 ") && strstr(buf, line) && strstr(buf, "sidebar=1 invert=0 tool=0 facing=0 side_width=") && strstr(buf, "trim_margins=0 render_mode=0 paper=ffffff recolor_fg=600000 recolor_bg=f0f0f0 bw_threshold=127 bw_contrast=2 columns=3 rtl=0\t\n"));
+    assert(strstr(buf, "page=1 ") && strstr(buf, line) && strstr(buf, "sidebar=1 invert=0 tool=0 facing=0 side_width=") && strstr(buf, "trim_margins=0 render_mode=0 paper=ffffff recolor_fg=600000 recolor_bg=f0f0f0 bw_threshold=127 bw_contrast=2 columns=3 rtl=0 warn_tabs=1\t\n"));
     printf("PASS state file: %s written as uid %d (mode %o), the place and the zoom\n", state_file, (int)st.st_uid,
            st.st_mode & 0777);
 }
@@ -1280,7 +1286,7 @@ static void parity_bookmarks(void)
     do_action(A_BOOKMARK, NULL); assert(doc.bookmark[0]);
     nav_go(0, pos_point(1, 0, -1)); do_action(A_BOOKMARK, NULL); assert(doc.bookmark[1]);
     do_action(A_BOOKMARK_RENAME, NULL);
-    snprintf(prompt.in.text, sizeof prompt.in.text, "Second chapter"); prompt_done('\n', ACT_NONE);
+    snprintf(prompt.in.text, sizeof prompt.in.text, "Second chapter"); prompt_done('\n');
     assert(!strcmp(doc.bookmark[1], "Second chapter"));
     do_action(A_BOOKMARK_PREV, NULL); assert(current_page() == 0);
     do_action(A_BOOKMARK_NEXT, NULL); assert(current_page() == 1);
@@ -1293,7 +1299,7 @@ static void parity_bookmarks(void)
     do_action(A_CONTINUOUS, NULL); assert(settings.paged);
     nav_go(0, pos_point(1, 0, -1)); draw();
     assert(doc.item[0].hidden && !doc.item[1].hidden && current_page() == 1);
-    screen_step(-1); assert(current_page() == 0);
+    scroll_by(0, 0, -1, SCROLL_STEP); assert(current_page() == 0);
     zoom_to(VL_FIXED, 1, ax + aw / 2, ay + ah / 2);
     struct pointer_event wheel = { .x = ax + aw / 2, .y = ay + ah / 2, .wheel = -1 };
     v.sy = doc.full_h - ah;
@@ -1637,7 +1643,7 @@ static void guard_typed(void)
 
 static void guard_asked(void)
 {
-    assert(prompt.kind == P_PDF_UNSAVED && on_screen("Do you want to save your changes to \"forms-guard.pdf\" or discard them?"));
+    assert(!prompt.kind && on_screen("Close Document") && on_screen("Do you want to save your changes to \"forms-guard.pdf\""));
 }
 
 static void guard_cancelled(void)
@@ -1661,6 +1667,197 @@ static void guard_discarded(void)
 {
     assert(doc.open && !pdf_modified() && doc.page[0].query[PG_FIELDS] == 2 && !strcmp(value_of("text"), "before"));
     printf("PASS unsaved changes: Ctrl+Q asks (Okular's save or discard), Esc keeps them; F5, Discard reloads the file\n");
+}
+
+/* Tabs and changes: another tab, Open Recent and a quit never lose them. */
+static pid_t kept_pid;
+
+static void tabs_edited(void)
+{
+    assert(pdf_modified() && !strcmp(value_of("text"), "first"));
+    snprintf(pick_out, sizeof pick_out, "%s", sample("sample.md")); pick_ok = 1;
+    do_action(A_OPEN, NULL);
+}
+
+static void pick_out_dir(void)
+{
+    snprintf(pick_out, sizeof pick_out, "%s", out_dir);
+    pick_ok = 1;
+}
+
+static void tabs_kept(void)
+{
+    assert(tabs.n == 2 && tabs.current == 1 && tab_held(0) && !tab_held(1) && !prompt.kind && !strcmp(doc.path, sample("sample.md")));
+    kept_pid = tabs.keep[0]->pid;
+    assert(kill(kept_pid, 0) == 0 && kept_pid != render_pid);
+    ui.toast[0] = '\0'; /* it is over the tabs for a while */
+    draw();
+    assert(on_screen("tabs-edit.pdf *"));
+    press_id(HIT_DOCUMENT_TAB);
+}
+
+static void tabs_back(void)
+{
+    assert(tabs.current == 0 && render_pid == kept_pid && pdf_modified() && !strcmp(value_of("text"), "first"));
+}
+
+static void tabs_undone(void) { assert(!strcmp(value_of("text"), "before")); }
+
+static void tabs_redone(void)
+{
+    assert(!strcmp(value_of("text"), "first") && pdf_modified());
+    do_action(A_RECENT, NULL);
+}
+
+static void tabs_recent(void)
+{
+    assert(tabs.n == 2 && tabs.current == 1 && tab_held(0) && !strcmp(doc.path, sample("sample.md")));
+    printf("PASS changed tab: another tab and Open Recent ask nothing and lose nothing; back in front it has its changes, undo and redo\n");
+}
+
+static void tabs_warned(void) { assert(on_screen("Confirm Close") && on_screen("You are about to close 2 tabs.")); }
+static void tabs_stayed(void) { assert(!ui.quit && tabs.n == 2 && tabs.current == 1 && tab_held(0)); }
+
+static void tabs_asked(void)
+{
+    assert(tabs.current == 0 && on_screen("Close Document") && on_screen("Do you want to save your changes to \"tabs-edit.pdf\""));
+}
+
+/* The page goes on being drawn under the question: what is asked about can be seen. */
+static int asked_over_page(void)
+{
+    return on_screen("Close Document") && pix_find(0, 0, v.rotate, (float)doc.item[0].zoom, -1, -1) >= 0;
+}
+
+static void tabs_unchanged(void)
+{
+    assert(!ui.quit && tabs.n == 2 && tabs.current == 0 && pdf_modified() && !strcmp(value_of("text"), "first"));
+    do_action(A_NEXT_TAB, NULL);
+}
+
+static void tabs_close_held(void) { assert(tab_held(0)); draw(); press_id(HIT_CLOSE_TAB); }
+
+static void tabs_kill_held(void)
+{
+    assert(tab_held(0) && kill(tabs.keep[0]->pid, SIGKILL) == 0);
+    do_action(A_PREV_TAB, NULL);
+}
+
+static void tabs_lost(void)
+{
+    assert(tabs.current == 0 && doc.open && !pdf_modified() && !strcmp(value_of("text"), "before"));
+    assert(ui.toast_error && strstr(ui.toast, "the unsaved changes to tabs-edit.pdf were lost"));
+    printf("PASS changed tab: closing it or quitting asks with it in front, Cancel keeps all; a renderer that died in the background is told\n");
+}
+
+static void tabs_typed(void) { assert(pdf_modified() && !strcmp(value_of("text"), "third")); }
+
+static void tabs_saved(void)
+{
+    assert(!strcmp(value_of("text"), "third") && !pdf_modified() && !settings.warn_tabs);
+    settings.warn_tabs = 1;
+    printf("PASS quitting: asked about several tabs once more only if wanted; a change still on its way and text not entered yet are asked about and saved\n");
+}
+
+/* Ways a change could still be lost: the same file opened again, another
+ * program's write, a name that leads elsewhere, a text that is refused, a
+ * renderer that does not answer. Opened by a link's name. */
+static off_t other_size;
+static pid_t stopped_pid;
+
+static off_t size_of(const char *path)
+{
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    return st.st_size;
+}
+
+static void loss_again(void)
+{
+    assert(pdf_modified() && !strcmp(doc.path, out_file("loss.pdf")) && !strcmp(tabs.path[0], out_file("loss-link.pdf")));
+    snprintf(pick_out, sizeof pick_out, "%s", out_file("loss-link.pdf"));
+    do_action(A_OPEN, NULL);
+}
+
+static void loss_written(void)
+{
+    assert(tabs.n == 1 && doc.open && pdf_modified() && !strcmp(value_of("text"), "first"));
+    FILE *f = fopen(out_file("loss.pdf"), "a"); /* the other program */
+    assert(f && fputs("% more\n", f) >= 0 && fclose(f) == 0);
+    other_size = size_of(out_file("loss.pdf"));
+}
+
+static void loss_told(void)
+{
+    assert(prompt.kind == P_OVERWRITE && strstr(prompt.question, "Another program has changed loss.pdf."));
+    assert(size_of(out_file("loss.pdf")) == other_size);
+}
+
+static void loss_told_again(void) { assert(prompt.kind == P_OVERWRITE && strstr(prompt.question, "changed loss.pdf.")); }
+static int closing_asked(void) { return on_screen("Close Document"); }
+static int loss_over(void) { return doc.open && !doc.opening && !pdf_modified() && !on_screen("Close Document"); }
+
+static void loss_left(void)
+{
+    assert(!prompt.kind && pdf_modified() && size_of(out_file("loss.pdf")) == other_size);
+    snprintf(pick_out, sizeof pick_out, "%s", sample("sample.md"));
+    do_action(A_OPEN, NULL);
+}
+
+static void loss_relinked(void)
+{
+    assert(tabs.current == 1 && tab_held(0) && !strcmp(tabs.path[0], out_file("loss.pdf")));
+    user_copy(pdf_dir, "forms.pdf", "loss-other.pdf");
+    other_size = size_of(out_file("loss-other.pdf"));
+    assert(unlink(out_file("loss-link.pdf")) == 0 && symlink("loss-other.pdf", out_file("loss-link.pdf")) == 0);
+    do_action(A_PREV_TAB, NULL);
+}
+
+static void loss_saved(void)
+{
+    assert(tabs.current == 0 && !pdf_modified() && !strcmp(doc.path, out_file("loss.pdf")) && !strcmp(value_of("text"), "first"));
+    assert(size_of(out_file("loss-other.pdf")) == other_size);
+    printf("PASS changes kept: the file opened again, changed by another program (asked before it is replaced), its link led elsewhere\n");
+}
+
+static void loss_refused(void)
+{
+    assert(!ui.quit && doc.open && ui.toast_error && strstr(ui.toast, "\"bad\" was not accepted") && !strcmp(value_of("text"), "first"));
+}
+
+static void loss_stop(void)
+{
+    stopped_pid = render_pid;
+    assert(kill(stopped_pid, SIGSTOP) == 0);
+    patience_ms = 20;
+}
+
+static void loss_waits(void) { assert(on_screen("Waiting for the Document") && on_screen("still busy with a change to \"loss.pdf\"")); }
+
+static void loss_resume(void)
+{
+    assert(!ui.quit && doc.open && render_pid == stopped_pid);
+    patience_ms = PATIENT;
+    assert(kill(stopped_pid, SIGCONT) == 0);
+}
+
+static void loss_resumed(void) { assert(pdf_modified() && !strcmp(value_of("text"), "second")); }
+
+static void loss_waits_again(void) { loss_waits(); assert(kill(stopped_pid, SIGCONT) == 0); }
+
+static void loss_dies(void) { assert(on_screen("Close Document") && kill(render_pid, SIGKILL) == 0); }
+
+static void loss_told_lost(void)
+{
+    assert(!ui.quit && doc.open && ui.toast_error && strstr(ui.toast, "the unsaved changes to loss.pdf were lost"));
+    printf("PASS quitting: a renderer that dies while its changes are asked about or saved: told, and nothing closes\n");
+}
+
+static void loss_answered(void)
+{
+    assert(!ui.quit && on_screen("Do you want to save your changes to \"loss.pdf\""));
+    patience_ms = PATIENT;
+    printf("PASS quitting: a text that is refused is told and nothing closes; a renderer that does not answer can be left, and its answer goes on by itself\n");
 }
 
 static void guard_reopened(void)
@@ -2158,7 +2355,7 @@ static void pres_spot(double x, double y, int *X, int *Y)
     struct preview p = { .kind = J_SLIDE, .current = 1 };
     struct vl_item it = preview_layout(&p, pres.page);
     double ix, iy;
-    vl_point_to_item(v.rotate, doc.pw[pres.page], doc.ph[pres.page], it.zoom, x, y, &ix, &iy);
+    vl_point(VL_TO_ITEM, v.rotate, doc.pw[pres.page], doc.ph[pres.page], it.zoom, x, y, &ix, &iy);
     *X = it.x + (int)ix;
     *Y = it.y + (int)iy;
 }
@@ -2441,7 +2638,7 @@ static void overview_saved(void)
 {
     state_save();
     char *stored = state_read();
-    assert(stored && strstr(stored, "columns=4 ") && strstr(stored, "rtl=1\t"));
+    assert(stored && strstr(stored, "columns=4 ") && strstr(stored, "rtl=1 "));
     free(stored);
     settings.rtl = 0;
     do_action(A_SINGLE, NULL);
@@ -2536,7 +2733,7 @@ static void tab_a_history(void)
 /* Prompts: the find bar's editor (UTF-8, selection, clipboard, pointer). */
 static void prompt_rename(void)
 {
-    assert(prompt.kind == P_BOOKMARK && !strcmp(prompt.in.text, "Page 1") && ui.focus == FOCUS_PROMPT);
+    assert(prompt.kind == P_BOOKMARK && !strcmp(prompt.in.text, "Page 1") && input_owner() == INPUT_PROMPT);
     assert(prompt.in.edit.anchor == 0 && prompt.in.edit.caret == strlen(prompt.in.text));
 }
 
@@ -2724,12 +2921,6 @@ static void clip_chinese(void)
 static void clip_unchanged(void)
 {
     snprintf(clip[0], sizeof clip[0], "unchanged");
-}
-
-static void pick_out_dir(void)
-{
-    snprintf(pick_out, sizeof pick_out, "%s", out_dir);
-    pick_ok = 1;
 }
 
 
@@ -3202,8 +3393,8 @@ static void test_view_caches(void)
 {
     forget(); geometry();
     assert(reset_pages(2) == 0);
-    doc.open = doc.page[0].known = 1; layout();
-    struct preview p = { .kind = J_RENDER, .current = 1, .cropped = 1 };
+    doc.open = 1; doc.page[0].query[PG_SIZE] = QUERY_READY; layout();
+    struct preview p = { .kind = J_RENDER, .current = 1 };
     struct job j;
     assert(preview_job(&j, &p, 0));
     frame_start = ++ticks;
@@ -3260,11 +3451,11 @@ static void test_export_target(void)
     base_copy_z(save.dir, sizeof save.dir, out_dir);
     save.kind = P_EXPORT; save.job = job_at(J_EXPORT, -1);
     prompt_open(P_EXPORT, "Export", "replaced.txt", NULL);
-    assert(!save_step(&save, SAVE_NAME, NULL) && prompt.kind == P_OVERWRITE);
+    assert(!save_step(&save, SAVE_NAME, NULL, -1) && prompt.kind == P_OVERWRITE);
     assert(rename(path, old) == 0);
     fd = base_user_open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     assert(fd >= 0 && base_write_all(fd, "replacement", 11, 0) == 0 && close(fd) == 0);
-    assert(save_step(&save, SAVE_YES, NULL) && nqueue == 1);
+    assert(save_step(&save, SAVE_YES, NULL, -1) && nqueue == 1);
     fly.job = queue[--nqueue]; fly.busy = 1;
     const char text[] = "exported\n";
     fd = base_memfd_sealed("viewer export fixture", sizeof text - 1, text);
@@ -3300,12 +3491,11 @@ static void test_pdf_save_targets(void)
     base_copy_z(save.dir, sizeof save.dir, out_dir);
     save.kind = P_PDF_SAVE_AS; save.job = job_at(J_PDF_WRITE, -1);
     prompt_open(P_PDF_SAVE_AS, "Save As", "alias.pdf", NULL);
-    assert(!save_step(&save, SAVE_NAME, NULL) && prompt.kind == P_OVERWRITE);
+    assert(!save_step(&save, SAVE_NAME, NULL, -1) && prompt.kind == P_OVERWRITE);
     assert(!strcmp(save.job.target->file.name, "actual.pdf"));
     fd = save.job.target->file.dir;
-    do_action(A_QUIT, NULL);
-    assert(prompt.kind == P_PDF_UNSAVED && !save.job.target && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
-    assert(save_step(&save, SAVE_NO, NULL) == 0);
+    do_action(A_QUIT, NULL); /* the script is at its end: the question is cancelled */
+    assert(!ui.quit && !prompt.kind && !save.job.target && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     struct stat st;
     assert(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
     assert(unlink(link) == 0 && unlink(target) == 0);
@@ -3327,10 +3517,9 @@ static void test_pdf_save_targets(void)
     assert(unlink(target) == 0 && rmdir(fixed) == 0);
 
     pdf_unpublished = 1;
-    pdf_state(NULL);
-    assert(strstr(ui.toast, "were lost"));
-    pdf_state(&(struct view_reply){ .op = VIEW_PDF_STATUS });
-    assert(!pdf_modified());
+    renderer_ctl(RENDER_RESTART); /* as when it has died */
+    assert(strstr(ui.toast, "were lost") && !pdf_modified());
+    restarts = 0;
     forget();
     puts("PASS viewer PDF save accepts a missing original, pins symlink targets, releases cancelled saves and starts with a clean renderer session");
 }
@@ -3404,6 +3593,7 @@ int main(int argc, char **argv)
 #endif
     snprintf(pick_out, sizeof pick_out, "%s", out_dir);
     pick_ok = 1;
+    patience_ms = PATIENT;
     test_view_defensive();
     test_view_caches();
     test_export_target();
@@ -3720,7 +3910,7 @@ int main(int argc, char **argv)
         key('\t', 0); type("first\n"); idle(); check(guard_typed);
         key(17, KEYS_CTRL); check(guard_asked); key(27, 0); check(guard_cancelled);
         key('f', KEYS_ALT); key(K_CLOSE, 0); check(guard_asked);
-        key(K_CLOSE, 0); check(guard_asked); key(27, 0); check(guard_cancelled);
+        key(K_CLOSE, 0); check(guard_cancelled); /* the window's close again: that question cancelled */
         key(19, KEYS_CTRL | KEYS_SHIFT); key('\n', 0); idle(); check(guard_save_failed);
         key(K_F1 + 4, 0); check(guard_asked); key('d', 0); idle(); check(guard_discarded);
         key('v', KEYS_ALT); downs(17); key('\n', 0);
@@ -3729,6 +3919,42 @@ int main(int argc, char **argv)
         run("forms-guard.pdf: unsaved changes asked about, a failed save, discard, save", user_copy(pdf_dir, "forms.pdf", "forms-guard.pdf"));
         idle(); check(guard_reopened);
         run("forms-guard.pdf: reopened", out_file("forms-guard.pdf"));
+
+        idle(); key('v', KEYS_ALT); downs(17); key('\n', 0);
+        key('\t', 0); type("first\n"); idle(); check(tabs_edited);
+        idle(); check(tabs_kept); idle(); check(tabs_back);
+        key(26, KEYS_CTRL); idle(); check(tabs_undone);
+        key(26, KEYS_CTRL | KEYS_SHIFT); idle(); check(tabs_redone); downs(1); key('\n', 0);
+        idle(); check(tabs_recent);
+        key(17, KEYS_CTRL); check(tabs_warned); key(27, 0); check(tabs_stayed);
+        key(17, KEYS_CTRL); key('\n', 0); check(tabs_asked); until(asked_over_page); key(27, 0); idle(); check(tabs_unchanged);
+        idle(); check(tabs_close_held); check(tabs_asked); key('c', 0); idle(); check(tabs_unchanged);
+        idle(); check(tabs_kill_held); idle(); check(tabs_lost);
+        key('v', KEYS_ALT); downs(17); key('\n', 0);
+        key('\t', 0); type("second\n"); key(17, KEYS_CTRL); key('\n', 0); check(tabs_asked); key(27, 0); /* not answered yet */
+        type("third"); key(17, KEYS_CTRL); key('\n', 0); check(tabs_asked); key(27, 0); idle(); check(tabs_typed); /* not entered yet */
+        key(17, KEYS_CTRL); key('d', 0); check(tabs_asked); key('s', 0);
+        run("tabs-edit.pdf: a changed document in the background, several tabs closed", user_copy(pdf_dir, "forms.pdf", "tabs-edit.pdf"));
+        idle(); check(tabs_saved);
+        check(pick_out_dir);
+        run("tabs-edit.pdf: reopened", out_file("tabs-edit.pdf"));
+
+        user_copy(pdf_dir, "forms.pdf", "loss.pdf");
+        assert(symlink("loss.pdf", out_file("loss-link.pdf")) == 0);
+        idle(); key('v', KEYS_ALT); downs(17); key('\n', 0);
+        key('\t', 0); type("first\n"); idle(); check(loss_again);
+        idle(); check(loss_written);
+        key(19, KEYS_CTRL); check(loss_told); key('n', 0); idle(); check(loss_left);
+        idle(); check(loss_relinked); idle();
+        key(19, KEYS_CTRL); check(loss_told_again); key('y', 0); idle(); check(loss_saved);
+        key('v', KEYS_ALT); downs(17); key('\n', 0);
+        key('\t', 0); type("bad"); key(17, KEYS_CTRL); key('\n', 0); check(loss_refused);
+        idle(); check(loss_stop); type("second\n"); key(17, KEYS_CTRL); key('\n', 0);
+        check(loss_waits); key(27, 0); check(loss_resume); idle(); check(loss_resumed);
+        check(loss_stop); type("third\n"); key(17, KEYS_CTRL); key('\n', 0); check(loss_waits_again);
+        until(closing_asked); check(loss_answered); check(loss_dies); key('s', 0); until(loss_over); check(loss_told_lost);
+        run("loss-link.pdf: the ways a change could still be lost", out_file("loss-link.pdf"));
+        check(pick_out_dir);
 
         /* Annotations: F6, each tool by the pointer, then Browse: move,
          * resize, delete, undo, redo, properties, a double click; the

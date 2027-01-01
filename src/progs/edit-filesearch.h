@@ -62,18 +62,15 @@ struct edit_filesearch_plan {
     uint8_t digest[DIGEST_SIZE], text_digest[DIGEST_SIZE]; /* original disk and normalized snapshots */
     int from_buffer, follow_links;
 };
-/* Prepare checked matches for exactly one path, after UI confirmation. The
- * search must be finished successfully. For open buffers pass CURRENT text;
- * for disk pass NULL. Rechecks snapshot and match ranges, uses the original
- * PCRE2 pattern/captures, returns new UTF-8 text without touching buffer/disk.
- * 0 success, errno otherwise. Explicit one-file preparation may wait for IO;
- * start/read/cancel never wait for a scan. A plan owns its text and path. */
+/* Prepare checked matches for exactly one path, after UI confirmation, or
+ * recheck an already-prepared plan immediately before applying it when both
+ * search and replacement are NULL (returns ESTALE if disk/buffer changed).
+ * Preparing requires a finished successful search; pass CURRENT text for open
+ * buffers or NULL for disk. Rechecks snapshot and match ranges, uses the
+ * original PCRE2 pattern/captures, returns new UTF-8 text without touching
+ * buffer/disk. Disk IO uses a permanently unprivileged short-lived worker.
+ * 0 success, errno otherwise. A plan owns its text and path. */
 int edit_filesearch_prepare(struct edit_filesearch *, const char *path, const char *replacement,
                             const char *current, size_t length, struct edit_filesearch_plan *, char *error, size_t size);
-/* Recheck immediately before applying the plan via file_save or a buffer edit.
- * Returns ESTALE if disk/buffer changed since the search. This does not lock a
- * file against concurrent writers; callers retain their normal save conflict
- * checks. Disk IO is done by a permanently unprivileged short-lived worker. */
-int edit_filesearch_plan_validate(const struct edit_filesearch_plan *, const char *current, size_t length);
 void edit_filesearch_plan_free(struct edit_filesearch_plan *);
 #endif

@@ -93,9 +93,7 @@ struct window {
 };
 
 static struct wl_overlay_globals g;
-static struct wl_seat_devices seat_dev;
 static struct wl_cursor_state cursor;
-static struct wl_xkb_state xkb;
 
 #define OUTPUTS ((struct output *)g.outputs)
 static struct wl_toplevel_list windows;
@@ -124,14 +122,12 @@ static int finished; /* a window activated, or the overview closed */
  * where it was pressed to the bottom of the windows' area, it is closed. */
 #define DRAG_START 10
 static void touch_reset(void);
-static void touch_motion(struct wl_layer_pointer *lp, uint32_t time);
-static void touch_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
 static struct wl_layer_pointer touch = { .g = &g, .reset = touch_reset,
-    .motion = touch_motion, .button = touch_button };
+    .motion = pointer_motion, .button = pointer_button };
 static struct {
     struct hit origin;
     double x0, y0; /* where the finger was pressed, logical */
-    int dragging;
+    enum { TOUCH_IDLE, TOUCH_TAP, TOUCH_DRAG } phase;
 } touching;
 static int touched;
 
@@ -374,7 +370,7 @@ static void draw(struct wl_layer_output *lo, void *arg)
     for (int pass = 0; pass < 2; pass++) { /* the window dragged over the others */
         for (int i = 0; i < n; i++) {
             struct window *w = o->shown[i];
-            int dragged = touching.origin.out == o && touching.dragging && touching.origin.win == w;
+            int dragged = touching.phase == TOUCH_DRAG && touching.origin.out == o && touching.origin.win == w;
             if (dragged != pass) continue;
             int dx = dragged ? (int)((touch.x - touching.x0) * sc) : 0;
             int dy = dragged ? (int)((touch.y - touching.y0) * sc) : 0;
@@ -507,16 +503,41 @@ static void pointer_reset(void)
 static void pointer_motion(struct wl_layer_pointer *lp, uint32_t time)
 {
     (void)time;
-    if (!lp->out) return;
-    if (touched) { touched = 0; wl_layer_dirty_all(g.outputs); }
-    pointer_hover();
+    if (lp == &touch) {
+        if (touching.phase == TOUCH_TAP && touching.origin.win &&
+            hypot(lp->x - touching.x0, lp->y - touching.y0) > DRAG_START) touching.phase = TOUCH_DRAG;
+        if (touching.phase == TOUCH_DRAG) touching.origin.out->lo.dirty = 1;
+    } else if (lp->out) {
+        if (touched) { touched = 0; wl_layer_dirty_all(g.outputs); }
+        pointer_hover();
+    }
 }
 
 static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state)
 {
     (void)serial; (void)time;
-    if (finished || (button != BTN_LEFT && button != BTN_MIDDLE)) return;
     struct output *o = (struct output *)lp->out;
+    if (lp == &touch) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            if (finished || !o->lo.layer) return;
+            touched = 1;
+            touching.x0 = lp->x;
+            touching.y0 = lp->y;
+            touching.origin = hit_at(o, lp->x, lp->y);
+            touching.phase = TOUCH_TAP;
+            o->hovered = -1;
+            wl_layer_dirty_all(g.outputs);
+        } else if (touching.phase != TOUCH_IDLE) {
+            struct hit origin = touching.origin;
+            int drag = touching.phase == TOUCH_DRAG;
+            if (!drag || down_progress() > 0.6) release_hit(origin, origin, drag);
+            origin.out->lo.dirty = 1;
+            touching.origin = (struct hit){0};
+            touching.phase = TOUCH_IDLE;
+        }
+        return;
+    }
+    if (finished || (button != BTN_LEFT && button != BTN_MIDDLE)) return;
     int valid = o && o->lo.layer && lp->x >= 0 && lp->y >= 0 && lp->x < o->lo.w && lp->y < o->lo.h;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED && valid) {
         if (!pressed.origin.out) {
@@ -531,39 +552,10 @@ static void pointer_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_
     }
 }
 
-static void touch_motion(struct wl_layer_pointer *lp, uint32_t time)
-{
-    (void)time;
-    if (!touching.origin.out) return;
-    if (touching.origin.win && hypot(lp->x - touching.x0, lp->y - touching.y0) > DRAG_START)
-        touching.dragging = 1;
-    if (touching.dragging) touching.origin.out->lo.dirty = 1;
-}
-
-static void touch_button(struct wl_layer_pointer *lp, uint32_t serial, uint32_t time, uint32_t button, uint32_t state)
-{
-    (void)serial; (void)time; (void)button;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        struct output *o = (struct output *)lp->out;
-        if (finished || !o->lo.layer) return;
-        touched = 1;
-        touching.x0 = lp->x;
-        touching.y0 = lp->y;
-        touching.origin = hit_at(o, lp->x, lp->y);
-        touching.dragging = 0;
-        o->hovered = -1;
-        wl_layer_dirty_all(g.outputs);
-    } else if (touching.origin.out) {
-        struct hit origin = touching.origin;
-        if (!touching.dragging || down_progress() > 0.6) release_hit(origin, origin, touching.dragging);
-        origin.out->lo.dirty = 1;
-        touching.origin = (struct hit){0};
-    }
-}
-
 static void touch_reset(void)
 {
     touch.touch_active = 0;
+    touching.phase = TOUCH_IDLE;
     touching.origin = (struct hit){0};
     wl_layer_dirty_all(g.outputs);
 }
@@ -641,8 +633,6 @@ search_changed:
     invalidate_layouts(NULL);
 }
 
-static struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key, .text = 1 };
-
 /* Setup */
 
 static int overview_ready(struct wl_overlay_globals *globals, void *arg)
@@ -690,8 +680,8 @@ static struct wl_layer_output *overview_focus(struct wl_overlay_globals *globals
 {
     (void)arg;
     struct wl_output *focus = NULL;
-    for (struct window *w = (struct window *)windows.first; w; w = (struct window *)w->ow.tl.next)
-        if (w->ow.tl.activated && w->ow.tl.noutputs) focus = w->ow.tl.outputs[0];
+    for (const struct wl_toplevel *w = windows.first; w; w = w->next)
+        if (w->activated && w->noutputs) focus = w->outputs[0];
     for (struct wl_layer_output *o = globals->outputs; focus && o; o = o->next)
         if (o->wl == focus) return o;
     return globals->outputs;
@@ -786,12 +776,13 @@ int main(int argc, char **argv)
     FILE *f = fopen(pid_path, "w");
     if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
 
-    g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .finished = &finished };
-    windows.ops = &win_ops;
-    seat_dev = (struct wl_seat_devices){ .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
+    struct wl_xkb_state xkb = { .ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS) };
+    struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key, .text = 1 };
+    struct wl_seat_devices seat_dev = { .pointer_listener = &wl_layer_pointer_listener, .on_pointer_lost = ptr.reset,
         .keyboard_event = wl_xkb_keyboard_event, .keyboard_data = &kbd,
         .touch_listener = &wl_layer_touch_listener, .touch_data = &touch, .on_touch_lost = touch_reset };
-    xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .finished = &finished };
+    windows.ops = &win_ops;
     const struct wl_overlay_spec spec = {
         .name = "locachy-overview", .required = WL_OVERLAY_SHM | WL_OVERLAY_WINDOWS,
         .optional = WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES | WL_OVERLAY_OUTPUT_SOURCES |
@@ -806,6 +797,7 @@ int main(int argc, char **argv)
 #endif
     };
     int r = wl_overlay_run(&g, &spec, NULL);
+    g.seat_devices = NULL;
     unlink(pid_path);
     return r < 0 ? 1 : r;
 }

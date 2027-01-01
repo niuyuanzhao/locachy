@@ -124,14 +124,9 @@ def rebuild_patches(source, root):
     before = locachy_config.read_json_record(path, default={}, expect_dict=True)
     current = {p.stem: files_digest(source, (str(p.relative_to(source)),))
                for p in sorted((source / "aur-patches").glob("*.sed"))}
-    changed = []
-    for name in sorted(set(before) | set(current)):
-        if before.get(name) == current.get(name):
-            continue
-        installed = subprocess.run(["chroot", str(root), "pacman", "-Q", name], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL).returncode == 0
-        if installed:
-            changed.append(name)
+    changed = [name for name in sorted(before.keys() | current.keys()) if before.get(name) != current.get(name)
+               and subprocess.run(["chroot", str(root), "pacman", "-Q", name], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0]
     if changed:
         print("Installer AUR patches changed: rebuilding " + " ".join(changed), flush=True)
         cmd = ["chroot", str(root), "/usr/local/bin/locachy-build", "-i", "-r"] + changed

@@ -33,7 +33,7 @@
  * wheel scrolls; the toolbar, the path, the places, the tabs and the buttons
  * click.
  *
- * files_view_at shows a folder (files-main's argument), its newest file
+ * files_view can show a folder (files-main's argument), its newest file
  * selected, or a file's folder with it selected. A request for home to run
  * one of its programs (files_program_request) is home's: the file manager
  * leaves it, and goes back to home's list for it.
@@ -507,12 +507,10 @@ static int confirm(enum confirm_mode mode, const char *question)
         .title = mode == CONFIRM ? _("Confirm") : closing ? _("Copy in progress") : _("Stop copying?"),
         .text = question, .buttons = btns, .n = closing ? 3 : 2, .def = 1, .cancel = closing ? 2 : 1,
         .keys = keys, .arg = mode == CONFIRM ? NULL : &copy_wake[0],
-        .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
+        .modal = { .wait = modal_wait_key, .underlay = modal_underlay,
+                   .quit_flag = mode == CONFIRM ? &close_asked : NULL },
     });
-    if (mode == CONFIRM) {
-        last_frame.valid = 0;
-        if (r == UI_FORM_QUIT) close_asked = 1;
-    }
+    if (mode == CONFIRM) last_frame.valid = 0;
     return r;
 }
 
@@ -2537,36 +2535,24 @@ static const char *prompt(const char *question, const char *initial, int select_
     static char text[PATH_MAX];
     base_copy_z(text, sizeof text, initial);
     int r = ui_prompt_ask(&(struct ui_prompt){
-        .select_all = select_all, .quit_flag = &close_asked,
-        .modal = { .wait = modal_wait_key, .underlay = modal_underlay },
+        .select_all = select_all,
+        .modal = { .wait = modal_wait_key, .underlay = modal_underlay, .quit_flag = &close_asked },
     }, question, text, sizeof text, UI_LINE_SLASH_WORD);
     last_frame.valid = 0;
     return r == 1 ? text : NULL;
 }
 
-/* The chooser: the containers that can open type (or all of them), via ui_pick_run. */
+/* Open With adds numeric jumps and a default-handler action to the shared picker. */
 struct choose_ctx {
-    const struct base_open_choice *choice;
-    int rules, row;
+    int count, rules, row;
     enum { CHOOSE_DEFAULT, CHOOSE_JUMP, CHOOSE_ALWAYS } action;
 };
-
-static const char *choose_label(int i, char *buf, size_t size, void *arg)
-{
-    const struct choose_ctx *c = arg;
-    if ((size_t)i >= c->choice->count) { snprintf(buf, size, "%2d  %s", i + 1, _("Other container...")); return buf; }
-    char padded[256];
-    ui_fit(padded, sizeof padded, c->choice->items[i].label, 50, 1);
-    snprintf(buf, size, "%2d  %s", i + 1, padded);
-    return buf;
-}
 
 static int choose_on_key(int key, int mods, int sel_item, void *arg)
 {
     (void)mods;
     struct choose_ctx *c = arg;
-    int total = (int)c->choice->count + !c->choice->all;
-    if (key >= '1' && key <= '9' && key - '1' < total) { c->row = key - '1'; c->action = CHOOSE_JUMP; }
+    if (key >= '1' && key <= '9' && key - '1' < c->count) { c->row = key - '1'; c->action = CHOOSE_JUMP; }
     else if (c->rules && (key == 'a' || key == 'A') && sel_item >= 0) { c->row = sel_item; c->action = CHOOSE_ALWAYS; }
     return c->action == CHOOSE_DEFAULT ? 0 : -1;
 }
@@ -2592,29 +2578,36 @@ static void open_file(const char *path, int pick, const char *with)
             base_copy_z(name, sizeof name, choice.preferred);
             chosen = 1;
         } else {
-            struct choose_ctx ctx = { .choice = &choice, .rules = strcmp(type, "inode/directory") != 0 };
+            struct choose_ctx ctx = { .rules = strcmp(type, "inode/directory") != 0 };
             int initial = -1;
             char title[512];
             const char *slash = path[0] == '/' ? strrchr(path, '/') : NULL;
             snprintf(title, sizeof title, _("Open %s (%s) with:"), slash ? slash + 1 : path, type);
             for (;;) {
                 if (!choice.count) { report(1, _("There is no container to open it with.")); break; }
-                int count = (int)choice.count, picked = -1;
+                int count = (int)choice.count;
+                ctx.count = count + !choice.all;
+                char captions[ctx.count][256];
+                for (int i = 0; i < ctx.count; i++) {
+                    char padded[256];
+                    if (i < count) ui_fit(padded, sizeof padded, choice.items[i].label, 50, 1);
+                    int prefix = snprintf(captions[i], sizeof captions[i], "%2d  ", i + 1);
+                    base_copy_z(captions[i] + prefix, sizeof captions[i] - (size_t)prefix,
+                                i < count ? padded : _("Other container..."));
+                }
                 int current = base_text_index(choice.items, sizeof *choice.items, count,
                                               choice.rule == OPEN_RULE_CONTAINER ? choice.preferred : NULL);
                 ctx.action = CHOOSE_DEFAULT;
-                int r = ui_pick_run(&(struct ui_pick){
-                    .bar_title = "files", .title = title,
+                int idx = ui_pick_strings(&(struct ui_pick){
+                    .bar_title = "files", .string_stride = sizeof *captions,
                     .footer = ctx.rules ? _("Enter: open   A: always use it   Esc: cancel") : _("Enter: open   Esc: cancel"),
-                    .count = count + !choice.all, .initial = initial >= 0 ? initial : current >= 0 ? current : 0,
                     .show_back = 1, .current = current >= 0 ? &current : NULL,
-                    .label = choose_label, .on_key = choose_on_key, .arg = &ctx,
-                    .modal = { .wait = modal_wait_key },
-                }, &picked);
+                    .on_key = choose_on_key, .arg = &ctx,
+                    .modal = { .wait = modal_wait_key, .quit_flag = &close_asked },
+                }, title, (const char *const *)captions, ctx.count, initial >= 0 ? initial : current >= 0 ? current : 0);
                 last_frame.valid = 0;
                 if (ctx.action == CHOOSE_JUMP) { initial = ctx.row; continue; }
-                if (r == UI_FORM_QUIT) close_asked = 1;
-                int idx = ctx.action == CHOOSE_ALWAYS ? ctx.row : r == 1 ? picked : -1;
+                if (ctx.action == CHOOSE_ALWAYS) idx = ctx.row;
                 if (idx == count) {
                     base_open_choice_clear(&choice);
                     if (base_open_choose(type, 24, 1, &choice) < 0) { report(0, _("Not opened.")); break; }
@@ -4260,53 +4253,46 @@ static int files_session(const char *dir, const char *keep, const char *type,
             } else if (done) {
                 int stage = cloud_job.stage, status = cloud_job.child.status;
                 struct pane *p = NULL;
-                for (int t = 0; t < ntabs && !p; t++)
+                for (int t = 0; stage != CLOUD_UNMOUNT && t < ntabs && !p; t++)
                     for (int k = 0; k <= tabs[t].split && !p; k++)
                         if (!strcmp(tabs[t].pane[k].cwd, cloud_job.path)) p = &tabs[t].pane[k];
-                if (!p && stage != CLOUD_UNMOUNT) {
-                    cloud_cancel();
-                } else {
-                    int ok = done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-                    if (ok && stage == CLOUD_REFRESH) {
-                        cloud_cancel();
-                        cloud_begin(p, p->cwd, CLOUD_READ);
-                    } else {
-                        if (ok && stage == CLOUD_READ && hidden == cloud_job.hidden) {
-                            int fd = cloud_job.fd;
-                            struct stat st;
-                            if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size % sizeof(struct cloud_entry) != 0 ||
-                                (uint64_t)st.st_size / sizeof(struct cloud_entry) > CLOUD_LIST_MAX || lseek(fd, 0, SEEK_SET) < 0)
-                                ok = 0;
-                            struct pane next = { 0 };
-                            struct cloud_entry row;
-                            for (size_t n = ok ? (size_t)st.st_size / sizeof row : 0; ok && n; n--) {
-                                if (base_read_bytes_fd(fd, &row, sizeof row) != sizeof row) { ok = 0; break; }
-                                if (row.magic != CLOUD_LIST_MAGIC || !memchr(row.name, 0, sizeof row.name) ||
-                                    !memchr(row.type, 0, sizeof row.type) || !row.name[0] ||
-                                    strchr(row.name, '/') || !strcmp(row.name, ".") || !strcmp(row.name, "..")) { ok = 0; break; }
-                                if (!hidden && row.name[0] == '.') { next.nhidden++; continue; }
-                                if (!shown(row.name, p->filter)) continue;
-                                struct file *f = new_entry(&next, row.name, row.dir, row.link, row.mode, row.uid, row.gid, row.size,
-                                                           (time_t)row.mtime, S_ISREG(row.mode) && (row.mode & 0111));
-                                if (!f) { ok = 0; break; }
-                                base_copy_z(f->type, sizeof f->type, row.type);
-                            }
-                            if (ok) {
-                                if (drag.mode != DRAG_NONE && p == &tabs[cur_tab].pane[drag.pane]) drag_stop();
-                                pane_clear(p, 0);
-                                free(p->list);
-                                p->list = next.list; p->cap = next.cap; p->nlist = next.nlist; p->nhidden = next.nhidden;
-                                mark_touch(p, 1);
-                                sort_pane(p, cloud_job.keep);
-                                p->top = cloud_job.top;
-                                if (!cloud_job.pass) report(0, _("Cloud drive list updated."));
-                            } else pane_clear(&next, 1);
-                        }
-                        if (ok && stage == CLOUD_UNMOUNT) { cloud_discover(); report(0, _("Cloud drive unmounted.")); }
-                        cloud_cancel();
-                        if (!ok) report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives."));
+                int relevant = p || stage == CLOUD_UNMOUNT;
+                int ok = done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                if (ok && p && stage == CLOUD_READ && hidden == cloud_job.hidden) {
+                    int fd = cloud_job.fd;
+                    struct stat st;
+                    struct pane next = { 0 };
+                    struct cloud_entry row;
+                    ok = fstat(fd, &st) == 0 && st.st_size >= 0 && st.st_size % sizeof row == 0 &&
+                         (uint64_t)st.st_size / sizeof row <= CLOUD_LIST_MAX && lseek(fd, 0, SEEK_SET) >= 0;
+                    for (size_t n = ok ? (size_t)st.st_size / sizeof row : 0; n; n--) {
+                        if (base_read_bytes_fd(fd, &row, sizeof row) != sizeof row ||
+                            row.magic != CLOUD_LIST_MAGIC || !memchr(row.name, 0, sizeof row.name) ||
+                            !memchr(row.type, 0, sizeof row.type) || !row.name[0] ||
+                            strchr(row.name, '/') || !strcmp(row.name, ".") || !strcmp(row.name, "..")) { ok = 0; break; }
+                        if (!hidden && row.name[0] == '.') { next.nhidden++; continue; }
+                        if (!shown(row.name, p->filter)) continue;
+                        struct file *f = new_entry(&next, row.name, row.dir, row.link, row.mode, row.uid, row.gid, row.size,
+                                                   (time_t)row.mtime, S_ISREG(row.mode) && (row.mode & 0111));
+                        if (!f) { ok = 0; break; }
+                        base_copy_z(f->type, sizeof f->type, row.type);
                     }
+                    if (ok) {
+                        if (drag.mode != DRAG_NONE && p == &tabs[cur_tab].pane[drag.pane]) drag_stop();
+                        pane_clear(p, 0);
+                        free(p->list);
+                        p->list = next.list; p->cap = next.cap; p->nlist = next.nlist; p->nhidden = next.nhidden;
+                        mark_touch(p, 1);
+                        sort_pane(p, cloud_job.keep);
+                        p->top = cloud_job.top;
+                        if (!cloud_job.pass) report(0, _("Cloud drive list updated."));
+                    } else pane_clear(&next, 1);
+                } else if (ok && stage == CLOUD_UNMOUNT) {
+                    cloud_discover(); report(0, _("Cloud drive unmounted."));
                 }
+                cloud_cancel();
+                if (ok && p && stage == CLOUD_REFRESH) cloud_begin(p, p->cwd, CLOUD_READ);
+                else if (!ok && relevant) report(1, _("Cloud drive operation failed; the previous list is kept. See Settings > Cloud drives."));
             }
         }
         while (drive_job.fd >= 0) {
@@ -4353,7 +4339,8 @@ static int files_session(const char *dir, const char *keep, const char *type,
             cmd = pointer_command();
             if (cmd <= 0) { show = cmd < 0 || output != files_output; continue; }
         }
-        if (cmd == CMD_QUIT || key_action(key, mods) == ACT_QUIT) { close_asked = 1; continue; }
+        int act = key_list_action(key, mods); /* a list: q is Esc */
+        if (cmd == CMD_QUIT || act == ACT_QUIT) { close_asked = 1; continue; }
         if (key == 0 && drag.mode == DRAG_BAND) { show = band_mark(1); continue; }
         if (key == K_SHOWN || key == 0) {
             char program[OPEN_NAME];
@@ -4377,7 +4364,6 @@ static int files_session(const char *dir, const char *keep, const char *type,
             if (!show) screen_draw_outputs(files_output, draw_output, NULL);
             continue;
         }
-        int act = key_list_action(key, mods); /* a list: q is Esc */
         if (cmd == CMD_CANCEL || act == ACT_CANCEL) {
             if (drag.mode != DRAG_NONE) band_mark(-1);
             else if (pull.on) { pull.on = 0; report(0, "%s", _("Refresh cancelled.")); }
@@ -4487,9 +4473,13 @@ static int files_session(const char *dir, const char *keep, const char *type,
     return chosen;
 }
 
-void files_view(void) { files_session(NULL, NULL, NULL, NULL, NULL, NULL, 0); }
-void files_standalone(void) { standalone = 1; }
-void files_view_at(const char *folder) { files_session(NULL, NULL, NULL, NULL, folder, NULL, 0); }
+void files_view(const char *target, int own_window)
+{
+    int saved = standalone;
+    standalone = own_window;
+    files_session(NULL, NULL, NULL, NULL, target, NULL, 0);
+    standalone = saved;
+}
 
 int files_pick(const char *dir, const char *keep, const char *type, const char *what, char *out, size_t size)
 {

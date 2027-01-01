@@ -160,7 +160,6 @@ typedef void (*osk_emit_fn)(const struct osk_event *ev, void *arg);
 int osk_load_rc(struct osk *osk, enum osk_policy *policy_out);
 int osk_has_slot(const struct osk *osk, int32_t id);
 int osk_action_to_syskey(enum osk_action act); /* K_* audio/brightness key, or zero */
-enum osk_policy osk_policy_parse(const char *s);
 /* What each evdev code's key types on a US keyboard, alone and with Shift
  * (key-action.c), independent of the hardware keyboard's keymap. */
 #define KEYS_US_CHARS 58

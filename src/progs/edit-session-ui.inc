@@ -5,8 +5,9 @@
 #include <glib.h>
 
 static char session_name[EDIT_SESSION_MAX_NAME + 1] = "default";
-static int session_enabled, session_blocked, session_last_error;
-static int session_owner = -1; /* edit_session_own's claim on session_name */
+static enum { SESSION_OFF, SESSION_RECORDING, SESSION_PROTECTED } session_recording;
+static int session_last_error;
+static int session_owner = -1; /* edit_session_lock's claim on session_name */
 static double session_next, session_max_due;
 static char session_digest[65];
 
@@ -27,7 +28,7 @@ static void session_error(const char *target, const char *operation, const char 
  * records it); *fd is -1 then. */
 static int session_claim(const char *name, int *fd, const char *busy)
 {
-    int e = edit_session_own(name, fd);
+    int e = edit_session_lock(name, 1, fd);
     if (e) session_error(name, "claim", e == EBUSY ? busy : _("Could not claim session '%s' for this window: %s."), e, e != EBUSY);
     return e;
 }
@@ -44,7 +45,8 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
     out->documents = calloc(ndocs ? (size_t)ndocs : 1, sizeof *out->documents);
     out->spaces = calloc((size_t)nspaces, sizeof *out->spaces);
     out->layout = edit_layout_encode(&view_layout);
-    if (!doc_map || !out->documents || !out->spaces || !out->layout) goto memory;
+    int error = ENOMEM;
+    if (!doc_map || !out->documents || !out->spaces || !out->layout) goto fail;
     out->nspaces = (size_t)nspaces;
     out->active = active;
     out->sidebar = sidebar;
@@ -61,27 +63,27 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
         struct edit_session_document *to = &out->documents[ni];
         to->format = d->format;
         to->readonly = d->readonly;
-        if (d->path[0] && !(to->path = strdup(d->path))) goto memory;
+        if (d->path[0] && !(to->path = strdup(d->path))) goto fail;
         /* A discarded document keeps its tab in the session, without its unsaved edits. */
         if (!discard_modified || !mod) {
             to->length = buffer_length(&d->buf);
             to->modified = mod;
             if (to->modified && d->path[0] && d->st.st_ino) base_hex_encode(d->digest, DIGEST_SIZE, to->base);
-            if ((to->modified || !d->path[0]) && !(to->text = buffer_dup(&d->buf, 0, to->length))) goto memory;
+            if ((to->modified || !d->path[0]) && !(to->text = buffer_dup(&d->buf, 0, to->length))) goto fail;
         }
     }
     for (int s = 0; s < nspaces; s++) {
         struct edit_session_space *to = &out->spaces[s];
         int raw = spaces[s].ntabs;
         to->tabs = calloc(raw ? (size_t)raw : 1, sizeof *to->tabs);
-        if (!to->tabs) goto memory;
+        if (!to->tabs) goto fail;
         int kept = 0, cur = -1;
         for (int j = 0; j < raw; j++) {
             struct tab *t = &spaces[s].tabs[j];
             int document = -1;
             for (int i = 0; i < ndocs; i++) if (docs[i] == t->doc) { document = doc_map[i]; break; }
             if (document < 0) {
-                if (!discard_modified) { free(doc_map); edit_session_free(out); return EINVAL; }
+                if (!discard_modified) { error = EINVAL; goto fail; }
                 continue;
             }
             if (j == spaces[s].cur) cur = kept;
@@ -97,15 +99,15 @@ static int session_capture(struct edit_session_state *out, int discard_modified)
     }
     free(doc_map);
     return 0;
-memory:
+fail:
     free(doc_map);
     edit_session_free(out);
-    return ENOMEM;
+    return error;
 }
 
 /* Build every replacement document, tab and splitter before touching the live
  * editor. A corrupt/missing/unreadable target never discards the current work. */
-static int session_apply(const struct edit_session_state *state)
+static int session_apply(const struct edit_session_state *state, const char *name)
 {
     if (state->nspaces < 1 || state->nspaces > MAX_SPACES || state->ndocuments > INT_MAX) return EFBIG;
     struct doc **prepared = calloc(state->ndocuments ? state->ndocuments : 1, sizeof *prepared);
@@ -130,10 +132,10 @@ static int session_apply(const struct edit_session_state *state)
                 char target[PATH_MAX], now_hex[2 * DIGEST_SIZE + 1] = "";
                 uint8_t now_digest[DIGEST_SIZE];
                 struct stat st;
-                if (file_as_user(1) < 0) { e = errno; goto fail; }
-                int there = file_resolve(d->path, target, sizeof target) == 0 && stat(target, &st) == 0;
-                if (file_as_user(0) < 0) { e = errno; goto fail; }
-                if (there && !file_digest(target, now_digest)) base_hex_encode(now_digest, DIGEST_SIZE, now_hex);
+                int entered = base_user_enter();
+                if (entered < 0) { e = errno; goto fail; }
+                int there = base_user_leave(entered, file_resolve(d->path, target, sizeof target) == 0 && stat(target, &st) == 0);
+                if (there && !file_blob_digest(NULL, 0, target, now_digest)) base_hex_encode(now_digest, DIGEST_SIZE, now_hex);
                 if (from->base[0]) base_hex_decode(from->base, d->digest, DIGEST_SIZE);
                 if (there) d->st = st;
                 if (!there) d->disk = from->base[0] ? DISK_DELETED : DISK_NONE;
@@ -184,7 +186,7 @@ static int session_apply(const struct edit_session_state *state)
     view_layout = next_layout;
     capture = CAP_NONE;
     tree_sel = tree_top = 0;
-    primary_pending = 0;
+    primary_due = 0;
     bar_kind = BAR_NONE;
     editor_focus_set(FOCUS_VIEW);
     for (int i = 0; i < ndocs; i++) {
@@ -195,7 +197,7 @@ static int session_apply(const struct edit_session_state *state)
         if (doc_modified(d))
             /* TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name. */
             post(d, NOTE_INFO, 1, 0, _("Unsaved changes to %s were restored from session '%s'."),
-                 d->path[0] ? d->path : _("Untitled"), session_name);
+                 d->path[0] ? d->path : _("Untitled"), name);
         if (d->disk != DISK_NONE) {
             /* As check_disk's prompt: Save then asks Save Nevertheless. */
             d->disk_shown = d->disk;
@@ -263,7 +265,7 @@ static void session_fingerprint(char digest[65])
 /* report: bit 0 reports errors, bit 1 discards unsaved edits from the snapshot. */
 static int session_checkpoint(int clean, int report)
 {
-    if (session_blocked) {
+    if (session_recording == SESSION_PROTECTED) {
         if (report & 1) session_error(NULL, "save (recovery is protected)",
             _("Could not save (recovery is protected) session '%s': %s."), EBUSY, 1);
         return EBUSY;
@@ -285,19 +287,15 @@ static int session_checkpoint(int clean, int report)
  * defers it, so a scroll never runs the fingerprint and fsync mid-motion. */
 static void session_bump_idle(int typing)
 {
-    if (!session_enabled || session_blocked) return;
+    if (session_recording != SESSION_RECORDING) return;
     double t = uptime();
-    if (typing && session_max_due <= 0.0) {
-        session_max_due = t + 30.0;
-    }
-    double due = t + 2.0;
-    if (session_max_due > 0.0 && session_max_due < due) due = session_max_due;
-    session_next = due;
+    if (typing && session_max_due <= 0.0) session_max_due = t + 30.0;
+    session_next = session_max_due > 0.0 ? MIN(t + 2.0, session_max_due) : t + 2.0;
 }
 
 static void session_tick(void)
 {
-    if (!session_enabled || session_blocked || uptime() < session_next) return;
+    if (session_recording != SESSION_RECORDING || uptime() < session_next) return;
     double t = uptime();
     session_next = t + 2.0;
     session_max_due = 0.0;
@@ -310,13 +308,13 @@ static void session_startup(void)
 {
     struct edit_session_state state = {0};
     char *selected = NULL;
-    edit_session_disown(session_owner);
+    edit_session_lock(NULL, 0, &session_owner);
     session_owner = -1; /* a window starts with no claim */
-    int e = edit_session_selected(&selected);
+    int e = edit_session_selection(NULL, &selected);
     if (!e) base_copy_z(session_name, sizeof session_name, selected);
     free(selected);
     if (e != 0 && e != ENOENT) {
-        session_enabled = session_blocked = 1;
+        session_recording = SESSION_PROTECTED;
         session_error(NULL, "read selected", _("Could not read selected session '%s': %s."), e, 1);
         return;
     }
@@ -326,15 +324,15 @@ static void session_startup(void)
         _("Session '%s' is open in another edit window.\n"
           "This window does not record a session; close the other window or switch to another session."));
     if (e) {
-        session_enabled = session_blocked = e != EBUSY;
+        session_recording = e == EBUSY ? SESSION_OFF : SESSION_PROTECTED;
         return;
     }
     e = edit_session_load(session_name, &state);
-    session_enabled = 1;
+    session_recording = SESSION_RECORDING;
     session_next = uptime() + 2.0;
     session_max_due = 0.0;
     if (e != 0 && e != ENOENT) {
-        session_blocked = 1;
+        session_recording = SESSION_PROTECTED;
         session_error(NULL, "load", _("Could not load session '%s': %s."), e, 1);
         return;
     }
@@ -344,18 +342,15 @@ static void session_startup(void)
                 "Restore its documents, unsaved changes and views?\n"
                 "Starting empty keeps the recovery checkpoint protected until another session is chosen."),
                 buttons, 2, 0, 1) != 0) {
-            session_blocked = 1;
+            session_recording = SESSION_PROTECTED;
             edit_session_free(&state);
             return;
         }
     }
-    if (!e) {
-        e = session_apply(&state);
-        if (e) {
-            session_blocked = 1;
-            session_error(NULL, "restore", _("Could not restore session '%s': %s."), e, 1);
-        } else if (state.recovered) say_toast(_("Recovered unsaved documents and views"));
-    }
+    if (!e && (e = session_apply(&state, session_name))) {
+        session_recording = SESSION_PROTECTED;
+        session_error(NULL, "restore", _("Could not restore session '%s': %s."), e, 1);
+    } else if (!e && state.recovered) say_toast(_("Recovered unsaved documents and views"));
     edit_session_free(&state);
     if (!e || e == ENOENT) (void)session_checkpoint(0, 1);
 }
@@ -367,15 +362,15 @@ static void session_startup(void)
  * last periodic checkpoint. */
 static int ask_quit(int confirm_modified)
 {
-    int mod = confirm_modified && any_unsaved();
-    if ((mod || !session_enabled) && !query_close(NULL)) return 0;
-    if (!session_enabled) return 1;
-    if (session_blocked) {
+    int mod = confirm_modified && doc_unsaved(NULL);
+    if ((mod || session_recording == SESSION_OFF) && !query_close(NULL)) return 0;
+    if (session_recording == SESSION_OFF) return 1;
+    if (session_recording == SESSION_PROTECTED) {
         return confirm(_("Protected Recovery"), _("This session's previous recovery is protected.\n"
                        "Use Save Session As to preserve current work in another session before quitting."),
                        _("&Quit Without Replacing Recovery"), 1);
     }
-    return session_checkpoint(1, mod && any_unsaved() ? 3 : 1) == 0;
+    return session_checkpoint(1, mod && doc_unsaved(NULL) ? 3 : 1) == 0;
 }
 
 enum session_action { SESSION_NEW, SESSION_SWITCH, SESSION_SAVE, SESSION_COPY, SESSION_DELETE };
@@ -402,7 +397,7 @@ static int session_invoke(int id, void *arg)
     int e = edit_session_list(&names, &count), exists = 0;
     if (e) { session_error(create ? name : NULL, "list", _("Could not list session '%s': %s."), e, 1); return 1; }
     if (create) {
-        for (size_t i = 0; i < count; i++) if (!strcmp(names[i], name)) exists = 1;
+        for (size_t i = 0; !exists && i < count; i++) exists = !strcmp(names[i], name);
     } else if (!count) say_toast(_("No saved sessions"));
     else if (count >= INT_MAX / 2) session_error(NULL, "list", _("Could not list session '%s': %s."), EOVERFLOW, 1);
     else {
@@ -410,23 +405,23 @@ static int session_invoke(int id, void *arg)
         GPtrArray *rows = g_ptr_array_new_with_free_func(g_free);
         g_ptr_array_add(rows, g_strdup(remove ? _("Delete saved session") : _("Switch session")));
         for (size_t i = 0; i < count; i++)
-            g_ptr_array_add(rows, g_strdup_printf("%c %s", session_enabled && !strcmp(names[i], session_name) ? '*' : ' ', names[i]));
-        struct ui_pick picker = { .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, -2, -1 } };
-        edit_modal_begin();
-        int picked = edit_modal_result(ui_pick_strings(&picker, NULL, (const char *const *)rows->pdata, (int)rows->len, 0));
+            g_ptr_array_add(rows, g_strdup_printf("%c %s", session_recording != SESSION_OFF && !strcmp(names[i], session_name) ? '*' : ' ', names[i]));
+        int picked = -1;
+        ui_pick_run(&(struct ui_pick){ .single_click = 1, .modal = edit_modal(NULL),
+            .bounds = { 2, 1, -2, -1 }, .strings = (const char *const *)rows->pdata, .count = (int)rows->len }, &picked);
         if (picked > 0) base_copy_z(name, sizeof name, names[picked - 1]);
         g_ptr_array_unref(rows);
     }
-    edit_session_list_free(names, count);
+    g_strfreev(names);
     if (!*name) return 1;
     if (exists) { error_box(_("A session with that name already exists. Switch to it or choose another name.")); return 1; }
-    if (!create && session_enabled && !strcmp(name, session_name)) {
+    if (!create && session_recording != SESSION_OFF && !strcmp(name, session_name)) {
         if (remove) error_box(_("The active session cannot be deleted. Switch to another session first."));
         return 1;
     }
     if (id == SESSION_NEW || id == SESSION_SWITCH) {
-        if (session_blocked || (!session_enabled && any_unsaved())) {
-            error_box(session_blocked
+        if (session_recording == SESSION_PROTECTED || (session_recording == SESSION_OFF && doc_unsaved(NULL))) {
+            error_box(session_recording == SESSION_PROTECTED
                 ? _("The previous recovery is protected. Use Save Session As to preserve current work first.")
                 : _("This window does not record a session, so its unsaved changes would be lost.\n"
                     "Use Save Session As to keep them in a new session first."));
@@ -459,28 +454,28 @@ static int session_invoke(int id, void *arg)
             confirmed = confirm(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
                                 _("&Restore"), 0);
         if (confirmed && !e) {
-            if (id != SESSION_COPY && session_enabled) e = session_checkpoint(1, 1);
+            if (id != SESSION_COPY && session_recording != SESSION_OFF) e = session_checkpoint(1, 1);
             if (!e && create) e = edit_session_save(name, &state, 0, 1);
-            if (!e && id != SESSION_COPY) e = session_apply(&state);
+            if (!e && id != SESSION_COPY) e = session_apply(&state, name);
         }
         if (id != SESSION_NEW) edit_session_free(&state);
         if (e) session_error(name, create ? "create" : "switch",
             create ? _("Could not create session '%s': %s.") : _("Could not switch session '%s': %s."), e, 1);
-        else if (confirmed && (id != SESSION_COPY || session_blocked || !session_enabled || !session_checkpoint(1, 1))) {
-            if (create) { session_blocked = 0; session_fingerprint(session_digest); }
-            edit_session_disown(session_owner);
+        else if (confirmed && (id != SESSION_COPY || session_recording != SESSION_RECORDING || !session_checkpoint(1, 1))) {
+            if (create) { session_fingerprint(session_digest); }
+            edit_session_lock(NULL, 0, &session_owner);
             session_owner = owner; owner = -1;
-            session_enabled = 1; session_last_error = 0;
+            session_recording = SESSION_RECORDING; session_last_error = 0;
             base_copy_z(session_name, sizeof session_name, name);
             session_next = uptime() + 2.0; session_max_due = 0.0;
             if (!create) (void)session_checkpoint(0, 1);
-            if ((e = edit_session_select(session_name)))
+            if ((e = edit_session_selection(session_name, NULL)))
                 session_error(session_name, "remember selected", _("Could not remember selected session '%s': %s."), e, 1);
             say_toast(id == SESSION_NEW ? _("New session") :
                       create ? _("Session saved under the new name") : _("Session switched"));
         }
     }
-    edit_session_disown(owner);
+    edit_session_lock(NULL, 0, &owner);
     return 1;
 }
 
@@ -493,5 +488,5 @@ static void session_menu(void)
         { .id = SESSION_COPY, .projections = UI_CMD_MENU, .name = N_("Save Session As...") },
         { .id = SESSION_DELETE, .projections = UI_CMD_MENU, .name = N_("Delete Session...") },
     };
-    edit_menu_run(&(struct ui_command_set){ actions, G_N_ELEMENTS(actions), session_invoke, NULL }, 2, 2);
+    edit_menu_run(&(struct ui_command_set){ actions, G_N_ELEMENTS(actions), session_invoke, NULL }, NULL, 2, 2);
 }

@@ -31,7 +31,7 @@ static void fresh_session_ui(void)
 {
     reset();
     snprintf(session_name, sizeof session_name, "default");
-    session_enabled = session_blocked = session_last_error = 0;
+    session_recording = SESSION_OFF; session_last_error = 0;
     session_digest[0] = 0;
     session_next = 0;
     quitting = 0;
@@ -52,7 +52,7 @@ static void test_live_restore(void)
 {
     fresh_session_ui();
     session_startup();
-    CHECK(session_enabled && !session_blocked && ndocs == 0 && nspaces == 1 && spaces[0].cur == -1);
+    CHECK(session_recording == SESSION_RECORDING && ndocs == 0 && nspaces == 1 && spaces[0].cur == -1);
     struct edit_session_state state = {0};
     read_saved("default", &state, 1);
     CHECK(state.ndocuments == 0 && state.spaces[0].ntabs == 0);
@@ -95,7 +95,7 @@ static void test_live_restore(void)
     fresh_session_ui();
     answer("r");
     session_startup();
-    CHECK(!session_blocked && ndocs == 2 && nspaces == 2 && active == 1 && sidebar && sidebar_width == 29);
+    CHECK(session_recording != SESSION_PROTECTED && ndocs == 2 && nspaces == 2 && active == 1 && sidebar && sidebar_width == 29);
     CHECK(view_layout.root->ratio == 4200 && spaces[1].cur == 1);
     CHECK(spaces[0].tabs[0].doc == spaces[1].tabs[0].doc);
     t = &spaces[0].tabs[0];
@@ -110,7 +110,7 @@ static void test_live_restore(void)
     CHECK(ask_quit(0) == 1);
     fresh_session_ui();
     session_startup();
-    CHECK(ndocs == 2 && qhead == qtail && !session_blocked);
+    CHECK(ndocs == 2 && qhead == qtail && session_recording != SESSION_PROTECTED);
     check_doc_bytes(cur_tab()->doc, untitled_data, sizeof(untitled_data) - 1);
     puts("PASS actual session startup/restore/clean-quit: shared documents, NUL/Unicode, typed views/font/layout and unsaved buffers");
 }
@@ -128,7 +128,7 @@ static void test_external_change(void)
 {
     fresh_session_ui();
     snprintf(session_name, sizeof session_name, "external");
-    session_enabled = 1;
+    session_recording = SESSION_RECORDING;
     struct tab *t = open_text("conflict.txt", "base\n");
     mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "mine ", .len = 5 });
     CHECK(doc_modified(t->doc));
@@ -138,7 +138,7 @@ static void test_external_change(void)
     snprintf(session_name, sizeof session_name, "external");
     struct edit_session_state state = {0};
     CHECK(edit_session_load("external", &state) == 0 && state.documents[0].base[0]);
-    CHECK(session_apply(&state) == 0);
+    CHECK(session_apply(&state, session_name) == 0);
     edit_session_free(&state);
     CHECK(ndocs == 1 && doc_modified(docs[0]) && docs[0]->disk == DISK_NONE && text_is(docs[0], "mine base\n"));
     CHECK(has_note(docs[0], "were restored from session"));
@@ -146,7 +146,7 @@ static void test_external_change(void)
     put_file(at_dir("conflict.txt"), "theirs\n");
     fresh_session_ui();
     snprintf(session_name, sizeof session_name, "external");
-    CHECK(edit_session_load("external", &state) == 0 && session_apply(&state) == 0);
+    CHECK(edit_session_load("external", &state) == 0 && session_apply(&state, session_name) == 0);
     edit_session_free(&state);
     struct doc *d = docs[0];
     CHECK(d->disk == DISK_MODIFIED && doc_modified(d) && text_is(d, "mine base\n"));
@@ -163,7 +163,7 @@ static void test_external_change(void)
     CHECK(unlink(at_dir("conflict.txt")) == 0);
     fresh_session_ui();
     snprintf(session_name, sizeof session_name, "external");
-    CHECK(edit_session_load("external", &state) == 0 && session_apply(&state) == 0);
+    CHECK(edit_session_load("external", &state) == 0 && session_apply(&state, session_name) == 0);
     edit_session_free(&state);
     CHECK(docs[0]->disk == DISK_DELETED && doc_modified(docs[0]));
     struct stat st;
@@ -215,7 +215,7 @@ static void test_live_actions(void)
     read_saved("beta", &state, 1);
     CHECK(state.spaces[0].tabs[0].font_px == 44 && !state.spaces[0].tabs[0].numbers);
     edit_session_free(&state);
-    CHECK(session_enabled && !session_blocked && session_next >= clock_now);
+    CHECK(session_recording == SESSION_RECORDING && session_next >= clock_now);
     double deadlines[] = { session_next, clock_now + 0.001 };
     CHECK(editor_timeout(clock_now, deadlines, G_N_ELEMENTS(deadlines)) <= 2);
     choose(4);
@@ -248,12 +248,12 @@ static void test_live_actions(void)
 static void test_recovery_protection(void)
 {
     snprintf(session_name, sizeof session_name, "protected");
-    CHECK(session_checkpoint(0, 1) == 0 && edit_session_select("protected") == 0);
+    CHECK(session_checkpoint(0, 1) == 0 && edit_session_selection("protected", NULL) == 0);
     fresh_session_ui();
     snprintf(session_name, sizeof session_name, "protected");
     push(27, 0, NULL);
     session_startup();
-    CHECK(session_blocked && ndocs == 0);
+    CHECK(session_recording == SESSION_PROTECTED && ndocs == 0);
     editor_dispatch(EA_NEW, active, EDITOR_KEY);
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "new work", .len = 8 });
     clock_now += 3;
@@ -264,7 +264,7 @@ static void test_recovery_protection(void)
     edit_session_free(&state);
     answer("safe\n");
     session_invoke(SESSION_COPY, NULL);
-    CHECK(!session_blocked && !strcmp(session_name, "safe") && text_is(cur_tab()->doc, "new work"));
+    CHECK(session_recording != SESSION_PROTECTED && !strcmp(session_name, "safe") && text_is(cur_tab()->doc, "new work"));
     CHECK(ask_quit(0) == 1);
     fresh_session_ui();
     session_startup();
@@ -289,8 +289,8 @@ static void test_discard_named_file(void)
 {
     fresh_session_ui();
     snprintf(session_name, sizeof session_name, "discard-named");
-    session_enabled = 1;
-    CHECK(edit_session_select("discard-named") == 0);
+    session_recording = SESSION_RECORDING;
+    CHECK(edit_session_selection("discard-named", NULL) == 0);
     struct tab *t = open_text("discard-me.txt", "clean disk\n");
     mc_apply(t, &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "dropped ", .len = 8 });
     CHECK(doc_modified(t->doc));
@@ -306,7 +306,7 @@ static void test_discard_named_file(void)
     /* Next startup restores cleanly with no recovery prompt and disk bytes only. */
     fresh_session_ui();
     session_startup();
-    CHECK(!session_blocked && qhead == qtail && ndocs == 1 && !doc_modified(docs[0]) && text_is(docs[0], "clean disk\n"));
+    CHECK(session_recording != SESSION_PROTECTED && qhead == qtail && ndocs == 1 && !doc_modified(docs[0]) && text_is(docs[0], "clean disk\n"));
     CHECK(edit_session_remove("discard-named") == 0);
     puts("PASS Discard on named file drops unsaved edits and closes cleanly without triggering recovery");
 }
@@ -318,21 +318,21 @@ static void test_discard_named_file(void)
 static void test_owned_elsewhere(void)
 {
     int other = -1, pending = -1, fd = -1;
-    CHECK(edit_session_own("elsewhere", &other) == 0 && edit_session_own("pending", &pending) == 0);
+    CHECK(edit_session_lock("elsewhere", 1, &other) == 0 && edit_session_lock("pending", 1, &pending) == 0);
     struct edit_session_space welcome = { .current = -1 };
     struct edit_session_state theirs = { .spaces = &welcome, .nspaces = 1, .layout = "0" };
-    CHECK(edit_session_save("elsewhere", &theirs, 0, 0) == 0 && edit_session_select("elsewhere") == 0);
+    CHECK(edit_session_save("elsewhere", &theirs, 0, 0) == 0 && edit_session_selection("elsewhere", NULL) == 0);
     fresh_session_ui();
     answer("o");
     session_startup();
-    CHECK(!session_enabled && !session_blocked && qhead == qtail && ndocs == 0);
+    CHECK(session_recording == SESSION_OFF && qhead == qtail && ndocs == 0);
     CHECK(on_screen("Session 'elsewhere' is open in another edit window.") >= 0);
     CHECK(on_screen("This window does not record a session") >= 0);
     editor_dispatch(EA_NEW, active, EDITOR_KEY);
     mc_apply(cur_tab(), &(struct mc_request){ .operation = MC_TYPE, .s = active, .text = "second window", .len = 13 });
     clock_now += 3;
     session_tick();
-    CHECK(!session_enabled || session_blocked);
+    CHECK(session_recording != SESSION_RECORDING);
     struct edit_session_state state = {0};
     read_saved("elsewhere", &state, 1);
     CHECK(state.ndocuments == 0);
@@ -342,13 +342,13 @@ static void test_owned_elsewhere(void)
     choose(2); /* title, beta, default, elsewhere, protected, safe, tampered */
     answer("o");
     session_menu();
-    CHECK(!session_enabled && qhead == qtail && on_screen("unsaved changes would be lost") >= 0);
+    CHECK(session_recording == SESSION_OFF && qhead == qtail && on_screen("unsaved changes would be lost") >= 0);
     CHECK(ndocs == 1 && text_is(cur_tab()->doc, "second window"));
     /* Save Session As claims a free name and records from then on. */
     choose(3);
     answer("mine\n");
     session_menu();
-    CHECK(session_enabled && !session_blocked && !strcmp(session_name, "mine") && text_is(cur_tab()->doc, "second window"));
+    CHECK(session_recording == SESSION_RECORDING && !strcmp(session_name, "mine") && text_is(cur_tab()->doc, "second window"));
     /* A name another window owns is refused by Save As and New. */
     choose(3);
     answer("pending\n");
@@ -377,19 +377,19 @@ static void test_owned_elsewhere(void)
     read_saved("elsewhere", &state, 1);
     edit_session_free(&state);
     /* The other window closes: the switch claims it and releases "mine". */
-    edit_session_disown(other);
+    edit_session_lock(NULL, 0, &other);
     choose(1);
     choose(3);
     answer("r"); /* its checkpoint is unclean: Restore */
     session_menu();
-    CHECK(session_enabled && qhead == qtail && !strcmp(session_name, "elsewhere") && ndocs == 0);
-    CHECK(edit_session_own("elsewhere", &fd) == EBUSY && fd == -1);
-    CHECK(edit_session_own("mine", &fd) == 0);
-    edit_session_disown(fd);
+    CHECK(session_recording == SESSION_RECORDING && qhead == qtail && !strcmp(session_name, "elsewhere") && ndocs == 0);
+    CHECK(edit_session_lock("elsewhere", 1, &fd) == EBUSY && fd == -1);
+    CHECK(edit_session_lock("mine", 1, &fd) == 0);
+    edit_session_lock(NULL, 0, &fd);
     read_saved("mine", &state, 0);
     CHECK(state.ndocuments == 1 && state.documents[0].length == 13 && !memcmp(state.documents[0].text, "second window", 13));
     edit_session_free(&state);
-    edit_session_disown(pending);
+    edit_session_lock(NULL, 0, &pending);
     puts("PASS one edit window per session: a window on a session another window owns records nothing and says why; "
          "Switch/New/Save As/Delete refuse an owned session and keep the current one; a released session can be switched to");
 }

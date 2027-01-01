@@ -97,7 +97,6 @@ float audio_pct_to_linear(int pct);
 void audio_scale_channels(float *ch, int nc, float target_lin);
 int audio_test_fill_frames(struct audio_test *t, float *out, uint32_t nframes);
 struct audio_node *audio_find_node(struct audio_state *st, uint32_t id);
-struct audio_route *audio_find_route(struct audio_state *st, const struct audio_node *n, struct audio_device **dev_out);
 int audio_node_volume_pct(struct audio_state *st, const struct audio_node *n);
 int audio_node_is_muted(struct audio_state *st, const struct audio_node *n);
 const char *audio_default_name(const struct audio_state *st, enum audio_node_kind kind);

@@ -52,7 +52,7 @@ struct path_cache_entry {
     X(DOC_UNI_DEL, "DELETE FROM docs_uni WHERE rowid=?1;") \
     X(DOC_FTS_INS, "INSERT INTO docs_fts(rowid, body) VALUES (?1, ?2);") \
     X(DOC_UNI_INS, "INSERT INTO docs_uni(rowid, body) VALUES (?1, ?2);") \
-    X(PENDING_DOCS, "SELECT id, dir, name, size, mtime FROM files " \
+    X(PENDING_DOCS, "SELECT id, dir, name FROM files " \
         "WHERE text_state IN (0, 3) ORDER BY mtime DESC, id ASC LIMIT ?1;") \
     X(QUERY_NAMES_FTS, "SELECT f.id, f.dir, f.name, f.size, f.mtime, f.kind, bm25(names_fts) AS rank " \
         "FROM names_fts JOIN files f ON f.id = names_fts.rowid WHERE names_fts MATCH ?1 " \
@@ -83,7 +83,6 @@ static const char *const k_stmt_sql[ST_COUNT] = { STATEMENTS(STMT_SQL) };
 
 struct search_index {
     sqlite3 *db;
-    int      in_tx;
     int64_t  current_gen;
     uint64_t path_cache_epoch;
     struct path_cache_entry path_cache[PATH_CACHE_SLOTS];
@@ -270,9 +269,8 @@ fail:
 void search_index_close(struct search_index *idx)
 {
     if (!idx) return;
-    (void)search_index_tx(idx, SEARCH_TX_ROLLBACK);
     for (int i = 0; i < ST_COUNT; i++) sqlite3_finalize(idx->st[i]);
-    if (idx->db) sqlite3_close(idx->db);
+    if (idx->db) sqlite3_close(idx->db); /* rolls an open transaction back */
     free(idx);
 }
 
@@ -282,17 +280,16 @@ int search_index_tx(struct search_index *idx, enum search_tx_op op)
         [SEARCH_TX_BEGIN] = "BEGIN IMMEDIATE;", [SEARCH_TX_COMMIT] = "COMMIT;", [SEARCH_TX_ROLLBACK] = "ROLLBACK;",
     };
     if (!idx || !idx->db || (unsigned)op >= sizeof sql / sizeof sql[0]) return SEARCH_ERR_INVAL;
-    int begin = op == SEARCH_TX_BEGIN;
-    if (idx->in_tx == begin) return SEARCH_OK;
-    int rc = exec_sql(idx, sql[op]);
-    if (rc == SEARCH_OK || op == SEARCH_TX_ROLLBACK) idx->in_tx = begin;
-    if (op == SEARCH_TX_ROLLBACK) invalidate_path_cache(idx);
-    return rc;
-}
-
-int search_index_in_tx(const struct search_index *idx)
-{
-    return idx ? idx->in_tx : 0;
+    int idle = sqlite3_get_autocommit(idx->db);
+    if (op == SEARCH_TX_BEGIN && !idle) return SEARCH_OK;
+    if (op != SEARCH_TX_ROLLBACK) return exec_sql(idx, sql[op]);
+    /* SQLite ends a transaction by itself on a full disk or an I/O error: what
+     * was read from its rows is stale then too, with nothing left to roll back. */
+    int rc = idle ? SEARCH_OK : exec_sql(idx, sql[op]);
+    invalidate_path_cache(idx);
+    int64_t gen = rc == SEARCH_OK ? stmt_run(idx, idx->st[ST_GEN_GET], STMT_ROW, "load generation", NULL) : rc;
+    if (gen >= 0) idx->current_gen = gen;
+    return gen < 0 ? (int)gen : SEARCH_OK;
 }
 
 /* Rows to delete, ?1 bound to one value: files matching files_where (with
@@ -315,7 +312,7 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
         "%sDELETE FROM files WHERE %s;",
         "%sDELETE FROM dirs WHERE %s;",
     };
-    int own_tx = !idx->in_tx, dirs = 0;
+    int own_tx = sqlite3_get_autocommit(idx->db), dirs = 0;
     int rc = (own_tx && search_index_tx(idx, SEARCH_TX_BEGIN) != SEARCH_OK) ? SEARCH_ERR_SQLITE : SEARCH_OK;
     for (size_t k = 0; k < n; k++) {
         for (int i = 0; rc == SEARCH_OK && i < 4; i++) {
@@ -348,11 +345,6 @@ int search_index_counts(struct search_index *idx, int64_t *files_out, int64_t *d
     return SEARCH_OK;
 }
 
-int64_t search_index_current_gen(const struct search_index *idx)
-{
-    return idx ? idx->current_gen : 0;
-}
-
 int64_t search_index_next_gen(struct search_index *idx)
 {
     if (!idx || !idx->db) return SEARCH_ERR_INVAL;
@@ -373,10 +365,10 @@ static int write_doc_rows(struct search_index *idx, int64_t file_id, const char 
 }
 
 int64_t search_index_upsert_dir(struct search_index *idx, int64_t parent_id,
-                                const char *name, int64_t mtime, int64_t gen)
+                                const char *name, int64_t mtime)
 {
     if (!idx || !idx->db || parent_id < 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
-    return stmt_run(idx, stmt_bind(idx, ST_DIR_UPSERT, "qsqq", parent_id, name, mtime, gen),
+    return stmt_run(idx, stmt_bind(idx, ST_DIR_UPSERT, "qsqq", parent_id, name, mtime, idx->current_gen),
                     STMT_ROW, "upsert_dir", NULL);
 }
 
@@ -437,13 +429,13 @@ int search_index_prune_dir_stale(struct search_index *idx, int64_t dir_id)
     return purge(idx, stale, 2, dir_id, NULL);
 }
 
-int search_index_sweep_gen(struct search_index *idx, int64_t min_gen,
+int search_index_sweep_gen(struct search_index *idx,
                            int64_t *deleted_files, int64_t *deleted_dirs)
 {
     static const struct purge_spec old = { "", "gen < ?1", "gen < ?1" };
     int64_t counts[4] = { 0 };
-    if (!idx || !idx->db || min_gen <= 0) return SEARCH_ERR_INVAL;
-    int rc = purge(idx, &old, 1, min_gen, counts);
+    if (!idx || !idx->db || idx->current_gen <= 0) return SEARCH_ERR_INVAL;
+    int rc = purge(idx, &old, 1, idx->current_gen, counts);
     *deleted_files = rc == SEARCH_OK ? counts[2] : 0;
     *deleted_dirs = rc == SEARCH_OK ? counts[3] : 0;
     return rc;
@@ -491,7 +483,7 @@ int search_index_dir_path(struct search_index *idx, int64_t dir_id, char *out, s
 
 int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
                                  const char *name, int64_t size, int64_t mtime,
-                                 int kind, int64_t gen, int initial_text_state)
+                                 int kind, int initial_text_state)
 {
     if (!idx || !idx->db || dir_id <= 0 || !name || !name[0]) return SEARCH_ERR_INVAL;
 
@@ -503,7 +495,7 @@ int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
             set_sql_err(idx, "find_file");
             return SEARCH_ERR_SQLITE;
         }
-        return stmt_run(idx, stmt_bind(idx, ST_FILE_INSERT, "qsqqiqi", dir_id, name, size, mtime, kind, gen,
+        return stmt_run(idx, stmt_bind(idx, ST_FILE_INSERT, "qsqqiqi", dir_id, name, size, mtime, kind, idx->current_gen,
                                        initial_text_state), STMT_ROW, "insert_file", NULL);
     }
     int64_t id = sqlite3_column_int64(st, 0);
@@ -516,7 +508,7 @@ int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
         if (had_body && state == SEARCH_TEXT_SKIPPED && write_doc_rows(idx, id, NULL, 0) != SEARCH_OK)
             return SEARCH_ERR_SQLITE;
     }
-    int64_t updated = stmt_run(idx, stmt_bind(idx, ST_FILE_UPDATE, "qqqiqi", id, size, mtime, kind, gen, state),
+    int64_t updated = stmt_run(idx, stmt_bind(idx, ST_FILE_UPDATE, "qqqiqi", id, size, mtime, kind, idx->current_gen, state),
                                STMT_UPDATE, "update_file", NULL);
     return updated == SEARCH_OK ? id : updated;
 }
@@ -527,7 +519,7 @@ int search_index_set_text(struct search_index *idx, int64_t file_id,
 {
     if (!idx || !idx->db || file_id <= 0 || (!text && text_len) || text_len > (size_t)INT_MAX)
         return SEARCH_ERR_INVAL;
-    int own_tx = !idx->in_tx;
+    int own_tx = sqlite3_get_autocommit(idx->db);
     if (own_tx && search_index_tx(idx, SEARCH_TX_BEGIN) != SEARCH_OK) return SEARCH_ERR_SQLITE;
     int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, (int)state), STMT_UPDATE, "text state", NULL);
     if (rc == SEARCH_OK) {
@@ -563,8 +555,6 @@ int search_index_next_pending_docs(struct search_index *idx, struct search_pendi
             continue;
         }
         out[n].file_id = sqlite3_column_int64(st, 0);
-        out[n].size = sqlite3_column_int64(st, 3);
-        out[n].mtime = sqlite3_column_int64(st, 4);
         n++;
     }
     sqlite3_reset(st);
@@ -792,7 +782,7 @@ size_t search_index_filter_ghosts(struct search_hit *hits, size_t *count, size_t
 int search_index_incremental_vacuum(struct search_index *idx, int pages)
 {
     if (!idx || !idx->db || pages < 0) return SEARCH_ERR_INVAL;
-    if (idx->in_tx) return SEARCH_ERR;
+    if (!sqlite3_get_autocommit(idx->db)) return SEARCH_ERR;
     char sql[64];
     snprintf(sql, sizeof sql, pages ? "PRAGMA incremental_vacuum(%d);" : "PRAGMA incremental_vacuum;", pages);
     return exec_sql(idx, sql);

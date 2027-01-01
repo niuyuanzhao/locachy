@@ -72,8 +72,6 @@ struct search_hit {
 
 struct search_pending_doc {
     int64_t file_id;
-    int64_t size;
-    int64_t mtime;
     char    path[SEARCH_PATH_MAX];
 };
 
@@ -131,19 +129,17 @@ int search_index_counts(struct search_index *idx, int64_t *files_out,
 /* Explicit transaction batching. */
 enum search_tx_op { SEARCH_TX_BEGIN, SEARCH_TX_COMMIT, SEARCH_TX_ROLLBACK };
 int  search_index_tx(struct search_index *idx, enum search_tx_op op);
-int  search_index_in_tx(const struct search_index *idx);
 
 /* Crawl generation bookkeeping and offline-deletion sweep. */
-int64_t search_index_current_gen(const struct search_index *idx);
 int64_t search_index_next_gen(struct search_index *idx);
-int     search_index_sweep_gen(struct search_index *idx, int64_t min_gen,
+int     search_index_sweep_gen(struct search_index *idx,
                                int64_t *deleted_files, int64_t *deleted_dirs);
 
 /* Directory operations. Use parent_id = 0 for crawl roots (full root path as
  * name); use parent_id > 0 with the single component basename for subdirs.
- * Returns directory id (> 0) or a negative SEARCH_ERR_* code. */
+ * Upserts use the current generation and return an id (> 0) or SEARCH_ERR_*. */
 int64_t search_index_upsert_dir(struct search_index *idx, int64_t parent_id,
-                                const char *name, int64_t mtime, int64_t gen);
+                                const char *name, int64_t mtime);
 /* Build full filesystem path for dir_id (using an internal hot-path cache). */
 int     search_index_dir_path(struct search_index *idx, int64_t dir_id,
                               char *out, size_t out_size);
@@ -159,7 +155,7 @@ int     search_index_prune_dir_stale(struct search_index *idx, int64_t dir_id);
  * transition INDEXED/STALE -> STALE and SKIPPED/PENDING -> initial_text_state. */
 int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
                                  const char *name, int64_t size, int64_t mtime,
-                                 int kind, int64_t gen, int initial_text_state);
+                                 int kind, int initial_text_state);
 /* Shared directory/file operations. Only directory lookups return mtime.
  * Move replaces an existing destination; delete removes a directory's
  * subtree or a file, including associated FTS rows. */

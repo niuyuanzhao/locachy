@@ -149,7 +149,7 @@ static void test_replacement(void)
     s->matches[1].checked = 0;
     CHECK(edit_filesearch_prepare(s, path, "bar\\1-\\#", NULL, 0, &p, error, sizeof error) == 0);
     CHECK(p.replacements == 2 && !strcmp(p.text, "bar12-1 foo34\nbar56-2\n"));
-    CHECK(p.format.eol == EOL_CRLF); CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == 0);
+    CHECK(p.format.eol == EOL_CRLF); CHECK(edit_filesearch_prepare(NULL, NULL, NULL, NULL, 0, &p, NULL, 0) == 0);
     /* Preparing has not saved anything. Explicit file_save preserves CRLF. */
     char *text = NULL; size_t len; struct file_format f; uint8_t d[20];
     CHECK(user_snapshot(path, 0, &text, &len, &f, d) == 0); CHECK(!strcmp(text, "foo12 foo34\nfoo56\n")); free(text);
@@ -159,7 +159,7 @@ static void test_replacement(void)
     free(text);
     struct stat st; char final[4096];
     CHECK(file_save(path, p.text, p.length, &p.format, 0, &st, final, sizeof final, d) == 0);
-    CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == ESTALE);
+    CHECK(edit_filesearch_prepare(NULL, NULL, NULL, NULL, 0, &p, NULL, 0) == ESTALE);
     edit_filesearch_plan_free(&p);
     CHECK(edit_filesearch_prepare(s, path, "x", NULL, 0, &p, error, sizeof error) == ESTALE);
     CHECK(strstr(error, "changed") != NULL); edit_filesearch_free(s);
@@ -179,9 +179,9 @@ static void test_sources(void)
     struct edit_filesearch_plan p; char error[256];
     CHECK(edit_filesearch_prepare(s, path, "word", text, strlen(text), &p, error, sizeof error) == 0);
     CHECK(!strcmp(p.text, "\xe4\xb8\xad word\nword!\n"));
-    CHECK(edit_filesearch_plan_validate(&p, text, strlen(text)) == 0);
-    CHECK(edit_filesearch_plan_validate(&p, "changed", 7) == ESTALE);
-    CHECK(edit_filesearch_plan_validate(&p, NULL, 0) == EINVAL);
+    CHECK(edit_filesearch_prepare(NULL, NULL, NULL, text, strlen(text), &p, NULL, 0) == 0);
+    CHECK(edit_filesearch_prepare(NULL, NULL, NULL, "changed", 7, &p, NULL, 0) == ESTALE);
+    CHECK(edit_filesearch_prepare(NULL, NULL, NULL, NULL, 0, &p, NULL, 0) == EINVAL);
     edit_filesearch_plan_free(&p);
     CHECK(edit_filesearch_prepare(s, path, "word", NULL, 0, &p, error, sizeof error) == EINVAL);
     CHECK(edit_filesearch_prepare(s, path, "word", "changed", 7, &p, error, sizeof error) == ESTALE);
@@ -268,7 +268,7 @@ static void test_fd_load(void)
     CHECK(image.text && image.length == sizeof text - 1 && !memcmp(image.text, text, sizeof text));
     CHECK(!image.flags && image.format.encoding == ENC_UTF8 && image.format.bom && image.format.eol == EOL_CRLF);
     uint8_t digest[DIGEST_SIZE];
-    file_blob_digest(bytes, sizeof bytes - 1, digest);
+    file_blob_digest(bytes, sizeof bytes - 1, NULL, digest);
     CHECK(!memcmp(image.digest, digest, sizeof digest));
     free(image.text);
     CHECK(lseek(fd, 0, SEEK_SET) == 0 && file_load_fd(fd, sizeof bytes - 2, -1, 0, &image) == EFBIG);

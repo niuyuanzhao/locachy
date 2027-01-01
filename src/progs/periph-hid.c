@@ -69,7 +69,7 @@ static int read_part(int fd, struct periph_pad_part *p, int *eligible, struct in
         ioctl(fd, EVIOCGNAME(sizeof name - 1), name) < 0) return -1;
     memset(p->keys, 0, sizeof p->keys);
     memset(p->abs, 0, sizeof p->abs);
-    *eligible = periph_pad_eligible(keys);
+    if (eligible) *eligible = periph_pad_eligible(keys);
     for (unsigned code = 0; code < KEY_CNT; code++)
         if (base_input_bit(keys, code) && periph_pad_allowed(EV_KEY, code))
             p->keys[code / PERIPH_LONG_BITS] |= 1UL << (code % PERIPH_LONG_BITS);
@@ -237,27 +237,6 @@ static int send_frame(struct hid_session *hid, unsigned index)
     return hid->send(hid->ctx, PERIPH_MSG_PAD_EVENTS, p->frame, len);
 }
 
-/* After SYN_DROPPED the evdev client rereads the state
- * (Documentation/input/event-codes.rst); every declared button and axis is
- * sent, so the other computer ends up in the same state. */
-static int resync(struct hid_session *hid, unsigned index)
-{
-    const struct hid_part *node = &hid->part[index];
-    struct export_part *p = &hid->export[index];
-    unsigned long down[KEY_CNT / PERIPH_LONG_BITS] = {0};
-    if (node->link.mock) return 0;
-    if (ioctl(node->link.fd, EVIOCGKEY(sizeof down), down) < 0) return -1;
-    for (unsigned code = 0; code < KEY_CNT; code++)
-        if (base_input_bit(node->caps.keys, code)) put_event(p->frame, &p->n, EV_KEY, code, base_input_bit(down, code));
-    for (unsigned code = 0; code < ABS_CNT; code++) {
-        struct input_absinfo a;
-        if (!base_input_bit(node->caps.abs, code)) continue;
-        if (ioctl(node->link.fd, EVIOCGABS(code), &a) < 0) return -1;
-        put_event(p->frame, &p->n, EV_ABS, code, a.value);
-    }
-    return send_frame(hid, index);
-}
-
 void periph_hid_close(struct hid_session *hid)
 {
     if (!hid) return;
@@ -268,13 +247,13 @@ void periph_hid_close(struct hid_session *hid)
         if (hid->direction == PERIPH_HID_IMPORT) base_uinput_close(link);
         else close(link->fd);
     }
-    if (hid->ep >= 0) close(hid->ep);
+    base_close(hid->ep);
     free(hid);
 }
 
 static int export_events(struct hid_session *hid, unsigned index, const struct input_event *evs, size_t n)
 {
-    const struct periph_pad_part *caps = &hid->part[index].caps;
+    const struct hid_part *node = &hid->part[index];
     struct export_part *p = &hid->export[index];
     for (size_t k = 0; k < n; k++) {
         const struct input_event *ev = &evs[k];
@@ -282,77 +261,29 @@ static int export_events(struct hid_session *hid, unsigned index, const struct i
             p->dropped = 1;
             p->n = 0;
         } else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
-            int rc = p->dropped ? resync(hid, index) : send_frame(hid, index);
-            p->dropped = 0;
-            if (rc < 0) return -1;
-        } else if (!p->dropped && part_event(caps, ev->type, ev->code, ev->value)) {
+            if (p->dropped) {
+                p->dropped = 0;
+                if (node->link.mock) continue;
+                /* evdev requires a snapshot of declared controls after SYN_DROPPED. */
+                unsigned long down[KEY_CNT / PERIPH_LONG_BITS] = {0};
+                if (ioctl(node->link.fd, EVIOCGKEY(sizeof down), down) < 0) return -1;
+                for (unsigned code = 0; code < KEY_CNT; code++)
+                    if (base_input_bit(node->caps.keys, code)) put_event(p->frame, &p->n, EV_KEY, code, base_input_bit(down, code));
+                for (unsigned code = 0; code < ABS_CNT; code++) {
+                    struct input_absinfo a;
+                    if (!base_input_bit(node->caps.abs, code)) continue;
+                    if (ioctl(node->link.fd, EVIOCGABS(code), &a) < 0) return -1;
+                    put_event(p->frame, &p->n, EV_ABS, code, a.value);
+                }
+            }
+            if (send_frame(hid, index) < 0) return -1;
+        } else if (!p->dropped && part_event(&node->caps, ev->type, ev->code, ev->value)) {
             /* A frame longer than one message continues in the next. */
             if (p->n == PERIPH_PAD_EVENTS_MAX && send_frame(hid, index) < 0) return -1;
             put_event(p->frame, &p->n, ev->type, ev->code, ev->value);
         }
     }
     return 0;
-}
-
-static int play_rumble(struct hid_session *hid, const uint8_t *payload)
-{
-    const struct hid_part *p = &hid->part[payload[2]];
-    if (payload[3] >= p->caps.effects || payload[4] < PERIPH_RUMBLE_SET || payload[4] > PERIPH_RUMBLE_ERASE) {
-        errno = EPROTO;
-        return -1;
-    }
-    int *local = &hid->export[payload[2]].effect[payload[3]], rc = 0;
-    if (p->link.mock) {
-        /* The test endpoint sees each request as it arrived. */
-        uint8_t copy[1 + PERIPH_PAD_RUMBLE_LEN] = { 0xfe };
-        memcpy(copy + 1, payload, PERIPH_PAD_RUMBLE_LEN);
-        return base_input_link_write(&p->link, copy, sizeof copy);
-    }
-    switch (payload[4]) {
-    case PERIPH_RUMBLE_SET: {
-        struct ff_effect fx = {
-            .type = FF_RUMBLE, .id = (int16_t)*local,
-            .u.rumble = { .strong_magnitude = (uint16_t)periph_get_be(payload + 5, 2),
-                          .weak_magnitude = (uint16_t)periph_get_be(payload + 7, 2) },
-            .replay = { .length = (uint16_t)periph_get_be(payload + 9, 2),
-                        .delay = (uint16_t)periph_get_be(payload + 11, 2) },
-        };
-        if ((rc = ioctl(p->link.fd, EVIOCSFF, &fx)) == 0) *local = fx.id;
-        break;
-    }
-    case PERIPH_RUMBLE_PLAY:
-        if (*local >= 0) {
-            const struct input_event ev = { .type = EV_FF, .code = (uint16_t)*local,
-                                            .value = (int32_t)(uint32_t)periph_get_be(payload + 13, 4) };
-            rc = base_input_link_write(&p->link, &ev, sizeof ev);
-        }
-        break;
-    default:
-        if (*local >= 0) rc = ioctl(p->link.fd, EVIOCRMFF, *local);
-        *local = -1;
-        break;
-    }
-    /* A controller that refuses an effect keeps working without it. */
-    if (rc < 0) say("periph-hid: rumble request on %s: %s", p->caps.name, strerror(errno));
-    return 0;
-}
-
-/* Set up one uinput device for a part; the test endpoint receives the part
- * itself instead. */
-static int uinput_create(const struct hid_part *p, const struct periph_hid_dev *dev)
-{
-    const struct periph_pad_part *c = &p->caps;
-    if (p->link.mock) return base_input_link_write(&p->link, c, sizeof *c);
-    static const unsigned long timestamp[] = { 1ul << MSC_TIMESTAMP };
-    unsigned long rumble[FF_CNT / PERIPH_LONG_BITS] = {0};
-    rumble[FF_RUMBLE / PERIPH_LONG_BITS] = 1ul << (FF_RUMBLE % PERIPH_LONG_BITS);
-    return base_uinput_create(&p->link, &(struct base_uinput_spec){
-        .name = c->name,
-        .id = { .bustype = dev->bustype, .vendor = dev->vid, .product = dev->pid, .version = dev->version },
-        .bits = { [EV_KEY] = c->keys, [EV_ABS] = c->abs, [EV_MSC] = c->timestamp ? timestamp : NULL,
-                  [EV_FF] = c->effects ? rumble : NULL },
-        .absinfo = c->absinfo, .props = c->accel ? 1ul << INPUT_PROP_ACCELEROMETER : 0, .effects = c->effects,
-    });
 }
 
 struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum periph_hid_direction direction,
@@ -376,7 +307,21 @@ struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum perip
         if ((importing ? base_uinput_open(&p->link) : base_input_link_open(&p->link, want->path, !want->rdev_major)) < 0) goto fail;
         hid->nparts++;
         if (importing) {
-            if (uinput_create(p, dev) < 0) goto fail;
+            static const unsigned long timestamp[] = { 1ul << MSC_TIMESTAMP };
+            static const unsigned long rumble[FF_CNT / PERIPH_LONG_BITS] = {
+                [FF_RUMBLE / PERIPH_LONG_BITS] = 1ul << (FF_RUMBLE % PERIPH_LONG_BITS),
+            };
+            /* The mock receives the part description rather than uinput setup. */
+            const struct periph_pad_part *c = &p->caps;
+            int rc = p->link.mock ? base_input_link_write(&p->link, c, sizeof *c) :
+                base_uinput_create(&p->link, &(struct base_uinput_spec){
+                    .name = c->name,
+                    .id = { .bustype = dev->bustype, .vendor = dev->vid, .product = dev->pid, .version = dev->version },
+                    .bits = { [EV_KEY] = c->keys, [EV_ABS] = c->abs, [EV_MSC] = c->timestamp ? timestamp : NULL,
+                              [EV_FF] = c->effects ? rumble : NULL },
+                    .absinfo = c->absinfo, .props = c->accel ? 1ul << INPUT_PROP_ACCELEROMETER : 0, .effects = c->effects,
+                });
+            if (rc < 0) goto fail;
             continue;
         }
         for (unsigned k = 0; k < PERIPH_PAD_EFFECTS; k++) hid->export[i].effect[k] = -1;
@@ -384,8 +329,7 @@ struct hid_session *periph_hid_open(const struct periph_hid_dev *dev, enum perip
         /* A hotplug can reuse the node number between the scan and now. */
         struct periph_pad_part now = *want;
         struct input_id id;
-        int eligible;
-        if (same_node(p->link.fd, want) < 0 || read_part(p->link.fd, &now, &eligible, &id) < 0) goto fail;
+        if (same_node(p->link.fd, want) < 0 || read_part(p->link.fd, &now, NULL, &id) < 0) goto fail;
         if (memcmp(now.keys, want->keys, sizeof now.keys) || memcmp(now.abs, want->abs, sizeof now.abs) ||
             (!i && (id.vendor != dev->vid || id.product != dev->pid))) {
             errno = ENODEV;
@@ -492,6 +436,49 @@ int periph_hid_poll(struct hid_session *hid)
             }
         }
     }
+    return 0;
+}
+
+static int play_rumble(struct hid_session *hid, const uint8_t *payload)
+{
+    const struct hid_part *p = &hid->part[payload[2]];
+    if (payload[3] >= p->caps.effects || payload[4] < PERIPH_RUMBLE_SET || payload[4] > PERIPH_RUMBLE_ERASE) {
+        errno = EPROTO;
+        return -1;
+    }
+    int *local = &hid->export[payload[2]].effect[payload[3]], rc = 0;
+    if (p->link.mock) {
+        /* The test endpoint sees each request as it arrived. */
+        uint8_t copy[1 + PERIPH_PAD_RUMBLE_LEN] = { 0xfe };
+        memcpy(copy + 1, payload, PERIPH_PAD_RUMBLE_LEN);
+        return base_input_link_write(&p->link, copy, sizeof copy);
+    }
+    switch (payload[4]) {
+    case PERIPH_RUMBLE_SET: {
+        struct ff_effect fx = {
+            .type = FF_RUMBLE, .id = (int16_t)*local,
+            .u.rumble = { .strong_magnitude = (uint16_t)periph_get_be(payload + 5, 2),
+                          .weak_magnitude = (uint16_t)periph_get_be(payload + 7, 2) },
+            .replay = { .length = (uint16_t)periph_get_be(payload + 9, 2),
+                        .delay = (uint16_t)periph_get_be(payload + 11, 2) },
+        };
+        if ((rc = ioctl(p->link.fd, EVIOCSFF, &fx)) == 0) *local = fx.id;
+        break;
+    }
+    case PERIPH_RUMBLE_PLAY:
+        if (*local >= 0) {
+            const struct input_event ev = { .type = EV_FF, .code = (uint16_t)*local,
+                                            .value = (int32_t)(uint32_t)periph_get_be(payload + 13, 4) };
+            rc = base_input_link_write(&p->link, &ev, sizeof ev);
+        }
+        break;
+    default:
+        if (*local >= 0) rc = ioctl(p->link.fd, EVIOCRMFF, *local);
+        *local = -1;
+        break;
+    }
+    /* A controller that refuses an effect keeps working without it. */
+    if (rc < 0) say("periph-hid: rumble request on %s: %s", p->caps.name, strerror(errno));
     return 0;
 }
 

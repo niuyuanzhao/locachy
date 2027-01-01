@@ -64,7 +64,7 @@ static size_t type(struct doc *d, size_t at, const char *s)
 
 static size_t backspace(struct doc *d, size_t at)
 {
-    size_t p = buffer_prev_char(&d->buf, at);
+    size_t p = buffer_step(&d->buf, at, -1, 0);
     doc_begin(d, at, at);
     doc_edit(d, p, NULL, at - p);
     doc_end(d, p, p);
@@ -82,38 +82,44 @@ static void undo_all(struct doc *d, int *steps)
 
 static void test_buffer(void)
 {
-    struct buffer b;
-    CHECK(buffer_init(&b) == 0);
+    struct buffer b = {0};
+    CHECK(buffer_length(&b) == 0 && buffer_byte(&b, 0) == -1 && strcmp(buffer_text(&b), "") == 0);
     CHECK(buffer_splice(&b, 0, 0, "ab\n中文\ncd", strlen("ab\n中文\ncd")) == 0);
     CHECK(b.lines == 3 && buffer_line_start(&b, 1) == 3 && buffer_line_length(&b, 1) == 6);
     CHECK(buffer_line_start(&b, 2) == 10 && buffer_line_of(&b, 9) == 1 && buffer_line_of(&b, 10) == 2);
+    size_t bline, bcol;
+    buffer_line_col(&b, 11, &bline, &bcol);
+    CHECK(bline == 2 && bcol == 1);
     /* Into the middle of the CJK line, a line break and more CJK. */
     CHECK(buffer_splice(&b, 6, 0, "X\n字", strlen("X\n字")) == 0);
     CHECK(text_is(&b, "ab\n中X\n字文\ncd") && b.lines == 4);
     /* Across lines: from inside line 0 to inside line 2. */
     buffer_splice(&b, 1, 10, NULL, 0);
     CHECK(text_is(&b, "a文\ncd") && b.lines == 2 && buffer_line_start(&b, 1) == 5);
-    /* Many at once (replace all). */
+    /* Many at once (replace all), and invalid overlapping range rejected. */
+    struct replacement bad[] = { { 2, 2, "x", 1 }, { 3, 1, "y", 1 } };
+    CHECK(buffer_replace_many(&b, bad, 2) == -1 && text_is(&b, "a文\ncd"));
     struct replacement r[] = { { 0, 1, "AAA", 3 }, { 5, 2, "", 0 } };
     CHECK(buffer_replace_many(&b, r, 2) == 0 && text_is(&b, "AAA文\n") && b.lines == 2);
+    CHECK(strcmp(buffer_text(&b), "AAA文\n") == 0);
     buffer_free(&b);
     puts("PASS buffer: inserts and deletes across lines and CJK, the line index, replacements at once");
 
     /* Characters: a 3-byte CJK, a 4-byte emoji, a byte that is none, and
      * clusters (e and a combining acute; a ZWJ emoji sequence). */
     const char *s = "中😀\xff" "e\xcc\x81" "x" "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb" "y";
-    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, s, strlen(s)) == 0);
+    CHECK(buffer_splice(&b, 0, 0, s, strlen(s)) == 0);
     size_t at = 0, steps[16], n = 0;
     while (at < buffer_length(&b)) {
-        at = buffer_next_char(&b, at);
+        at = buffer_step(&b, at, 1, 0);
         steps[n++] = at;
     }
     CHECK(n == 10 && steps[0] == 3 && steps[1] == 7 && steps[2] == 8 && steps[3] == 9 && steps[4] == 11);
     for (size_t i = n; i > 1; i--) {
-        CHECK(buffer_prev_char(&b, steps[i - 1]) == steps[i - 2]);
+        CHECK(buffer_step(&b, steps[i - 1], -1, 0) == steps[i - 2]);
     }
-    size_t c1 = buffer_next_cluster(&b, 8), c2 = buffer_next_cluster(&b, 12);
-    CHECK(c1 == 11 && c2 == 23 && buffer_prev_cluster(&b, 11) == 8 && buffer_prev_cluster(&b, 23) == 12);
+    size_t c1 = buffer_step(&b, 8, 1, 1), c2 = buffer_step(&b, 12, 1, 1);
+    CHECK(c1 == 11 && c2 == 23 && buffer_step(&b, 11, -1, 1) == 8 && buffer_step(&b, 23, -1, 1) == 12);
     size_t k;
     CHECK(buffer_char(&b, 7, &k) == '?' && k == 1); /* drawn as screen_text draws it */
     buffer_free(&b);
@@ -160,7 +166,8 @@ static void test_undo(void)
     CHECK(d.count == 6 && !doc_history_step(&d, DOC_REDO,&c, &a) && text_is(&d.buf, "ab c\nfx"));
     puts("PASS undo: a cursor move ends the step (undoSafePoint); a new edit after undo drops the redo");
 
-    doc_mark_saved(&d);
+    d.saved = (long)d.done;
+    doc_safe_point(&d);
     CHECK(!doc_modified(&d));
     at = type(&d, at, "y");
     CHECK(doc_modified(&d) && d.count == 7); /* not merged into the saved step */
@@ -185,7 +192,7 @@ static void test_undo(void)
 
 static void find(struct search *s, struct buffer *b, size_t at, int back, size_t *x, size_t *y, int want)
 {
-    CHECK(search_find(s, b, at, back, 0, buffer_length(b), x, y) == want);
+    CHECK(search_walk(s, b, at, back, 0, buffer_length(b), x, y, NULL, NULL) == want);
 }
 
 static char *replace_with(struct search *s, struct buffer *b, const char *r, int counter)
@@ -196,12 +203,19 @@ static char *replace_with(struct search *s, struct buffer *b, const char *r, int
     return t;
 }
 
+static int count_matches(struct search *s, size_t start, size_t end, void *arg)
+{
+    (void)s; (void)start; (void)end;
+    (*(int *)arg)++;
+    return 0;
+}
+
 static void test_search(void)
 {
-    struct buffer b;
+    struct buffer b = {0};
     struct search s = { 0 };
     const char *text = "Foo foo food\nbar FOO\n  x = 12; y = 345;\n中文 search 中文\n";
-    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
+    CHECK(buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
     size_t x, y;
     CHECK(search_compile(&s, "foo", SEARCH_PLAIN, 0) == 0);
     find(&s, &b, 0, 0, &x, &y, 1);
@@ -248,6 +262,9 @@ static void test_search(void)
     CHECK(x == 13);
     puts("PASS regular expressions: ^ and $ per line, \\n across lines; groups, \\U \\E \\u, \\{n}, \\n, \\#, \\x, \\0ooo");
 
+    CHECK(search_compile(&s, "^", SEARCH_REGEX, 1) == 0);
+    int lines_hit = 0;
+    CHECK(search_walk(&s, &b, 0, 0, 0, buffer_length(&b), NULL, NULL, count_matches, &lines_hit) == 0 && lines_hit == 5);
     CHECK(search_compile(&s, "a\\tb\\n", SEARCH_ESCAPES, 1) == 0 && s.multiline);
     CHECK(search_compile(&s, "foo", SEARCH_PLAIN, 1) == 0);
     find(&s, &b, 0, 0, &x, &y, 1);
@@ -309,7 +326,7 @@ static void test_files(void)
     uint8_t dg[DIGEST_SIZE];
     snprintf(path, sizeof path, "%s/hello", dir);
     put(path, "hello\n", 6, 0644, 1);
-    CHECK(file_digest(path, dg) == 0);
+    CHECK(file_blob_digest(NULL, 0, path, dg) == 0);
     base_hex_encode(dg, DIGEST_SIZE, hex);
     CHECK(strcmp(hex, "ce013625030ba8dba906f756967f9e9ca394464a") == 0);
     puts("PASS checksum: git's blob SHA-1, as KTextEditor's");
@@ -348,7 +365,7 @@ static void test_files(void)
     CHECK(mkfifo(path, 0644) == 0);
     alarm(5); /* An open with no writers must return, not stall the test. */
     CHECK(file_load(path, -1, 10000, &image) == EINVAL && !image.text);
-    CHECK(file_digest(path, dg) == EINVAL);
+    CHECK(file_blob_digest(NULL, 0, path, dg) == EINVAL);
     alarm(0);
     puts("PASS opening and checksum reject a FIFO without waiting for a writer");
 

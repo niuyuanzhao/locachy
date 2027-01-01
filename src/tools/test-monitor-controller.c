@@ -18,7 +18,7 @@ struct mock_sent_head {
     int x, y, transform;
     double scale;
 };
-static int mock_transactions, mock_sent_n, mock_disabled_n, mock_gesture_signals;
+static int mock_transactions, mock_sent_n, mock_disabled_n, mock_gesture_signals, mock_dispatch_failed;
 static struct mock_sent_head mock_sent[16];
 static int mock_configured;
 static struct monitor_conf mock_confs[16];
@@ -44,11 +44,10 @@ static struct zwlr_output_configuration_v1 *fixture_create_cfg(struct zwlr_outpu
     mock_sent_n = mock_disabled_n = 0;
     return (struct zwlr_output_configuration_v1 *)1;
 }
-static int fixture_cfg_listen(struct zwlr_output_configuration_v1 *c,
-                              const struct zwlr_output_configuration_v1_listener *l, void *data)
+static int fixture_cfg_dispatch(struct wl_proxy *p, wl_dispatcher_func_t fn, const void *impl, void *data)
 {
-    (void)c; (void)l; (void)data;
-    return 0;
+    (void)p; (void)fn; (void)impl; (void)data;
+    return mock_dispatch_failed ? -1 : 0;
 }
 static void fixture_disable_head(struct zwlr_output_configuration_v1 *c, struct zwlr_output_head_v1 *h)
 {
@@ -119,7 +118,7 @@ static int fixture_monitor_transform(const char *name)
 
 #define zwlr_output_configuration_v1_destroy fixture_destroy
 #define zwlr_output_manager_v1_create_configuration fixture_create_cfg
-#define zwlr_output_configuration_v1_add_listener fixture_cfg_listen
+#define wl_proxy_add_dispatcher fixture_cfg_dispatch
 #define zwlr_output_configuration_v1_disable_head fixture_disable_head
 #define zwlr_output_configuration_v1_enable_head fixture_enable_head
 #define zwlr_output_configuration_head_v1_set_mode fixture_set_mode
@@ -154,7 +153,7 @@ static int fixture_monitor_transform(const char *name)
 #undef zwlr_output_configuration_head_v1_set_mode
 #undef zwlr_output_configuration_v1_enable_head
 #undef zwlr_output_configuration_v1_disable_head
-#undef zwlr_output_configuration_v1_add_listener
+#undef wl_proxy_add_dispatcher
 #undef zwlr_output_manager_v1_create_configuration
 #undef zwlr_output_configuration_v1_destroy
 #define wl_proxy_get_user_data(p) (p)
@@ -198,25 +197,25 @@ int main(void)
     for (int phase = LAYOUT_TEST; phase <= LAYOUT_APPLY; phase++) {
         memset(&layout, 0, sizeof layout);
         layout.phase = phase;
-        config_failed(NULL, (void *)1);
+        config_event(NULL, (void *)1, OUTPUT_CONFIG_FAILED, NULL, NULL);
         assert(layout.phase == LAYOUT_IDLE && layout.scheduled == 0 && h.current == &low);
     }
     puts("PASS failed test or commit leaves active mode unchanged with no identical retry loop");
     memset(&layout, 0, sizeof layout);
     layout.phase = LAYOUT_TEST;
     inventory.serial = 9; layout.serial = 8; inventory.changed = 0;
-    config_succeeded(NULL, (void *)1);
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL);
     assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
     memset(&layout, 0, sizeof layout);
     layout.phase = LAYOUT_TEST;
-    config_cancelled(NULL, (void *)1);
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_CANCELLED, NULL, NULL);
     assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
     memset(&layout, 0, sizeof layout);
     layout.phase = LAYOUT_TEST;
     layout.serial = inventory.serial;
     layout.heads[0] = (struct wl_head *)1; layout.modes[0] = (struct wl_head_mode *)1; layout.n = 1;
     inventory.changed = 1;
-    config_succeeded(NULL, (void *)1);
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL);
     assert(layout.phase == LAYOUT_IDLE && layout.reload && layout.scheduled > 0);
     assert(destroyed == 5);
     puts("PASS stale tested topology and compositor cancellation discard pending state and reselect on an event deadline");
@@ -287,9 +286,9 @@ int main(void)
     assert(mock_sent[1].transform == 0 && mock_sent[1].x == 576 && mock_sent[1].y == 0);
     /* Applying a transaction with a transform change signals gestures once (after apply succeeds, not test). */
     assert(layout.transform_changed == 1 && layout.phase == LAYOUT_TEST);
-    config_succeeded(NULL, (void *)1); /* test succeeded -> now applying */
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL); /* test succeeded -> now applying */
     assert(layout.phase == LAYOUT_APPLY && mock_gesture_signals == 0);
-    config_succeeded(NULL, (void *)1); /* apply succeeded -> signals gestures */
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL); /* apply succeeded -> signals gestures */
     assert(layout.phase == LAYOUT_IDLE && mock_gesture_signals == 1);
     puts("PASS configured transform=270 triggers transaction, uses swapped logical size, and signals gestures on apply");
 
@@ -299,10 +298,19 @@ int main(void)
     mock_reset();
     apply_monitors(NULL);
     assert(layout.phase == LAYOUT_TEST && layout.transform_changed == 0);
-    config_succeeded(NULL, (void *)1);
-    config_succeeded(NULL, (void *)1);
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL);
+    config_event(NULL, (void *)1, OUTPUT_CONFIG_SUCCEEDED, NULL, NULL);
     assert(layout.phase == LAYOUT_IDLE && mock_gesture_signals == 0);
     puts("PASS non-transform layout apply does not signal gestures");
+
+    mock_reset();
+    mock_dispatch_failed = 1;
+    int previous_destroyed = destroyed;
+    apply_monitors(NULL); /* Changed position still needs a transaction. */
+    assert(mock_transactions == 1 && mock_sent_n == 0 && destroyed == previous_destroyed + 1);
+    assert(layout.phase == LAYOUT_IDLE && layout.scheduled == 0 && mock_gesture_signals == 0);
+    mock_dispatch_failed = 0;
+    puts("PASS failure to register a configuration dispatcher leaves the active layout untouched");
 
     /* monitor-runtime watch event schedules an immediate apply (layout.scheduled == uptime()). */
     layout.scheduled = 0;

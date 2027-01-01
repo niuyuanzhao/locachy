@@ -24,15 +24,10 @@
 #include "config.h"
 #include "file-io.h"
 
-static int ascii_alnum(unsigned char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-}
-
 int conf_valid_key(const char *name)
 {
     if (!name || !*name) return 0;
-    for (; *name; name++) if (!ascii_alnum((unsigned char)*name) && *name != '_') return 0;
+    for (; *name; name++) if (!isalnum((unsigned char)*name) && *name != '_') return 0;
     return 1;
 }
 
@@ -62,7 +57,7 @@ static int conf_parse(FILE *f, const char *file, int raw,
         line[strcspn(line, "\r\n")] = '\0';
         char *s = line + strspn(line, " \t"), *name = s;
         if (!*s || *s == '#') continue;
-        while (ascii_alnum((unsigned char)*s) || *s == '_') s++;
+        while (isalnum((unsigned char)*s) || *s == '_') s++;
         if (s == name || *s != '=') {
             say("%s: cannot read \"%s\"", file, line);
             continue;
@@ -286,30 +281,26 @@ static void take_field(const char *name, const char *value, void *arg)
     }
 }
 
-static int clear_fields(struct conf_field *fields, size_t count)
+int rc_read_fields(struct conf_field *fields, size_t count)
 {
     if (count && !fields) { errno = EINVAL; return -1; }
     for (size_t i = 0; i < count; i++) fields[i].found = 0;
-    return 0;
-}
-
-int rc_read_fields(struct conf_field *fields, size_t count)
-{
-    if (clear_fields(fields, count) < 0) return -1;
     struct conf_fields d = { .fields = fields, .count = count };
     return rc_read(take_field, &d);
 }
 
 int conf_read_fields(const char *path, struct conf_field *fields, size_t count)
 {
-    if (clear_fields(fields, count) < 0) return -1;
+    if (count && !fields) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
     struct conf_fields d = { .fields = fields, .count = count };
     return conf_read(path, take_field, &d);
 }
 
 int conf_kv_read_fields(const char *path, struct conf_field *fields, size_t count)
 {
-    if (clear_fields(fields, count) < 0) return -1;
+    if (count && !fields) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
     struct conf_fields d = { .fields = fields, .count = count, .trim = 1 };
     return conf_kv_read(path, take_field, &d);
 }
@@ -349,7 +340,8 @@ int base_container_conf_read(const char *path, struct base_container_conf *out)
 
 int conf_read_fields_text(const char *text, size_t length, struct conf_field *fields, size_t count)
 {
-    if (clear_fields(fields, count) < 0) return -1;
+    if (count && !fields) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
     if (!length) return 0;
     if (!text || memchr(text, '\0', length)) { errno = EINVAL; return -1; }
     /* The launcher decodes its snapshot as UTF-8 and rejects invalid bytes.
@@ -507,12 +499,6 @@ int conf_write_atomic(const char *path, const void *data, size_t length, mode_t 
 
 struct batch_arg { const struct conf_change *changes; size_t count; int raw; };
 
-static int append_assignment(struct conf_buf *out, const struct conf_change *c, int raw)
-{
-    return conf_buf_add(out, c->name, strlen(c->name)) < 0 || conf_buf_add(out, raw ? "=" : "=\"", raw ? 1 : 2) < 0 ||
-           conf_buf_add(out, c->value, strlen(c->value)) < 0 || conf_buf_add(out, raw ? "\n" : "\"\n", raw ? 1 : 2) < 0 ? -1 : 0;
-}
-
 static int changes_apply(const char *original, size_t length, int exists, const struct conf_change *changes,
                          size_t count, int raw, char **replacement, size_t *replacement_length)
 {
@@ -532,7 +518,10 @@ static int changes_apply(const char *original, size_t length, int exists, const 
             if (conf_buf_add(&out, line, span) < 0) goto fail;
         } else if (!done[i]) {
             done[i] = 1;
-            if (changes[i].value && append_assignment(&out, &changes[i], raw) < 0) goto fail;
+            if (changes[i].value && (conf_buf_add(&out, changes[i].name, strlen(changes[i].name)) < 0 ||
+                conf_buf_add(&out, raw ? "=" : "=\"", raw ? 1 : 2) < 0 ||
+                conf_buf_add(&out, changes[i].value, strlen(changes[i].value)) < 0 ||
+                conf_buf_add(&out, raw ? "\n" : "\"\n", raw ? 1 : 2) < 0)) goto fail;
         }
         at += span;
     }
@@ -541,7 +530,10 @@ static int changes_apply(const char *original, size_t length, int exists, const 
     for (size_t i = 0; i < count; i++) {
         if (done[i] || !changes[i].value) continue;
         if ((out.len && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) ||
-            append_assignment(&out, &changes[i], raw) < 0) goto fail;
+            conf_buf_add(&out, changes[i].name, strlen(changes[i].name)) < 0 ||
+            conf_buf_add(&out, raw ? "=" : "=\"", raw ? 1 : 2) < 0 ||
+            conf_buf_add(&out, changes[i].value, strlen(changes[i].value)) < 0 ||
+            conf_buf_add(&out, raw ? "\n" : "\"\n", raw ? 1 : 2) < 0) goto fail;
     }
     if (!raw && out.len && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) goto fail;
     if (done != &single) free(done);
@@ -638,7 +630,7 @@ static int aur_valid_name(const char *s)
 {
     if (!s || !s[0] || s[0] == '-' || s[0] == '.') return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-        if (!ascii_alnum(*p) && !strchr("@._+-", *p)) return 0;
+        if (!isalnum(*p) && !strchr("@._+-", *p)) return 0;
     return 1;
 }
 

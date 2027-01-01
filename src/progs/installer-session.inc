@@ -133,11 +133,7 @@ static int session_choices_io(struct json_object *state, struct choices *next)
     }
     const struct session_field size = { "winmaint_gib", offsetof(struct choices, winmaint_gib),
         .min = winmaint_min_gib, .max = winmaint_max_gib, .fallback = winmaint_default_gib, .optional = 1 };
-    return session_fields_io(state, &size, 1, &c, next);
-}
-
-static int session_lists_io(struct json_object *state, struct choices *next)
-{
+    if (session_fields_io(state, &size, 1, &c, next) < 0) return -1;
     for (size_t k = 0; k < sizeof session_lists / sizeof *session_lists; k++) {
         const struct session_list *list = &session_lists[k];
         if (!next) {
@@ -161,6 +157,19 @@ static int session_lists_io(struct json_object *state, struct choices *next)
             on[idx] = 1;
         }
     }
+    struct json_object *extras = next ? jobj_get(state, "extra_disks") : json_object_new_array();
+    if (next && !extras) return 0; /* older sessions may omit extra disks */
+    if (!json_object_is_type(extras, json_type_array) || (next && jobj_arr_len(extras) > MAX_DISKS)) return -1;
+    if (!next) json_object_object_add(state, "extra_disks", extras);
+    int n = next ? jobj_arr_len(extras) : c.nextra;
+    for (int i = 0; i < n; i++) {
+        struct json_object *item = next ? json_object_array_get_idx(extras, (size_t)i) : json_object_new_object();
+        if (!json_object_is_type(item, json_type_object) ||
+            session_fields_io(item, extra_fields, sizeof extra_fields / sizeof *extra_fields,
+                              next ? NULL : &c.extra[i], next ? &next->extra[i] : NULL) < 0) return -1;
+        if (!next) json_object_array_add(extras, item);
+    }
+    if (next) next->nextra = n;
     return 0;
 }
 
@@ -171,16 +180,8 @@ static int session_fd(const char *action)
     json_object_object_add(state, "action", json_object_new_string(action));
     json_object_object_add(state, "ui_lang", json_object_new_int(ui_lang));
     json_object_object_add(state, "recovered", json_object_new_boolean(recovered_installation));
-    session_choices_io(state, NULL);
-    session_lists_io(state, NULL);
-    struct json_object *extras = json_object_new_array();
-    for (int i = 0; i < c.nextra; i++) {
-        struct json_object *item = json_object_new_object();
-        session_fields_io(item, extra_fields, sizeof extra_fields / sizeof *extra_fields, &c.extra[i], NULL);
-        json_object_array_add(extras, item);
-    }
-    json_object_object_add(state, "extra_disks", extras);
-    const char *text = json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN);
+    const char *text = session_choices_io(state, NULL) == 0 ?
+        json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN) : NULL;
     size_t size = text ? strlen(text) : 0;
     /* Keep CLOEXEC until the immediate exec boundary; the next frontend
      * restores it before starting any helper. */
@@ -214,17 +215,7 @@ static int restore_session(int fd, char *action, size_t action_size)
     struct choices next = {0};
     /* Decode into a separate value. An incompatible catalog or malformed
      * field must never leave partial choices (especially secrets) in c. */
-    ok = session_choices_io(state, &next) == 0 && session_lists_io(state, &next) == 0;
-    struct json_object *extras = jobj_get(state, "extra_disks");
-    if (extras) {
-        if (!json_object_is_type(extras, json_type_array) || jobj_arr_len(extras) > MAX_DISKS) ok = 0;
-        for (int i = 0; ok && i < jobj_arr_len(extras); i++) {
-            struct json_object *it = json_object_array_get_idx(extras, (size_t)i);
-            if (!json_object_is_type(it, json_type_object)) { ok = 0; break; }
-            struct extra_disk *ex = &next.extra[next.nextra++];
-            ok = session_fields_io(it, extra_fields, sizeof extra_fields / sizeof *extra_fields, NULL, ex) == 0;
-        }
-    }
+    ok = session_choices_io(state, &next) == 0;
     int next_recovered = json_object_is_type(jobj_get(state, "recovered"), json_type_boolean) ?
                          json_object_get_boolean(jobj_get(state, "recovered")) : 0;
     long long next_lang = jobj_int64(state, "ui_lang", 0);

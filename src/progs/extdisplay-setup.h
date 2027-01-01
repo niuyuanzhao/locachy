@@ -20,7 +20,6 @@
 #define EXTDISPLAY_SETUP_HOSTS EXTDISPLAY_BROKER_MAX_PEERS /* paired hosts' names kept */
 #define EXTDISPLAY_SETUP_PEER_ID (EXTDISPLAY_PAIR_ID_MAX + 1)
 #define EXTDISPLAY_SETUP_SESSION "session"
-#define EXTDISPLAY_SETUP_GRACE_SECONDS 10
 #define EXTDISPLAY_CHOOSE_SECONDS_DEFAULT 3
 #define EXTDISPLAY_CHOOSE_SECONDS_MAX 30
 
@@ -105,8 +104,7 @@ enum extdisplay_trust_state {
     TRUST_OPEN,     /* the code is shown until a host types it (code only) */
     TRUST_CONFIRM,  /* a host is named: the person accepts or refuses it */
     TRUST_SAVING,   /* accept sent: saved or failed is coming */
-    TRUST_REFUSING, /* pair decline sent: the window closes (code only) */
-    TRUST_STOPPING, /* pair cancel sent: the window closes (code only) */
+    TRUST_CLOSING,  /* pair decline or cancel sent: wait for the window to close */
 };
 enum extdisplay_trust_outcome { TRUST_NO_OUTCOME, TRUST_SAVED, TRUST_CLOSED, TRUST_FAILED, TRUST_DECLINED };
 struct extdisplay_trust {
@@ -192,13 +190,8 @@ void extdisplay_setup_init(struct extdisplay_setup *s, int fd);
  * REMEMBER_ACCEPT/DECLINE answer for trust.slot. Returns -1 if the command is
  * not allowed in this state or was not sent. */
 int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_command command, int selected);
-/* Index of the only candidate, or the only one with carrier, otherwise -1. */
-int extdisplay_setup_automatic(const struct extdisplay_setup *s);
 /* One message from the broker, if there is one (non-blocking). */
 enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s);
-/* The same for a line already received, with the descriptors it carried
- * (owned by the call: kept as the stream or closed). For tests. */
-enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *line, const int *fds, int nfds);
 /* Why something ended, untranslated (N_): kind 0 a cable attempt (with a
  * fallback), 1 a session, 2 a pairing window, 3 a view (NULL if unknown). */
 const char *extdisplay_setup_reason_text(const char *reason, int kind);
@@ -243,15 +236,6 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
  * unless a scan or cable attempt is already in progress. A pending LAN stop
  * must answer first. Only a final local refusal can resume on cable change. */
 void extdisplay_auto_wait(struct extdisplay_auto *a, struct extdisplay_setup *s, enum extdisplay_wait_action action);
-/* Pure lobby policy over held slots: a request, then a move to a better link
- * (the cable from nothing or from a network session, or the shown host's own new
- * connection on as good a link or a better one; for a view also its host when it
- * was cut off, which the cable of another waits for until grace_until), then the
- * default or sole host. An unpaired cable guest on an idle screen counts down so
- * it can be remembered. Pass -1 for no active slot; now is monotonic seconds. */
-struct extdisplay_choice extdisplay_auto_choice(const struct extdisplay_auto *a,
-                                               const struct extdisplay_candidate candidates[EXTDISPLAY_BROKER_SLOTS],
-                                               int active_slot, double now);
 /* Whether the frontend is on a screen now. Hosts that came meanwhile count
  * down from when it is back, so the person sees it. */
 void extdisplay_auto_shown(struct extdisplay_auto *a, struct extdisplay_setup *s, int shown, double now);
@@ -272,7 +256,6 @@ int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, 
 #else
 #define EXTDISPLAY_BROKER_PATH "/usr/local/lib/locachy/extdisplay-broker"
 #endif
-#define EXTDISPLAY_BROKER_FD 3
 pid_t extdisplay_setup_spawn_broker(const char *path, int *control);
 /* For after the caller has closed its control end (the broker then releases
  * and exits; an engine, once its stream has ended): waits a bounded time, then

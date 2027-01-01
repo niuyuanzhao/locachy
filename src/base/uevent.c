@@ -61,12 +61,6 @@ int open_uevent_socket(void)
     return open_uevent_socket_groups(1u);
 }
 
-static const char *next_field(const char *field, const char *end)
-{
-    const char *nul = memchr(field, '\0', (size_t)(end - field));
-    return nul ? nul + 1 : end;
-}
-
 int base_uevent_drain(int fd, base_uevent_visit visit, void *arg, int *overflow)
 {
     char buf[8192];
@@ -81,7 +75,7 @@ int base_uevent_drain(int fd, base_uevent_visit visit, void *arg, int *overflow)
         }
         if (n == 0) { errno = EPROTO; return -1; }
         if ((size_t)n > sizeof buf) { if (overflow) *overflow = 1; continue; }
-        const char *end = buf + n, *first = next_field(buf, end), *start = buf;
+        const char *end = buf + n, *nul = memchr(buf, '\0', (size_t)n), *first = nul ? nul + 1 : end, *start = buf;
         int udev = n >= 8 && !memcmp(buf, "libudev", 8);
         if (udev) {
             start = buf + 8;
@@ -100,7 +94,8 @@ int base_uevent_drain(int fd, base_uevent_visit visit, void *arg, int *overflow)
         const char *header = !udev && start != buf ? buf : NULL;
         if (!visit) continue;
         for (const char *p = start, *next; p < end; p = next) {
-            next = next_field(p, end);
+            const char *z = memchr(p, '\0', (size_t)(end - p));
+            next = z ? z + 1 : end;
             if (next == end && end[-1]) break;
             visit(header, udev, p, arg);
         }

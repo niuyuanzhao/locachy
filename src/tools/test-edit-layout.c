@@ -34,6 +34,9 @@ int main(void)
     assert(edit_layout_decode(&restored, "V(5000,0,1)", 3) == -1);
     assert(edit_layout_decode(&restored, "H(999999999999999999999,0,1)", 2) == -1);
     assert(edit_layout_decode(&restored, "H(0,0,1)", 2) == -1);
+    assert(edit_layout_decode(&restored, "H(05000,0,1)", 2) == -1);
+    assert(edit_layout_decode(&restored, "H(10000,0,1)", 2) == -1);
+    assert(edit_layout_decode(&restored, "1", 1) == -1);
     rect_is(&restored, 2, 51, 21, 50, 20);
     edit_layout_free(&restored);
     free(encoded);

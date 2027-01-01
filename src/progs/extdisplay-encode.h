@@ -48,8 +48,6 @@ void extdisplay_encode_fit(struct extdisplay_encode_cfg *cfg);
 /* The largest sides of which any two together fit: the full width there is, and
  * the height that the level has room for at it. */
 void extdisplay_encode_most(const struct extdisplay_encode_cfg *cfg, uint32_t *w, uint32_t *h);
-/* The bit rate for cfg's size, rate and codec: 4 to 200 Mb/s. */
-uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg);
 
 /* A picture, upright: XRGB8888 at px (stride_px pixels a row, and 16 bytes past
  * the last readable, as swscale wants), or one of a capture's buffers, whichever

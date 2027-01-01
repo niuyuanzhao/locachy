@@ -167,24 +167,19 @@ void jobs_log_path(int id, char *out, size_t size)
     snprintf(out, size, "%s/%d.log", JOBS_DIR, id);
 }
 
-static void base_program_name(const char *comm, char *out, size_t size)
-{
-    size_t len = strlen(comm);
-    if (len > 7 && strcmp(comm + len - 7, "-window") == 0) len -= 7;
-    if (len >= size) len = size - 1;
-    memcpy(out, comm, len);
-    out[len] = '\0';
-}
-
 int jobs_mine(struct jobs_row *rows, int max)
 {
     static struct jobs_row all[JOBS_ROWS_MAX];
     char why[256], raw[32] = "", me[32] = "", from[32];
     base_read_line("/proc/self/comm", raw, sizeof raw);
-    base_program_name(raw, me, sizeof me);
+    size_t rlen = strlen(raw);
+    if (rlen > 7 && !strcmp(raw + rlen - 7, "-window")) raw[rlen - 7] = '\0';
+    base_copy_z(me, sizeof me, raw);
     int n = jobs_list(all, JOBS_ROWS_MAX, why, sizeof why), k = 0;
     for (int i = 0; i < n && k < max; i++) {
-        base_program_name(all[i].from, from, sizeof from);
+        base_copy_z(from, sizeof from, all[i].from);
+        size_t flen = strlen(from);
+        if (flen > 7 && !strcmp(from + flen - 7, "-window")) from[flen - 7] = '\0';
         if (!me[0]) continue;
         int match = strcmp(from, me) == 0;
         if (!match && !jobs_ended(&all[i])) {
@@ -309,23 +304,18 @@ static const struct job_state {
     { "choices", N_("waiting for choices"), JOBS_STATE_TERMINAL | JOBS_STATE_CHOICES },
 };
 
-static const struct job_state *job_state_lookup(const char *state)
-{
-    for (size_t i = 0; state && i < sizeof job_states / sizeof job_states[0]; i++)
-        if (!strcmp(job_states[i].name, state)) return &job_states[i];
-    return NULL;
-}
-
 unsigned jobs_state_flags(const char *state)
 {
-    const struct job_state *s = job_state_lookup(state);
-    return s ? s->flags : 0;
+    for (size_t i = 0; state && i < sizeof job_states / sizeof job_states[0]; i++)
+        if (!strcmp(job_states[i].name, state)) return job_states[i].flags;
+    return 0;
 }
 
 const char *jobs_state_label(const char *state)
 {
-    const struct job_state *s = job_state_lookup(state);
-    return s ? _(s->label) : state;
+    for (size_t i = 0; state && i < sizeof job_states / sizeof job_states[0]; i++)
+        if (!strcmp(job_states[i].name, state)) return _(job_states[i].label);
+    return state;
 }
 
 int jobs_watch_step(struct jobs_watch *watch, double now, unsigned attach_policy, struct jobs_watch_event *event)

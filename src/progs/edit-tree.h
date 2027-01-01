@@ -46,13 +46,13 @@ int tree_rows(struct project *p, struct node **rows, int *depth, int max);
 /* Every file of p as the tree lists them (git's files; else the folders'
  * regular files without hidden ones, read as the user, not descending into
  * links to folders), as malloc'd absolute paths in tree order, at most max;
- * *truncated set when there were more; *skipped counts uninspectable entries.
+ * Paths form a NULL-terminated vector (free with g_strfreev). *truncated is
+ * set when there were more; *skipped counts uninspectable entries.
  * The count, or -1 with errno. This does not change the project tree. */
 int project_files(struct project *p, char ***paths, int max, int *truncated, int *skipped);
 /* The output of git ARGS (args[0] "git") run as the user in folder root:
  * malloc'd (*len bytes), or NULL when git failed or exited non-zero. The one
  * git runner of edit (the project listing and the checksum lookup). */
 char *project_git(const char *root, char *const args[], size_t *len);
-void project_files_free(char **paths, int n);
 
 #endif

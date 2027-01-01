@@ -27,16 +27,12 @@ int search_valid(const char *pattern, int mode);
 /* pattern in mode: 0, or -1 with the reason in s->error. */
 int search_compile(struct search *s, const char *pattern, int mode, int match_case);
 void search_free(struct search *s);
-/* The first match from at onwards (or the last one ending at or before at,
- * backwards) within [lo, hi): 1 with it in *start and *end, else 0. Lines
- * are matched one by one, as Kate does unless the pattern has a line break
- * (\n, or \x or \0 that may be one). */
-int search_find(struct search *s, struct buffer *b, size_t at, int backwards, size_t lo, size_t hi,
-                size_t *start, size_t *end);
-/* Forward matches with live captures; zero-width matches advance by a
- * character. Return the first nonzero callback result, or 0 on exhaustion.
- * The callback must not modify the buffer or run another search on s. */
-int search_each(struct search *s, struct buffer *b, size_t lo, size_t hi,
+/* Search matches: emit == NULL finds the first match from at (or last ending at
+ * or before at when backwards) within [lo, hi) and stores it in *start and *end if
+ * non-NULL; emit != NULL walks forward matches in [lo, hi) with live captures
+ * (zero-width matches advance by one char) and returns the first nonzero result. */
+int search_walk(struct search *s, struct buffer *b, size_t at, int backwards, size_t lo, size_t hi,
+                size_t *start, size_t *end,
                 int (*emit)(struct search *, size_t start, size_t end, void *), void *context);
 /* The text replacing the last match: replace with Kate's escapes in the
  * regular expression and escape sequence modes when it has a backslash

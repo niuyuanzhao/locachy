@@ -75,14 +75,6 @@ static const struct { const char *name; uint16_t bus; } input_buses[] = {
     { "i2c", BUS_I2C }, { "spi", BUS_SPI }, { "rmi", BUS_RMI }, { "bluetooth", BUS_BLUETOOTH },
 };
 
-static int parse_bus(const char *s, size_t len, uint16_t *out)
-{
-    for (size_t i = 0; i < sizeof input_buses / sizeof *input_buses; i++)
-        if (strlen(input_buses[i].name) == len && strncasecmp(s, input_buses[i].name, len) == 0)
-            return *out = input_buses[i].bus, 0;
-    return -1;
-}
-
 static int parse_hex16(const char *s, size_t len, uint16_t *out)
 {
     if (len == 0 || len > 4) return -1;
@@ -93,6 +85,19 @@ static int parse_hex16(const char *s, size_t len, uint16_t *out)
         v = (v << 4) | (unsigned)d;
     }
     *out = (uint16_t)v;
+    return 0;
+}
+
+static int input_match_id(const struct input_match_list *list, const struct input_id *id)
+{
+    if (!list || !id) return 0;
+    for (int i = 0; i < list->count; i++) {
+        if (list->rules[i].bustype == id->bustype &&
+            list->rules[i].vendor == id->vendor &&
+            list->rules[i].product == id->product) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -112,8 +117,12 @@ int input_match_parse(const char *spec, struct input_match_list *out)
         const char *c2 = c1 ? memchr(c1 + 1, ':', (size_t)(tok + len - (c1 + 1))) : NULL;
         const char *c3 = c2 ? memchr(c2 + 1, ':', (size_t)(tok + len - (c2 + 1))) : NULL;
         struct input_match_rule rule = { 0 };
-        if (!c1 || !c2 || c3 ||
-            parse_bus(tok, (size_t)(c1 - tok), &rule.bustype) < 0 ||
+        int bus_ok = 0;
+        for (size_t bi = 0; c1 && !bus_ok && bi < sizeof input_buses / sizeof *input_buses; bi++)
+            if (strlen(input_buses[bi].name) == (size_t)(c1 - tok) && strncasecmp(tok, input_buses[bi].name, (size_t)(c1 - tok)) == 0) {
+                rule.bustype = input_buses[bi].bus; bus_ok = 1;
+            }
+        if (!c1 || !c2 || c3 || !bus_ok ||
             parse_hex16(c1 + 1, (size_t)(c2 - (c1 + 1)), &rule.vendor) < 0 ||
             parse_hex16(c2 + 1, (size_t)(tok + len - (c2 + 1)), &rule.product) < 0) {
             say("input-match: ignoring malformed internal_input token \"%.*s\" "
@@ -131,19 +140,6 @@ int input_match_parse(const char *spec, struct input_match_list *out)
         out->rules[out->count++] = rule;
     }
     return out->count;
-}
-
-int input_match_id(const struct input_match_list *list, const struct input_id *id)
-{
-    if (!list || !id) return 0;
-    for (int i = 0; i < list->count; i++) {
-        if (list->rules[i].bustype == id->bustype &&
-            list->rules[i].vendor == id->vendor &&
-            list->rules[i].product == id->product) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 int input_match_fd(const struct input_match_list *list, int fd)

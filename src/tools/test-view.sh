@@ -36,7 +36,7 @@ $GCC $(pkg-config --cflags $VIEW_PKGS) -o "$b/view-render" progs/view-render.c p
 sh tools/make-view-samples.sh "$b/samples" >/dev/null
 # The PDF fixtures of test-view-pdf (forms, an encrypted copy, a signature
 # placeholder) and, with OpenSSL, the generated CMS-signed copy.
-gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$src/base/include" progs/view-pdf.c tools/test-view-pdf.c \
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$src/base/include" tools/test-view-pdf.c \
     $BASE_TEST_LINK -lmupdf -o "$b/test-view-pdf"
 mkdir -p "$b/pdf"
 "$b/test-view-pdf" fixture "$b/pdf"

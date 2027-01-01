@@ -29,6 +29,7 @@ static uint32_t vpp_gen_seq;
 #endif
 struct extdisplay_decoder {
     AVCodecContext *context;
+    AVPacket *packet;
     AVFrame *frame, *ready, *sw_frame;
     struct SwsContext *scale;
     uint32_t width, height;
@@ -40,10 +41,7 @@ struct extdisplay_decoder {
      * the driver advertises (extdisplay_vpp_import_type). Keeping the PRIME fd
      * open preserves the BO for re-export (e.g. VT/lease restore) after
      * gbm_bo_destroy(). */
-    int vpp_prime_fd[EXTDISPLAY_DMABUF_SLOTS];
-    uint32_t vpp_pitch[EXTDISPLAY_DMABUF_SLOTS];
-    uint32_t vpp_offset[EXTDISPLAY_DMABUF_SLOTS];
-    uint64_t vpp_modifier[EXTDISPLAY_DMABUF_SLOTS];
+    struct vpp_prime { int fd; uint32_t pitch, offset; uint64_t modifier; } prime[EXTDISPLAY_DMABUF_SLOTS];
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
     uint32_t vpp_gen; /* zero until every slot and its context are initialized */
@@ -145,16 +143,6 @@ static int render_frame(struct extdisplay_decoder *d, const AVFrame *f, uint32_t
     for (size_t i = 0, end = (size_t)d->width * d->height; i < end; i++) dst[i] &= 0x00ffffff;
     return 0;
 }
-#ifdef EXTDISPLAY_DECODE_TEST
-/* Test hook only (tools/test-extdisplay-dmabuf.c): convert real AVFrames. */
-int extdisplay_render_frame_for_test(const AVFrame *f, uint32_t *dst)
-{
-    struct extdisplay_decoder d = { .width = (uint32_t)f->width, .height = (uint32_t)f->height };
-    int r = render_frame(&d, f, dst);
-    sws_free_context(&d.scale);
-    return r;
-}
-#endif
 int extdisplay_decoder_available(enum extdisplay_codec codec) { return codec_for(codec) != NULL; }
 void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *d) { if (d) d->dmabuf_off = 1; }
 #ifdef CONFIG_EXTDISPLAY_VAAPI
@@ -174,6 +162,7 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
     av_frame_free(&d->sw_frame);
     av_frame_free(&d->ready);
     av_frame_free(&d->frame);
+    av_packet_free(&d->packet);
     avcodec_free_context(&d->context);
     free(d);
 }
@@ -186,7 +175,7 @@ struct extdisplay_decoder *extdisplay_decoder_open(enum extdisplay_codec codec, 
 #ifdef CONFIG_EXTDISPLAY_VAAPI
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
         d->vpp_surf[i] = VA_INVALID_ID;
-        d->vpp_prime_fd[i] = -1;
+        d->prime[i].fd = -1;
     }
     d->vpp_cfg = VA_INVALID_ID;
     d->vpp_ctx = VA_INVALID_ID;
@@ -217,15 +206,14 @@ fail:
 int extdisplay_decoder_step(struct extdisplay_decoder *d, const void *data, size_t n)
 {
     if (!d || extdisplay_annex_b(data, n) < 0) return -1;
-    AVPacket *packet = av_packet_alloc();
-    if (!packet) return -1;
+    if (!d->packet && !(d->packet = av_packet_alloc())) return -1;
     /* av_new_packet supplies the padding required by FFmpeg's bit reader. */
-    int r = av_new_packet(packet, (int)n);
+    int r = av_new_packet(d->packet, (int)n);
     if (r >= 0) {
-        memcpy(packet->data, data, n);
-        r = avcodec_send_packet(d->context, packet);
+        memcpy(d->packet->data, data, n);
+        r = avcodec_send_packet(d->context, d->packet);
     }
-    av_packet_free(&packet);
+    av_packet_unref(d->packet);
     if (r < 0) return -1;
     int got = 0;
     while ((r = avcodec_receive_frame(d->context, d->frame)) >= 0) {
@@ -254,32 +242,27 @@ static void destroy_vpp_resources(struct extdisplay_decoder *d)
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
         if (va_disp && d->vpp_surf[i] != VA_INVALID_ID) vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
         d->vpp_surf[i] = VA_INVALID_ID;
-        if (d->vpp_prime_fd[i] >= 0) close(d->vpp_prime_fd[i]);
-        d->vpp_prime_fd[i] = -1;
-        d->vpp_pitch[i] = d->vpp_offset[i] = 0;
-        d->vpp_modifier[i] = 0;
+        if (d->prime[i].fd >= 0) close(d->prime[i].fd);
+        d->prime[i] = (struct vpp_prime){ .fd = -1 };
     }
     d->vpp_gen = 0;
     d->vpp_cs_mask = 0;
 }
 
-/* The memory type a linear one-plane DRM PRIME buffer is imported as, for a VPP
- * target, from the VASurfaceAttribMemoryType bits the driver advertises for the
- * VPP config (vaQuerySurfaceAttributes, libva va.h): DRM_PRIME_2, with a
- * VADRMPRIMESurfaceDescriptor; else the old DRM_PRIME, with a
- * VASurfaceAttribExternalBuffers ("only single objects with restricted memory
- * layout", va_drmcommon.h); else 0: no import, the driver's own surfaces are
- * exported instead. Each type has its own descriptor, and a driver reads the
- * descriptor as the type it knows (intel-vaapi-driver i965_CreateSurfaces2 takes
- * KERNEL_DRM and DRM_PRIME with VASurfaceAttribExternalBuffers only, and its
- * i965_QuerySurfaceAttributes advertises VA | KERNEL_DRM | DRM_PRIME), so a type
- * the driver did not advertise is never passed. This choice is unit-tested; the
- * import itself runs only on a GPU whose driver takes it. */
+#if defined(CONFIG_EXTDISPLAY_GBM) || defined(EXTDISPLAY_DECODE_TEST)
+/* vaQuerySurfaceAttributes advertises import types for this VPP config (va.h).
+ * Prefer PRIME_2's VADRMPRIMESurfaceDescriptor, then DRM_PRIME's restricted
+ * single-object VASurfaceAttribExternalBuffers (va_drmcommon.h), otherwise
+ * allocate and export native VA surfaces. */
+#ifndef EXTDISPLAY_DECODE_TEST
+static
+#endif
 uint32_t extdisplay_vpp_import_type(uint32_t memory_types)
 {
     return (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 :
            (memory_types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME : 0;
 }
+#endif
 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
 {
@@ -320,7 +303,7 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
                 struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
                                                   GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
                 if (!bo) break;
-                int prime_fd = d->vpp_prime_fd[i] = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
+                int prime_fd = d->prime[i].fd = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
                 uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
                 uint64_t mod = gbm_bo_get_modifier(bo);
                 gbm_bo_destroy(bo);
@@ -329,12 +312,9 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
                 off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
                 uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
                 uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
-                /* The old descriptor's one plane starts the buffer: i965_suface_external_memory
-                 * derives it from pitches[0] and data_size and never reads offsets[0]. */
+                /* The legacy PRIME descriptor can only import a plane starting at offset zero. */
                 if (size > UINT32_MAX || (import == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME && offset)) break;
-                d->vpp_pitch[i] = pitch;
-                d->vpp_offset[i] = offset;
-                d->vpp_modifier[i] = mod;
+                d->prime[i] = (struct vpp_prime){ prime_fd, pitch, offset, mod };
                 VADRMPRIMESurfaceDescriptor prime_2 = {
                     .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
                     .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
@@ -397,7 +377,6 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
             .output_color_standards = out_cs,
             .num_output_color_standards = VAProcColorStandardCount,
         };
-        d->vpp_cs_mask = 0;
         if (vaQueryVideoProcPipelineCaps(va_disp, d->vpp_ctx, NULL, 0, &caps) == VA_STATUS_SUCCESS &&
             caps.input_color_standards) {
             for (unsigned i = 0; i < caps.num_input_color_standards; i++) {
@@ -463,21 +442,24 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
     return 1;
 disable_dmabuf:
     /* A submitted or exported slot may still be in use; destroy at close. */
-    d->dmabuf_off = 1;
+    extdisplay_decoder_disable_dmabuf(d);
     return 0;
 }
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
 {
     if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_disp || !d->vpp_gen) return 0;
+    *info = (struct extdisplay_dmabuf){ .slot = slot, .generation = d->vpp_gen };
+    if (!fds) return 1;
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
-    if (d->vpp_prime_fd[slot] >= 0) {
-        int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
+    const struct vpp_prime *bo = &d->prime[slot];
+    if (bo->fd >= 0) {
+        int dup_fd = fcntl(bo->fd, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) goto disable_dmabuf;
         *info = (struct extdisplay_dmabuf){
             .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .num_objects = 1,
             .slot = slot, .generation = d->vpp_gen,
-            .pitches = { d->vpp_pitch[slot] }, .offsets = { d->vpp_offset[slot] },
-            .modifiers = { d->vpp_modifier[slot] },
+            .pitches = { bo->pitch }, .offsets = { bo->offset },
+            .modifiers = { bo->modifier },
         };
         fds[0] = dup_fd;
         return 1;
@@ -515,15 +497,13 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
     }
     return 1;
 disable_dmabuf:
-    d->dmabuf_off = 1;
-    return 0;
+    extdisplay_decoder_disable_dmabuf(d);
+    return -1;
 }
-uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { return d && !d->dmabuf_off ? d->vpp_gen : 0; }
 #else
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot) { (void)d; (void)slot; return 0; }
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
 { (void)d; (void)slot; (void)fds; (void)info; return 0; }
-uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { (void)d; return 0; }
 #endif
 int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
 {

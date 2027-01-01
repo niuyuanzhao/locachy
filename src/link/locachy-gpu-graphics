@@ -12,7 +12,7 @@ sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/l
 import locachy_jobs  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
-FIRMWARE_CLASS = Path("/sys/class/firmware-attributes")
+FIRMWARE_CLASS = lsys.FIRMWARE_ATTRIBUTES
 GPU_ROUTE = "/usr/local/lib/locachy/gpu-route"
 FIRMWARE_LOCK = Path("/run/locachy/firmware.lock")
 
@@ -30,11 +30,11 @@ class Graphics:
     @property
     def attrs(self):
         try:
-            drivers = sorted(self.firmware_class.iterdir())
+            directories = lsys.firmware_attribute_dirs(self.firmware_class)
         except OSError:
             return None
-        return next((attrs for drv in drivers if (attrs := drv / "attributes").is_dir()
-                     and any((attrs / attr).is_dir() for attr, _, _ in CONTROLS.values())), None)
+        return next((attrs for attrs in directories
+                     if any((attrs / attr).is_dir() for attr, _values, _job in CONTROLS.values())), None)
 
     def attribute(self, name, *, pending=False):
         attrs_dir = self.attrs

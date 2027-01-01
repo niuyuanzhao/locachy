@@ -25,6 +25,29 @@ spec.loader.exec_module(u)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
+class ModuleDefinitions(unittest.TestCase):
+    def test_arch_filter_and_missing_file_policy(self):
+        with tempfile.TemporaryDirectory(prefix="modules-", dir=SCRATCH) as tmp:
+            path = Path(tmp, "link/modules.json")
+            with self.assertRaises(FileNotFoundError):
+                u.module_definitions(tmp, "aarch64")
+            self.assertEqual(u.module_definitions(tmp, "aarch64", missing_ok=True), {})
+            path.parent.mkdir()
+            modules = {"common": {"packages": ["app"]}, "optional": {"arch": ["x86_64"]}}
+            path.write_text(json.dumps(modules), encoding="utf-8")
+            self.assertEqual(u.module_definitions(tmp, "aarch64"), {"common": modules["common"]})
+            self.assertEqual(u.module_definitions(tmp, "x86_64"), modules)
+            for text in ("{", 'null', '{"optional": []}', '{"optional": {"arch": null}}'):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "modules.json"):
+                        u.module_definitions(tmp, "x86_64", missing_ok=True)
+            path.unlink()
+            path.mkdir()
+            with self.assertRaises(IsADirectoryError):
+                u.module_definitions(tmp, "x86_64", missing_ok=True)
+
+
 class StableUpstream(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="upstream-", dir=SCRATCH)

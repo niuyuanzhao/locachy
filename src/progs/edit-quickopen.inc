@@ -163,7 +163,7 @@ static int qo_build(void)
         for (int k = 0; k < opened && !open; k++) open = strcmp(qo.e[k].path, files[i]) == 0;
         if (!open) qo_add(NULL, files[i]);
     }
-    if (nf > 0) project_files_free(files, nf);
+    g_strfreev(files);
     if (nf < 0) {
         char note[128];
         snprintf(note, sizeof note, _("Quick Open: could not list the project's files: %s"), strerror(errno));
@@ -292,11 +292,10 @@ static int qo_event(const struct ui_input *in, int item, void *arg)
 {
     (void)item;
     const struct ui_pick *p = arg;
-    if (quit_requested) return UI_FORM_QUIT;
     if (in->key == 27) return -1;
     if (in->pointer.event) {
         const struct pointer_event *e = in->pointer.event;
-        if (p->query->dragging && field_step(p->query, in)) return 1;
+        if (p->query->dragging && field_step(p->query, in, NULL)) return 1;
         struct ui_rect b = p->bounds;
         return e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
             (e->col < b.col || e->col >= b.col + b.cols || e->row < b.row || e->row >= b.row + b.rows) ? -1 : 0;
@@ -311,7 +310,7 @@ static int qo_event(const struct ui_input *in, int item, void *arg)
         return taken ? 1 : in->key == '\n' && !qo.nshown ? -1 : 0;
     }
     case K_BOL: case K_EOL:
-        field_step(p->query, in);
+        field_step(p->query, in, NULL);
         return 1;
     default: return 0;
     }
@@ -336,11 +335,11 @@ static void quick_open(void)
         .initial = total_views > 1 && qo.nshown > 1, .query = &field, .draw_row = qo_draw_row,
         .wheel_rows = WHEEL_LINES, .single_click = 1, .compact_overlay = 1,
         .on_event = qo_event, .arg = &picker,
-        .modal = { .wait = edit_modal_wait, .underlay = qo_underlay },
+        .modal = edit_modal(qo_underlay),
     };
     int open_idx = -1;
     ime_set_focus(1);
-    edit_pick_run(&picker, &open_idx);
+    if (ui_pick_run(&picker, &open_idx) != 1) open_idx = -1;
     /* slotReturnPressed: the document shown, or the file opened, in the active
      * view; then the line and column after the text's ":". */
     if (open_idx >= 0 && open_idx < qo.nshown) {

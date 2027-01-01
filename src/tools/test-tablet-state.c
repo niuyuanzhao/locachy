@@ -256,12 +256,27 @@ void test_input_suppress_set(const struct input_match_list *list)
     else memset(&test_suppressed, 0, sizeof test_suppressed);
 }
 
+#define base_input_bit test_input_bit_impl
+#define base_evdev_sync_released test_evdev_sync_released_impl
+#define input_match_parse test_input_match_parse
+#define input_match_fd test_input_match_fd_impl
+#define input_suppress_set test_input_suppress_set_impl
+#define input_suppressed_fd test_input_suppressed_fd_impl
+#define base_input_event_each test_input_event_each_impl
+#define ioctl fixture_ioctl
+#include "../base/input-match.c"
+#undef ioctl
+#undef base_input_event_each
+#undef input_suppressed_fd
+#undef input_suppress_set
+#undef input_match_fd
+#undef input_match_parse
+#undef base_evdev_sync_released
+#undef base_input_bit
+
 int test_input_match_fd(const struct input_match_list *list, int fd)
 {
-    if (!list || list->count == 0 || fd < 0 || fd >= (int)(sizeof fd_owner / sizeof *fd_owner)) return 0;
-    int idx = fd_owner[fd] - 1;
-    if (idx < 0 || idx >= MOCK_NDEV || !devs[idx].present) return 0;
-    return input_match_id(list, &devs[idx].id);
+    return test_input_match_fd_impl(list, fd);
 }
 
 int test_input_suppressed_fd(int fd)
@@ -608,7 +623,7 @@ static void test_control_dispatch_and_lid_ignore(void)
 
     /* K_ACT_TABLET toggles it back off on direct display. */
     display_front = NULL;
-    keyboard_action(K_ACT_TABLET);
+    key_action_from(K_ACT_TABLET, 0);
     assert(tablet.active == 0);
 
     puts("PASS control dispatch (direct + seat), K_ACT_TABLET, TABLET_STATE writes, and lid ignore/resume");

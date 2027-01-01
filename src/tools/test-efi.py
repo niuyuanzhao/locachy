@@ -232,7 +232,7 @@ class Registration(unittest.TestCase):
         prev.unlink()
         prev.mkdir()  # the exact path exists but cannot be unlinked
         with self.assertRaises(IsADirectoryError):
-            efi.drop_previous(self.esp)
+            efi.remove_entry(previous_esp=self.esp)
         self.assertFalse(any(c[0] == "efibootmgr" for c in self.calls))
         self.assertEqual(self.image.read_bytes(), b"MZ\x00test")
 
@@ -247,7 +247,7 @@ class Registration(unittest.TestCase):
                         raise RuntimeError("firmware refused deletion")
                     return self.command(args)
                 with mock.patch.object(efi, "command", refused), contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(efi.drop_previous(self.esp), 0)
+                    self.assertEqual(efi.remove_entry(previous_esp=self.esp), 0)
                 self.assertFalse(prev.exists())
                 self.assertIn("Boot0004", "".join(self.records))
                 self.assertIn("sudo efibootmgr --bootnum 0004 --delete-bootnum", err.getvalue())
@@ -260,7 +260,7 @@ class Registration(unittest.TestCase):
                 return ""
             return self.command(args)
         with mock.patch.object(efi, "command", ignored), contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(efi.drop_previous(self.esp), 0)
+            self.assertEqual(efi.remove_entry(previous_esp=self.esp), 0)
         self.assertNotIn("Boot0004", "".join(self.records))
         self.assertIn("sudo efibootmgr --delete-bootnext: BootNext still references Boot0004", err.getvalue())
         self.assertIn("sudo efibootmgr --bootorder 0003: BootOrder still references Boot0004", err.getvalue())
@@ -272,7 +272,7 @@ class Registration(unittest.TestCase):
         self.records[1] = self.records[1].replace(f"GPT,{GUID}", "MBR,0xabcde123")
         original = self.text()
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(efi.drop_previous(self.esp), 0)
+            self.assertEqual(efi.remove_entry(previous_esp=self.esp), 0)
         self.assertFalse(prev.exists())
         self.assertEqual(self.text(), original)
         self.assertEqual(self.mutations(), [])
@@ -284,7 +284,7 @@ class Registration(unittest.TestCase):
     def test_drop_previous_can_prepare_recovery_without_current_image(self):
         prev = self.seed_previous()
         self.image.unlink()
-        self.assertEqual(efi.drop_previous(self.esp), 0)
+        self.assertEqual(efi.remove_entry(previous_esp=self.esp), 0)
         self.assertFalse(prev.exists())
 
     def test_wrong_loader_or_partition_is_not_reused(self):

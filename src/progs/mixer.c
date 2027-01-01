@@ -235,7 +235,6 @@ static void draw_header_cb(struct ui_rect area, void *arg)
 {
     (void)arg;
     char line[384];
-    screen_fill(area.col, area.row, area.cols, 1, BAR_BG);
     if (!au.connected) {
         if (au.conn_err[0]) snprintf(line, sizeof line, _(" Audio service unavailable (%s) — press r to reconnect"), au.conn_err);
         else snprintf(line, sizeof line, "%s", _(" Audio service unavailable — press r to reconnect"));
@@ -254,7 +253,7 @@ static void draw_header_cb(struct ui_rect area, void *arg)
         }
         snprintf(line, sizeof line, _(" Default out: %s%s   Default in: %s%s"), labels[0], volumes[0], labels[1], volumes[1]);
     }
-    ui_put_fit(area.col, area.row, line, area.cols, 0, au.connected ? ACCENT_TEXT : ERROR, BAR_BG);
+    ui_app_draw_header(area, &(struct ui_app_header_line){ line, au.connected ? ACCENT_TEXT : ERROR, BAR_BG, 0, 0, 1 }, 1);
     if (area.rows <= 1) return;
     int r1 = area.row + 1;
     screen_fill(area.col, r1, area.cols, 1, BG);
@@ -400,8 +399,8 @@ static void sync_app(struct ui_app *app, void *arg)
         ui_notice_set(&notice, THEME_SUCCESS, _("Listening to %s  [%s]  (press t or Esc to stop)"), n ? n->label : _("microphone"), meter);
     }
 
-    app->tab_sel = cur_tab; app->list_count = tab_count;
-    app->list_sel = list->row; app->list_top = list->top;
+    app->tab_sel = cur_tab;
+    ui_app_set_list(app, tab_count, list->row, list->top);
     app->empty_msg = au.connected ? _(tab->empty) : _("Audio service is not connected. Press r to reconnect.");
     app->empty_role = au.connected ? THEME_DIM : THEME_ERROR;
     int fd = audio_poll_fd(&au);
@@ -458,13 +457,13 @@ static int mixer_on_input(struct ui_app *app, const struct ui_input *in, void *a
     if (in->key != K_POINTER || !in->pointer.event) return UI_APP_PASS;
     const struct pointer_event *e = in->pointer.event;
     enum ui_pointer_kind pk = in->pointer_kind;
-    if (pk == UI_POINTER_CANCEL || pk == UI_POINTER_RELEASE) {
-        if (drag_id) { drag_id = 0; return UI_APP_REDRAW; }
-        return UI_APP_PASS;
+    int released = pk == UI_POINTER_CANCEL || pk == UI_POINTER_RELEASE;
+    if (released || (pk == UI_POINTER_MOTION && !(e->buttons & 1))) {
+        int result = released && drag_id ? UI_APP_REDRAW : UI_APP_PASS;
+        drag_id = 0;
+        return result;
     }
-    if (pk == UI_POINTER_MOTION && drag_id) {
-        if (!(e->buttons & 1)) { drag_id = 0; return UI_APP_PASS; }
-    } else {
+    if (pk != UI_POINTER_MOTION || !drag_id) {
         if ((pk != UI_POINTER_CLICK && pk != UI_POINTER_DOUBLE && pk != UI_POINTER_PRESS) ||
             e->button != BTN_LEFT || tabs[cur_tab].columns == COL_PROFILE) return UI_APP_PASS;
         int hit = in->pointer.hit;

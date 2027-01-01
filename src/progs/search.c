@@ -374,8 +374,8 @@ static enum proto_line_kind search_parse_line(const char *line,
     size_t nlen = t3 ? (size_t)(t3 - (t2 + 1)) : strlen(t2 + 1);
     snprintf(hit_out->name, sizeof hit_out->name, "%.*s", (int)nlen, t2 + 1);
     if (!hit_out->name[0]) {
-        const char *slash = strrchr(hit_out->path, '/');
-        base_copy_z(hit_out->name, sizeof hit_out->name, slash && slash[1] ? slash + 1 : hit_out->path);
+        const char *leaf = base_path_name(hit_out->path);
+        base_copy_z(hit_out->name, sizeof hit_out->name, *leaf ? leaf : hit_out->path);
     }
     if (t3 && t3[1]) sanitize_display(t3 + 1, hit_out->snippet, sizeof hit_out->snippet);
     return PROTO_HIT;
@@ -939,19 +939,14 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
 {
     (void)app;
     struct search_state *st = arg;
-    int key = in->key, mods = in->mods, tab = st->tab, clear = 0;
+    int key = in->key, mods = in->mods, tab = st->tab, clear = 0, edited, activate = 0;
     if (key == K_POINTER) {
         const struct pointer_event *e = in->pointer.event;
         int hit = in->pointer.hit;
         if (!e) goto done;
-        if (hit == HIT_INPUT || st->q.dragging) {
-            int edited = query_edit_key(&st->q, *in);
-            if (edited == 2) schedule_query(st, QUERY_EDIT);
-            else if (edited) st->dirty = 1;
-            if (edited) goto done;
-        }
+        if ((hit == HIT_INPUT || st->q.dragging) && (edited = query_edit_key(&st->q, *in))) goto edit_result;
         if (in->pointer_kind == UI_POINTER_SCROLL) {
-            if (st->list.count && ui_list_step(&st->list, in)) st->dirty = 1;
+            if (st->list.count) goto navigate;
             goto done;
         }
         if (e->button != BTN_LEFT || (in->pointer_kind != UI_POINTER_PRESS &&
@@ -961,10 +956,7 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
              e->row < st->card.row || e->row >= st->card.row + st->card.rows)) st->quit = 1;
         else if (hit == HIT_CLEAR) clear = 1;
         else if (hit >= HIT_TAB_BASE && hit < HIT_TAB_BASE + TAB_COUNT) tab = hit - HIT_TAB_BASE;
-        else if (ui_list_step(&st->list, in)) {
-            st->dirty = 1;
-            if (e->clicks >= 2) open_result(st, 0);
-        }
+        else { activate = e->clicks >= 2; goto navigate; }
         goto done;
     }
     if (key == K_SHOWN || key == K_REPAINT) { st->dirty = 1; goto done; }
@@ -1005,13 +997,20 @@ static int search_input(struct ui_app *app, const struct ui_input *in, void *arg
     }
     if (act == ACT_OPEN) { open_result(st, 1); goto done; }
     if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
-        if (st->list.count && ui_list_step(&st->list, in)) st->dirty = 1;
+        if (st->list.count) goto navigate;
         goto done;
     }
     if (key == '\n' && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) { open_result(st, 0); goto done; }
-    int edited = query_edit_key(&st->q, *in);
+    edited = query_edit_key(&st->q, *in);
+edit_result:
     if (edited == 2) schedule_query(st, QUERY_EDIT);
     else if (edited) st->dirty = 1;
+    goto done;
+navigate:
+    if (ui_list_step(&st->list, in)) {
+        st->dirty = 1;
+        if (activate) open_result(st, 0);
+    }
 done:
     if (clear) {
         if (st->q.text[0]) { ui_edit_reset(&st->q, ""); schedule_query(st, QUERY_NOW); }

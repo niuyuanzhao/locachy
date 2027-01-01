@@ -4,7 +4,7 @@
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import errno
-from functools import partial
+from functools import cache, partial
 import gettext
 import hmac
 import ipaddress
@@ -27,6 +27,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import locachy_config as cfg
+import locachy_network as lnet
 import locachy_sys as lsys
 
 CLIENT = "/usr/local/lib/locachy/tailnet-ssh-client"
@@ -57,13 +58,9 @@ TABLE = "locachy-tailnet-ssh"
 FILTER_TABLE = "locachy-filter"
 DEVICE = "tailscale0"
 PORT = 22
-# Tailscale assigns node addresses only from these ranges (CGNAT IPv4 and its
-# IPv6 ULA prefix); any other address is not a tailnet device.
-TAILNET_RANGES = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "fd7a:115c:a1e0::/48")))
 # linux/rtnetlink.h: RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR.
 ADDR_EVENTS = 0x1 | 0x10 | 0x100
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*[$]?$")
-IFNAME_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,15}$")
 KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-sha2-")
 KEY_TYPE_RE = re.compile(r"^[a-z0-9@._-]+$")
 KEY_BODY_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
@@ -162,7 +159,7 @@ def _key_identity(line):
     return key_type, key_body
 
 
-def _parse_pubkey_line(line, allow_tab=False):
+def _parse_pubkey_line(line, allow_tab=False, *, seen=None):
     for ch in line:
         code = ord(ch)
         if code == 0x7f or (code < 0x20 and not (allow_tab and ch == "\t")):
@@ -172,11 +169,15 @@ def _parse_pubkey_line(line, allow_tab=False):
         raise ValueError("empty SSH public key")
     if (ident := _key_identity(stripped)) is None:
         raise ValueError("unsupported or malformed SSH public key")
-    key_type, key_body = ident
+    if seen is not None and ident in seen:
+        return None
+    fingerprint = _fingerprint_pubkey(stripped)
+    if seen is not None:
+        seen.add(ident)
     tokens = stripped.split(None, 2)
     comment = tokens[2].replace("\t", " ") if len(tokens) > 2 else ""
-    return {"line": " ".join((*ident, comment)).rstrip(), "type": key_type, "body": key_body,
-            "fingerprint": _fingerprint_pubkey(stripped), "comment": comment}
+    return {"line": " ".join((*ident, comment)).rstrip(), "type": ident[0], "body": ident[1],
+            "fingerprint": fingerprint, "comment": comment}
 
 
 def _edit_user_keys(user, edit):
@@ -193,10 +194,11 @@ def _edit_user_keys(user, edit):
     return changed
 
 
-def _iter_pubkeys(raw):
+def _iter_pubkeys(raw, seen=None):
     for line in _key_lines(raw):
         try:
-            yield _parse_pubkey_line(line, allow_tab=True)
+            if parsed := _parse_pubkey_line(line, allow_tab=True, seen=seen):
+                yield parsed
         except (ValueError, subprocess.SubprocessError):
             continue
 
@@ -231,24 +233,16 @@ def keys_add(user, raw_input):
     return parsed["fingerprint"]
 
 
-def _read_key_file(file_path, *, dir_fd=None, allowed_uids=None):
-    fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"SSH public key path is not a regular file: {file_path}")
-        if allowed_uids is not None and (info.st_uid not in allowed_uids or info.st_mode & 0o002):
-            raise ValueError(f"unsafe ownership or mode: {file_path}")
-        if info.st_size > PENDING_MAX_BYTES or len(data := stream.read(PENDING_MAX_BYTES + 1)) > PENDING_MAX_BYTES:
-            raise ValueError("SSH public key file is too large")
-    return data
-
-
 def keys_add_file(user, file_path):
     _require_user(user)
     if not file_path:
         raise ValueError("empty SSH public key file path")
-    data = _read_key_file(file_path)
+    try:
+        data = cfg.read_record_bytes(file_path, policy=cfg.RecordPolicy(PENDING_MAX_BYTES, single_link=False))
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise ValueError(f"SSH public key path is not a regular file: {file_path}") from exc
+        raise
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -286,27 +280,19 @@ def keys_pending(user):
     home = Path(os.path.normpath(pw.pw_dir))
     allowed_uids = {pw.pw_uid, 0}
     try:
-        with ExitStack() as stack:
-            home_fd = lsys.open_dir_nofollow(home)
-            stack.callback(os.close, home_fd)
-            ssh_fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
-            stack.callback(os.close, ssh_fd)
+        with (lsys.owned_fd(lsys.open_dir_nofollow(home)) as home_fd,
+              lsys.owned_fd(os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)) as ssh_fd):
             for info in map(os.fstat, (home_fd, ssh_fd)):
                 if info.st_uid not in allowed_uids or info.st_mode & 0o002:
                     return []
-            data = _read_key_file("authorized_keys", dir_fd=ssh_fd, allowed_uids=allowed_uids)
+            data = cfg.read_record_bytes("authorized_keys", dir_fd=ssh_fd, policy=cfg.RecordPolicy(
+                PENDING_MAX_BYTES, owners=frozenset(allowed_uids), forbidden_mode=0o002, single_link=False))
     except (OSError, ValueError):
         return []
-    raw = data.decode("utf-8", errors="replace")
     seen = set()
     with suppress(OSError, RuntimeError):
         seen.update((entry["type"], entry["body"]) for entry in keys_list(user))
-    pending = {}
-    for parsed in _iter_pubkeys(raw):
-        ident = parsed["type"], parsed["body"]
-        if ident not in seen:
-            pending.setdefault(ident, parsed)
-    return list(pending.values())
+    return list(_iter_pubkeys(data.decode("utf-8", errors="replace"), seen))
 
 
 def filter_set_rules(prefix, entries, skip):
@@ -318,7 +304,7 @@ def filter_set_rules(prefix, entries, skip):
     for ifname, addr, port in entries:
         if ifname in skip:
             continue
-        if IFNAME_RE.fullmatch(ifname) is None:
+        if lnet.IFNAME_RE.fullmatch(ifname) is None:
             raise ValueError(f"unsafe interface name: {ifname!r}")
         _check_port(port)
         by_ver[addr.version].append(f'"{ifname}" . {addr} . {port}')
@@ -412,6 +398,12 @@ def _read_http_request(conn, expected_path, deadline):
 TAILSCALE_CLI = "/usr/bin/tailscale"
 
 
+@cache
+def _tailnet_ranges():
+    # Only listener address selection and the device lookup need these ranges.
+    return tuple(ipaddress.ip_network(lnet.shared(f"LOCACHY_TAILNET_V{family}")) for family in (4, 6))
+
+
 def tailnet_identity(peer_ip):
     """Tailscale's own record of the device at peer_ip: (host, login), or ("", "").
 
@@ -424,7 +416,7 @@ def tailnet_identity(peer_ip):
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return "", ""
-    if not any(ip in net for net in TAILNET_RANGES) or not os.access(TAILSCALE_CLI, os.X_OK):
+    if not os.access(TAILSCALE_CLI, os.X_OK) or not any(ip in net for net in _tailnet_ranges()):
         return "", ""
     try:
         proc = lsys.capture_command([TAILSCALE_CLI, "whois", "--json", str(ip)], max_output=1024 * 1024,
@@ -645,7 +637,7 @@ def _pid_is_supervisor(pid):
     except OSError:
         return False
     args = [part.decode("utf-8", errors="replace") for part in cmdline.split(b"\0") if part]
-    return bool(args) and any(os.path.basename(arg) == os.path.basename(CLIENT) for arg in args) and "--serve" in args
+    return "--serve" in args and any(os.path.basename(arg) == os.path.basename(CLIENT) for arg in args)
 
 
 def signal_reload():
@@ -687,17 +679,15 @@ def interface_sysfs(enabled=True):
 
 
 def addresses(listen_mode="tailscale", *, sys_net=None):
-    from locachy_network import is_lan_interface, select_interface_addresses
-
     def accepts(entry):
         addr = entry.address
         if entry.ifname == DEVICE:
-            return any(addr in network for network in TAILNET_RANGES)
-        return (listen_mode == "lan" and is_lan_interface(entry)
+            return any(addr in network for network in _tailnet_ranges())
+        return (listen_mode == "lan" and lnet.is_lan_interface(entry)
                 and not (addr.is_loopback or addr.is_multicast or addr.is_link_local))
 
     prefix = () if listen_mode == "lan" else (DEVICE,)
-    result = {(e.ifname, e.address) for e in select_interface_addresses(
+    result = {(e.ifname, e.address) for e in lnet.select_interface_addresses(
         prefix=prefix, require_up=True, scopes=("global",), predicate=accepts, sys_net=sys_net)}
     return tuple(sorted(result, key=lambda item: (item[0], item[1].version, int(item[1]))))
 
@@ -715,7 +705,7 @@ def firewall_rules(bound=(), port=PORT):
     if bound:
         rules = []
         for ifname, addr in bound:
-            if IFNAME_RE.fullmatch(ifname) is None:
+            if lnet.IFNAME_RE.fullmatch(ifname) is None:
                 raise ValueError(f"unsafe interface name: {ifname!r}")
             family = "ip" if addr.version == 4 else "ip6"
             rules.append(f'  iifname != "{ifname}" {family} daddr {addr} tcp dport {port} drop\n')
@@ -827,7 +817,6 @@ def serve(*, enter_namespace=False):
         while not NS.exists() or not RESOLVER.is_file():
             time.sleep(1)
         os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", CLIENT, "--serve"))
-    from locachy_network import drain_fd
 
     net_id, resolv_id = lsys.file_identity(NS), lsys.file_identity(RESOLVER)
     if not net_id or net_id != lsys.file_identity("/proc/self/ns/net") or not resolv_id:
@@ -902,13 +891,12 @@ def serve(*, enter_namespace=False):
                                 pidfd = os.pidfd_open(server.pid)
                             else:
                                 CONFIG.unlink(missing_ok=True)
-                            sync_fw = False  # Replacing the listener already updated it.
-                        if sync_fw and active is not None:
-                            firewall(active[0], active[1])
+                        elif sync_fw:
+                            firewall(current_bound, port)
                         pending = sync_fw = False
                     ready = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]), [], [], 10)[0]
                     if wake_read in ready:
-                        drain_fd(wake_read)
+                        lnet.drain_fd(wake_read)
                         if stopping:
                             break
                         if reloading:

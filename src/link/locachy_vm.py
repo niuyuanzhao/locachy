@@ -197,22 +197,20 @@ def qmp_command(sock_path: PathLike, command: str, timeout: float = 5.0, *, expe
     deadline = time.monotonic() + timeout
     pending = bytearray()
 
-    def remaining():
+    def message(sock):
         if (left := deadline - time.monotonic()) <= 0:
             raise TimeoutError("QMP exchange timed out")
-        return left
-
-    def message(sock):
-        remaining()
         while (end := pending.find(b"\n")) < 0:
             if len(pending) == 65536:
                 raise RuntimeError("QMP message exceeds 64 KiB")
             if cancel_fd is not None or signal_fd is not None:
+                if (left := deadline - time.monotonic()) <= 0:
+                    raise TimeoutError("QMP exchange timed out")
                 poll = select.poll()
                 for fd in (sock, cancel_fd, signal_fd):
                     if fd is not None:
                         poll.register(fd, select.POLLIN)
-                for fd, _event in poll.poll(math.ceil(remaining() * 1000)):
+                for fd, _event in poll.poll(math.ceil(left * 1000)):
                     if fd == cancel_fd:
                         raise _StartupError(143, _("VM startup cancelled by stop"))
                     if fd == signal_fd:
@@ -220,7 +218,9 @@ def qmp_command(sock_path: PathLike, command: str, timeout: float = 5.0, *, expe
                             os.read(fd, 65536)
                         if checkpoint is not None:
                             checkpoint()
-            sock.settimeout(remaining())
+            if (left := deadline - time.monotonic()) <= 0:
+                raise TimeoutError("QMP exchange timed out")
+            sock.settimeout(left)
             chunk = sock.recv(min(4096, 65536 - len(pending)))
             if not chunk:
                 raise RuntimeError("QMP closed the connection")
@@ -231,11 +231,15 @@ def qmp_command(sock_path: PathLike, command: str, timeout: float = 5.0, *, expe
             raise RuntimeError("unexpected QMP message")
         return msg
 
-    with locachy_sys.connect_unix_socket(sock_path, timeout=remaining(), expected_uid=expected_uid) as sock:
+    if (left := deadline - time.monotonic()) <= 0:
+        raise TimeoutError("QMP exchange timed out")
+    with locachy_sys.connect_unix_socket(sock_path, timeout=left, expected_uid=expected_uid) as sock:
         if "QMP" not in message(sock):
             raise RuntimeError("unexpected QMP greeting")
         for request, failure in (("qmp_capabilities", "capabilities rejected"), (command, f"{command} failed")):
-            sock.settimeout(remaining())
+            if (left := deadline - time.monotonic()) <= 0:
+                raise TimeoutError("QMP exchange timed out")
+            sock.settimeout(left)
             sock.sendall((json.dumps({"execute": request}) + "\n").encode("utf-8"))
             while "return" not in (msg := message(sock)):
                 if "error" in msg:
@@ -413,20 +417,38 @@ def wait_socket(sock_path: PathLike, proc: Optional[subprocess.Popen] = None,
 def stop_processes(targets: Sequence[Union[subprocess.Popen, int]], *, grace: float = 2.0,
                    unlink: Sequence[Optional[PathLike]] = ()) -> None:
     """Terminate Popen/int PIDs (SIGTERM -> grace -> SIGKILL), then unlink paths."""
-    def running():
-        return [x for x in targets
-                if (x.poll() is None if isinstance(x, subprocess.Popen) else x > 0 and not _pid_gone(x))]
-
     for signum, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
-        for target in running():
+        alive = [x for x in targets
+                 if (x.poll() is None if isinstance(x, subprocess.Popen) else x > 0 and not _pid_gone(x))]
+        for target in alive:
             with suppress(OSError):
                 target.send_signal(signum) if isinstance(target, subprocess.Popen) else os.kill(target, signum)
         deadline = time.monotonic() + float(wait)
-        while running() and time.monotonic() < deadline:
+        while time.monotonic() < deadline and any(
+                x.poll() is None if isinstance(x, subprocess.Popen) else x > 0 and not _pid_gone(x) for x in targets):
             time.sleep(0.02)
     for path in filter(None, unlink):
         with suppress(OSError):
             Path(path).unlink(missing_ok=True)
+
+
+def resolve_virtiofs_shares(shares, *, tag_pattern=r"[A-Za-z0-9_.-]+", label="share"):
+    """Validate directory exports; each is given at its real path."""
+    seen, resolved = set(), []
+    for share in shares:
+        host = _validate_qemu_opt_path(share["host"], "virtiofs shared dir")
+        tag = share["tag"]
+        if not os.path.isabs(host) or not os.path.isdir(host):
+            raise ValueError(f"{label} needs an absolute existing directory: {host!r}")
+        if not isinstance(tag, str) or not re.fullmatch(tag_pattern, tag):
+            raise ValueError(f"invalid {label} tag {tag!r}: expected {tag_pattern}")
+        if share.get("mode", "rw") not in ("ro", "rw"):
+            raise ValueError(f"invalid {label} mode {share['mode']!r}; expected ro or rw")
+        if tag in seen:
+            raise ValueError(f"duplicate {label} tag: {tag}")
+        seen.add(tag)
+        resolved.append(dict(share, host=os.path.realpath(host)))
+    return resolved
 
 
 virtiofs_endpoints = lambda shares, run_dir, prefix: [
@@ -662,28 +684,6 @@ def create_qcow2_overlay(base_disk: PathLike, overlay: PathLike, *, dir_fd: Opti
     return out
 
 
-def disk_is_blank(path: PathLike, fmt: str) -> bool:
-    """True when `qemu-img map` reports no non-zero data extents on path."""
-    try:
-        out = locachy_sys.capture_tool(["qemu-img", "map", "--output=json", "-f", fmt, os.fspath(path)], timeout=30).stdout
-        data = [e for e in json.loads(out) if e.get("data") and not e.get("zero")]
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if not data:
-        return True
-    if fmt != "raw" or sum(e["length"] for e in data) > (1 << 20):
-        return False
-    try:
-        with open(path, "rb") as f:
-            for e in data:
-                f.seek(e.get("offset", e["start"]))
-                if f.read(e["length"]).strip(b"\0"):
-                    return False
-    except OSError:
-        return False
-    return True
-
-
 qemu_gtk_display = lambda spec: (
     spec if spec != "gtk" and not spec.startswith("gtk,")
     else (s := "gtk,gl=off" if spec == "gtk" and os.environ.get("WAYLAND_DISPLAY") else spec)
@@ -896,7 +896,8 @@ def _bind_home(args):
                 subprocess.run(["mount", "--make-rslave", "--", target], check=True)
 
 
-def _remove_state(path):
+def _remove_state(args):
+    path = args.path
     with suppress(FileNotFoundError), locachy_sys.owned_fd(
             locachy_sys.open_dir_nofollow(path.parent, path_only=True)) as parent:
         # shutil.rmtree uses fd-relative, no-follow recursion on Linux.
@@ -943,7 +944,7 @@ def _prepare_vm(args: argparse.Namespace) -> list[str]:
 
     warn = partial(print, f"locachy-app: {name}:", file=sys.stderr)
 
-    def validate(key, value):
+    for key, value in sorted(opts.items()):
         choices = VM_DOMAINS.get(key)
         if key == "vm_display" and declarative:
             choices = ("gtk", "sdl", "none")
@@ -962,8 +963,6 @@ def _prepare_vm(args: argparse.Namespace) -> list[str]:
         if key in VM_PATHS and not declarative:
             _validate_vm_path(name, state_dir, args.uid, key, value, kind=kind, prefix=prefix)
 
-    for key in sorted(opts):
-        validate(key, opts[key])
     _vm_state_dir(state_dir, args.uid if prefix else os.geteuid())
     compat = getattr(args, "cmd", "prepare-vm") == "prepare-vm"
     no_helpers = ["0", "0", ""] if compat else ["0"]
@@ -1013,14 +1012,10 @@ def _prepare_vm(args: argparse.Namespace) -> list[str]:
         tpm, vfs_dir, record, command = _plan_custom(*plan_args)
     if record:
         changed = f"{name}: {path} changed during VM preparation; start it again"
-
-        def record_defaults(original):
-            if original is None or config.parse_conf_text(original.decode("utf-8")) != conf:
-                raise ValueError(changed)
-            return config.edit_conf_bytes(original, record)
-
         try:
-            config.transaction(path, record_defaults)
+            config.transaction(path, lambda original: config.edit_conf_bytes(original, record)
+                               if original is not None and config.parse_conf_text(original.decode("utf-8")) == conf
+                               else (_unused for _unused in ()).throw(ValueError(changed)))
         except config.ConflictError:
             raise ValueError(changed) from None
         warn("recorded " + " ".join(f'{k}="{v}"' for k, v in record.items()) + f" in {path}")
@@ -1097,7 +1092,17 @@ def _plan_custom(name, qmp, want_net, state_dir, uid, opts):
     iso, virtio_iso = (opts.get(key) for key in ("vm_iso", "vm_virtio_iso"))
     iso_boot, seed, record = True, None, {}
     if windows:
-        blank = disk_is_blank(disk_path, disk_fmt)
+        blank = False
+        try:
+            out = locachy_sys.capture_tool(["qemu-img", "map", "--output=json", "-f", disk_fmt, os.fspath(disk_path)], timeout=30).stdout
+            data = [e for e in json.loads(out) if e.get("data") and not e.get("zero")]
+            if not data:
+                blank = True
+            elif disk_fmt == "raw" and sum(e["length"] for e in data) <= (1 << 20):
+                with open(disk_path, "rb") as f:
+                    blank = all(not (f.seek(e.get("offset", e["start"])) and False or f.read(e["length"]).strip(b"\0")) for e in data)
+        except (OSError, RuntimeError, ValueError):
+            blank = False
         winiso = os.environ.get("LOCACHY_WINISO_TOOL") or "/usr/local/bin/locachy-winiso"
         winmaint = os.environ.get("LOCACHY_WINMAINT_TOOL") or "/usr/local/bin/locachy-winmaint"
 
@@ -1183,15 +1188,13 @@ def _run_custom(args):
     shares = [{"tag": "home", "host": args.home}] if args.home else []
     ready_fd = int(os.environ.pop("LOCACHY_VM_READY_FD"))
 
-    def ready(_proc, _helpers):
-        locachy_sys.write_all(ready_fd, b"ready\n")
-
     with locachy_sys.owned_fd(ready_fd):
         try:
             with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(state_dir, search_ancestors=True)) as fd:
                 return run_vm_session(args.launch, shares=shares, share_sockets=[state_dir / "vfs-home.sock"] if shares else [],
                                       run_fd=fd, sandbox="namespace", tpm=tpm, abort_on_signal=True, helper_grace=2.0,
-                                      ready=ready, qmp_ready=args.qmp)
+                                      ready=lambda _proc, _helpers: locachy_sys.write_all(ready_fd, b"ready\n"),
+                                      qmp_ready=args.qmp)
         except (OSError, RuntimeError, ValueError) as exc:
             status = getattr(exc, "status", 1)
             detail = " ".join(str(exc).splitlines()) or type(exc).__name__
@@ -1239,7 +1242,7 @@ if __name__ == "__main__":
                        "func": _run_custom},
         "bind-home": {"args": [("uid", {"type": int}), ("shares", {"nargs": "+", "metavar": "HOW SOURCE TARGET"})],
                       "func": _bind_home},
-        "remove-state": {"args": [("path", {"type": Path})], "func": lambda a: _remove_state(a.path)},
+        "remove-state": {"args": [("path", {"type": Path})], "func": _remove_state},
     })
     args = parser.parse_args()
     raise SystemExit(locachy_sys.run_cli("locachy-app" if args.cmd == "prepare-vm" else "locachy_vm", _cli, args))

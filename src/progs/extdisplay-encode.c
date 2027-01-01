@@ -81,13 +81,12 @@ struct gl {
 };
 
 struct extdisplay_encoder {
-    struct extdisplay_encode_cfg asked, cfg; /* cfg: as the encoder's GPU carries it */
+    struct extdisplay_encode_cfg cfg; /* as the encoder's GPU carries it once open */
     pthread_t thread;
-    pthread_mutex_t lock; /* state to out, and closing */
+    pthread_mutex_t lock; /* state to out */
     pthread_cond_t change;
-    enum { OPENING, FREE, GIVEN, MADE, FAILED } state;
-    int closing;
-    char reason[256]; /* why it did not open */
+    enum { OPENING, FREE, GIVEN, MADE, FAILED, ENCODER_STOPPING } state;
+    int open_result; /* FFmpeg status published with the OPENING transition */
     struct extdisplay_picture picture;
     int force_idr;
     uint64_t tag;
@@ -157,7 +156,8 @@ void extdisplay_encode_most(const struct extdisplay_encode_cfg *cfg, uint32_t *w
     if (cfg->max_height) *h = av_clip((int)(cfg->max_height & ~1u), EXTDISPLAY_DIM_MIN, (int)*h);
 }
 
-uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg)
+/* The bit rate for cfg's size, rate and codec: 4 to 200 Mb/s. */
+static uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg)
 {
     /* The law of Moonlight's default (moonlight-qt, StreamingPreferences::getDefaultBitrate):
      * in proportion to the pixels, and to the rate up to 60 a second, above that to its square
@@ -170,16 +170,20 @@ uint32_t extdisplay_encode_kbps(const struct extdisplay_encode_cfg *cfg)
     return (uint32_t)av_clip64((int64_t)kbps, 4000, 200000);
 }
 
-/* FFmpeg's name of a DRM format that a capture brings (wl-capture.h). */
-static enum AVPixelFormat pixel_format(uint32_t drm)
+/* A capture's DRM layout as FFmpeg or VA-API describes it. */
+struct capture_format { uint32_t drm; enum AVPixelFormat av; uint32_t va; };
+
+static const struct capture_format *pixel_format(uint32_t drm)
 {
-    switch (drm) {
-    case DRM_FORMAT_XRGB8888: case DRM_FORMAT_ARGB8888: return AV_PIX_FMT_BGR0;
-    case DRM_FORMAT_XBGR8888: case DRM_FORMAT_ABGR8888: return AV_PIX_FMT_RGB0;
-    case DRM_FORMAT_RGB888: return AV_PIX_FMT_BGR24;
-    case DRM_FORMAT_BGR888: return AV_PIX_FMT_RGB24;
-    default: return AV_PIX_FMT_NONE;
-    }
+    static const struct capture_format formats[] = {
+        { DRM_FORMAT_XRGB8888, AV_PIX_FMT_BGR0, VA_FOURCC_BGRX }, { DRM_FORMAT_ARGB8888, AV_PIX_FMT_BGR0, VA_FOURCC_BGRA },
+        { DRM_FORMAT_XBGR8888, AV_PIX_FMT_RGB0, VA_FOURCC_RGBX }, { DRM_FORMAT_ABGR8888, AV_PIX_FMT_RGB0, VA_FOURCC_RGBA },
+        { DRM_FORMAT_RGB888, AV_PIX_FMT_BGR24, VA_FOURCC_RGBA }, { DRM_FORMAT_BGR888, AV_PIX_FMT_RGB24, VA_FOURCC_RGBA },
+        { 0, AV_PIX_FMT_NONE, VA_FOURCC_RGBA },
+    };
+    size_t i = 0;
+    while (i + 1 < FF_ARRAY_ELEMS(formats) && formats[i].drm != drm) i++;
+    return &formats[i];
 }
 
 /* CUDA: libcuda.so.1 comes with NVIDIA's driver and is loaded only then, as
@@ -237,20 +241,6 @@ static int cuda_load(void)
     return 0;
 }
 
-/* The number of the CUDA device that a DRM device is. */
-static int cuda_device(dev_t device)
-{
-    char link[64], target[PATH_MAX];
-    int r = cuda_load(), number;
-    if (r < 0) return r;
-    snprintf(link, sizeof link, "/sys/dev/char/%u:%u/device", major(device), minor(device));
-    ssize_t n = readlink(link, target, sizeof target - 1);
-    if (n < 0) return AVERROR(errno);
-    target[n] = '\0';
-    const char *address = strrchr(target, '/'); /* .../0000:01:00.0 */
-    return cuda.by_pci(&number, address ? address + 1 : target) ? AVERROR(ENODEV) : number;
-}
-
 /* NVENC's own words, as nvEncodeAPI.h 11.0 has them: what FFmpeg asks as well,
  * but only to refuse. A version counts for the interface and for each structure. */
 #define NVENC_VERSION(structure) (11u | (structure) << 16 | 7u << 28)
@@ -293,28 +283,8 @@ static void nvenc_limits(const AVBufferRef *device, struct extdisplay_encode_cfg
     dlclose(library);
 }
 
-/* OpenGL ES 3 on the pictures' GPU, current on this thread, by EGL's device
- * platform as wlroots opens it (render/egl.c): no window system. NULL, or why not. */
-/* An OpenGL ES 3 context, current, on what EGL calls device: NULL, or why not. */
-static const char *gl_start(struct gl *gl, EGLDeviceEXT device)
-{
-    static const EGLint attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-    EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, device, NULL);
-    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API))
-        return "EGL does not start on its GPU";
-    EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attributes);
-    if (context != EGL_NO_CONTEXT && eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
-        gl->display = display;
-        gl->context = context;
-        return NULL;
-    }
-    if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
-    return "its GPU has no usable OpenGL ES 3";
-}
-
-/* The driver of the GPU whose device the pictures are on. Every EGL there is
- * lists it (libglvnd asks NVIDIA's and Mesa's), and not all can use it: the
- * first that starts. */
+/* Use the first EGL implementation that opens the capture device with a current
+ * OpenGL ES 3 context and no window system (as in wlroots render/egl.c). */
 static const char *gl_open(struct gl *gl, dev_t device)
 {
     if (gl->context) return NULL;
@@ -326,22 +296,55 @@ static const char *gl_open(struct gl *gl, dev_t device)
     EGLint n = 0;
     if (!query || !string || !gl->image_to_renderbuffer || !query(16, devices, &n)) return "EGL lists no GPUs";
     const char *why = "EGL has no driver for its GPU";
-    for (EGLint i = 0; i < n && why; i++) {
+    for (EGLint i = 0; i < n; i++) {
         static const EGLint files[] = { EGL_DRM_RENDER_NODE_FILE_EXT, EGL_DRM_DEVICE_FILE_EXT };
+        static const EGLint attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
         int same = 0;
-        for (int k = 0; k < 2; k++) {
+        for (size_t k = 0; k < FF_ARRAY_ELEMS(files); k++) {
             struct stat st;
             const char *file = string(devices[i], files[k]);
             same |= file && stat(file, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == device;
         }
-        if (same) why = gl_start(gl, devices[i]);
+        if (!same) continue;
+        EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, devices[i], NULL);
+        why = "EGL does not start on its GPU";
+        if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) continue;
+        EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attributes);
+        why = "its GPU has no usable OpenGL ES 3";
+        if (context == EGL_NO_CONTEXT) continue;
+        if (eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+            gl->display = display;
+            gl->context = context;
+            return NULL;
+        }
+        eglDestroyContext(display, context);
     }
     return why;
 }
 
-/* A framebuffer to read the dma-buf from; 0: EGL does not import it. */
+/* A source framebuffer for either backing store; 0 if EGL/GL cannot use it. */
 static GLuint gl_import(struct gl *gl, const struct wl_dmabuf *d)
 {
+    if (!d->planes) {
+        /* Memory pictures are blue first, as programs draw. */
+        if (d->format != DRM_FORMAT_XRGB8888 && d->format != DRM_FORMAT_ARGB8888) return 0;
+        if (!gl->up.texture) {
+            glGenTextures(1, &gl->up.texture);
+            glGenFramebuffers(1, &gl->up.framebuffer);
+        }
+        glBindTexture(GL_TEXTURE_2D, gl->up.texture);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, gl->up.framebuffer);
+        if (gl->up.w != d->w || gl->up.h != d->h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, d->w, d->h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl->up.texture, 0);
+            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+            gl->up.w = d->w;
+            gl->up.h = d->h;
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, d->stride / 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, d->w, d->h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, d->px);
+        return gl->up.framebuffer;
+    }
     static const EGLAttrib names[4][5] = {
         { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
           EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT },
@@ -385,28 +388,6 @@ static GLuint gl_import(struct gl *gl, const struct wl_dmabuf *d)
     return 0;
 }
 
-/* A framebuffer to read a picture in memory from (blue first, as programs draw); 0: OpenGL ES takes none. */
-static GLuint gl_upload(struct gl *gl, const struct wl_dmabuf *d)
-{
-    if (d->format != DRM_FORMAT_XRGB8888 && d->format != DRM_FORMAT_ARGB8888) return 0;
-    if (!gl->up.texture) {
-        glGenTextures(1, &gl->up.texture);
-        glGenFramebuffers(1, &gl->up.framebuffer);
-    }
-    glBindTexture(GL_TEXTURE_2D, gl->up.texture);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, gl->up.framebuffer);
-    if (gl->up.w != d->w || gl->up.h != d->h) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, d->w, d->h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl->up.texture, 0);
-        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
-        gl->up.w = d->w;
-        gl->up.h = d->h;
-    }
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, d->stride / 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, d->w, d->h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, d->px);
-    return gl->up.framebuffer;
-}
-
 /* A texture of the stream's size, of which CUDA makes the encoder's pictures. NULL, or why not. */
 static const char *gl_target(struct extdisplay_encoder *enc)
 {
@@ -436,7 +417,7 @@ static int nvenc_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
 {
     struct gl *gl = &enc->gl;
     const int w = enc->ctx->width, h = enc->ctx->height;
-    GLuint from = d->planes ? gl_import(gl, d) : gl_upload(gl, d);
+    GLuint from = gl_import(gl, d);
     enc->direct &= d->planes > 0;
     if (!from) return AVERROR(EINVAL);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
@@ -487,35 +468,33 @@ static VADisplay va_display(const AVBufferRef *device)
 /* Whether VA-API's driver encodes the codec, how large at most (into max_width and max_height, as FFmpeg asks
  * before it refuses), and whether its low-power fixed-function entrypoint should be used (1, 0, or an error).
  * Prefer EncSliceLP whenever it accepts YUV420 + CBR so encoding stays off the 3D/render EUs; otherwise use
- * EncSlice, falling back to non-CBR EncSliceLP only when EncSlice is absent. */
+ * EncSlice, falling back to non-CBR EncSliceLP when EncSlice is unavailable. */
 static int va_limits(AVBufferRef *device, struct extdisplay_encode_cfg *cfg)
 {
     const VADisplay va = va_display(device);
     const VAProfile profile = cfg->codec == EXTDISPLAY_CODEC_HEVC ? VAProfileHEVCMain : VAProfileH264High;
     VAEntrypoint kinds[32], kind = 0;
-    VAConfigAttrib format = { .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 };
-    VAConfigAttrib lp_attrs[2] = {
+    static const VAEntrypoint order[] = { VAEntrypointEncSliceLP, VAEntrypointEncSlice, VAEntrypointEncSliceLP };
+    VAConfigAttrib attrs[] = {
         { .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
         { .type = VAConfigAttribRateControl, .value = VA_RC_CBR },
     };
     VAConfigID config = VA_INVALID_ID;
-    int n = 0, has_slice = 0, has_lp = 0;
+    int n = 0;
     if (vaMaxNumEntrypoints(va) > (int)FF_ARRAY_ELEMS(kinds) || vaQueryConfigEntrypoints(va, profile, kinds, &n)) n = 0;
-    while (n-- > 0) {
-        if (kinds[n] == VAEntrypointEncSlice) has_slice = 1;
-        else if (kinds[n] == VAEntrypointEncSliceLP) has_lp = 1;
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(order); i++) {
+        int k = n;
+        while (k > 0 && kinds[k - 1] != order[i]) k--;
+        if (!k) continue;
+        if (!i) {
+            VAConfigAttrib rc = { .type = VAConfigAttribRateControl };
+            if (vaGetConfigAttributes(va, profile, order[i], &rc, 1) != VA_STATUS_SUCCESS ||
+                rc.value == VA_ATTRIB_NOT_SUPPORTED || !(rc.value & VA_RC_CBR)) continue;
+        }
+        if (vaCreateConfig(va, profile, order[i], attrs, i ? 1 : 2, &config) != VA_STATUS_SUCCESS) continue;
+        kind = order[i];
+        break;
     }
-    if (has_lp) {
-        VAConfigAttrib rc = { .type = VAConfigAttribRateControl };
-        if (vaGetConfigAttributes(va, profile, VAEntrypointEncSliceLP, &rc, 1) == VA_STATUS_SUCCESS &&
-            rc.value != VA_ATTRIB_NOT_SUPPORTED && (rc.value & VA_RC_CBR) &&
-            vaCreateConfig(va, profile, VAEntrypointEncSliceLP, lp_attrs, 2, &config) == VA_STATUS_SUCCESS)
-            kind = VAEntrypointEncSliceLP;
-    }
-    if (!kind && has_slice && vaCreateConfig(va, profile, VAEntrypointEncSlice, &format, 1, &config) == VA_STATUS_SUCCESS)
-        kind = VAEntrypointEncSlice;
-    if (!kind && has_lp && vaCreateConfig(va, profile, VAEntrypointEncSliceLP, &format, 1, &config) == VA_STATUS_SUCCESS)
-        kind = VAEntrypointEncSliceLP;
     if (!kind) return AVERROR(ENOSYS);
     AVVAAPIHWConfig *question = av_hwdevice_hwconfig_alloc(device);
     if (question) question->config_id = config;
@@ -528,12 +507,6 @@ static int va_limits(AVBufferRef *device, struct extdisplay_encode_cfg *cfg)
     av_free(question);
     vaDestroyConfig(va, config);
     return kind == VAEntrypointEncSliceLP;
-}
-
-static uint32_t va_format(uint32_t drm)
-{
-    return drm == DRM_FORMAT_XRGB8888 ? VA_FOURCC_BGRX : drm == DRM_FORMAT_ARGB8888 ? VA_FOURCC_BGRA :
-           drm == DRM_FORMAT_XBGR8888 ? VA_FOURCC_RGBX : VA_FOURCC_RGBA;
 }
 
 /* A surface that is somebody's memory: kind (VA_SURFACE_ATTRIB_MEM_TYPE_*), described by how. */
@@ -557,7 +530,7 @@ static int va_takes(const AVBufferRef *device, const struct wl_dmabuf *d)
     const VADisplay va = va_display(device);
     const off_t size = lseek(d->fd[0], 0, SEEK_END);
     VADRMPRIMESurfaceDescriptor desc = {
-        .fourcc = va_format(d->format),
+        .fourcc = pixel_format(d->format)->va,
         .width = (uint32_t)d->w, .height = (uint32_t)d->h, .num_objects = 1,
         .objects = { { .fd = d->fd[0], .size = size > 0 ? (uint32_t)size : 0, .drm_format_modifier = d->modifier } },
         .num_layers = 1, .layers = { { .drm_format = d->format, .num_planes = (uint32_t)d->planes } },
@@ -610,11 +583,11 @@ static int graph_open(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
 {
     char scaling[160];
     const int w = d->w, h = d->h, dma = d->planes > 0, same = w == enc->ctx->width && h == enc->ctx->height;
+    const enum AVPixelFormat format = dma ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_VAAPI;
     snprintf(scaling, sizeof scaling, "w=%d:h=%d:format=nv12:mode=%s:out_color_matrix=bt709:out_color_primaries=bt709:out_range=limited:out_chroma_location=%s",
              enc->ctx->width, enc->ctx->height, same ? "fast" : "hq", av_chroma_location_name(enc->ctx->chroma_sample_location));
     graph_close(enc);
-    int r = frames_new(dma ? enc->drm : enc->device, dma ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_VAAPI, pixel_format(d->format), w, h,
-                       &enc->from_frames);
+    int r = frames_new(dma ? enc->drm : enc->device, format, pixel_format(d->format)->av, w, h, &enc->from_frames);
     if (r < 0) return r;
     AVFilterGraph *g = enc->graph = avfilter_graph_alloc();
     AVBufferSrcParameters *p = av_buffersrc_parameters_alloc();
@@ -625,7 +598,7 @@ static int graph_open(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
     enc->graph_in = avfilter_graph_alloc_filter(g, avfilter_get_by_name("buffer"), "in");
     if (dma) map = avfilter_graph_alloc_filter(g, avfilter_get_by_name("hwmap"), "map");
     if (!enc->graph_in || (dma && (!map || !(map->hw_device_ctx = av_buffer_ref(enc->device))))) goto done;
-    p->format = dma ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_VAAPI;
+    p->format = format;
     p->width = w;
     p->height = h;
     p->time_base = enc->ctx->time_base;
@@ -654,7 +627,7 @@ static void memory_frame(AVFrame *f, const struct wl_dmabuf *d)
 {
     f->data[0] = (uint8_t *)d->px;
     f->linesize[0] = d->stride;
-    f->format = pixel_format(d->format);
+    f->format = pixel_format(d->format)->av;
     f->width = d->w;
     f->height = d->h;
     f->colorspace = AVCOL_SPC_RGB;
@@ -667,42 +640,11 @@ static void surface_free(void *display, uint8_t *data)
     vaDestroySurfaces(display, &id, 1);
 }
 
-/* A picture in memory as a surface: the memory itself where the driver takes that, whole pages in
- * rows as it wants them, and the GPU then reads it; else copied into one. */
-static int memory_surface(struct extdisplay_encoder *enc, const struct wl_dmabuf *d, AVFrame *f)
+/* Allocate a hardware frame and copy a memory frame into it. */
+static int frame_upload(AVBufferRef *frames, AVFrame *dst, const AVFrame *src)
 {
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    if (enc->gpu[IN_MEMORY] == READS && (uintptr_t)d->px % page == 0) {
-        if (enc->read_at != d->px || enc->read_stride != d->stride) { /* kept: to pin the pages takes longer than to read them */
-            uintptr_t from = (uintptr_t)d->px;
-            VASurfaceAttribExternalBuffers how = {
-                .pixel_format = va_format(d->format), .width = (unsigned)d->w, .height = (unsigned)d->h, .num_planes = 1,
-                .data_size = (uint32_t)(((uintptr_t)d->stride * (uintptr_t)d->h + page - 1) / page * page),
-                .pitches = { (uint32_t)d->stride }, .buffers = &from, .num_buffers = 1,
-            };
-            const VADisplay va = va_display(enc->device);
-            VASurfaceID id;
-            av_buffer_unref(&enc->read_in_place);
-            if (va_surface(va, d->w, d->h, VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR, &how, &id) == VA_STATUS_SUCCESS &&
-                !(enc->read_in_place = av_buffer_create((uint8_t *)(uintptr_t)id, 1, surface_free, va, 0))) vaDestroySurfaces(va, &id, 1);
-            enc->read_at = d->px;
-            enc->read_stride = d->stride;
-        }
-        if (enc->read_in_place) {
-            f->buf[0] = av_buffer_ref(enc->read_in_place);
-            f->hw_frames_ctx = av_buffer_ref(enc->from_frames);
-            f->data[3] = enc->read_in_place->data;
-            f->format = AV_PIX_FMT_VAAPI;
-            f->width = d->w;
-            f->height = d->h;
-            return f->buf[0] && f->hw_frames_ctx ? 0 : AVERROR(ENOMEM);
-        }
-    }
-    AVFrame memory = { 0 };
-    memory_frame(&memory, d);
-    enc->direct = 0;
-    int r = av_hwframe_get_buffer(enc->from_frames, f, 0);
-    return r < 0 ? r : av_hwframe_transfer_data(f, &memory, 0);
+    int r = av_hwframe_get_buffer(frames, dst, 0);
+    return r < 0 ? r : av_hwframe_transfer_data(dst, src, 0);
 }
 
 /* The picture into surface, an NV12 one of VA-API's. */
@@ -714,25 +656,44 @@ static int vaapi_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d)
         (d->planes > 0) != enc->graph_from.dma || d->modifier != enc->graph_from.modifier)
         r = d->planes && !va_takes(enc->device, d) ? AVERROR(EINVAL) : graph_open(enc, d);
     if (r < 0) return r;
-    if (!d->planes) {
-        if ((r = memory_surface(enc, d, f)) < 0) goto done;
+    const uintptr_t page = !d->planes ? (uintptr_t)sysconf(_SC_PAGESIZE) : 0;
+    const int pin = !d->planes && enc->gpu[IN_MEMORY] == READS && (uintptr_t)d->px % page == 0;
+    if (pin && (enc->read_at != d->px || enc->read_stride != d->stride)) {
+        uintptr_t from = (uintptr_t)d->px;
+        VASurfaceAttribExternalBuffers how = {
+            .pixel_format = pixel_format(d->format)->va,
+            .width = (unsigned)d->w, .height = (unsigned)d->h, .num_planes = 1,
+            .data_size = (uint32_t)(((uintptr_t)d->stride * (uintptr_t)d->h + page - 1) / page * page),
+            .pitches = { (uint32_t)d->stride }, .buffers = &from, .num_buffers = 1,
+        };
+        const VADisplay va = va_display(enc->device);
+        VASurfaceID id;
+        av_buffer_unref(&enc->read_in_place);
+        if (va_surface(va, d->w, d->h, VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR, &how, &id) == VA_STATUS_SUCCESS &&
+            !(enc->read_in_place = av_buffer_create((uint8_t *)(uintptr_t)id, 1, surface_free, va, 0))) vaDestroySurfaces(va, &id, 1);
+        enc->read_at = d->px;
+        enc->read_stride = d->stride;
+    }
+    if (!d->planes && !(pin && enc->read_in_place)) {
+        AVFrame memory = {0};
+        memory_frame(&memory, d);
+        enc->direct = 0;
+        if ((r = frame_upload(enc->from_frames, f, &memory)) < 0) goto done;
     } else {
         r = AVERROR(ENOMEM);
-        if (!(f->buf[0] = av_buffer_allocz(sizeof(AVDRMFrameDescriptor))) ||
-            !(f->hw_frames_ctx = av_buffer_ref(enc->from_frames))) goto done;
-        AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)f->buf[0]->data;
-        off_t size = lseek(d->fd[0], 0, SEEK_END);
-        desc->nb_objects = 1;
-        desc->objects[0].fd = d->fd[0];
-        desc->objects[0].size = size > 0 ? (size_t)size : 0;
-        desc->objects[0].format_modifier = d->modifier;
-        desc->nb_layers = 1;
-        desc->layers[0].format = d->format;
-        desc->layers[0].nb_planes = d->planes;
-        for (int i = 0; i < d->planes; i++)
-            desc->layers[0].planes[i] = (AVDRMPlaneDescriptor){ .offset = d->offset[i], .pitch = d->pitch[i] };
-        f->data[0] = (uint8_t *)desc;
-        f->format = AV_PIX_FMT_DRM_PRIME;
+        f->buf[0] = d->planes ? av_buffer_allocz(sizeof(AVDRMFrameDescriptor)) : av_buffer_ref(enc->read_in_place);
+        if (!f->buf[0] || !(f->hw_frames_ctx = av_buffer_ref(enc->from_frames))) goto done;
+        f->format = d->planes ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_VAAPI;
+        if (d->planes) {
+            AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)f->buf[0]->data;
+            const off_t size = lseek(d->fd[0], 0, SEEK_END);
+            *desc = (AVDRMFrameDescriptor){ .nb_objects = 1, .nb_layers = 1,
+                .objects = {{ .fd = d->fd[0], .size = size > 0 ? (size_t)size : 0, .format_modifier = d->modifier }},
+                .layers = {{ .format = d->format, .nb_planes = d->planes }} };
+            for (int i = 0; i < d->planes; i++)
+                desc->layers[0].planes[i] = (AVDRMPlaneDescriptor){ .offset = d->offset[i], .pitch = d->pitch[i] };
+            f->data[0] = (uint8_t *)desc;
+        } else f->data[3] = enc->read_in_place->data;
         f->width = d->w;
         f->height = d->h;
     }
@@ -768,52 +729,47 @@ static const char *gl_read(struct extdisplay_encoder *enc, const struct wl_dmabu
     return glGetError() == GL_NO_ERROR ? NULL : "OpenGL ES does not read it";
 }
 
-/* A picture in memory to the encoder's format and size by the CPU, and up to its GPU where it has one. */
-static int memory_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d, AVFrame **out)
+/* Wait for the capture's write fences, then select the best path still usable
+ * for each backing store: mapped, copied for GPU conversion, or CPU conversion. */
+static int picture_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d, AVFrame **out)
 {
+    struct wl_dmabuf copy;
+    struct pollfd drawn = { .fd = d->fd[0], .events = POLLIN };
+    while (d->planes && poll(&drawn, 1, -1) < 0 && errno == EINTR) {}
+    for (;;) {
+        int *path = &enc->gpu[d->planes ? IN_DMABUF : IN_MEMORY];
+        if (*path) {
+            int r = enc->backend == EXTDISPLAY_ENC_NVENC ? nvenc_load(enc, d) : vaapi_load(enc, d);
+            if (r >= 0) {
+                *out = enc->surface;
+                return 0;
+            }
+            av_frame_unref(enc->surface);
+            if (!d->planes && *path == READS && enc->backend == EXTDISPLAY_ENC_VAAPI) {
+                *path = CONVERTS;
+                continue;
+            }
+            *path = 0;
+            av_log(NULL, AV_LOG_WARNING, "Extended display: %s does not take the pictures %s (%s); the CPU %s them\n",
+                   extdisplay_enc_names[enc->backend], d->planes ? "from their buffers" : "as they are in memory", av_err2str(r),
+                   d->planes ? "copies" : "converts");
+        }
+        enc->direct = 0;
+        if (!d->planes) break;
+        const char *why = gl_read(enc, d, &copy);
+        if (why) {
+            av_log(NULL, AV_LOG_ERROR, "Extended display: a picture cannot be read from its GPU: %s\n", why);
+            return AVERROR(ENOSYS);
+        }
+        d = &copy;
+    }
     int r = av_frame_make_writable(enc->staging);
     if (r < 0) return r;
     memory_frame(enc->source, d);
     r = sws_scale_frame(enc->scale, enc->staging, enc->source);
     av_frame_unref(enc->source);
-    *out = enc->staging;
-    if (r < 0 || !enc->ctx->hw_frames_ctx) return r;
-    *out = enc->surface;
-    if ((r = av_hwframe_get_buffer(enc->ctx->hw_frames_ctx, enc->surface, 0)) < 0) return r;
-    return av_hwframe_transfer_data(enc->surface, enc->staging, 0);
-}
-
-/* The picture as a frame that the encoder takes. */
-static int picture_load(struct extdisplay_encoder *enc, const struct wl_dmabuf *d, AVFrame **out)
-{
-    const int place = d->planes ? IN_DMABUF : IN_MEMORY;
-    struct wl_dmabuf copy;
-    /* The compositor's drawing has ended when the buffer's write fences have
-     * signalled: Mesa's drivers and wlroots' Vulkan renderer put them there. */
-    struct pollfd drawn = { .fd = d->fd[0], .events = POLLIN };
-    while (d->planes && poll(&drawn, 1, -1) < 0 && errno == EINTR) {}
-    if (enc->gpu[place]) {
-        int r = enc->backend == EXTDISPLAY_ENC_NVENC ? nvenc_load(enc, d) : vaapi_load(enc, d);
-        if (r >= 0) {
-            *out = enc->surface;
-            return 0;
-        }
-        av_frame_unref(enc->surface);
-        if (!d->planes && enc->gpu[place] == READS && enc->backend == EXTDISPLAY_ENC_VAAPI) {
-            enc->gpu[place] = CONVERTS; /* memory that it may not read, say: copied it takes it */
-            return picture_load(enc, d, out);
-        }
-        enc->gpu[place] = 0;
-        av_log(NULL, AV_LOG_WARNING, "Extended display: %s does not take the pictures %s (%s); the CPU %s them\n",
-               extdisplay_enc_names[enc->backend], d->planes ? "from their buffers" : "as they are in memory", av_err2str(r),
-               d->planes ? "copies" : "converts");
-    }
-    enc->direct = 0;
-    if (!d->planes) return memory_load(enc, d, out);
-    const char *why = gl_read(enc, d, &copy);
-    if (!why) return picture_load(enc, &copy, out);
-    av_log(NULL, AV_LOG_ERROR, "Extended display: a picture cannot be read from its GPU: %s\n", why);
-    return AVERROR(ENOSYS);
+    *out = enc->ctx->hw_frames_ctx ? enc->surface : enc->staging;
+    return r < 0 || *out == enc->staging ? r : frame_upload(enc->ctx->hw_frames_ctx, *out, enc->staging);
 }
 
 /* The access unit with 4-byte start codes into the free side of out. */
@@ -825,11 +781,10 @@ static int annex_b(struct extdisplay_encoder *enc)
     size_t *cap = &enc->out[enc->side].cap;
     if (!data || size < 4 || size > EXTDISPLAY_WIRE_MAX) return AVERROR_INVALIDDATA;
     /* Each delimiter closes the preceding NAL; end of packet closes the last. */
-    for (size_t i = 2; i <= size; i++) {
-        if (i < size && (data[i] != 1 || data[i - 1] || data[i - 2])) continue;
-        size_t start = i == size ? size : i - (i >= 3 && !data[i - 3] ? 3 : 2);
+    for (size_t end = 0, start = 0; start < size; nal = end) {
+        start = extdisplay_annex_b_next(data, size, &end);
         if (!nal) {
-            if (i == size) return AVERROR_INVALIDDATA;
+            if (start == size) return AVERROR_INVALIDDATA;
             for (size_t j = 0; j < start; j++) if (data[j]) return AVERROR_INVALIDDATA;
         } else {
             if (start <= nal) return AVERROR_INVALIDDATA;
@@ -846,7 +801,6 @@ static int annex_b(struct extdisplay_encoder *enc)
             memcpy(*out + len + 4, data + nal, start - nal);
             len = end;
         }
-        nal = i + 1;
     }
     enc->out[enc->side].packet.data = *out;
     enc->out[enc->side].packet.len = len;
@@ -1007,12 +961,13 @@ static int codec_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backen
 
 /* The encoder of a GPU: VA-API's at a device file, or NVENC of a CUDA device,
  * by its number, for the size asked for or what it has room for. own: the pictures are on it. */
-static int gpu_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backend backend, const char *name, int own)
+static int gpu_open(struct extdisplay_encoder *enc, const struct extdisplay_encode_cfg *asked,
+                    enum extdisplay_enc_backend backend, const char *name, int own)
 {
     const int nvenc = backend == EXTDISPLAY_ENC_NVENC;
     AVBufferRef *frames = NULL;
     int low_power = 0;
-    enc->cfg = enc->asked;
+    enc->cfg = *asked;
     int r = av_hwdevice_ctx_create(&enc->device, nvenc ? AV_HWDEVICE_TYPE_CUDA : AV_HWDEVICE_TYPE_VAAPI, name, NULL, 0);
     if (r >= 0 && nvenc) nvenc_limits(enc->device, &enc->cfg);
     else if (r >= 0) r = low_power = va_limits(enc->device, &enc->cfg);
@@ -1047,21 +1002,34 @@ static int gpu_open(struct extdisplay_encoder *enc, enum extdisplay_enc_backend 
 /* The pictures' own GPU, then the others (with their buffers through the CPU); or software. */
 static int backend_open(struct extdisplay_encoder *enc)
 {
-    const struct extdisplay_encode_cfg *cfg = &enc->asked;
+    const struct extdisplay_encode_cfg asked = enc->cfg;
     char name[PATH_MAX];
     int va = AVERROR(ENODEV), nv = AVERROR(ENODEV), own = -1, devices = 0;
-    if (cfg->software) {
+    if (asked.software) {
         int r = codec_open(enc, EXTDISPLAY_ENC_SW, NULL, 0);
         if (r < 0) backend_close(enc);
         return r;
     }
-    if (cfg->device) {
-        va = wl_dmabuf_node(cfg->device, name, sizeof name) < 0 ? AVERROR(errno) : gpu_open(enc, EXTDISPLAY_ENC_VAAPI, name, 1);
+    if (asked.device) {
+        va = wl_dmabuf_node(asked.device, name, sizeof name) < 0 ? AVERROR(errno) :
+             gpu_open(enc, &asked, EXTDISPLAY_ENC_VAAPI, name, 1);
         if (va == 0) return 0;
-        nv = own = cuda_device(cfg->device);
+        nv = cuda_load();
+        if (nv == 0) {
+            char link[64], target[PATH_MAX];
+            snprintf(link, sizeof link, "/sys/dev/char/%u:%u/device", major(asked.device), minor(asked.device));
+            ssize_t n = readlink(link, target, sizeof target - 1);
+            if (n < 0) nv = AVERROR(errno);
+            else {
+                target[n] = '\0';
+                const char *address = strrchr(target, '/');
+                nv = cuda.by_pci(&own, address ? address + 1 : target) ? AVERROR(ENODEV) : own;
+            }
+        }
+        own = nv;
         if (own >= 0) {
             snprintf(name, sizeof name, "%d", own);
-            if ((nv = gpu_open(enc, EXTDISPLAY_ENC_NVENC, name, 1)) == 0) return 0;
+            if ((nv = gpu_open(enc, &asked, EXTDISPLAY_ENC_NVENC, name, 1)) == 0) return 0;
         }
         av_log(NULL, AV_LOG_WARNING, "Extended display: the GPU the pictures are on does not encode them (%s: %s; %s: %s); "
                "the CPU copies them to another encoder\n", extdisplay_enc_names[EXTDISPLAY_ENC_VAAPI], av_err2str(va),
@@ -1071,17 +1039,17 @@ static int backend_open(struct extdisplay_encoder *enc)
     for (int i = 128; i <= 135; i++) {
         struct stat st;
         snprintf(name, sizeof name, "/dev/dri/renderD%d", i);
-        if (stat(name, &st) < 0 || st.st_rdev == cfg->device) continue;
-        if ((va = gpu_open(enc, EXTDISPLAY_ENC_VAAPI, name, 0)) == 0) return 0;
+        if (stat(name, &st) < 0 || st.st_rdev == asked.device) continue;
+        if ((va = gpu_open(enc, &asked, EXTDISPLAY_ENC_VAAPI, name, 0)) == 0) return 0;
     }
     if ((nv = cuda_load()) == 0 && (cuda.count(&devices) || !devices)) nv = AVERROR(ENODEV);
     for (int i = 0; i < devices; i++) {
         if (i == own) continue;
         snprintf(name, sizeof name, "%d", i);
-        if ((nv = gpu_open(enc, EXTDISPLAY_ENC_NVENC, name, 0)) == 0) return 0;
+        if ((nv = gpu_open(enc, &asked, EXTDISPLAY_ENC_NVENC, name, 0)) == 0) return 0;
     }
     av_log(NULL, AV_LOG_WARNING, "Extended display: no GPU encodes %s: %s: %s; %s: %s\n",
-           cfg->codec == EXTDISPLAY_CODEC_HEVC ? "HEVC" : "H.264", extdisplay_enc_names[EXTDISPLAY_ENC_VAAPI], av_err2str(va),
+           asked.codec == EXTDISPLAY_CODEC_HEVC ? "HEVC" : "H.264", extdisplay_enc_names[EXTDISPLAY_ENC_VAAPI], av_err2str(va),
            extdisplay_enc_names[EXTDISPLAY_ENC_NVENC], av_err2str(nv));
     return nv;
 }
@@ -1099,18 +1067,18 @@ static void *encoder_thread(void *arg)
     struct extdisplay_encoder *enc = arg;
     int r = backend_open(enc);
     pthread_mutex_lock(&enc->lock);
-    if (r < 0) snprintf(enc->reason, sizeof enc->reason, "Cannot open %s %s encoder: %s", enc->cfg.software ? "the CPU's" : "a GPU's",
-                        enc->cfg.codec == EXTDISPLAY_CODEC_H264 ? "H.264" : "HEVC", av_err2str(r));
+    enc->open_result = r;
     atomic_store(&enc->zero_copy, enc->gpu[IN_DMABUF]);
     set_state(enc, r < 0 ? FAILED : FREE);
     while (r >= 0) {
-        while (!enc->closing && enc->state != GIVEN) pthread_cond_wait(&enc->change, &enc->lock);
-        if (enc->closing) break;
+        while (enc->state != ENCODER_STOPPING && enc->state != GIVEN) pthread_cond_wait(&enc->change, &enc->lock);
+        if (enc->state == ENCODER_STOPPING) break;
         const struct extdisplay_picture picture = enc->picture;
         const int force_idr = enc->force_idr;
         pthread_mutex_unlock(&enc->lock);
         r = encode(enc, &picture, force_idr);
         pthread_mutex_lock(&enc->lock);
+        if (enc->state == ENCODER_STOPPING) break;
         enc->out[enc->side].packet.tag = enc->tag;
         atomic_store(&enc->zero_copy, enc->direct);
         set_state(enc, r < 0 ? FAILED : MADE);
@@ -1125,8 +1093,7 @@ void extdisplay_encode_close(struct extdisplay_encoder *enc)
 {
     if (!enc) return;
     pthread_mutex_lock(&enc->lock);
-    enc->closing = 1;
-    pthread_cond_broadcast(&enc->change);
+    set_state(enc, ENCODER_STOPPING);
     pthread_mutex_unlock(&enc->lock);
     pthread_join(enc->thread, NULL);
     pthread_cond_destroy(&enc->change);
@@ -1135,12 +1102,6 @@ void extdisplay_encode_close(struct extdisplay_encoder *enc)
     free(enc->out[0].data);
     free(enc->out[1].data);
     free(enc);
-}
-
-static int refuse(char *err, size_t err_size, const char *why)
-{
-    if (err && err_size) snprintf(err, err_size, "%s", why);
-    return -1;
 }
 
 int extdisplay_encode_open(struct extdisplay_encode_cfg *cfg, struct extdisplay_encoder **out, char *err, size_t err_size)
@@ -1158,10 +1119,10 @@ int extdisplay_encode_open(struct extdisplay_encode_cfg *cfg, struct extdisplay_
         if (fit.width != cfg->width || fit.height != cfg->height || fit.fps != cfg->fps)
             why = "Encoder dimensions must be even and, with the frame rate, within the codec's limits";
     }
-    if (why) return refuse(err, err_size, why);
+    if (why) goto failed;
     struct extdisplay_encoder *enc = calloc(1, sizeof *enc);
-    if (!enc) return refuse(err, err_size, "No memory for the encoder");
-    enc->asked = enc->cfg = *cfg;
+    if (!enc) { why = "No memory for the encoder"; goto failed; }
+    enc->cfg = *cfg;
     pthread_mutex_init(&enc->lock, NULL);
     pthread_cond_init(&enc->change, NULL);
     enc->event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -1172,24 +1133,30 @@ int extdisplay_encode_open(struct extdisplay_encode_cfg *cfg, struct extdisplay_
     int error = enc->event < 0 ? errno : pthread_create(&enc->thread, NULL, encoder_thread, enc);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
     if (error) {
-        base_close(enc->event);
         pthread_cond_destroy(&enc->change);
         pthread_mutex_destroy(&enc->lock);
+        base_close(enc->event);
         free(enc);
-        return refuse(err, err_size, "Cannot start the encoder's thread");
+        why = "Cannot start the encoder's thread";
+        goto failed;
     }
     pthread_mutex_lock(&enc->lock);
     while (enc->state == OPENING) pthread_cond_wait(&enc->change, &enc->lock);
-    const int backend = enc->state == FAILED ? -1 : enc->backend;
+    const int r = enc->open_result;
     pthread_mutex_unlock(&enc->lock);
-    if (backend < 0) {
-        refuse(err, err_size, enc->reason);
+    if (r < 0) {
+        if (err && err_size)
+            snprintf(err, err_size < 256 ? err_size : 256, "Cannot open %s %s encoder: %s",
+                     cfg->software ? "the CPU's" : "a GPU's", cfg->codec == EXTDISPLAY_CODEC_H264 ? "H.264" : "HEVC", av_err2str(r));
         extdisplay_encode_close(enc);
         return -1;
     }
     *cfg = enc->cfg;
     *out = enc;
-    return backend;
+    return enc->backend;
+failed:
+    if (err && err_size) snprintf(err, err_size, "%s", why);
+    return -1;
 }
 
 int extdisplay_encode_submit(struct extdisplay_encoder *enc, const struct extdisplay_picture *p, int force_idr, uint64_t tag)
@@ -1197,7 +1164,7 @@ int extdisplay_encode_submit(struct extdisplay_encoder *enc, const struct extdis
     if (!enc || !p) return -1;
     const struct wl_dmabuf *d = p->dma;
     if (d ? d->w < 1 || d->h < 1 || d->planes < 0 || d->planes > 4 || (!d->planes && !d->px) ||
-            pixel_format(d->format) == AV_PIX_FMT_NONE
+            pixel_format(d->format)->av == AV_PIX_FMT_NONE
           : !p->px || p->w < 1 || p->h < 1 || p->stride_px < p->w || p->stride_px > INT_MAX / 4) return -1;
     pthread_mutex_lock(&enc->lock);
     int r = enc->state == FAILED ? -1 : enc->state == FREE;

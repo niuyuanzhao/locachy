@@ -317,14 +317,6 @@ void wl_layer_keyboard_to(struct wl_layer_output *first, struct wl_layer_output 
     }
 }
 
-struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, const struct wl_surface *s)
-{
-    for (struct wl_layer_output *e = first; s && e; e = e->next) {
-        if (e->surf == s) return e;
-    }
-    return NULL;
-}
-
 int wl_layer_frame_begin(struct wl_shm_frame *frame, struct wl_layer_output *o, struct wl_shm_buf *pool,
                          size_t count, int w, int h, uint32_t format, unsigned flags, const char *label)
 {
@@ -567,7 +559,8 @@ static void wl_layer_pointer_enter(void *data, struct wl_pointer *p, uint32_t se
 {
     struct wl_layer_pointer *ptr = data;
     ptr->touch = 0;
-    ptr->out = wl_layer_output_of(ptr->g->outputs, s);
+    ptr->out = NULL;
+    for (struct wl_layer_output *e = ptr->g->outputs; s && e; e = e->next) if (e->surf == s) { ptr->out = e; break; }
     if (!ptr->out) return;
     ptr->x = wl_fixed_to_double(x);
     ptr->y = wl_fixed_to_double(y);
@@ -614,7 +607,8 @@ static void layer_touch_down(void *data, struct wl_touch *t, uint32_t serial, ui
     struct wl_layer_pointer *lp = data;
     (void)t;
     if (lp->touch_active) return;
-    struct wl_layer_output *out = wl_layer_output_of(lp->g->outputs, s);
+    struct wl_layer_output *out = NULL;
+    for (struct wl_layer_output *e = lp->g->outputs; s && e; e = e->next) if (e->surf == s) { out = e; break; }
     if (!out) return;
     lp->touch = lp->touch_active = 1;
     lp->touch_id = id;

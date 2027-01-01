@@ -5,6 +5,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "config.h"
 #include "edit-layout.h"
 #include "edit-lsp.h"
 #include "edit-session.h"
@@ -13,7 +14,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +38,8 @@
 
 static int valid_name(const char *s)
 {
-    if (!s || !*s || *s == '.' || strlen(s) > EDIT_SESSION_MAX_NAME ||
-        !g_utf8_validate(s, -1, NULL)) return 0;
+    size_t len = s ? strlen(s) : 0;
+    if (!len || *s == '.' || len > EDIT_SESSION_MAX_NAME || !base_utf8_valid(s, len)) return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
         if (*p < 32 || *p == 127 || *p == '/' || *p == '\\') return 0;
     return 1;
@@ -53,22 +53,14 @@ static int filename(const char *name, const char *prefix, const char *suffix, ch
     return 0;
 }
 
-/* fd is the user's own directory, which no one else may write: 0 or an errno. */
-static int trusted_directory(int fd, int private)
-{
-    struct stat st;
-    if (fstat(fd, &st)) return errno;
-    return st.st_uid != EDIT_USER || (st.st_mode & 0022) || (private && (st.st_mode & 0777) != 0700) ? EACCES : 0;
-}
-
 static int session_directory(int create, int *out)
 {
     const char *home = NULL;
+    struct base_user user;
     if (getuid() == EDIT_USER) home = getenv("HOME");
     if (!home || !*home) {
-        struct passwd *pw = getpwuid(EDIT_USER);
-        if (!pw) return ENOENT;
-        home = pw->pw_dir;
+        if (base_user(EDIT_USER, &user) < 0) return errno;
+        home = user.home;
     }
     if (!home || home[0] != '/' || strlen(home) >= MAX_PATH) return EINVAL;
     char path[MAX_PATH];
@@ -80,7 +72,8 @@ static int session_directory(int create, int *out)
      * permission (a 0711 parent is fine). */
     int fd = base_open_regular_nofollow(path);
     if (fd < 0) return errno;
-    int e = trusted_directory(fd, 0);
+    struct stat st;
+    int e = fstat(fd, &st) ? errno : st.st_uid != EDIT_USER || (st.st_mode & 0022) ? EACCES : 0;
     /* Traverse without following symlinks; existing ~/.local/state may have
      * normal readable modes, while application directories must be 0700. */
     const char *parts[] = {".local", "state", "locachy", "edit", "sessions"};
@@ -92,7 +85,8 @@ static int session_directory(int create, int *out)
             next = openat(fd, parts[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         }
         if (next < 0) { e = errno; break; }
-        e = trusted_directory(next, i >= 2);
+        e = fstat(next, &st) ? errno :
+            st.st_uid != EDIT_USER || (st.st_mode & 0022) || (i >= 2 && (st.st_mode & 0777) != 0700) ? EACCES : 0;
         if (e) close(next);
         else { close(fd); fd = next; }
     }
@@ -126,7 +120,7 @@ static int lock_file(int dir, const char *lockname, int how)
 /* The sessions directory and the lock of one of its files (".FILE.lock"),
  * held for one read or write. Each checkpoint has its own lock, so windows of
  * different sessions never wait for each other; one session has one writer
- * (its owner, edit_session_own), so the wait on its own lock is a reader's.
+ * (its owner, edit_session_lock), so the wait on its own lock is a reader's.
  * The caller has already entered the user's credentials. */
 static int locked_file(int create, const char *file, int exclusive, int *dir, int *lock)
 {
@@ -141,11 +135,11 @@ static int locked_file(int create, const char *file, int exclusive, int *dir, in
     return e;
 }
 
-static int finish_session_io(int dir, int lock, int error)
+static int finish_session_io(int entered, int dir, int lock, int error)
 {
-    if (lock >= 0) close(lock);
-    if (dir >= 0) close(dir);
-    return file_as_user(0) < 0 ? errno : error;
+    base_close(lock);
+    base_close(dir);
+    return base_user_leave(entered, error);
 }
 
 static int read_checkpoint(int dir, const char *name, size_t limit, char **out, size_t *length, int writing)
@@ -166,55 +160,30 @@ static int read_checkpoint(int dir, const char *name, size_t limit, char **out, 
     return e;
 }
 
+/* Checks between fields after their shapes and bounds have been established. */
 static int validate(const struct edit_session_state *s)
 {
-    if (!s || (s->ndocuments && !s->documents) || s->ndocuments > EDIT_SESSION_MAX_DOCUMENTS ||
-        !s->spaces || !s->nspaces || s->nspaces > EDIT_SESSION_MAX_SPACES ||
-        s->active < 0 || (size_t)s->active >= s->nspaces || (unsigned)s->sidebar > 1u ||
-        s->sidebar_width < 0 || s->sidebar_width > MAX_SIDEBAR_WIDTH ||
-        !s->layout || !*s->layout || strlen(s->layout) > MAX_LAYOUT) return EINVAL;
+    if (!s->nspaces || (size_t)s->active >= s->nspaces || !s->layout || !*s->layout) return EINVAL;
     struct edit_layout tmp = {0};
     int layout_ok = edit_layout_decode(&tmp, s->layout, (int)s->nspaces) == 0;
     edit_layout_free(&tmp);
     if (!layout_ok) return EINVAL;
-    size_t total = 0, tabs = 0;
     unsigned char used[EDIT_SESSION_MAX_DOCUMENTS] = {0};
-    for (size_t i = 0; i < s->ndocuments; i++) {
-        const struct edit_session_document *d = s->documents + i;
-        if (d->path && *d->path && (d->path[0] != '/' || strlen(d->path) >= MAX_PATH ||
-            !g_utf8_validate(d->path, -1, NULL))) return EINVAL;
-        if ((unsigned)d->modified > 1u || (unsigned)d->readonly > 1u || d->format.encoding < 0 ||
-            d->format.encoding >= ENC_COUNT || (unsigned)d->format.bom > 1u ||
-            d->format.eol < EOL_LF || d->format.eol > EOL_CR || d->length > MAX_POSITION) return EINVAL;
-        size_t base = strnlen(d->base, sizeof d->base);
-        if (base == sizeof d->base || (base && (base != 2 * DIGEST_SIZE || !d->modified || !d->path || !*d->path)))
-            return EINVAL;
-        for (size_t k = 0; k < base; k++)
-            if (!((d->base[k] >= '0' && d->base[k] <= '9') || (d->base[k] >= 'a' && d->base[k] <= 'f'))) return EINVAL;
-        if (d->modified || !d->path || !*d->path) {
-            if ((!d->text && d->length) || d->length > EDIT_SESSION_MAX_BUFFER ||
-                d->length > EDIT_SESSION_MAX_TEXT - total) return EFBIG;
-            total += d->length;
-        }
-    }
     for (size_t i = 0; i < s->nspaces; i++) {
         const struct edit_session_space *sp = s->spaces + i;
-        if ((sp->ntabs && !sp->tabs) || sp->ntabs > EDIT_SESSION_MAX_TABS - tabs ||
-            (sp->ntabs ? (sp->current < 0 || (size_t)sp->current >= sp->ntabs) : sp->current != -1)) return EINVAL;
-        tabs += sp->ntabs;
+        if (sp->ntabs ? (sp->current < 0 || (size_t)sp->current >= sp->ntabs) : sp->current != -1) return EINVAL;
+        unsigned char seen[EDIT_SESSION_MAX_DOCUMENTS] = {0};
         for (size_t j = 0; j < sp->ntabs; j++) {
             const struct edit_session_view *v = sp->tabs + j;
-            if (v->document < 0 || (size_t)v->document >= s->ndocuments ||
-                v->cursor > s->documents[v->document].length || v->anchor > s->documents[v->document].length ||
-                v->top > MAX_POSITION || v->left < 0 || v->left > (int)MAX_POSITION ||
-                v->sub < 0 || v->sub > (int)MAX_POSITION || (unsigned)v->wrap > 1u || (unsigned)v->numbers > 1u ||
-                (v->font_px && (v->font_px < 12 || v->font_px > MAX_FONT_PX))) return EINVAL;
-            for (size_t k = 0; k < j; k++)
-                if (sp->tabs[k].document == v->document) return EINVAL;
-            used[v->document] = 1;
+            size_t len = s->documents[v->document].length;
+            if (v->cursor > len || v->anchor > len || seen[v->document] || (v->font_px && v->font_px < 12)) return EINVAL;
+            seen[v->document] = used[v->document] = 1;
         }
     }
-    for (size_t i = 0; i < s->ndocuments; i++) if (!used[i]) return EINVAL;
+    for (size_t i = 0; i < s->ndocuments; i++) {
+        const struct edit_session_document *d = s->documents + i;
+        if (!used[i] || (d->base[0] && (!d->modified || !d->path || !*d->path))) return EINVAL;
+    }
     return 0;
 }
 
@@ -300,20 +269,24 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
 {
     int reading = direction == SESSION_READ;
     if (!o || (reading && json_object_get_size(o) != count)) return EINVAL;
-    for (size_t i = 0; reading && i < count; i++)
-        if (!json_object_has_member(o, fields[i].key)) return EINVAL;
     for (size_t i = 0; i < count; i++) {
         const struct session_field *f = fields + i;
         const char *key = f->key;
         void *p = (char *)record + f->offset;
         JsonNode *n = reading ? json_object_get_member(o, key) : NULL;
+        if (reading && !n) return EINVAL;
         if (f->element) {
-            /* Check the whole record's array shapes before allocating any child records. */
+            /* Check all array shapes before allocating or visiting child records. */
             if (reading && (!JSON_NODE_HOLDS_ARRAY(n) || json_array_get_length(json_node_get_array(n)) > f->max))
                 return EINVAL;
         } else if (f->type == J_DATA) {
             struct edit_session_document *d = record;
             int stores_text = d->modified || !d->path || !*d->path;
+            if (stores_text) {
+                if (d->length > EDIT_SESSION_MAX_BUFFER || d->length > EDIT_SESSION_MAX_TEXT - budget->text ||
+                    (!reading && !d->text && d->length)) return EFBIG;
+                budget->text += d->length;
+            }
             if (!reading) {
                 char *encoded = stores_text ? g_base64_encode((const guchar *)(d->text ? d->text : ""), d->length) : NULL;
                 if (encoded) json_object_set_string_member(o, key, encoded);
@@ -322,53 +295,45 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
             } else if (!stores_text) {
                 if (!JSON_NODE_HOLDS_NULL(n)) return EINVAL;
             } else {
-                if (d->length > EDIT_SESSION_MAX_BUFFER || d->length > EDIT_SESSION_MAX_TEXT - budget->text) return EFBIG;
-                budget->text += d->length;
-                const char *encoded = JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ?
-                                      json_node_get_string(n) : NULL;
+                const char *encoded = JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : NULL;
                 if (!encoded || strlen(encoded) != 4 * ((d->length + 2) / 3)) return EINVAL;
                 gsize len;
-                guchar *bytes = g_base64_decode(encoded, &len);
-                char *canonical = g_base64_encode(bytes, len);
-                int e = len == d->length && !strcmp(encoded, canonical) ? 0 : EINVAL;
-                g_free(canonical);
-                if (!e) {
-                    d->text = malloc(len + 1);
-                    if (!d->text) e = ENOMEM;
-                    else { memcpy(d->text, bytes, len); d->text[len] = 0; }
-                }
-                g_free(bytes);
-                if (e) return e;
+                g_autofree guchar *bytes = g_base64_decode(encoded, &len);
+                g_autofree char *canonical = g_base64_encode(bytes, len);
+                if (len != d->length || strcmp(encoded, canonical)) return EINVAL;
+                d->text = malloc(len + 1);
+                if (!d->text) return ENOMEM;
+                memcpy(d->text, bytes, len); d->text[len] = 0;
             }
-        } else if (f->type == J_BOOL || f->type == J_CLEAN) {
-            int invert = f->type == J_CLEAN;
+        } else if (f->type <= J_CLEAN) {
+            int boolean = f->type == J_BOOL || f->type == J_CLEAN, invert = f->type == J_CLEAN;
+            if (reading && (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != (boolean ? G_TYPE_BOOLEAN : G_TYPE_INT64))) return EINVAL;
+            if (!reading && f->type == J_SIZE && *(size_t *)p > (size_t)f->max) return EINVAL;
+            gint64 v = reading ? (boolean ? json_node_get_boolean(n) : json_node_get_int(n)) :
+                f->type == J_VERSION ? f->min : f->type == J_SIZE ? (gint64)*(size_t *)p : *(int *)p;
+            gint64 max = boolean ? 1 : f->type == J_DOCUMENT ? (gint64)budget->documents - 1 : f->max;
+            if (v < f->min || v > max) return EINVAL;
             if (reading) {
-                if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) return EINVAL;
-                *(int *)p = json_node_get_boolean(n) ^ invert;
-            } else json_object_set_boolean_member(o, key, *(int *)p ^ invert);
-        } else if (f->type <= J_SIZE) {
-            if (reading) {
-                if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_INT64) return EINVAL;
-                gint64 v = json_node_get_int(n);
-                gint64 max = f->type == J_DOCUMENT ? (gint64)budget->documents - 1 : f->max;
-                if (v < f->min || v > max) return EINVAL;
                 if (f->type == J_SIZE) *(size_t *)p = (size_t)v;
-                else if (f->type != J_VERSION) *(int *)p = (int)v;
-            } else json_object_set_int_member(o, key, f->type == J_VERSION ? f->min :
-                                             f->type == J_SIZE ? (gint64)*(size_t *)p : *(int *)p);
-        } else if (reading) {
-            if (f->type != J_STRING && JSON_NODE_HOLDS_NULL(n)) continue;
-            const char *s = JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ?
-                            json_node_get_string(n) : NULL;
-            if (!s || (f->type == J_PATH && s[0] != '/')) return EINVAL;
-            size_t len = strlen(s);
-            if (len < (size_t)f->min || len > (size_t)f->max) return EINVAL;
-            if (f->type == J_HEX) memcpy(p, s, len + 1);
-            else if (!(*(char **)p = strdup(s))) return ENOMEM;
+                else if (f->type != J_VERSION) *(int *)p = (int)v ^ invert;
+            } else if (boolean) json_object_set_boolean_member(o, key, (int)v ^ invert);
+            else json_object_set_int_member(o, key, v);
         } else {
-            const char *s = f->type == J_HEX ? p : *(char **)p;
-            if (s && (*s || f->type == J_STRING)) json_object_set_string_member(o, key, s);
-            else json_object_set_null_member(o, key);
+            const char *str = reading ? (JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : NULL) :
+                              f->type == J_HEX ? p : *(char **)p;
+            if (f->type != J_STRING && (reading ? JSON_NODE_HOLDS_NULL(n) : !str || !*str)) {
+                if (!reading) json_object_set_null_member(o, key);
+                continue;
+            }
+            if (!str) return EINVAL;
+            size_t len = strnlen(str, (size_t)f->max + 1);
+            if (len < (size_t)f->min || len > (size_t)f->max) return EINVAL;
+            uint8_t bytes[DIGEST_SIZE];
+            if ((f->type == J_PATH && (str[0] != '/' || !base_utf8_valid(str, len))) ||
+                (f->type == J_HEX && base_hex_decode_lower(str, bytes, DIGEST_SIZE) < 0)) return EINVAL;
+            if (!reading) json_object_set_string_member(o, key, str);
+            else if (f->type == J_HEX) memcpy(p, str, len + 1);
+            else if (!(*(char **)p = strdup(str))) return ENOMEM;
         }
     }
     for (size_t i = 0; i < count; i++) {
@@ -376,16 +341,16 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
         if (!f->element) continue;
         void *slot = (char *)record + f->offset;
         size_t *len = (size_t *)((char *)record + f->count_offset);
-        JsonArray *a;
+        JsonArray *a = reading ? json_object_get_array_member(o, f->key) : NULL;
+        size_t n = reading ? json_array_get_length(a) : *len;
+        if (n > (size_t)f->max) return EINVAL;
+        if (f->type == J_DOCUMENTS) budget->documents = n;
+        if (f->type == J_TABS) {
+            if (n > EDIT_SESSION_MAX_TABS - budget->tabs) return EINVAL;
+            budget->tabs += n;
+        }
         void *items;
         if (reading) {
-            a = json_object_get_array_member(o, f->key);
-            size_t n = json_array_get_length(a);
-            if (f->type == J_DOCUMENTS) budget->documents = n;
-            if (f->type == J_TABS) {
-                if (n > EDIT_SESSION_MAX_TABS - budget->tabs) return EINVAL;
-                budget->tabs += n;
-            }
             items = calloc(n ? n : 1, f->elem_size);
             if (!items) return ENOMEM;
             /* Array pointer slots have different C types; don't alias them as void **. */
@@ -393,6 +358,7 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
             *len = n;
         } else {
             memcpy(&items, slot, sizeof items);
+            if (n && !items) return EINVAL;
             a = json_array_new();
             json_object_set_array_member(o, f->key, a);
         }
@@ -413,24 +379,11 @@ static int session_json_record(JsonObject *o, const struct session_field *fields
     return 0;
 }
 
-static int session_json_decode(const char *data, size_t length, const struct session_field *fields, size_t count,
-                               void *record)
-{
-    JsonNode *root = ed_lsp_json_parse(data, (gssize)length, NULL);
-    struct session_json_budget budget = {0};
-    int e = root && JSON_NODE_HOLDS_OBJECT(root) ?
-        session_json_record(json_node_get_object(root), fields, count, record, SESSION_READ, &budget) : EINVAL;
-    if (root) json_node_unref(root);
-    return e;
-}
-
-/* A new temporary holding DATA, private and synced: 0 or an errno. *CREATED
- * is set once the file exists; the caller removes it. */
-static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length, int *created)
+/* A private synced temporary: 0 or an errno; caller cleans up a nonempty name. */
+static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length)
 {
     int fd = base_temp_open(dir, kind, name, 80, O_WRONLY, 0600);
     if (fd < 0) return errno;
-    *created = 1;
     int e = base_write_all(fd, data, length, 0) < 0 ? errno : 0;
     if (!e && (fchmod(fd, 0600) || fsync(fd))) e = errno;
     if (close(fd) && !e) e = errno;
@@ -441,15 +394,20 @@ static int write_temporary(int dir, const char *kind, char name[80], const char 
  * Keep ownership local when a decoded record is only being validated. */
 static int decode_record(const char *data, size_t length, int selection, void *out)
 {
+    JsonNode *root = ed_lsp_json_parse(data, (gssize)length, NULL);
+    struct session_json_budget budget = {0};
+    struct edit_session_state state = {0};
+    char *name = NULL;
+    int e = !root || !JSON_NODE_HOLDS_OBJECT(root) ? EINVAL :
+        session_json_record(json_node_get_object(root), selection ? selection_fields : root_fields,
+                            selection ? G_N_ELEMENTS(selection_fields) : G_N_ELEMENTS(root_fields),
+                            selection ? (void *)&name : &state, SESSION_READ, &budget);
+    if (root) json_node_unref(root);
     if (selection) {
-        char *name = NULL;
-        int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
         if (!e && !valid_name(name)) e = EINVAL;
         if (e || !out) free(name); else *(char **)out = name;
         return e;
     }
-    struct edit_session_state state = {0};
-    int e = session_json_decode(data, length, root_fields, G_N_ELEMENTS(root_fields), &state);
     if (!e) e = validate(&state);
     if (e || !out) edit_session_free(&state);
     else {
@@ -464,13 +422,28 @@ static int load_record(const char *file, int selection, void *out)
     int dir = -1, lock = -1;
     char *data = NULL;
     size_t length = 0;
-    if (file_as_user(1) < 0) return errno;
+    int entered = base_user_enter();
+    if (entered < 0) return errno;
     int e = locked_file(0, file, 0, &dir, &lock);
     if (!e) e = read_checkpoint(dir, file, selection ? MAX_SELECTION : EDIT_SESSION_MAX_FILE, &data, &length, 0);
-    e = finish_session_io(dir, lock, e);
+    e = finish_session_io(entered, dir, lock, e);
     if (!e) e = decode_record(data, length, selection, out);
     free(data);
     return e;
+}
+
+/* Rename and sync under the record lock. For removal, the destination itself
+ * holds the previous record. For replacement it is the separate backup.
+ * Clear the cleanup name on a sync failure: rollback either consumed it or
+ * failed, in which case it is still the only copy of the previous record. */
+static int publish(int dir, const char *from, const char *to, const char *original, char *backup)
+{
+    if (renameat(dir, from, dir, to)) return errno;
+    if (!fsync(dir)) return 0;
+    int error = errno;
+    if ((*backup ? renameat(dir, backup, dir, original) : unlinkat(dir, to, 0)) == 0) (void)fsync(dir);
+    *backup = '\0';
+    return error;
 }
 
 static int edit_session_write_record(const char *file, void *record, int selection, int create)
@@ -481,13 +454,15 @@ static int edit_session_write_record(const char *file, void *record, int selecti
     struct session_json_budget budget = {0};
     int e = session_json_record(o, selection ? selection_fields : root_fields,
         selection ? G_N_ELEMENTS(selection_fields) : G_N_ELEMENTS(root_fields), record, SESSION_WRITE, &budget);
+    if (!e && !selection) e = validate(record);
     char *data = e ? NULL : json_to_string(root, FALSE);
     json_node_free(root);
     if (e || !data) return e ? e : ENOMEM;
     size_t length = strlen(data), limit = selection ? MAX_SELECTION : EDIT_SESSION_MAX_FILE;
     if (length > limit) { g_free(data); return EFBIG; }
     int dir = -1, lock = -1;
-    if (file_as_user(1) < 0) { e = errno; g_free(data); return e; }
+    int entered = base_user_enter();
+    if (entered < 0) { e = errno; g_free(data); return e; }
     e = locked_file(1, file, 1, &dir, &lock);
     char *previous = NULL;
     size_t previous_length = 0;
@@ -503,45 +478,26 @@ static int edit_session_write_record(const char *file, void *record, int selecti
     }
     if (!e) {
         char temp[80] = "", backup[80] = "";
-        int written = 0, have_backup = 0;
-        e = write_temporary(dir, ".checkpoint-", temp, data, length, &written);
-        if (written) {
-            if (!e && previous) {
-                e = write_temporary(dir, ".previous-", backup, previous, previous_length, &have_backup);
-                if (!e && fsync(dir)) e = errno;
-            }
-            int renamed = 0;
-            if (!e) {
-                if (renameat(dir, temp, dir, file)) e = errno;
-                else renamed = 1;
-            }
+        e = write_temporary(dir, ".checkpoint-", temp, data, length);
+        if (!e && previous) {
+            e = write_temporary(dir, ".previous-", backup, previous, previous_length);
             if (!e && fsync(dir)) e = errno;
-            if (e && renamed) {
-                /* A directory-sync error must not turn a reported failed save into
-                 * loss of the last valid checkpoint. Keep the backup if rollback
-                 * itself fails; never unlink the only remaining old copy. */
-                if (have_backup) {
-                    if (!renameat(dir, backup, dir, file)) { have_backup = 0; (void)fsync(dir); }
-                    else goto done;
-                } else { (void)unlinkat(dir, file, 0); (void)fsync(dir); }
-            }
-            (void)unlinkat(dir, temp, 0);
-            if (have_backup) { (void)unlinkat(dir, backup, 0); (void)fsync(dir); }
         }
+        if (!e) e = publish(dir, temp, file, file, backup);
+        if (*temp) (void)unlinkat(dir, temp, 0);
+        if (*backup) { (void)unlinkat(dir, backup, 0); (void)fsync(dir); }
     }
-done:
     free(previous);
     g_free(data);
-    return finish_session_io(dir, lock, e);
+    return finish_session_io(entered, dir, lock, e);
 }
 
 int edit_session_save(const char *name, const struct edit_session_state *state, int clean, int create)
 {
     char namebuf[FILENAME_SIZE];
     int e = filename(name, "", SESSION_SUFFIX, namebuf);
-    if (!e) e = validate(state);
-    if (!e && (unsigned)clean > 1u) e = EINVAL;
     if (e) return e;
+    if (!state || (unsigned)clean > 1u) return EINVAL;
     struct edit_session_state snapshot = *state;
     snapshot.recovered = !clean;
     return edit_session_write_record(namebuf, &snapshot, 0, create);
@@ -561,7 +517,8 @@ int edit_session_remove(const char *name)
     char namebuf[FILENAME_SIZE];
     int e = filename(name, "", SESSION_SUFFIX, namebuf);
     if (e) return e;
-    if (file_as_user(1) < 0) return errno;
+    int entered = base_user_enter();
+    if (entered < 0) return errno;
     int dir = -1, lock = -1;
     e = locked_file(0, namebuf, 1, &dir, &lock);
     if (!e) {
@@ -570,74 +527,44 @@ int edit_session_remove(const char *name)
         else if (!private_file(&st)) e = EACCES;
         else {
             char removed[80];
-            int fd = base_temp_open(dir, ".removed-", removed, sizeof removed, O_WRONLY, 0600);
-            if (fd < 0) e = errno;
-            else {
-                close(fd);
-                if (renameat(dir, namebuf, dir, removed)) e = errno;
-                else if (fsync(dir)) {
-                    e = errno;
-                    if (renameat(dir, removed, dir, namebuf)) {
-                        /* Keep the last copy if a failing filesystem also
-                         * rejects rollback. Never unlink it on error. */
-                        return finish_session_io(dir, lock, e);
-                    }
-                    (void)fsync(dir);
-                }
-                /* The synced rename already made the removal durable.
-                 * Cleanup cannot turn a successful removal into failure. */
-                (void)unlinkat(dir, removed, 0);
-                (void)fsync(dir);
-            }
+            e = write_temporary(dir, ".removed-", removed, "", 0);
+            if (!e) e = publish(dir, namebuf, removed, namebuf, removed);
+            if (*removed) { (void)unlinkat(dir, removed, 0); (void)fsync(dir); }
         }
     }
-    return finish_session_io(dir, lock, e);
+    return finish_session_io(entered, dir, lock, e);
 }
 
-/* The owner's claim for the process's lifetime (lock_file, without waiting). */
-int edit_session_own(const char *name, int *fd)
+/* Claim (claim != 0) or release (claim == 0) the process's exclusive lock on a session. */
+int edit_session_lock(const char *name, int claim, int *fd)
 {
     if (!fd) return EINVAL;
+    if (!claim) {
+        if (*fd >= 0) { (void)flock(*fd, LOCK_UN); close(*fd); *fd = -1; }
+        return 0;
+    }
     *fd = -1;
     char lockname[FILENAME_SIZE];
     int e = filename(name, OWNER_PREFIX, OWNER_SUFFIX, lockname);
     if (e) return e;
-    if (file_as_user(1) < 0) return errno;
+    int entered = base_user_enter();
+    if (entered < 0) return errno;
     int dir = -1, owner = -1;
     e = session_directory(1, &dir);
     if (!e && (owner = lock_file(dir, lockname, LOCK_EX | LOCK_NB)) < 0) e = errno == EWOULDBLOCK ? EBUSY : errno;
-    e = finish_session_io(dir, -1, e);
+    e = finish_session_io(entered, dir, -1, e);
     if (!e) *fd = owner;
-    else if (owner >= 0) close(owner);
+    else base_close(owner);
     return e;
 }
 
-void edit_session_disown(int fd)
+int edit_session_selection(const char *set_name, char **out)
 {
-    if (fd < 0) return;
-    (void)flock(fd, LOCK_UN);
-    close(fd);
-}
-
-int edit_session_selected(char **name)
-{
-    if (!name) return EINVAL;
-    *name = NULL;
-    return load_record(".selected", 1, name);
-}
-
-int edit_session_select(const char *name)
-{
-    if (!name) name = "default";
-    if (!valid_name(name)) return EINVAL;
-    char *selected = (char *)name;
+    if (out) { *out = NULL; return load_record(".selected", 1, out); }
+    if (!set_name) set_name = "default";
+    if (!valid_name(set_name)) return EINVAL;
+    char *selected = (char *)set_name;
     return edit_session_write_record(".selected", &selected, 1, 0);
-}
-
-void edit_session_list_free(char **names, size_t count)
-{
-    for (size_t i = 0; i < count; i++) free(names[i]);
-    free(names);
 }
 
 static int compare_names(const void *a, const void *b)
@@ -650,10 +577,11 @@ int edit_session_list(char ***names, size_t *count)
     if (!names || !count) return EINVAL;
     *names = NULL;
     *count = 0;
-    if (file_as_user(1) < 0) return errno;
+    int entered = base_user_enter();
+    if (entered < 0) return errno;
     int dir = -1;
     int e = session_directory(0, &dir); /* reading the names takes no lock */
-    if (e == ENOENT) return finish_session_io(dir, -1, 0);
+    if (e == ENOENT) return finish_session_io(entered, dir, -1, 0);
     DIR *stream = NULL;
     char **items = NULL;
     size_t n = 0;
@@ -676,16 +604,17 @@ int edit_session_list(char ***names, size_t *count)
         if (fstatat(dirfd(stream), entry->d_name, &st, AT_SYMLINK_NOFOLLOW)) { e = errno; break; }
         if (!private_file(&st)) { e = EACCES; break; }
         if (n == MAX_NAMES) { e = EFBIG; break; }
-        char **grown = realloc(items, (n + 1) * sizeof(*items));
+        char **grown = g_try_realloc_n(items, n + 2, sizeof *items);
         if (!grown) { e = ENOMEM; break; }
         items = grown;
-        items[n] = strdup(name);
-        if (!items[n]) { e = ENOMEM; break; }
-        n++;
+        items[n] = g_try_malloc(len - 4);
+        if (!items[n]) { items[n] = NULL; e = ENOMEM; break; }
+        memcpy(items[n], name, len - 4);
+        items[++n] = NULL;
     }
     if (stream) closedir(stream);
-    e = finish_session_io(dir, -1, e);
-    if (e) edit_session_list_free(items, n);
+    e = finish_session_io(entered, dir, -1, e);
+    if (e) g_strfreev(items);
     else { if (n > 1) qsort(items, n, sizeof(*items), compare_names); *names = items; *count = n; }
     return e;
 }

@@ -307,8 +307,11 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         for d in "${aur_deps[@]}"; do
             d=${d%%[<>=]*}
             valid_name "$d" || die "not a package name: $d"
-            [ -n "$(tx_run newest-built "$d" "$dest" "${built[@]}")" ] || build_one "$d" "$dest" "$@"
             f=$(tx_run newest-built "$d" "$dest" "${built[@]}")
+            if [ -z "$f" ]; then
+                build_one "$d" "$dest" "$@"
+                f=$(tx_run newest-built "$d" "$dest" "${built[@]}")
+            fi
             [ -n "$f" ] && pacman -U --noscriptlet --noconfirm --asdeps "$f"
         done
         as_builder env PKGDEST="$dest" bash -c 'cd -- "$1" && shift && exec makepkg -f --noconfirm --nocheck "$@"' bash "$src" "$@"
@@ -544,7 +547,7 @@ MAKE
     makepkg_config "${pool_jobs[@]}"
     rebuild=() install_asked=1 pinned_patch= use_pikaur=0
     [ -z "${LOCACHY_BUILD_REBUILD:-}" ] || rebuild=(--rebuild)
-    if [ "$request" = aur ] && [ "${1:-}" = --aur ]; then
+    if [ "${1:-}" = --aur ]; then
         [ -n "$prepare" ] || die "--aur requires --prepare"
         set -- "${2:?AUR package name required}"
         rebuild=(--rebuild) install_asked=0
@@ -632,9 +635,7 @@ MAKE
                     aur_install --asdeps "${rebuild[@]}" "${aur_makepkg_args[@]}" -- "$name"
                 fi
             done
-            for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
-                [ ! -f "$f" ] || cp -f "$f" "$handover"/
-            done
+            copy_aur_outputs
         else
             for pkg in "${dyn_pkgs[@]}"; do
                 build_one "$pkg" "$handover" "${makepkg_cfg_args[@]}"
@@ -704,16 +705,12 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
     # a per-build tmpfs so gpg/keyboxd locks work without persisting
     # any untrusted PKGBUILD mutation back to host $home/.gnupg.
     if [ "$with_home" = 1 ]; then
-        home_source=$home
         if [ -n "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
-            # Concurrent workers: the persistent home as the lower layer of
-            # a writable home of their own (its caches and approved keys,
-            # not copied). Nothing writes it while they run.
+            # Concurrent workers share a read-only lower layer, not a writable home.
             mount_build_overlay "$home" "$run/home"
-            home_source=$run/home/root
-        fi
-        bind_in "$home_source" "$home"
-        if [ -z "${LOCACHY_BUILD_PRIVATE_HOME:-}" ]; then
+            bind_in "$run/home/root" "$home"
+        else
+            bind_in "$home" "$home"
             mkdir -p "$root$home/.gnupg"
             mount -t tmpfs -o mode=0700,nosuid,nodev,noexec,size=32m gnupg "$root$home/.gnupg"
             if [ -d "$home/.gnupg" ] && [ ! -L "$home/.gnupg" ]; then

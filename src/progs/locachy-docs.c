@@ -73,6 +73,7 @@
 #include "exec.h"
 #include "sandbox.h"
 #include "internal.h"
+#include "net-util.h"
 
 #define USER_UID 1000
 #ifndef DOCS_CGROUP
@@ -265,10 +266,10 @@ struct session {
     unsigned id;
     struct conn *conn;     /* of its begin; NULL once it ended (done) */
     GPtrArray *docs;       /* document ids */
-    int drop, revoke_pending;
+    int drop;
     char app[256];         /* retained even after the container watch is removed */
     struct watch *target;  /* DROP_CONTAINER: live container watch */
-    struct session *next;
+    struct session *next;  /* Active leases only; detached ones are in pending_revokes. */
 };
 
 struct watch {
@@ -304,6 +305,7 @@ static GVariant *portal_call(const char *method, GVariant *args, GUnixFDList *fd
 }
 
 enum lease_event { LEASE_CANCEL, LEASE_DONE };
+static GQueue pending_revokes = G_QUEUE_INIT;
 static guint revoke_timer;
 static gboolean retry_revoke(gpointer data);
 
@@ -311,7 +313,11 @@ static void lease_end(struct session *s, enum lease_event event)
 {
     s->conn = NULL;
     if (event == LEASE_DONE && s->drop == DROP_CONTAINER) return;
+    struct session **p = &sessions;
+    while (*p != s) p = &(*p)->next;
+    *p = s->next;
     s->target = NULL;
+    s->next = NULL;
     if (event != LEASE_DONE || s->drop != DROP_HOST) {
         /* Keep each unconfirmed document for retry, even after its source
          * connection or its container watch is gone. */
@@ -330,15 +336,12 @@ static void lease_end(struct session *s, enum lease_event event)
             else i++;
         }
         if (s->docs->len) {
-            s->revoke_pending = 1;
+            g_queue_push_tail(&pending_revokes, s);
             /* Back off only after a portal failure; clean up immediately on lifecycle events. */
             if (!revoke_timer) revoke_timer = g_timeout_add_seconds(5, retry_revoke, NULL);
             return;
         }
     }
-    struct session **p = &sessions;
-    while (*p != s) p = &(*p)->next;
-    *p = s->next;
     g_ptr_array_unref(s->docs);
     g_free(s);
 }
@@ -354,85 +357,55 @@ static void revoke_owned_leases(struct conn *c, const struct watch *target)
     }
 }
 
-static void retry_finished(struct session *s, int done)
+static void retry_reply(GObject *source, GAsyncResult *result, gpointer data)
 {
-    if (done) g_ptr_array_remove_index(s->docs, 0);
-    else {
-        g_ptr_array_add(s->docs, g_ptr_array_steal_index(s->docs, 0));
-    }
-    revoke_timer = 0;
-    if (!s->docs->len) lease_end(s, LEASE_CANCEL);
-    else {
-        /* Pending sessions have no connection; rotate them so a failing
-         * document cannot keep another abandoned lease from being retried. */
-        struct session **p = &sessions;
-        while (*p != s) p = &(*p)->next;
-        *p = s->next;
-        while (*p) p = &(*p)->next;
-        *p = s;
-        s->next = NULL;
-    }
-    for (const struct session *p = sessions; p; p = p->next) if (p->revoke_pending) {
-        revoke_timer = done ? g_idle_add(retry_revoke, NULL) : g_timeout_add_seconds(5, retry_revoke, NULL);
-        break;
-    }
-}
-
-static void retry_revoked(GObject *source, GAsyncResult *result, gpointer data)
-{
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
-    int done = reply || portal_not_found(error);
-    if (!done) say("locachy-docs: RevokePermissions: %s; revocation pending", error->message);
-    retry_finished(data, done);
-}
-
-static void retry_deleted(GObject *source, GAsyncResult *result, gpointer data)
-{
-    struct session *s = data;
+    struct session *s = g_queue_peek_head(&pending_revokes);
+    int deleting = GPOINTER_TO_INT(data);
     g_autoptr(GError) error = NULL;
     g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
     int done = reply || portal_not_found(error);
     if (!done) {
-        say("locachy-docs: Delete: %s; revocation pending", error->message);
-        if (s->app[0]) {
+        say("locachy-docs: %s: %s; revocation pending", deleting ? "Delete" : "RevokePermissions", error->message);
+        if (deleting && s->app[0]) {
             const char *id = g_ptr_array_index(s->docs, 0);
             g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, PORTAL, "RevokePermissions",
                                    g_variant_new("(ss^as)", id, s->app, (char *[]){ "read", NULL }), NULL,
-                                   G_DBUS_CALL_FLAGS_NONE, 5000, NULL, retry_revoked, s);
+                                   G_DBUS_CALL_FLAGS_NONE, 5000, NULL, retry_reply, NULL);
             return;
         }
     }
-    retry_finished(s, done);
+    if (done) g_ptr_array_remove_index(s->docs, 0);
+    else g_ptr_array_add(s->docs, g_ptr_array_steal_index(s->docs, 0));
+    g_queue_pop_head(&pending_revokes);
+    if (!s->docs->len) {
+        g_ptr_array_unref(s->docs);
+        g_free(s);
+    } else {
+        /* A failing document must not hold up another lease. */
+        g_queue_push_tail(&pending_revokes, s);
+    }
+    revoke_timer = g_queue_is_empty(&pending_revokes) ? 0 :
+        done ? g_idle_add(retry_revoke, NULL) : g_timeout_add_seconds(5, retry_revoke, NULL);
 }
 
 static gboolean retry_revoke(gpointer data)
 {
     (void)data;
-    for (struct session *s = sessions; s; s = s->next) if (s->revoke_pending) {
-        /* One asynchronous call per pass; deletion itself revokes all grants. */
-        g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, PORTAL, "Delete",
-                               g_variant_new("(s)", (const char *)g_ptr_array_index(s->docs, 0)), NULL,
-                               G_DBUS_CALL_FLAGS_NONE, 5000, NULL, retry_deleted, s);
-        return G_SOURCE_REMOVE; /* Keep revoke_timer nonzero until the reply. */
-    }
-    revoke_timer = 0;
-    return G_SOURCE_REMOVE;
+    struct session *s = g_queue_peek_head(&pending_revokes);
+    /* Deletion revokes all grants; only try individual permissions on failure. */
+    g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, PORTAL, "Delete",
+                           g_variant_new("(s)", (const char *)g_ptr_array_index(s->docs, 0)), NULL,
+                           G_DBUS_CALL_FLAGS_NONE, 5000, NULL, retry_reply, GINT_TO_POINTER(1));
+    return G_SOURCE_REMOVE; /* Keep revoke_timer nonzero until the reply. */
 }
 
 static struct session *session_of(struct conn *c, const char *id, pid_t pid)
 {
-    unsigned long n = 0;
-    if (id) {
-        /* Match the canonical decimal spelling sent in the begin reply. */
-        if (id[0] < '0' || id[0] > '9' || (id[0] == '0' && id[1])) return NULL;
-        char *end;
-        errno = 0;
-        n = strtoul(id, &end, 10);
-        if (errno == ERANGE || *end || n > UINT_MAX) return NULL;
-    }
+    /* Match the canonical decimal spelling sent in the begin reply. */
+    long long n = id ? base_parse_uint(id, 0, UINT_MAX, 1) : 0;
+    if (n < 0) return NULL;
     for (struct session *s = sessions; s; s = s->next)
-        if (id ? s->conn == c && s->id == n : s->conn && s->conn->pid == pid &&
+        if (id ? s->conn == c && s->id == (unsigned)n : s->conn && s->conn->pid == pid &&
                  s->drop == DROP_NONE && s->docs->len) return s;
     return NULL;
 }
@@ -577,7 +550,7 @@ static gboolean on_conn(gint fd, GIOCondition cond, gpointer data)
             struct stat a, b;
             int view_ok = base_path_join(view_path, sizeof view_path, DOCS_VIEWS, name) == 0 &&
                           snprintf(own_path, sizeof own_path, "%s/by-app/%s", mountpoint, app) < (int)sizeof own_path &&
-                          stat(view_path, &a) == 0 && stat(own_path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+                          stat(view_path, &a) == 0 && stat(own_path, &b) == 0 && base_stat_matches(&a, &b, 0);
             if (!view_ok) {
                 snprintf(why, sizeof why, "%s has no document view", name);
             } else {

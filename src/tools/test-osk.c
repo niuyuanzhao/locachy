@@ -10,8 +10,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define osk_init test_osk_init
+#define osk_set_dock test_osk_set_dock
+#define osk_set_row_height test_osk_set_row_height
+#define osk_set_visibility test_osk_set_visibility
+#define osk_set_ime_fetch test_osk_set_ime_fetch
+#define osk_set_ime test_osk_set_ime
+#define osk_text_input test_osk_text_input
+#define osk_nav test_osk_nav
+#define osk_scroll_strip test_osk_scroll_strip
+#define osk_height test_osk_height
+#define osk_set_size test_osk_set_size
+#define osk_touch test_osk_touch
+#define osk_tick test_osk_tick
+#define osk_next_deadline_ms test_osk_next_deadline_ms
+#define osk_draw test_osk_draw
+#define osk_load_rc test_osk_load_rc
+#define osk_has_slot test_osk_has_slot
+#define osk_action_to_syskey test_osk_action_to_syskey
 #include "base.h"
-#include "osk.h"
+#include "../base/osk.c"
 #include "panel.h"
 
 #define MAX_EVENTS 64

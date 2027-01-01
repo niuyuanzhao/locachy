@@ -53,9 +53,8 @@ def fontconfig_has(lang):
         return False
 
 
-def _declare_additions(text, current, known, langs, groups):
-    """The manifest text with what the definitions add, None when nothing;
-    run under packages.lock on the text as it is then."""
+def additions(text, current, known, langs, groups):
+    """The locked manifest's text with the new leaves, each of whose groups is noted in groups; None: unchanged."""
     if text is None:
         return None
     declared = set(cfg.manifest_names(text))
@@ -101,8 +100,7 @@ def declare(source, manifest=MANIFEST, record=RECORD):
     known = cfg.read_json(Path(source) / BASELINE, cfg.RAISE_IF_MISSING) if previous is None else previous
     langs = {name: entry["fontconfig_lang"] for name, entry in modules.items() if entry.get("fontconfig_lang")}
     groups = []
-    cfg.update_package_manifest(manifest.absolute(),
-                                transform=lambda text: _declare_additions(text, current, known, langs, groups))
+    cfg.update_package_manifest(manifest.absolute(), transform=lambda text: additions(text, current, known, langs, groups))
     if previous != current:
         cfg.write_json_atomic(record, current, indent=1, locked=False)
     return groups
@@ -112,15 +110,10 @@ def main():
     if not 2 <= len(sys.argv) <= 4:
         print("usage: declare-packages SOURCE [MANIFEST [RECORD]]", file=sys.stderr)
         return 2
-    try:
-        groups = declare(*sys.argv[1:])
-    except (OSError, ValueError, RuntimeError) as e:
-        print(f"declare-packages: {e}", file=sys.stderr)
-        return 1
-    for where, packages in groups:
+    for where, packages in declare(*sys.argv[1:]):
         print(f"declare-packages: {where}: {' '.join(packages)} declared; an update's host step installs them")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(lsys.run_cli("declare-packages", main, exc_types=(OSError, ValueError, RuntimeError)))

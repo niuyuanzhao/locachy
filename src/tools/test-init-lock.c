@@ -138,7 +138,8 @@ static int peer_of[256];
 static int test_peer(int sock)
 {
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all);
+    int at = 0, n = 0;
+    for (struct frame *f; (f = frame_next(&at));) all[n++] = f;
     for (int k = 0; k < n; k++) {
         if (all[k] != &locker && all[k]->pid > 0 && all[k]->ctl == sock) return peer_of[sock];
     }
@@ -210,7 +211,8 @@ static void frame(struct frame *f, const char *name, int *peer)
 static int only(const struct frame *f)
 {
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all);
+    int at = 0, n = 0;
+    for (struct frame *f; (f = frame_next(&at));) all[n++] = f;
     for (int k = 0; k < n; k++) {
         if (all[k] != f && (all[k]->screens || all[k]->nkbd)) return 0;
     }

@@ -42,7 +42,8 @@
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 void screen_cursor(int shape) { (void)shape; }
-void key_close_kept(void) {}
+static int kept_closes;
+void key_close_kept(void) { kept_closes++; }
 int keys_modifiers(void) { return 0; }
 int screen_is_extended(void) { return 0; }
 int screen_output_current(void) { return 0; }
@@ -688,7 +689,8 @@ static void test_ui_form_fields(void)
     int key = '\n', quit = 0;
     const struct ui_yes_spec yes = { .title = "Confirm?", .modal = { .wait = one_modal_key },
                                      .arg = &key, .quit_flag = &quit };
-    CHECK(ui_ask_yes_run(&yes) == 0 && !quit);
+    kept_closes = 0;
+    CHECK(ui_ask_yes_run(&yes) == 0 && !quit && kept_closes == 1); /* asked about a close: that is its answer */
     key = 'Y'; CHECK(ui_ask_yes_run(&yes) == 1 && !quit);
     key = 'n'; CHECK(ui_ask_yes_run(&yes) == 0 && !quit);
     key = K_CLOSE; CHECK(ui_ask_yes_run(&yes) == UI_FORM_QUIT && quit);

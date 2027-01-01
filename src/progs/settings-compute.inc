@@ -148,25 +148,23 @@ static void settings_tcp_port(int compute)
     snprintf(text, sizeof text, "%d", compute ? compute_snap.port : ssh_port);
     const char *invalid = compute ? _("The port must be a number from 1 to 65535.") : _("Invalid sshd port: %.32s (use 1-65535).");
     if (!prompt_validated(compute ? _("Compute HTTPS API port (1..65535): ") : _("sshd port (1-65535): "),
-                          text, sizeof text, !compute, NULL, compute ? NULL : _("sshd port unchanged."), valid_tcp_port, invalid)) return;
-    if (!compute && strspn(text, "0123456789") != strlen(text)) { noticef(invalid, text); return; }
-    int port = atoi(text);
-    if (rc_save_int(compute ? "compute_port" : "ssh_port", port) < 0) return;
+                          text, sizeof text, !compute, NULL, compute ? NULL : _("sshd port unchanged."), NULL, NULL)) return;
+    char *end = NULL;
+    long port = strtol(text, &end, 10);
+    if (end == text || *end || port < 1 || port > 65535 || (!compute && strspn(text, "0123456789") != strlen(text))) {
+        noticef(invalid, text);
+        return;
+    }
+    if (rc_save_int(compute ? "compute_port" : "ssh_port", (int)port) < 0) return;
     if (compute) {
         load_compute_status();
         if (submit_job("tb-sync", NULL, &tb_sync_job, _(tb_sync_failed), NULL, NULL) == 0)
-            noticef(_("Compute HTTPS API port set to %ld (served from the API's next start); updating firewall..."), (long)port);
+            noticef(_("Compute HTTPS API port set to %ld (served from the API's next start); updating firewall..."), port);
     } else {
-        ssh_port = port;
-        ssh_reload_service();
+        ssh_port = (int)port;
+        ssh_host_key(2);
         noticef(_("sshd port set to %d."), ssh_port);
     }
-}
-
-static void compute_view_text(const char *title, const char *text)
-{
-    const char *body = (text && text[0]) ? text : _("(empty)");
-    if (ui_text_view(title, NULL, body, body, pick_wrap_help, NULL) == UI_FORM_QUIT) closing = 1;
 }
 
 static int compute_env_known(const struct compute_env_row *e)
@@ -180,30 +178,32 @@ static int compute_run_notice(char *const argv[], const char *ok_fmt, const char
 {
     char out[512], msg[512], bar[96], body[640];
     char *const stop[] = { LOCACHY_COMPUTE, "env", "stop", (char *)label, NULL };
-    char *const *cmd = argv;
-    int rc, choice = -1;
-    for (;;) {
+    enum { RUN_REQUEST, STOP_CONTAINER, RETRY_REQUEST } phase = RUN_REQUEST;
+    int rc;
+    for (;; phase = phase == RUN_REQUEST ? STOP_CONTAINER : RETRY_REQUEST) {
         out[0] = msg[0] = '\0';
-        rc = settings_run(cmd, NULL, out, sizeof out, msg, sizeof msg, 30000, RUN_SPLIT_TRIM);
+        rc = settings_run(phase == STOP_CONTAINER ? stop : argv, NULL, out, sizeof out, msg, sizeof msg, 30000, RUN_SPLIT_TRIM);
         load_compute_status();
-        if (rc != 0 && !msg[0] && out[0]) base_copy_z(msg, sizeof msg, out);
-        if (rc != 0 && !msg[0]) snprintf(msg, sizeof msg, _("locachy-compute failed (exit %d) and gave no reason."), rc);
-        if (cmd == stop) { if (rc != 0) break; cmd = argv; continue; }
-        int env = rc != 0 && retry && choice < 0 ?
+        if (!rc) { if (phase != STOP_CONTAINER) break; continue; }
+        if (!msg[0]) {
+            if (out[0]) base_copy_z(msg, sizeof msg, out);
+            else snprintf(msg, sizeof msg, _("locachy-compute failed (exit %d) and gave no reason."), rc);
+        }
+        int env = retry && phase == RUN_REQUEST ?
                   base_text_index(compute_snap.envs, sizeof *compute_snap.envs, compute_snap.nenvs, label) : -1;
         if (env < 0 || compute_snap.envs[env].running != COMPUTE_ENV_RUNNING) break;
         const char *btns[3] = { retry, _("View / copy message"), _("Cancel") };
         snprintf(bar, sizeof bar, _("Container '%.40s' is running"), label);
         snprintf(body, sizeof body, "%s\n\n%s", msg, _("Stopping it ends all guest sessions and processes."));
-        while ((choice = ui_ask_buttons_run(&(struct ui_buttons){ .modal = { .parent = &settings_ui, .quit_flag = &closing },
+        int choice;
+        while ((choice = ui_ask_buttons_run(&(struct ui_buttons){ .modal = settings_prompt.modal,
             .bar_title = bar, .title = _("locachy-compute refused this while the container runs:"),
             .text = body, .buttons = btns, .n = 3, .def = 2, .cancel = 2,
         })) == 1) {
-            compute_view_text(bar, msg);
+            settings_view_text(bar, msg);
             if (closing) break;
         }
         if (choice != 0) break;
-        cmd = stop;
     }
     noticef(rc == 0 ? ok_fmt : err_fmt, rc == 0 ? label : msg);
     return rc;
@@ -214,14 +214,6 @@ static const char *compute_storage_name(void)
 {
     const char *name = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
     return (!name[0] || !strcmp(name, "none") || !strcmp(name, "off")) ? "" : name;
-}
-
-static void compute_mount_storage_action(void)
-{
-    load_storage_status();
-    int i = base_text_index(storage_vols, sizeof *storage_vols, nstorage_vols, compute_storage_name());
-    if (i >= 0) storage_volume_action(i, 'm');
-    else noticef(_("No secondary compute storage volume selected (using root disk %s)."), "/var/lib/locachy/compute");
 }
 
 static void compute_view_ssh_config(void)
@@ -238,7 +230,7 @@ static void compute_view_ssh_config(void)
         return;
     }
     notice[0] = '\0';
-    compute_view_text(_("Host and VM SSH Config"), cfg_buf);
+    settings_view_text(_("Host and VM SSH Config"), cfg_buf);
     if (!notice[0]) set_notice(_("Closed client SSH config."));
 }
 
@@ -278,20 +270,24 @@ static int compute_load_catalog(int refresh)
 enum { CAT_SEARCH, CAT_REFRESH, CAT_URL, CAT_LOCAL, CAT_NACTIONS };
 struct compute_cat_ctx {
     char subtitle[280], msg[256], open_os[48];
-    int level, search, nos, nrows;
+    enum { CATALOG_DISTRIBUTIONS, CATALOG_RELEASES, CATALOG_SEARCH } page;
+    int nos;
+    struct ui_pick pick;
     int os_first[MAX_CATALOG_ITEMS], os_count[MAX_CATALOG_ITEMS], rows[MAX_CATALOG_ITEMS];
 };
 
 static void compute_cat_rows(struct compute_cat_ctx *ctx)
 {
-    ctx->nos = ctx->nrows = 0;
+    ctx->nos = ctx->pick.count = 0;
     for (int i = 0; i < ncompute_catalog; i++) {
         int g = 0;
         while (g < ctx->nos && strcmp(compute_catalog[ctx->os_first[g]].os, compute_catalog[i].os)) g++;
         if (g == ctx->nos) { ctx->os_first[g] = i; ctx->os_count[g] = 0; ctx->nos++; }
         ctx->os_count[g]++;
-        if (ctx->search || !strcmp(compute_catalog[i].os, ctx->open_os)) ctx->rows[ctx->nrows++] = i;
+        if (ctx->page == CATALOG_SEARCH || (ctx->page == CATALOG_RELEASES && !strcmp(compute_catalog[i].os, ctx->open_os)))
+            ctx->rows[ctx->pick.count++] = i;
     }
+    if (ctx->page == CATALOG_DISTRIBUTIONS) ctx->pick.count = ctx->nos + CAT_NACTIONS;
     const char *svol = compute_storage_name();
     if (ctx->msg[0]) base_copy_z(ctx->subtitle, sizeof ctx->subtitle, ctx->msg);
     else if (compute_catalog_err[0]) snprintf(ctx->subtitle, sizeof ctx->subtitle, _("Catalog error: %.180s  (F5 or Refresh to retry)"), compute_catalog_err);
@@ -303,32 +299,30 @@ static void compute_cat_rows(struct compute_cat_ctx *ctx)
                   svol[0] ? svol : _("root disk (/var/lib/locachy/compute)"), compute_snap.nimages, ncompute_catalog);
 }
 
-static int compute_cat_count(void *arg) { const struct compute_cat_ctx *c = arg; return c->level == 1 ? c->nos + CAT_NACTIONS : c->nrows; }
-
 static const char *compute_cat_label(int i, char *buf, size_t size, void *arg)
 {
     const struct compute_cat_ctx *ctx = arg;
-    if (ctx->level == 1 && i >= ctx->nos) {
+    if (ctx->page == CATALOG_DISTRIBUTIONS && i >= ctx->nos) {
         static const char *const actions[CAT_NACTIONS] = {
             N_("[ Search all images... ]"), N_("[ Refresh catalog from upstream ]"),
             N_("[ Download from custom HTTPS URL... ]"), N_("[ Import from local image archive... ]"),
         };
         return _(actions[i - ctx->nos]);
     }
-    const struct compute_catalog_entry *e = &compute_catalog[ctx->level == 1 ? ctx->os_first[i] : ctx->rows[i]];
+    const struct compute_catalog_entry *e = &compute_catalog[ctx->page == CATALOG_DISTRIBUTIONS ? ctx->os_first[i] : ctx->rows[i]];
     char rel[136], sz[48];
     const char *t = e->release_title[0] ? e->release_title : e->label;
     size_t vl = strlen(e->release_version);
     if (vl && !(!strncmp(t, e->release_version, vl) && !isalnum((unsigned char)t[vl]))) snprintf(rel, sizeof rel, "%s (%s)", e->release_version, t);
     else base_copy_z(rel, sizeof rel, t);
-    if (ctx->level == 1) {
+    if (ctx->page == CATALOG_DISTRIBUTIONS) {
         snprintf(sz, sizeof sz, P_("%d version", "%d versions", ctx->os_count[i]), ctx->os_count[i]);
         if (e->release_version[0]) snprintf(buf, size, _("%-24.24s  %-12s  newest: %.40s"), e->os, sz, rel);
         else snprintf(buf, size, "%-24.24s  %s", e->os, sz);
         return buf;
     }
     text_human_size((long long)e->size_bytes, sz, sizeof sz);
-    if (ctx->search) snprintf(buf, size, "%-26.26s  %-22.22s  %9s  %.40s", e->label, e->alias, sz, e->host);
+    if (ctx->page == CATALOG_SEARCH) snprintf(buf, size, "%-26.26s  %-22.22s  %9s  %.40s", e->label, e->alias, sz, e->host);
     else snprintf(buf, size, "%-24.24s  %-22.22s  %9s  %.32s", rel, e->alias, sz, e->version);
     for (int k = 0; k < compute_snap.nimages; k++)
         if (!strcmp(compute_snap.images[k].catalog_product, e->id)) { base_append(buf, size, "", "%s", _("  (imported)")); break; }
@@ -338,7 +332,7 @@ static const char *compute_cat_label(int i, char *buf, size_t size, void *arg)
 static int compute_cat_match(int i, const char *filter, void *arg)
 {
     const struct compute_cat_ctx *ctx = arg;
-    if (ctx->level == 1) return i >= ctx->nos || str_find_ci(compute_catalog[ctx->os_first[i]].os, filter);
+    if (ctx->page == CATALOG_DISTRIBUTIONS) return i >= ctx->nos || str_find_ci(compute_catalog[ctx->os_first[i]].os, filter);
     const struct compute_catalog_entry *e = &compute_catalog[ctx->rows[i]];
     return str_find_ci(e->id, filter) || str_find_ci(e->label, filter) || str_find_ci(e->alias, filter) ||
            str_find_ci(e->host, filter) || str_find_ci(e->os, filter) || str_find_ci(e->release_title, filter);
@@ -360,40 +354,39 @@ static int compute_fetch_image_screen(char *out_name, size_t out_size)
 {
     if (out_name && out_size) out_name[0] = '\0';
     if (!compute_catalog_loaded) compute_load_catalog(0);
-    struct compute_cat_ctx ctx = { .level = 1 };
+    struct compute_cat_ctx ctx = {0};
     char bar[128];
-    struct ui_pick p = {
+    ctx.pick = (struct ui_pick){
         .bar_title = bar,
         .title = _("Downloads over HTTPS; catalog images checked against index SHA-256 (custom images require a SHA-256)"),
-        .subtitle = ctx.subtitle, .count_fn = compute_cat_count, .filterable = 1, .show_back = 1,
+        .subtitle = ctx.subtitle, .filterable = 1,
         .label = compute_cat_label, .match = compute_cat_match, .on_key = compute_cat_key,
-        .modal = { .parent = &settings_ui, .quit_flag = &closing }, .arg = &ctx,
+        .arg = &ctx,
     };
     for (int level1_sel = -1;;) {
         compute_cat_rows(&ctx);
-        if (ctx.level == 1) {
+        if (ctx.page == CATALOG_DISTRIBUTIONS) {
             base_copy_z(bar, sizeof bar, _("Download / Import Base Rootfs Image: Choose a Distribution"));
-            p.footer = _("Type to filter   Up/Down: choose   Enter: open / download / import   F5: refresh   Esc: back");
+            ctx.pick.footer = _("Type to filter   Up/Down: choose   Enter: open / download / import   F5: refresh   Esc: back");
         } else {
-            if (ctx.search) base_copy_z(bar, sizeof bar, _("Download Base Rootfs Image: All Images"));
+            if (ctx.page == CATALOG_SEARCH) base_copy_z(bar, sizeof bar, _("Download Base Rootfs Image: All Images"));
             else snprintf(bar, sizeof bar, _("Download Base Rootfs Image: %.48s Versions"), ctx.open_os);
-            p.footer = _("Type to filter   Up/Down: choose   Enter: download   F5: refresh   Esc: back to distributions");
+            ctx.pick.footer = _("Type to filter   Up/Down: choose   Enter: download   F5: refresh   Esc: back to distributions");
         }
-        p.initial = ctx.level == 1 ? level1_sel : -1;
-        int chosen = -1, r = ui_pick_run(&p, &chosen);
+        ctx.pick.initial = ctx.page == CATALOG_DISTRIBUTIONS ? level1_sel : -1;
+        int chosen = -1, r = settings_pick_run(&ctx.pick, &chosen);
         if (r == UI_FORM_QUIT) { closing = 1; return 0; }
-        if (r != 1) { if (ctx.level == 2) { ctx.level = 1; continue; } return 0; }
+        if (r != 1) { if (ctx.page != CATALOG_DISTRIBUTIONS) { ctx.page = CATALOG_DISTRIBUTIONS; continue; } return 0; }
         ctx.msg[0] = '\0';
         int mode;
-        if (ctx.level == 2) {
-            mode = chosen >= 0 && chosen < ctx.nrows ? ctx.rows[chosen] : -3;
+        if (ctx.page != CATALOG_DISTRIBUTIONS) {
+            mode = chosen >= 0 && chosen < ctx.pick.count ? ctx.rows[chosen] : -3;
         } else {
             level1_sel = chosen;
             int action = chosen - ctx.nos;
             if (action <= CAT_SEARCH) {
-                ctx.search = chosen >= ctx.nos;
-                base_copy_z(ctx.open_os, sizeof ctx.open_os, ctx.search ? "" : compute_catalog[ctx.os_first[chosen]].os);
-                ctx.level = 2;
+                ctx.page = action == CAT_SEARCH ? CATALOG_SEARCH : CATALOG_RELEASES;
+                if (ctx.page == CATALOG_RELEASES) base_copy_z(ctx.open_os, sizeof ctx.open_os, compute_catalog[ctx.os_first[chosen]].os);
                 continue;
             }
             if (action == CAT_REFRESH) { compute_cat_key(0, 0, -2, &ctx); continue; }
@@ -495,9 +488,9 @@ static int compute_vol_choices(const char *csv, struct compute_vol_choice *out, 
         char *target = strchr(items[k], ':'), *mode = target ? strchr(target + 1, ':') : NULL;
         if (!target || !mode) continue;
         *target++ = '\0'; *mode++ = '\0';
-        int j = 0;
-        while (j < n && strcmp(out[j].name, items[k])) j++;
-        if (j == n) {
+        int j = base_text_index(out, sizeof *out, n, items[k]);
+        if (j < 0) {
+            j = n;
             if (n >= max) continue;
             memset(&out[n], 0, sizeof out[n]);
             base_copy_z(out[n].name, sizeof out[n].name, items[k]);
@@ -631,20 +624,19 @@ enum compute_volume_kind { VOLUME_VIRTIOFS, VOLUME_BIND, VOLUME_BIND_RUNNING };
 struct compute_form_rows {
     const struct ui_field_spec *fixed;
     size_t count;
-    unsigned mode;
     struct compute_specs *specs;
     struct compute_vol_choice *vols;
     enum compute_volume_kind volume_kind;
-    int vol_base, nvols, nspecs, submit, image_picker;
+    int vol_base, nvols, nspecs, submit;
     const char *save;
 };
 
 /* --- Container Settings form (ui_form_run: field.id, validate, on_action, tab_nav) --- */
-struct compute_env_ctx {
+struct compute_guest_form {
     struct compute_form_rows rows;
     const struct compute_env_row *orig;
-    int img_idx, want_gpu, want_net, autostart;
-    char ename[68], img[68], mem_max[32], cpu_max[32], workdir[120], init[PATH_MAX];
+    int img_idx, want_gpu, want_net, autostart, mem_mb, cpus;
+    char name[68], img[68], mem_max[32], cpu_max[32], workdir[120], init[PATH_MAX], disk[256], ssh_user[64];
     struct compute_vol_choice vols[MAX_VOL_CHOICES];
     struct compute_specs specs[2];
 };
@@ -654,8 +646,8 @@ static int compute_form_extra(const struct ui_field *field, char *buf, size_t si
     const struct compute_form_rows *r = arg;
     int i = field->id - r->vol_base;
     buf[0] = '\0';
-    if (r->image_picker && (field->id == CEF_IMG || field->id == CEF_CPU)) {
-        const struct compute_env_ctx *c = arg;
+    if (r->volume_kind != VOLUME_VIRTIOFS && (field->id == CEF_IMG || field->id == CEF_CPU)) {
+        const struct compute_guest_form *c = arg;
         if (field->id == CEF_IMG) snprintf(buf, size, _("Base rootfs image:  < %.48s >  (%d available, d: download)"), c->img, compute_snap.nimages);
         else {
             unsigned long long q, p;
@@ -686,7 +678,7 @@ static int compute_form_extra(const struct ui_field *field, char *buf, size_t si
     return 0;
 }
 
-static void compute_env_set_image(struct compute_env_ctx *c, int k, const char *fetched)
+static void compute_env_set_image(struct compute_guest_form *c, int k, const char *fetched)
 {
     if (fetched) {
         k = base_text_index(compute_snap.images, sizeof *compute_snap.images, compute_snap.nimages, fetched);
@@ -700,8 +692,8 @@ static void compute_env_set_image(struct compute_env_ctx *c, int k, const char *
 static int compute_form_picker(int id, int key, int mods, int dir, void *arg)
 {
     struct compute_form_rows *r = arg;
-    if (r->image_picker) {
-        struct compute_env_ctx *c = arg;
+    if (r->volume_kind != VOLUME_VIRTIOFS) {
+        struct compute_guest_form *c = arg;
         int act = key == '\n' || key == ' ' || key == K_POINTER;
         int image = id == CEF_IMG && !c->orig && (act || dir), next = -1, n = compute_snap.nimages;
         for (int s = 1; image && n > 0 && s <= n; s++) {
@@ -764,66 +756,82 @@ static int compute_form_picker(int id, int key, int mods, int dir, void *arg)
     return 1;
 }
 
-static int compute_env_submit(void *arg)
+static int compute_guest_submit(void *arg)
 {
-    struct compute_env_ctx *c = arg;
-    if (!base_valid_app_name(c->ename, 0)) { set_notice(_("Invalid container name.")); return 0; }
-    if (!c->orig && !base_valid_app_name(c->img, 0)) { set_notice(_("Select or download a base rootfs image first.")); return 0; }
+    struct compute_guest_form *c = arg;
     const struct compute_env_row *o = c->orig;
-    if (c->workdir[0] != '/' && (!o || strcmp(c->workdir, o->workdir))) {
+    int vm = c->rows.volume_kind == VOLUME_VIRTIOFS;
+    if (!base_valid_app_name(c->name, 0)) { set_notice(vm ? _("Invalid VM name.") : _("Invalid container name.")); return 0; }
+    if (vm ? c->disk[0] != '/' : !o && !base_valid_app_name(c->img, 0)) {
+        set_notice(vm ? _("Specify an absolute path to a base qcow2 disk first.") : _("Select or download a base rootfs image first."));
+        return 0;
+    }
+    if (!vm && c->workdir[0] != '/' && (!o || strcmp(c->workdir, o->workdir))) {
         set_notice(_("Working directory must start with '/'.")); return 0;
     }
-    if (c->init[0] && c->init[0] != '/') { set_notice(_("Guest init must be an absolute path inside the container.")); return 0; }
-    char *argv[24 + 2 * (MAX_VOL_CHOICES + 2 * MAX_ENV_MOUNTS)], vols[MAX_VOL_CHOICES][200];
-    int n = 0, nvols = 0;
-    argv[n++] = LOCACHY_COMPUTE; argv[n++] = "env"; argv[n++] = o ? "set" : "create"; argv[n++] = c->ename;
-    if (!o) { argv[n++] = "--image"; argv[n++] = c->img; }
-    if (!o || o->gpu != c->want_gpu) argv[n++] = c->want_gpu ? "--gpu" : "--no-gpu";
-    const char *const opts[][3] = {
-        { "--net", c->want_net ? "locachy-net" : "none", o ? o->net : NULL },
-        { "--memory", c->mem_max, o ? o->memory_max : NULL },
-        { "--cpu", c->cpu_max, o ? o->cpu_max : NULL },
-        { "--workdir", c->workdir, o ? o->workdir : NULL },
-        { "--init", c->init, o ? o->init : "" },
-    };
-    for (size_t k = 0; k < sizeof opts / sizeof *opts; k++) {
-        if (opts[k][2] && !strcmp(opts[k][1], opts[k][2])) continue;
-        argv[n++] = (char *)opts[k][0]; argv[n++] = (char *)opts[k][1];
+    if (!vm && c->init[0] && c->init[0] != '/') { set_notice(_("Guest init must be an absolute path inside the container.")); return 0; }
+    char *argv[24 + 2 * (MAX_VOL_CHOICES + 2 * MAX_ENV_MOUNTS)] = { LOCACHY_COMPUTE, vm ? "vm" : "env", o ? "set" : "create", c->name };
+    char vols[MAX_VOL_CHOICES][200], mem[24], cpus[16];
+    int n = 4, nvols = 0;
+    const char *net = c->want_net ? (vm ? "user" : "locachy-net") : "none";
+    if (vm) {
+        snprintf(mem, sizeof mem, "%d", c->mem_mb);
+        snprintf(cpus, sizeof cpus, "%d", c->cpus);
+    } else {
+        if (!o) { argv[n++] = "--image"; argv[n++] = c->img; }
+        if (!o || o->gpu != c->want_gpu) argv[n++] = c->want_gpu ? "--gpu" : "--no-gpu";
     }
-    if (!o || o->autostart != c->autostart) argv[n++] = c->autostart ? "--autostart" : "--no-autostart";
-    for (int i = 0; i < c->rows.nvols; i++)
-        if (c->vols[i].on) snprintf(vols[nvols++], sizeof vols[0], "%.63s:%.119s:%.3s", c->vols[i].name, c->vols[i].target, c->vols[i].mode);
+    const char *const env_opts[][3] = {
+        { "--net", net, o ? o->net : NULL }, { "--memory", c->mem_max, o ? o->memory_max : NULL },
+        { "--cpu", c->cpu_max, o ? o->cpu_max : NULL }, { "--workdir", c->workdir, o ? o->workdir : NULL },
+        { "--init", c->init, o ? o->init : "" }, { NULL },
+    };
+    const char *const vm_opts[][3] = {
+        { "--disk", c->disk }, { "--memory-mb", mem }, { "--cpus", cpus }, { "--net", net },
+        { "--ssh-user", c->ssh_user, "" }, { NULL },
+    };
+    for (const char *const (*opt)[3] = vm ? vm_opts : env_opts; (*opt)[0]; opt++) {
+        if ((*opt)[2] && !strcmp((*opt)[1], (*opt)[2])) continue;
+        argv[n++] = (char *)(*opt)[0]; argv[n++] = (char *)(*opt)[1];
+    }
+    if (!vm && (!o || o->autostart != c->autostart)) argv[n++] = c->autostart ? "--autostart" : "--no-autostart";
+    for (int i = 0; i < c->rows.nvols; i++) if (c->vols[i].on) {
+        const struct compute_vol_choice *v = &c->vols[i];
+        if (vm) base_copy_z(vols[nvols++], sizeof vols[0], v->name);
+        else snprintf(vols[nvols++], sizeof vols[0], "%.63s:%.119s:%.3s", v->name, v->target, v->mode);
+    }
     const struct { const char *clear, *flag, *now, *items; size_t stride; int n; } lists[] = {
         { "--clear-volumes", "--volume", o ? o->volumes : NULL, vols[0], sizeof vols[0], nvols },
         { "--clear-mounts", c->specs[0].flag, o ? o->mounts : NULL, c->specs[0].item[0], sizeof c->specs[0].item[0], c->specs[0].n },
         { "--clear-devices", c->specs[1].flag, o ? o->devices : NULL, c->specs[1].item[0], sizeof c->specs[1].item[0], c->specs[1].n },
     };
-    for (size_t k = 0; k < sizeof lists / sizeof *lists; k++) {
-        if (lists[k].now) {
+    for (int k = 0; k <= c->rows.nspecs; k++) {
+        const typeof(*lists) *l = &lists[k];
+        if (l->now) {
             char parsed[MAX_VOL_CHOICES + 1][240];
-            int m = compute_split_csv(lists[k].now, sizeof parsed[0], parsed, MAX_VOL_CHOICES + 1), same = m <= MAX_VOL_CHOICES;
-            for (int pass = 0; same && pass < 2; pass++)
-                for (int i = 0; same && i < (pass ? m : lists[k].n); i++) {
-                    const char *item = pass ? parsed[i] : lists[k].items + (size_t)i * lists[k].stride;
-                    same = (pass ? base_text_index(lists[k].items, lists[k].stride, lists[k].n, item) :
-                                   base_text_index(parsed, sizeof parsed[0], m, item)) >= 0;
-                }
+            int m = compute_split_csv(l->now, sizeof parsed[0], parsed, MAX_VOL_CHOICES + 1), same = m <= MAX_VOL_CHOICES;
+            for (int i = 0; same && i < l->n; i++)
+                same = base_text_index(parsed, sizeof parsed[0], m, l->items + (size_t)i * l->stride) >= 0;
+            for (int i = 0; same && i < m; i++)
+                same = base_text_index(l->items, l->stride, l->n, parsed[i]) >= 0;
             if (same) continue;
-            argv[n++] = (char *)lists[k].clear;
+            argv[n++] = (char *)l->clear;
         }
-        for (int i = 0; i < lists[k].n; i++) { argv[n++] = (char *)lists[k].flag; argv[n++] = (char *)lists[k].items + (size_t)i * lists[k].stride; }
+        for (int i = 0; i < l->n; i++) { argv[n++] = (char *)l->flag; argv[n++] = (char *)l->items + (size_t)i * l->stride; }
     }
     argv[n] = NULL;
-    if (o && n == 4) { noticef(_("Nothing changed in container '%.40s'."), c->ename); return 1; }
-    return compute_run_notice(argv, o ? _("Saved settings for container '%.40s'.") : _("Created compute container '%.40s'."),
-                              _("Save failed: %.140s"), c->ename, _("Stop, then save")) == 0 || closing;
+    if (o && n == 4) { noticef(_("Nothing changed in container '%.40s'."), c->name); return 1; }
+    return compute_run_notice(argv, vm ? _("Created compute micro-VM '%.40s'.") :
+                             o ? _("Saved settings for container '%.40s'.") : _("Created compute container '%.40s'."),
+                             vm ? _("Create VM failed: %.140s") : _("Save failed: %.140s"), c->name,
+                             vm ? NULL : _("Stop, then save")) == 0 || (!vm && closing);
 }
 
 static int compute_form_fields(struct ui_field *out, int max, void *draft)
 {
     struct compute_form_rows *r = draft;
     if (max <= 0) return 0;
-    int n = ui_form_emit_fields(out, max - 1, r->fixed, r->count, draft, r->mode, draft);
+    int n = ui_form_emit_fields(out, max - 1, r->fixed, r->count, draft, 0, draft);
     for (int i = 0; i < n; i++) if (out[i].id == VMR_MICRO_MEM) out[i].unit = " MiB";
     static const struct ui_field_ops extra = { .format = compute_form_extra };
     static const struct ui_field_spec extra_spec = { .ops = &extra };
@@ -855,7 +863,7 @@ static int compute_env_form(const struct compute_env_row *existing)
         }
     }
     load_storage_status();
-    struct compute_env_ctx ctx = { .orig = existing, .want_gpu = compute_gpu ? 1 : 0, .want_net = 1 };
+    struct compute_guest_form ctx = { .orig = existing, .want_gpu = compute_gpu ? 1 : 0, .want_net = 1 };
     base_copy_z(ctx.workdir, sizeof ctx.workdir, "/root");
     ctx.rows.nvols = compute_vol_choices(editing ? existing->volumes : "", ctx.vols, MAX_VOL_CHOICES);
     ctx.specs[0] = (struct compute_specs){ .id_base = CEF_MNT_BASE, .colon = 1, .flag = "--mount",
@@ -865,7 +873,7 @@ static int compute_env_form(const struct compute_env_row *existing)
         .fmt = N_("Device:             %.140s  (Delete: remove)"), .add = N_("[ + Add host character device (/dev/host[:/dev/container])... ]"),
         .ask = N_("Character device (/dev/host[:/dev/container]; the same path if no container path): "), .bad = N_("Expected an absolute device path: /dev/host[:/dev/container].") };
     if (editing) {
-        base_copy_z(ctx.ename, sizeof ctx.ename, existing->name); base_copy_z(ctx.img, sizeof ctx.img, existing->image);
+        base_copy_z(ctx.name, sizeof ctx.name, existing->name); base_copy_z(ctx.img, sizeof ctx.img, existing->image);
         ctx.want_gpu = existing->gpu != 0; ctx.autostart = existing->autostart; ctx.want_net = strcmp(existing->net, "none") != 0;
         base_copy_z(ctx.mem_max, sizeof ctx.mem_max, existing->memory_max); base_copy_z(ctx.cpu_max, sizeof ctx.cpu_max, existing->cpu_max);
         base_copy_z(ctx.workdir, sizeof ctx.workdir, existing->workdir[0] ? existing->workdir : "/");
@@ -873,8 +881,8 @@ static int compute_env_form(const struct compute_env_row *existing)
         ctx.specs[0].n = compute_split_csv(existing->mounts, sizeof ctx.specs[0].item[0], ctx.specs[0].item, MAX_ENV_MOUNTS);
         ctx.specs[1].n = compute_split_csv(existing->devices, sizeof ctx.specs[1].item[0], ctx.specs[1].item, MAX_ENV_MOUNTS);
     } else {
-        if (!compute_snap.nenvs) base_copy_z(ctx.ename, sizeof ctx.ename, "compute");
-        else snprintf(ctx.ename, sizeof ctx.ename, "compute%d", compute_snap.nenvs + 1);
+        if (!compute_snap.nenvs) base_copy_z(ctx.name, sizeof ctx.name, "compute");
+        else snprintf(ctx.name, sizeof ctx.name, "compute%d", compute_snap.nenvs + 1);
         for (int k = 0; k < compute_snap.nimages; k++) {
             const char *v = compute_snap.images[k].verification;
             if (!strcmp(v, "catalog-sha256") || !strcmp(v, "user-sha256")) { compute_env_set_image(&ctx, k, NULL); break; }
@@ -886,7 +894,7 @@ static int compute_env_form(const struct compute_env_row *existing)
     }
     char bar[128], info0[256];
     int running = editing && existing->running == COMPUTE_ENV_RUNNING;
-    snprintf(bar, sizeof bar, editing ? _("Container Settings: %.40s") : _("New Compute Container"), ctx.ename);
+    snprintf(bar, sizeof bar, editing ? _("Container Settings: %.40s") : _("New Compute Container"), ctx.name);
     snprintf(info0, sizeof info0, _("Host GPU: %s   CDI GPU devices: %d (%.60s)"),
              compute_gpu ? _("enabled") : _("disabled"), compute_snap.gpu_devices,
              compute_snap.gpu_kinds[0] ? compute_snap.gpu_kinds :
@@ -913,31 +921,31 @@ static int compute_env_form(const struct compute_env_row *existing)
         snprintf(stop_labels[i].buf, stop_labels[i].size, "%s%s%s", stop_labels[i].label, running ? "  " : "", stop);
     const struct ui_field_spec fixed[] = {
         { .id = CEF_NAME, .kind = UI_FIELD_TEXT, .label = _("Name:"), .flags = editing ? UI_FIELD_READONLY : 0, .ops = &compute_text_ops,
-            .offset = offsetof(struct compute_env_ctx, ename), .size = sizeof ctx.ename, .prompt = _("Container name: ") },
-        { .id = CEF_IMG, .kind = UI_FIELD_ACTION, .modes = 1, .ops = &extra_ops },
-        { .id = CEF_IMG, .kind = UI_FIELD_TEXT, .modes = 2, .flags = UI_FIELD_READONLY, .label = _("Base rootfs image:"),
-            .offset = offsetof(struct compute_env_ctx, img), .size = sizeof ctx.img },
+            .offset = offsetof(struct compute_guest_form, name), .size = sizeof ctx.name, .prompt = _("Container name: ") },
+        { .id = CEF_IMG, .kind = editing ? UI_FIELD_TEXT : UI_FIELD_ACTION, .flags = editing ? UI_FIELD_READONLY : 0,
+            .label = _("Base rootfs image:"), .ops = editing ? NULL : &extra_ops,
+            .offset = offsetof(struct compute_guest_form, img), .size = sizeof ctx.img },
         { .id = CEF_GPU, .kind = UI_FIELD_CHOICE, .label = _("GPU passthrough:"), .options = gpu, .noptions = 2,
-            .offset = offsetof(struct compute_env_ctx, want_gpu), .size = sizeof ctx.want_gpu },
+            .offset = offsetof(struct compute_guest_form, want_gpu), .size = sizeof ctx.want_gpu },
         { .id = CEF_NET, .kind = UI_FIELD_CHOICE, .label = _("Network access:"), .options = net, .noptions = 2,
-            .offset = offsetof(struct compute_env_ctx, want_net), .size = sizeof ctx.want_net },
+            .offset = offsetof(struct compute_guest_form, want_net), .size = sizeof ctx.want_net },
         { .id = CEF_MEM, .kind = UI_FIELD_TEXT, .label = mem_label, .hint = _("unlimited"), .ops = &mem_ops,
-            .offset = offsetof(struct compute_env_ctx, mem_max), .size = sizeof ctx.mem_max,
+            .offset = offsetof(struct compute_guest_form, mem_max), .size = sizeof ctx.mem_max,
             .prompt = _("Memory limit (e.g. 16G, empty = unlimited): ") },
         { .id = CEF_CPU, .kind = UI_FIELD_TEXT, .label = cpu_label, .hint = _("unlimited"), .ops = &cpu_ops,
-            .offset = offsetof(struct compute_env_ctx, cpu_max), .size = sizeof ctx.cpu_max,
+            .offset = offsetof(struct compute_guest_form, cpu_max), .size = sizeof ctx.cpu_max,
             .prompt = _("CPU quota (e.g. '800000 100000', empty = unlimited): ") },
         { .id = CEF_WORKDIR, .group = 1, .kind = UI_FIELD_TEXT, .label = _("Local command working directory:"), .ops = &compute_text_ops,
-            .offset = offsetof(struct compute_env_ctx, workdir), .size = sizeof ctx.workdir,
+            .offset = offsetof(struct compute_guest_form, workdir), .size = sizeof ctx.workdir,
             .prompt = _("Working directory for local commands (absolute guest path): ") },
         { .id = CEF_AUTOSTART, .kind = UI_FIELD_TOGGLE, .label = _("Start at boot:"),
-            .offset = offsetof(struct compute_env_ctx, autostart), .size = sizeof ctx.autostart },
+            .offset = offsetof(struct compute_guest_form, autostart), .size = sizeof ctx.autostart },
         { .id = CEF_INIT, .kind = UI_FIELD_TEXT, .label = init_label, .prompt = _("Guest init path:"),
-            .offset = offsetof(struct compute_env_ctx, init), .size = sizeof ctx.init,
+            .offset = offsetof(struct compute_guest_form, init), .size = sizeof ctx.init,
             .hint = _("Blank if the image has its own startup command; otherwise use an absolute guest path.") },
     };
     ctx.rows = (struct compute_form_rows){ .fixed = fixed, .count = sizeof fixed / sizeof *fixed,
-        .mode = editing ? 2 : 1, .image_picker = 1, .specs = ctx.specs, .nspecs = 2, .vols = ctx.vols,
+        .specs = ctx.specs, .nspecs = 2, .vols = ctx.vols,
         .volume_kind = running ? VOLUME_BIND_RUNNING : VOLUME_BIND,
         .vol_base = CEF_VOL_BASE, .nvols = ctx.rows.nvols, .submit = CEF_SUBMIT,
         .save = editing ? _("Save Container Settings") : _("Save & Create Container") };
@@ -946,35 +954,8 @@ static int compute_env_form(const struct compute_env_row *existing)
         .footer = _("Up/Down: move   Left/Right: change   Enter: edit/save   r: volume read-only   d: download image   Esc: cancel"),
         .initial_sel = editing ? 2 : 0, .tab_nav = 1,
         .rebuild = compute_form_fields, .on_action = compute_form_picker,
-        .on_submit = compute_env_submit, .arg = &ctx,
+        .on_submit = compute_guest_submit, .arg = &ctx,
     }) == 1;
-}
-
-/* --- Micro-VM Creation form (ui_form_run: field.id, validate, on_action, tab_nav) --- */
-struct compute_vm_ctx {
-    struct compute_form_rows rows;
-    int mem_mb, cpus, net_user;
-    struct compute_vol_choice vols[MAX_STORAGE_VOLS];
-    char name[68], disk[256], ssh_user[64];
-    struct compute_specs shares;
-};
-
-static int compute_vm_submit(void *arg)
-{
-    struct compute_vm_ctx *c = arg;
-    if (!base_valid_app_name(c->name, 0)) { set_notice(_("Invalid VM name.")); return 0; }
-    if (c->disk[0] != '/') { set_notice(_("Specify an absolute path to a base qcow2 disk first.")); return 0; }
-    char mem_s[24], cpu_s[16], *argv[16 + 2 * (MAX_STORAGE_VOLS + MAX_ENV_MOUNTS)];
-    snprintf(mem_s, sizeof mem_s, "%d", c->mem_mb); snprintf(cpu_s, sizeof cpu_s, "%d", c->cpus);
-    int ac = 0;
-    argv[ac++] = LOCACHY_COMPUTE; argv[ac++] = "vm"; argv[ac++] = "create"; argv[ac++] = c->name;
-    argv[ac++] = "--disk"; argv[ac++] = c->disk; argv[ac++] = "--memory-mb"; argv[ac++] = mem_s;
-    argv[ac++] = "--cpus"; argv[ac++] = cpu_s; argv[ac++] = "--net"; argv[ac++] = c->net_user ? "user" : "none";
-    if (c->ssh_user[0]) { argv[ac++] = "--ssh-user"; argv[ac++] = c->ssh_user; }
-    for (int i = 0; i < c->rows.nvols; i++) if (c->vols[i].on) { argv[ac++] = "--volume"; argv[ac++] = c->vols[i].name; }
-    for (int i = 0; i < c->shares.n; i++) { argv[ac++] = (char *)c->shares.flag; argv[ac++] = c->shares.item[i]; }
-    argv[ac] = NULL;
-    return compute_run_notice(argv, _("Created compute micro-VM '%.40s'."), _("Create VM failed: %.140s"), c->name, NULL) == 0;
 }
 
 /* --- Compute Node Manager (ui_app_run + ui_confirm_repeat) --- */
@@ -986,8 +967,93 @@ enum { CMR_REP_RESET = 1, CMR_REP_DEL, CMR_REP_STOP };
 struct compute_mgr_row { int kind, arg; };
 struct compute_mgr_ctx { struct compute_mgr_row rows[UI_FORM_MAX_FIELDS]; int nrows, penv; struct ui_repeat repeat; char info[3][280]; };
 
-static void compute_mgr_update_info(struct compute_mgr_ctx *c)
+/* Row-kind order is the display order; error rows follow their container. */
+static const struct { const int *count; const char *text; enum theme_role role; } compute_mgr_rows[CMR_PORT + 1] = {
+    [CMR_ENV] = { .count = &compute_snap.nenvs },
+    [CMR_IMAGE] = { .count = &compute_snap.nimages },
+    [CMR_VM] = { .count = &compute_snap.nvms },
+    [CMR_DEFAULT_SETUP] = { NULL, N_("+ Set up the default working container..."), THEME_ACCENT_TEXT },
+    [CMR_NEW_ENV] = { NULL, N_("+ New container..."), THEME_ACCENT_TEXT },
+    [CMR_NEW_IMAGE] = { NULL, N_("+ Download or import a rootfs image..."), THEME_ACCENT_TEXT },
+    [CMR_NEW_VM] = { NULL, N_("+ Create compute micro-VM..."), THEME_ACCENT_TEXT },
+    [CMR_SSH_CONFIG] = { .text = N_("View / copy host and VM SSH config") },
+    [CMR_PAIR] = { .text = N_("Pair a compute client (locachy-pair)...") },
+};
+
+static int compute_mgr_format(int idx, char *buf, size_t size, void *arg)
 {
+    const struct compute_mgr_ctx *c = arg;
+    const struct compute_mgr_row *mr = &c->rows[idx];
+    const char *svol = compute_storage_name();
+    const struct compute_env_row *e = (mr->kind == CMR_DEFAULT || mr->kind == CMR_ENV || mr->kind == CMR_ENV_ERROR) ? &compute_snap.envs[mr->arg] : NULL;
+    char since[64] = "", state_buf[128];
+    const char *estate = !e ? "" : e->running == COMPUTE_ENV_RUNNING ? _("RUNNING") : e->running == COMPUTE_ENV_STOPPED ? _("stopped") : _("status unavailable");
+    if (e && e->running == COMPUTE_ENV_RUNNING) {
+        snprintf(since, sizeof since, _("pid %d since %.24s"), e->pid, e->since);
+        if (e->activity[0]) {
+            snprintf(state_buf, sizeof state_buf, "%s (%s)", _("RUNNING"), e->activity);
+            estate = state_buf;
+        }
+    }
+    if ((unsigned)mr->kind <= CMR_PORT && compute_mgr_rows[mr->kind].text) {
+        base_copy_z(buf, size, _(compute_mgr_rows[mr->kind].text));
+        return compute_mgr_rows[mr->kind].role;
+    }
+    switch (mr->kind) {
+    case CMR_DEFAULT:
+        snprintf(buf, size, compute_snap.nenvs > 1 ?
+                 _("Default   > %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  (Left/Right: switch)") :
+                 _("Default   > %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s"),
+                 e->name, estate, e->image, e->gpu ? _("ON") : _("OFF"), e->net);
+        return THEME_ACCENT_TEXT;
+    case CMR_ENV:
+        snprintf(buf, size, _("Env       %c %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  mem=%-6.6s  %-38.38s  dev=%.80s"),
+                 mr->arg == c->penv ? '*' : ' ', e->name, estate, e->image,
+                 e->gpu ? _("ON") : _("OFF"), e->net, e->memory_max[0] ? e->memory_max : "-", since, e->devices[0] ? e->devices : "-");
+        return 0;
+    case CMR_ENV_ERROR:
+        snprintf(buf, size, e->running == COMPUTE_ENV_UNKNOWN ? _("          Container status unavailable: %.160s  (Enter: view and copy)")
+                                                              : _("          Start at boot failed: %.160s  (Enter: view and copy)"), e->error);
+        return THEME_ERROR;
+    case CMR_IMAGE: {
+        const struct compute_img_row *im = &compute_snap.images[mr->arg];
+        snprintf(buf, size, _("Image     %-20.20s  [%-14.14s]  %-19.19s  %.45s"),
+                 im->name, im->verification[0] ? im->verification : "not recorded", im->imported_at, im->source);
+        return 0;
+    }
+    case CMR_VM: {
+        const struct compute_vm_row *v = &compute_snap.vms[mr->arg];
+        if (v->ssh_port > 0) snprintf(buf, size, _("Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU  ssh=127.0.0.1:%d"), v->name, v->running ? _("RUNNING") : _("stopped"), v->memory_mb, v->cpus, v->ssh_port);
+        else snprintf(buf, size, _("Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU"), v->name, v->running ? _("RUNNING") : _("stopped"), v->memory_mb, v->cpus);
+        return 0;
+    }
+    case CMR_STORAGE:
+        if (!compute_snap.loaded) base_copy_z(buf, size, _("Storage: status unavailable"));
+        else if (!svol[0]) base_copy_z(buf, size, _("Storage: root disk (configure under Storage > Storage Volumes)"));
+        else snprintf(buf, size, compute_snap.storage_mounted ? _("Storage volume '%.32s' [MOUNTED]  (Enter: unmount)")
+                                                              : _("Storage volume '%.32s' [UNMOUNTED]  (Enter: mount)"), svol);
+        return 0;
+    case CMR_PORT: snprintf(buf, size, _("HTTPS API port: %d  (rc.conf compute_port; Enter: change)"), compute_snap.port); break;
+    }
+    return 0;
+}
+
+static int compute_mgr_rebuild(struct compute_mgr_ctx *c)
+{
+    c->penv = compute_snap.nenvs > 0 ?
+              cycle_step(compute_default_env, compute_snap.envs, sizeof *compute_snap.envs, compute_snap.nenvs, 0) : -1;
+    int n = 0;
+    for (int kind = 0; kind < (int)(sizeof compute_mgr_rows / sizeof *compute_mgr_rows); kind++) {
+        const typeof(*compute_mgr_rows) *r = &compute_mgr_rows[kind];
+        if (kind == CMR_ENV_ERROR || (kind == CMR_DEFAULT && c->penv < 0) || (kind == CMR_DEFAULT_SETUP && c->penv >= 0)) continue;
+        int count = r->count ? *r->count : 1;
+        for (int i = 0; i < count && n < UI_FORM_MAX_FIELDS; i++) {
+            c->rows[n++] = (struct compute_mgr_row){ kind, kind == CMR_DEFAULT ? c->penv : i };
+            if (kind == CMR_ENV && n < UI_FORM_MAX_FIELDS && (compute_snap.envs[i].error[0] || compute_snap.envs[i].running == COMPUTE_ENV_UNKNOWN))
+                c->rows[n++] = (struct compute_mgr_row){ CMR_ENV_ERROR, i };
+        }
+    }
+    c->nrows = n;
     const char *svol = compute_storage_name();
     char sz1[24], sz2[24], env_count[64], paired_s[40], gpubuf[128];
     if (compute_snap.nenvs_unknown) snprintf(env_count, sizeof env_count, _("%d envs (running count unavailable)"), compute_snap.nenvs);
@@ -996,7 +1062,7 @@ static void compute_mgr_update_info(struct compute_mgr_ctx *c)
         base_copy_z(c->info[0], sizeof c->info[0], _("Status unavailable (locachy-compute status failed)"));
         base_copy_z(c->info[1], sizeof c->info[1], _("Storage: status unavailable   GPU: status unavailable"));
         base_copy_z(c->info[2], sizeof c->info[2], _("Inventory: status unavailable"));
-        return;
+        return n;
     }
     if (compute_snap.paired_peers < 0) base_copy_z(paired_s, sizeof paired_s, _("unknown (root required)"));
     else snprintf(paired_s, sizeof paired_s, "%d", compute_snap.paired_peers);
@@ -1022,87 +1088,6 @@ static void compute_mgr_update_info(struct compute_mgr_ctx *c)
     else snprintf(gpubuf, sizeof gpubuf, _("GPU:%s (no CDI spec)"), compute_gpu ? _("ON") : _("OFF"));
     if (compute_snap.inventory_error[0]) snprintf(c->info[2], sizeof c->info[2], _("%s   Inventory unavailable: %.90s"), gpubuf, compute_snap.inventory_error);
     else snprintf(c->info[2], sizeof c->info[2], _("%s   Inventory: %d images, %s, %d/%d VMs"), gpubuf, compute_snap.nimages, env_count, compute_snap.nvms_running, compute_snap.nvms);
-}
-
-static int compute_mgr_format(int idx, char *buf, size_t size, void *arg)
-{
-    const struct compute_mgr_ctx *c = arg;
-    const struct compute_mgr_row *mr = &c->rows[idx];
-    const char *svol = compute_storage_name();
-    const struct compute_env_row *e = (mr->kind == CMR_DEFAULT || mr->kind == CMR_ENV || mr->kind == CMR_ENV_ERROR) ? &compute_snap.envs[mr->arg] : NULL;
-    char since[64] = "", state_buf[128];
-    const char *estate = !e ? "" : e->running == COMPUTE_ENV_RUNNING ? _("RUNNING") : e->running == COMPUTE_ENV_STOPPED ? _("stopped") : _("status unavailable");
-    if (e && e->running == COMPUTE_ENV_RUNNING) {
-        snprintf(since, sizeof since, _("pid %d since %.24s"), e->pid, e->since);
-        if (e->activity[0]) {
-            snprintf(state_buf, sizeof state_buf, "%s (%s)", _("RUNNING"), e->activity);
-            estate = state_buf;
-        }
-    }
-    switch (mr->kind) {
-    case CMR_DEFAULT:
-        snprintf(buf, size, compute_snap.nenvs > 1 ?
-                 _("Default   > %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  (Left/Right: switch)") :
-                 _("Default   > %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s"),
-                 e->name, estate, e->image, e->gpu ? _("ON") : _("OFF"), e->net);
-        return THEME_ACCENT_TEXT;
-    case CMR_DEFAULT_SETUP: base_copy_z(buf, size, _("+ Set up the default working container...")); return THEME_ACCENT_TEXT;
-    case CMR_ENV:
-        snprintf(buf, size, _("Env       %c %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  mem=%-6.6s  %-38.38s  dev=%.80s"),
-                 mr->arg == c->penv ? '*' : ' ', e->name, estate, e->image,
-                 e->gpu ? _("ON") : _("OFF"), e->net, e->memory_max[0] ? e->memory_max : "-", since, e->devices[0] ? e->devices : "-");
-        return 0;
-    case CMR_ENV_ERROR:
-        snprintf(buf, size, e->running == COMPUTE_ENV_UNKNOWN ? _("          Container status unavailable: %.160s  (Enter: view and copy)")
-                                                              : _("          Start at boot failed: %.160s  (Enter: view and copy)"), e->error);
-        return THEME_ERROR;
-    case CMR_NEW_ENV: base_copy_z(buf, size, _("+ New container...")); return THEME_ACCENT_TEXT;
-    case CMR_IMAGE: {
-        const struct compute_img_row *im = &compute_snap.images[mr->arg];
-        snprintf(buf, size, _("Image     %-20.20s  [%-14.14s]  %-19.19s  %.45s"),
-                 im->name, im->verification[0] ? im->verification : "not recorded", im->imported_at, im->source);
-        return 0;
-    }
-    case CMR_NEW_IMAGE: base_copy_z(buf, size, _("+ Download or import a rootfs image...")); return THEME_ACCENT_TEXT;
-    case CMR_VM: {
-        const struct compute_vm_row *v = &compute_snap.vms[mr->arg];
-        if (v->ssh_port > 0) snprintf(buf, size, _("Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU  ssh=127.0.0.1:%d"), v->name, v->running ? _("RUNNING") : _("stopped"), v->memory_mb, v->cpus, v->ssh_port);
-        else snprintf(buf, size, _("Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU"), v->name, v->running ? _("RUNNING") : _("stopped"), v->memory_mb, v->cpus);
-        return 0;
-    }
-    case CMR_NEW_VM: base_copy_z(buf, size, _("+ Create compute micro-VM...")); return THEME_ACCENT_TEXT;
-    case CMR_STORAGE:
-        if (!compute_snap.loaded) base_copy_z(buf, size, _("Storage: status unavailable"));
-        else if (!svol[0]) base_copy_z(buf, size, _("Storage: root disk (configure under Storage > Storage Volumes)"));
-        else snprintf(buf, size, compute_snap.storage_mounted ? _("Storage volume '%.32s' [MOUNTED]  (Enter: unmount)")
-                                                              : _("Storage volume '%.32s' [UNMOUNTED]  (Enter: mount)"), svol);
-        return 0;
-    case CMR_SSH_CONFIG: base_copy_z(buf, size, _("View / copy host and VM SSH config")); return 0;
-    case CMR_PAIR: base_copy_z(buf, size, _("Pair a compute client (locachy-pair)...")); return 0;
-    case CMR_PORT: snprintf(buf, size, _("HTTPS API port: %d  (rc.conf compute_port; Enter: change)"), compute_snap.port); break;
-    }
-    return 0;
-}
-
-static int compute_mgr_rebuild(struct compute_mgr_ctx *c)
-{
-    c->penv = compute_snap.nenvs > 0 ?
-              cycle_step(compute_default_env, compute_snap.envs, sizeof *compute_snap.envs, compute_snap.nenvs, 0) : -1;
-    compute_mgr_update_info(c);
-    int n = 0;
-    const struct { int kind, count; } groups[] = {
-        { c->penv >= 0 ? CMR_DEFAULT : CMR_DEFAULT_SETUP, 1 },
-        { CMR_ENV, compute_snap.nenvs }, { CMR_NEW_ENV, 1 },
-        { CMR_IMAGE, compute_snap.nimages }, { CMR_NEW_IMAGE, 1 }, { CMR_VM, compute_snap.nvms },
-        { CMR_NEW_VM, 1 }, { CMR_STORAGE, 1 }, { CMR_SSH_CONFIG, 1 }, { CMR_PAIR, 1 }, { CMR_PORT, 1 },
-    };
-    for (size_t g = 0; g < sizeof groups / sizeof *groups; g++)
-        for (int i = 0, kind = groups[g].kind; i < groups[g].count && n < UI_FORM_MAX_FIELDS; i++) {
-            c->rows[n++] = (struct compute_mgr_row){ kind, kind == CMR_DEFAULT ? c->penv : i };
-            if (kind == CMR_ENV && n < UI_FORM_MAX_FIELDS && (compute_snap.envs[i].error[0] || compute_snap.envs[i].running == COMPUTE_ENV_UNKNOWN))
-                c->rows[n++] = (struct compute_mgr_row){ CMR_ENV_ERROR, i };
-        }
-    c->nrows = n;
     return n;
 }
 
@@ -1133,6 +1118,11 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
     if (ev == UI_APP_EV_SELECT) { ui_repeat_clear(&c->repeat); return UI_APP_REDRAW; }
     const struct compute_mgr_row *cur = index >= 0 && index < c->nrows ? &c->rows[index] : NULL;
     int kind = cur ? cur->kind : -1;
+    if (ev == UI_APP_EV_ACTIVATE && (kind == CMR_STORAGE || kind == CMR_SSH_CONFIG)) {
+        key = kind == CMR_STORAGE ? 'm' : 'c';
+        mods = 0;
+        ev = UI_APP_EV_KEY;
+    }
     if (ev == UI_APP_EV_ACTIVATE && cur) {
         ui_repeat_clear(&c->repeat);
         switch (cur->kind) {
@@ -1156,7 +1146,7 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             const struct compute_env_row *env = &compute_snap.envs[cur->arg];
             char title[96];
             snprintf(title, sizeof title, env->running == COMPUTE_ENV_UNKNOWN ? _("Container status unavailable: %.40s") : _("Start at boot failed: %.40s"), env->name);
-            compute_view_text(title, env->error);
+            settings_view_text(title, env->error);
             break;
         }
         case CMR_DEFAULT_SETUP:
@@ -1170,7 +1160,7 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
         }
         case CMR_NEW_IMAGE: compute_fetch_image_screen(NULL, 0); load_compute_status(); break;
         case CMR_NEW_VM: {
-            struct compute_vm_ctx vctx = { .mem_mb = 4096, .cpus = 4, .net_user = 1 };
+            struct compute_guest_form vctx = { .mem_mb = 4096, .cpus = 4, .want_net = 1 };
             int presets[MAX_DYN_PRESETS], n = compute_host_presets(PRESET_VM_MEM, presets, MAX_DYN_PRESETS);
             if (n > 0 && vctx.mem_mb > presets[n - 1]) vctx.mem_mb = presets[n - 1];
             n = compute_host_presets(PRESET_VM_CPU, presets, MAX_DYN_PRESETS);
@@ -1178,29 +1168,29 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             base_copy_z(vctx.name, sizeof vctx.name, "vm1");
             load_storage_status();
             vctx.rows.nvols = compute_vol_choices("", vctx.vols, MAX_STORAGE_VOLS);
-            vctx.shares = (struct compute_specs){ .id_base = CVF_SHARE_BASE, .colon = 1, .flag = "--share",
+            vctx.specs[0] = (struct compute_specs){ .id_base = CVF_SHARE_BASE, .colon = 1, .flag = "--share",
                 .fmt = N_("Host share:         %.140s  (Delete: remove)"), .add = N_("[ + Add virtiofs directory share (/host/dir:tag[:ro|:rw])... ]"),
                 .ask = N_("Share spec (/host/dir:tag[:ro|:rw], read-only unless :rw): "), .bad = N_("Expected /host/dir:tag[:ro|:rw].") };
             notice[0] = '\0';
             const char *const net[] = { _("none (offline / isolated)"), _("user (loopback SSH forwarded)") };
             const struct ui_field_spec fixed[] = {
                 { .id = CVF_NAME, .kind = UI_FIELD_TEXT, .label = _("VM name:"), .ops = &compute_text_ops,
-                    .offset = offsetof(struct compute_vm_ctx, name), .size = sizeof vctx.name },
+                    .offset = offsetof(struct compute_guest_form, name), .size = sizeof vctx.name },
                 { .id = CVF_DISK, .group = 2, .kind = UI_FIELD_TEXT, .label = _("Base qcow2 disk:"), .hint = _("(Enter: path to read-only .qcow2)"), .ops = &compute_text_ops,
-                    .offset = offsetof(struct compute_vm_ctx, disk), .size = sizeof vctx.disk, .prompt = _("Absolute path to base qcow2 image: ") },
+                    .offset = offsetof(struct compute_guest_form, disk), .size = sizeof vctx.disk, .prompt = _("Absolute path to base qcow2 image: ") },
                 { .id = VMR_MICRO_MEM, .kind = UI_FIELD_INT, .label = _("Memory:"), .ops = &compute_resource_ops,
-                    .offset = offsetof(struct compute_vm_ctx, mem_mb), .size = sizeof vctx.mem_mb, .min = 256, .max = 1048576,
+                    .offset = offsetof(struct compute_guest_form, mem_mb), .size = sizeof vctx.mem_mb, .min = 256, .max = 1048576,
                     .prompt = _("Memory in MiB (256..1048576): "), .hint = _("Memory must be between 256 and 1048576 MiB.") },
                 { .id = VMR_MICRO_CPU, .kind = UI_FIELD_INT, .label = _("vCPUs:"), .ops = &compute_resource_ops,
-                    .offset = offsetof(struct compute_vm_ctx, cpus), .size = sizeof vctx.cpus, .min = 1, .max = 256,
+                    .offset = offsetof(struct compute_guest_form, cpus), .size = sizeof vctx.cpus, .min = 1, .max = 256,
                     .prompt = _("vCPU count (1..256): "), .hint = _("vCPUs must be between 1 and 256.") },
                 { .id = CVF_NET, .kind = UI_FIELD_CHOICE, .label = _("Network:"), .options = net, .noptions = 2,
-                    .offset = offsetof(struct compute_vm_ctx, net_user), .size = sizeof vctx.net_user },
+                    .offset = offsetof(struct compute_guest_form, want_net), .size = sizeof vctx.want_net },
                 { .id = CVF_SSH, .kind = UI_FIELD_TEXT, .label = _("SSH user (opt.):"), .hint = _("(auto)"),
-                    .offset = offsetof(struct compute_vm_ctx, ssh_user), .size = sizeof vctx.ssh_user, .prompt = _("SSH login username (empty = auto): ") },
+                    .offset = offsetof(struct compute_guest_form, ssh_user), .size = sizeof vctx.ssh_user, .prompt = _("SSH login username (empty = auto): ") },
             };
             vctx.rows = (struct compute_form_rows){ .fixed = fixed, .count = sizeof fixed / sizeof *fixed,
-                .specs = &vctx.shares, .nspecs = 1, .vols = vctx.vols, .vol_base = CVF_VOL_BASE, .nvols = vctx.rows.nvols,
+                .specs = vctx.specs, .nspecs = 1, .vols = vctx.vols, .vol_base = CVF_VOL_BASE, .nvols = vctx.rows.nvols,
                 .submit = CVF_SUBMIT, .save = _("Create Compute Micro-VM") };
             settings_form_run((struct ui_form){
                 .bar_title = _("New Compute Micro-VM"),
@@ -1212,12 +1202,10 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
                 .footer = _("Up/Down: move   Left/Right: change   Enter: edit/create   Esc: cancel"),
                 .tab_nav = 1,
                 .rebuild = compute_form_fields, .on_action = compute_form_picker,
-                .on_submit = compute_vm_submit, .arg = &vctx,
+                .on_submit = compute_guest_submit, .arg = &vctx,
             });
             break;
         }
-        case CMR_STORAGE: compute_mount_storage_action(); load_compute_status(); break;
-        case CMR_SSH_CONFIG: compute_view_ssh_config(); break;
         case CMR_PAIR: {
             if (access(LOCACHY_PAIR, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-pair"); break; }
             char name[68] = "";
@@ -1259,7 +1247,7 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             if (!repeat) ui_repeat_clear(&c->repeat);
             char name[64];
             if (ckey == 'r') { load_storage_status(); load_compute_status(); set_notice(compute_snap.loaded ? _("Refreshed Compute Node status.") : _("Compute Node status unavailable.")); }
-            else if (ckey == 'm') { compute_mount_storage_action(); load_compute_status(); }
+            else if (ckey == 'm') { storage_volume_action(STORAGE_CURRENT_COMPUTE, 'm'); load_compute_status(); }
             else if (ckey == 'c') { compute_view_ssh_config(); }
             else if (ckey == 'e') { struct compute_env_row env = compute_snap.envs[cur->arg]; if (compute_env_known(&env)) compute_env_form(&env); }
             else if (ckey == 'p') make_default = compute_snap.envs[cur->arg].name;
@@ -1325,7 +1313,7 @@ static void manage_compute_node(void)
     struct ui_app_button btns[1] = { { 1, _("Back"), 0 } };
     struct ui_app app = {
         .bar_title = _("Compute Node Manager"), .header_rows = 3, .draw_header = compute_mgr_draw_header,
-        .list_count = ctx.nrows, .draw_row = compute_mgr_draw_row, .notice = notice, .buttons = btns, .nbuttons = 1, .button_back = 1,
+        .list_count = ctx.nrows, .draw_row = compute_mgr_draw_row, .buttons = btns, .nbuttons = 1, .button_back = 1,
         .footer = _("Enter: open (local shell for containers)  m: mount/unmount  e: edit  p: default  t: GPU  s: start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"),
         .focus = UI_FOCUS_LIST, .esc_exits = 1, .timeout_ms = -1,
         .on_event = compute_mgr_event, .arg = &ctx,

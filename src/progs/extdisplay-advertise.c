@@ -32,6 +32,7 @@
 #include <avahi-core/log.h>
 #include <avahi-core/publish.h>
 
+#define EXTDISPLAY_DISCOVERY_TAG_KEYS 3
 #define STATUS 3
 
 static AvahiSimplePoll *loop;

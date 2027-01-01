@@ -11,13 +11,6 @@
 const double vl_zoom_values[16] = { 0.12, 0.25, 0.33, 0.50, 0.66, 0.75, 1.00, 1.25,
                                     1.50, 2.00, 4.00, 8.00, 16.00, 25.00, 50.00, 100.00 };
 
-void vl_rotated(int rotate, float pw, float ph, float *w, float *h)
-{
-    int turned = rotate == 90 || rotate == 270;
-    *w = turned ? ph : pw;
-    *h = turned ? pw : ph;
-}
-
 struct vl_crop vl_crop_box(struct vl_crop b, int rotate, int margins)
 {
     if (!isfinite(b.x0) || !isfinite(b.x1) || !isfinite(b.y0) || !isfinite(b.y1) ||
@@ -49,10 +42,10 @@ struct vl_grid vl_grid(struct vl_params p, int n)
     return (struct vl_grid){ cols, offset, (n + offset + cols - 1) / cols };
 }
 
-int vl_page_row(struct vl_grid g, int page) { return (page + g.offset) / g.cols; }
-int vl_row_page(struct vl_grid g, int row, int pages)
+int vl_grid_step(struct vl_grid g, int index, int pages)
 {
-    int page = row * g.cols - g.offset;
+    if (pages <= 0) return (index + g.offset) / g.cols;
+    int page = index * g.cols - g.offset;
     return page < 0 ? 0 : page >= pages ? pages - 1 : page;
 }
 
@@ -71,17 +64,16 @@ int vl_layout_crop(const struct vl_params *p, int n, const float *pw, const floa
 {
     *full_w = *full_h = 0;
     struct vl_grid g = vl_grid(*p, n);
-    int cols = g.cols;
+    int cols = g.cols, turned = p->rotate == 90 || p->rotate == 270;
     int *rh = calloc((size_t)(g.rows > 0 ? g.rows : 1), sizeof *rh);
     int colw[8];
     if (!rh) return -1;
     for (int c = 0; c < cols; c++) colw[c] = p->view_w / cols;
     for (int i = 0; i < n; i++) {
-        float w, h;
-        vl_rotated(p->rotate, pw[i] > 0 ? pw[i] : 1, ph[i] > 0 ? ph[i] : 1, &w, &h);
-        float fullw = w, fullh = h;
+        float raw_w = pw[i] > 0 ? pw[i] : 1, raw_h = ph[i] > 0 ? ph[i] : 1;
+        float fullw = turned ? raw_h : raw_w, fullh = turned ? raw_w : raw_h;
         struct vl_crop b = crop ? crop[i] : (struct vl_crop){ 0, 0, 1, 1 };
-        w *= b.x1 - b.x0; h *= b.y1 - b.y0;
+        float w = fullw * (b.x1 - b.x0), h = fullh * (b.y1 - b.y0);
         struct vl_fit fit = vl_fit(p, cols, w, h);
         double z = p->mode == VL_FIT_WIDTH ? fit.width : p->mode == VL_FIT_PAGE ? fit.page :
                    p->mode == VL_FIT_AUTO ? fit.automatic : p->zoom;
@@ -103,32 +95,31 @@ int vl_layout_crop(const struct vl_params *p, int n, const float *pw, const floa
         if (items[i].oy + items[i].h > rendered_h) items[i].oy = rendered_h - items[i].h;
         if (items[i].ox < 0) items[i].ox = 0;
         if (items[i].oy < 0) items[i].oy = 0;
-        int c = (i + g.offset) % cols, r = vl_page_row(g, i);
+        int c = (i + g.offset) % cols, r = vl_grid_step(g, i, 0);
         if (items[i].w + p->col_margin > colw[c]) colw[c] = items[i].w + p->col_margin;
         if (items[i].h + p->row_margin > rh[r]) rh[r] = items[i].h + p->row_margin;
     }
     int64_t width = 0, height = 0;
     for (int c = 0; c < cols; c++) width += colw[c];
     int current = p->current < 0 ? 0 : p->current >= n ? n - 1 : p->current;
-    int selected_row = n ? vl_page_row(g, current) : 0;
-    if (p->paged) height = rh[selected_row];
-    else for (int r = 0; r < g.rows; r++) height += rh[r];
+    int selected_row = n ? vl_grid_step(g, current, 0) : 0;
+    int first_row = p->paged ? selected_row : 0, end_row = p->paged ? selected_row + 1 : g.rows;
+    for (int r = first_row; r < end_row; r++) height += rh[r];
     if (width > VL_COORD_LIMIT || height > VL_COORD_LIMIT) goto too_large;
     *full_w = (int)width; *full_h = (int)height;
     int y0 = *full_h < p->view_h ? (p->view_h - *full_h) / 2 : 0, y = y0;
     for (int i = 0; i < n; i++) {
-        int c = (i + g.offset) % cols, r = vl_page_row(g, i);
+        int c = (i + g.offset) % cols, r = vl_grid_step(g, i, 0);
         items[i].hidden = p->paged && r != selected_row;
         int x = 0;
         for (int k = 0; k < c; k++) x += colw[k];
         /* Right to left (Okular's slotRelayoutPages): the facing pages swap
          * sides, the other columns are mirrored. */
-        if (g.offset && (i == 0 || (i == n - 1 && n % 2 == 0)))
-            items[i].x = (*full_w - items[i].w) / 2;
+        if (g.offset && (i == 0 || (i == n - 1 && n % 2 == 0))) x = (*full_w - items[i].w) / 2;
         else if (cols == 2 && p->facing != VL_OVERVIEW)
-            items[i].x = (c == 0) != (p->rtl != 0) ? *full_w / 2 - items[i].w - 1 : *full_w / 2 + 1;
-        else if (p->rtl) items[i].x = *full_w - x - colw[c] + (colw[c] - items[i].w) / 2;
-        else items[i].x = x + (colw[c] - items[i].w) / 2;
+            x = (c == 0) != (p->rtl != 0) ? *full_w / 2 - items[i].w - 1 : *full_w / 2 + 1;
+        else x = (p->rtl ? *full_w - x - colw[c] : x) + (colw[c] - items[i].w) / 2;
+        items[i].x = x;
         items[i].y = (p->paged ? y0 : y) + (rh[r] - items[i].h) / 2;
         if (!p->paged && c == cols - 1) y += rh[r];
     }
@@ -140,17 +131,15 @@ too_large:
     return -1;
 }
 
-void vl_point_to_item(int rotate, float pw, float ph, double z, double px, double py, double *x, double *y)
+void vl_point(enum vl_direction direction, int rotate, float pw, float ph, double z,
+              double x, double y, double *ox, double *oy)
 {
-    *x = (rotate == 90 ? ph - py : rotate == 180 ? pw - px : rotate == 270 ? py : px) * z;
-    *y = (rotate == 90 ? px : rotate == 180 ? ph - py : rotate == 270 ? pw - px : py) * z;
-}
-
-void vl_item_to_point(int rotate, float pw, float ph, double z, double x, double y, double *px, double *py)
-{
-    int turned = rotate == 90 || rotate == 270;
-    vl_point_to_item(turned ? 360 - rotate : rotate, turned ? ph : pw, turned ? pw : ph,
-                     1, x / z, y / z, px, py);
+    if (direction == VL_TO_PAGE) {
+        if (rotate == 90 || rotate == 270) { float swap = pw; pw = ph; ph = swap; rotate = 360 - rotate; }
+        x /= z; y /= z; z = 1;
+    }
+    *ox = (rotate == 90 ? ph - y : rotate == 180 ? pw - x : rotate == 270 ? y : x) * z;
+    *oy = (rotate == 90 ? x : rotate == 180 ? ph - y : rotate == 270 ? pw - x : y) * z;
 }
 
 int vl_item_at(int n, const struct vl_item *items, int x, int y, int nearest)
@@ -182,7 +171,7 @@ int vl_screen_to_page(const struct vl_params *p, int n, const struct vl_item *it
     const struct vl_item *it = &items[page];
     double lx = fmin(fmax((double)(cx - it->x), 0.0), (double)it->w);
     double ly = fmin(fmax((double)(cy - it->y), 0.0), (double)it->h);
-    vl_item_to_point(p->rotate, pw[page], ph[page], it->zoom, lx + it->ox, ly + it->oy, px, py);
+    vl_point(VL_TO_PAGE, p->rotate, pw[page], ph[page], it->zoom, lx + it->ox, ly + it->oy, px, py);
     return page;
 }
 
@@ -190,27 +179,25 @@ void vl_page_to_screen(const struct vl_params *p, const struct vl_item *it, floa
                        int sx, int sy, double px, double py, double *X, double *Y)
 {
     double x, y;
-    vl_point_to_item(p->rotate, pw, ph, it->zoom, px, py, &x, &y);
+    vl_point(VL_TO_ITEM, p->rotate, pw, ph, it->zoom, px, py, &x, &y);
     *X = ax - sx + it->x + x - it->ox;
     *Y = ay - sy + it->y + y - it->oy;
 }
 
-int vl_visible(int n, const struct vl_item *items, int sx, int sy, int vw, int vh, int *out, int max)
+int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, int vw, int vh, int *out,
+                int max, int *nvisible)
 {
     long long dist[256];
     int count = 0;
-    if (max > 256) max = 256;
-    for (int i = 0; i < n; i++) {
+    int visible_max = max < 256 ? max : 256;
+    for (int i = 0; visible_max > 0 && i < n; i++) {
         const struct vl_item *it = &items[i];
         if (it->hidden || it->x >= sx + vw || it->x + it->w <= sx || it->y >= sy + vh || it->y + it->h <= sy) continue;
         long long dx = (long long)(it->x + it->w / 2) - (sx + vw / 2);
         long long dy = (long long)(it->y + it->h / 2) - (sy + vh / 2);
         long long d = dx * dx + dy * dy;
-        int k = count < max ? count++ : max;
-        if (k == max) {
-            if (d >= dist[max - 1]) continue;
-            k = max - 1;
-        }
+        if (count == visible_max && d >= dist[visible_max - 1]) continue;
+        int k = count < visible_max ? count++ : visible_max - 1;
         while (k > 0 && dist[k - 1] > d) {
             dist[k] = dist[k - 1];
             out[k] = out[k - 1];
@@ -219,13 +206,6 @@ int vl_visible(int n, const struct vl_item *items, int sx, int sy, int vw, int v
         dist[k] = d;
         out[k] = i;
     }
-    return count;
-}
-
-int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, int vw, int vh, int *out,
-                int max, int *nvisible)
-{
-    int count = vl_visible(n, items, sx, sy, vw, vh, out, max);
     *nvisible = count;
     if (count == 0) return 0;
     int lo = out[0], hi = out[0];
@@ -234,9 +214,9 @@ int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, in
         if (out[i] > hi) hi = out[i];
     }
     if (cols < 1) cols = 1;
-    int before = lo / cols * cols - cols, after = (hi / cols + 1) * cols;
+    const int neighboring_rows[] = { lo / cols * cols - cols, (hi / cols + 1) * cols };
     for (int pass = 0; pass < 2; pass++) {
-        int from = pass == 0 ? before : after;
+        int from = neighboring_rows[pass];
         for (int i = from; i < from + cols && count < max; i++) {
             if (i < 0 || i >= n) continue;
             int seen = 0;

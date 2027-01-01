@@ -718,7 +718,7 @@ def validate_staged(dirfd, name, validator, *, expected=None, policy=None):
         return result
 
 
-def _read_json_file(path, default=None):
+def read_json(path, default=None):
     """Ordinary JSON files may be symlinks; use read_json_record for trusted state."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -729,18 +729,15 @@ def _read_json_file(path, default=None):
         return default
 
 
-read_json = _read_json_file
-
-
 def json_bytes(obj, *, indent=2, sort_keys=True, compact=False, newline=True):
     """Encode JSON consistently for atomic records and their fingerprints."""
     return (json.dumps(obj, indent=indent, sort_keys=sort_keys, separators=(",", ":") if compact else None)
             + ("\n" if newline else "")).encode("utf-8")
 
 
-def _write_json(path, obj, mode=0o644, *, locked=True, indent=2, sort_keys=True, compact=False,
-                exclusive=False, parent_nofollow=False, dir_fd=None, owner=None, dir_sync_ignore=(),
-                expected=ANY, parent_mode=0o755, err_cls=None) -> bool:
+def write_json_atomic(path, obj, mode=0o644, *, locked=True, indent=2, sort_keys=True, compact=False,
+                      exclusive=False, parent_nofollow=False, dir_fd=None, owner=None, dir_sync_ignore=(),
+                      expected=ANY, parent_mode=0o755, err_cls=None) -> bool:
     """Serialize obj as UTF-8 JSON and publish it atomically.
 
     With locked=True (default), writes through transaction() under TARGET.lock
@@ -778,8 +775,7 @@ def _write_json(path, obj, mode=0o644, *, locked=True, indent=2, sort_keys=True,
         raise err_cls(_("cannot write {path}: {error}").format(path=path, error=exc)) from exc
 
 
-write_json_atomic = _write_json
-write_json_record = partial(_write_json, mode=0o600)
+write_json_record = partial(write_json_atomic, mode=0o600)
 
 
 def _cli(argv: Optional[list[str]] = None) -> int:

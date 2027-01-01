@@ -30,6 +30,18 @@
 #include "extdisplay-broker.h"
 #include "file-io.h"
 
+#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
+#ifdef EXTDISPLAY_BROKER_TEST_PAIR_TOOL
+#define BROKER_WIRELESS_DIR EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
+#else
+#define BROKER_WIRELESS_DIR "/nonexistent/locachy-test-wireless"
+#endif
+#else
+/* Where a LAN interface's wireless marks (IFNAME/phy80211, IFNAME/wireless)
+ * are looked up. */
+#define BROKER_WIRELESS_DIR "/sys/class/net"
+#endif
+
 static unsigned sequence;
 static char buffer[65536];
 
@@ -57,12 +69,12 @@ static void add_attribute(struct request *r, unsigned short type, const void *da
  * error. Returns 0 at NLMSG_DONE or an ACK, -errno on a netlink error. */
 typedef int (*visit_fn)(struct nlmsghdr *h, void *context);
 
-static int nl_exchange(int nl, struct request *r, int dump, visit_fn visit, void *context)
+static int nl_exchange(int nl, struct request *r, visit_fn visit, void *context)
 {
     struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
     r->header.nlmsg_seq = ++sequence;
     r->header.nlmsg_pid = 0;
-    int interrupted = 0;
+    int interrupted = 0, dump = (r->header.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
     for (;;) {
         ssize_t n = sendto(nl, r, r->header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof kernel);
         if (n == (ssize_t)r->header.nlmsg_len) break;
@@ -145,18 +157,20 @@ static void link_req_init(struct request *r, unsigned short type, unsigned short
 }
 
 /* ifindex 0 dumps the namespace, otherwise request one link. */
-int nl_links(int nl, int ifindex, struct link_info *links, int max)
+static int read_links(int nl, int ifindex, struct link_list *list)
 {
     struct request r;
-    struct link_list list = { .links = links, .max = max };
     int dump = ifindex == 0;
     link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | (dump ? NLM_F_DUMP : 0), ifindex);
-    int e = nl_exchange(nl, &r, dump, link_each, &list);
-    if (e < 0 || (!dump && (!list.count || links[0].ifindex != ifindex))) {
-        errno = e < 0 ? -e : ENODEV;
-        return -1;
-    }
-    return list.count;
+    int rc = nl_exchange(nl, &r, link_each, list);
+    if (rc < 0) { errno = -rc; return -1; }
+    if (!dump && (!list->count || list->links[0].ifindex != ifindex)) { errno = ENODEV; return -1; }
+    return list->count;
+}
+
+int nl_links(int nl, int ifindex, struct link_info *links, int max)
+{
+    return read_links(nl, ifindex, &(struct link_list){ .links = links, .max = max });
 }
 
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
@@ -166,7 +180,7 @@ int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
     link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
     add_attribute(&r, IFLA_NET_NS_FD, &fd, sizeof fd);
     if (pattern) add_attribute(&r, IFLA_IFNAME, pattern, strlen(pattern) + 1);
-    return nl_exchange(nl, &r, 0, NULL, NULL);
+    return nl_exchange(nl, &r, NULL, NULL);
 }
 
 int nl_link_set(int nl, int ifindex, int up)
@@ -175,7 +189,7 @@ int nl_link_set(int nl, int ifindex, int up)
     link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
     r.link.ifi_flags = up ? IFF_UP : 0;
     r.link.ifi_change = IFF_UP;
-    return nl_exchange(nl, &r, 0, NULL, NULL) == 0 ? 0 : -1;
+    return nl_exchange(nl, &r, NULL, NULL) == 0 ? 0 : -1;
 }
 
 struct address_scan { struct extdisplay_endpoint *links; int count, other; };
@@ -212,7 +226,7 @@ static int scan_addresses(int nl, int family, struct address_scan *scan)
     struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
                                      .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
                          .address = { .ifa_family = family } };
-    int rc = nl_exchange(nl, &r, 1, address_each, scan);
+    int rc = nl_exchange(nl, &r, address_each, scan);
     if (rc < 0) { errno = -rc; return -1; }
     return 0;
 }
@@ -234,74 +248,83 @@ static int compare_ifindices(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* The kernel's own marks of a wireless interface: cfg80211 links the netdev
- * to its wiphy as phy80211 (net/wireless/core.c), and net/core/net-sysfs.c
- * adds the "wireless" group for cfg80211 and wireless-extensions devices.
- * Both are entries to test for, with no value to read; NetworkManager's
- * nm_wifi_utils_is_wifi tests phy80211 the same way.
- * 1: wireless, 0: wired, -1: cannot tell (errno). */
-static int sysfs_wireless(const char *name)
+#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
+/* Test builds let virtual devices (fixture veth) stand in for hardware via ethtool. */
+static int test_ethtool_driver(const char *name, char *driver, size_t size)
 {
-    static const char *const marks[] = { "phy80211", "wireless" };
-    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) {
-        char path[PATH_MAX];
-        int n = snprintf(path, sizeof path, "%s/%s/%s", BROKER_WIRELESS_DIR, name, marks[i]);
-        if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
-        if (access(path, F_OK) == 0) return 1;
-        if (errno != ENOENT && errno != ENOTDIR) return -1;
-    }
+    if (!base_net_ifname_valid(name)) return -1;
+    struct ethtool_drvinfo info = { .cmd = ETHTOOL_GDRVINFO };
+    struct ifreq request = { 0 };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    snprintf(request.ifr_name, sizeof request.ifr_name, "%s", name);
+    request.ifr_data = (char *)&info;
+    int r = ioctl(fd, SIOCETHTOOL, &request);
+    close(fd);
+    if (r < 0 || strlen(info.driver) >= size) return -1;
+    strcpy(driver, info.driver);
     return 0;
 }
+#endif
 
-static int lan_links_once(int nl, int with_wireless, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
-                          void (*log)(const char *, ...))
+int broker_interface_index(const char *name, int cable)
 {
-    const unsigned required = IFF_UP | IFF_LOWER_UP | IFF_MULTICAST;
-    struct request r;
-    struct link_list list = { .grow = 1 };
-    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 0);
-    int rc = nl_exchange(nl, &r, 1, link_each, &list);
-    if (rc < 0) { free(list.links); errno = -rc; return -1; }
-    struct address_scan scan = { .links = calloc((size_t)list.count + 1, sizeof *scan.links) };
-    if (!scan.links) { free(list.links); return -1; }
-    for (int i = 0; i < list.count; i++) {
-        const struct link_info *link = &list.links[i];
-        char driver[64];
-        if (link->type != ARPHRD_ETHER || (link->flags & required) != required ||
-            (link->flags & (IFF_LOOPBACK | IFF_POINTOPOINT | IFF_NOARP)) || link->enslaved ||
-            sysfs_ifindex(link->name) != link->ifindex || sysfs_driver(link->name, driver, sizeof driver) < 0 ||
-            !strcmp(driver, BROKER_DRIVER)) continue;
-        int wireless = sysfs_wireless(link->name);
-        if (wireless < 0) {
-            log("LAN interface %s skipped: cannot tell whether it is wireless: %s", link->name, strerror(errno));
-            continue;
-        }
-        if (wireless && !with_wireless) continue;
-        struct extdisplay_endpoint *out = &scan.links[scan.count++];
-        out->ifindex = link->ifindex;
-        out->wireless = (unsigned char)wireless;
-        strcpy(out->name, link->name);
-    }
-    free(list.links);
-    rc = scan_addresses(nl, AF_INET6, &scan);
-    if (rc == 0) {
-        qsort(scan.links, (size_t)scan.count, sizeof scan.links[0], compare_ifindices);
-        for (int i = 0; i < scan.count; i++) {
-            if (!IN6_IS_ADDR_LINKLOCAL(&scan.links[i].address)) continue;
-            if (rc < EXTDISPLAY_BROKER_LAN_MAX) links[rc++] = scan.links[i];
-            else log("LAN interface %s skipped: listener limit reached", scan.links[i].name);
-        }
-    }
-    free(scan.links);
-    return rc;
+    char driver[64];
+    if ((base_net_sysfs_driver(name, driver, sizeof driver) < 0
+#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
+         && test_ethtool_driver(name, driver, sizeof driver) < 0
+#endif
+        ) || (!strcmp(driver, BROKER_DRIVER)) != cable) return 0;
+    long long index;
+    return base_read_attr_ll("/sys/class/net", name, "ifindex", &index) == 0 &&
+           index > 0 && index <= INT_MAX ? (int)index : -1;
 }
 
 /* A change can interrupt either dump; take the next consistent snapshot. */
 int nl_lan_links(int nl, int wireless, struct extdisplay_endpoint links[EXTDISPLAY_BROKER_LAN_MAX],
                  void (*log)(const char *, ...))
 {
+    static const char *const marks[] = { "phy80211", "wireless" };
     for (int attempt = 0;; attempt++) {
-        int rc = lan_links_once(nl, wireless, links, log);
+        const unsigned required = IFF_UP | IFF_LOWER_UP | IFF_MULTICAST;
+        struct link_list list = { .grow = 1 };
+        int rc = -1;
+        struct address_scan scan = {0};
+        if (read_links(nl, 0, &list) < 0 || !(scan.links = calloc((size_t)list.count + 1, sizeof *scan.links))) goto finish;
+        for (int i = 0; i < list.count; i++) {
+            const struct link_info *link = &list.links[i];
+            if (link->type != ARPHRD_ETHER || (link->flags & required) != required ||
+                (link->flags & (IFF_LOOPBACK | IFF_POINTOPOINT | IFF_NOARP)) || link->enslaved ||
+                broker_interface_index(link->name, 0) != link->ifindex) continue;
+            int is_wireless = 0;
+            for (size_t m = 0; !is_wireless && m < sizeof marks / sizeof *marks; m++) {
+                char path[PATH_MAX];
+                int n = snprintf(path, sizeof path, "%s/%s/%s", BROKER_WIRELESS_DIR, link->name, marks[m]);
+                if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; is_wireless = -1; break; }
+                if (access(path, F_OK) == 0) is_wireless = 1;
+                else if (errno != ENOENT && errno != ENOTDIR) { is_wireless = -1; break; }
+            }
+            if (is_wireless < 0) log("LAN interface %s skipped: cannot tell whether it is wireless: %s", link->name, strerror(errno));
+            if (is_wireless < 0 || (is_wireless && !wireless)) continue;
+            struct extdisplay_endpoint *out = &scan.links[scan.count++];
+            out->ifindex = link->ifindex;
+            out->wireless = (unsigned char)is_wireless;
+            strcpy(out->name, link->name);
+        }
+        free(list.links);
+        list.links = NULL;
+        rc = scan_addresses(nl, AF_INET6, &scan);
+        if (rc == 0) {
+            qsort(scan.links, (size_t)scan.count, sizeof scan.links[0], compare_ifindices);
+            for (int i = 0; i < scan.count; i++) {
+                if (!IN6_IS_ADDR_LINKLOCAL(&scan.links[i].address)) continue;
+                if (rc < EXTDISPLAY_BROKER_LAN_MAX) links[rc++] = scan.links[i];
+                else log("LAN interface %s skipped: listener limit reached", scan.links[i].name);
+            }
+        }
+finish:
+        free(list.links);
+        free(scan.links);
         if (rc >= 0 || errno != EAGAIN || attempt == 2) return rc;
     }
 }
@@ -336,7 +359,7 @@ int nl_default_route(int nl)
         struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)),
                                          .nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
                              .route = { .rtm_family = families[i] } };
-        if (nl_exchange(nl, &r, 1, route_each, &found) < 0) return -1;
+        if (nl_exchange(nl, &r, route_each, &found) < 0) return -1;
     }
     return found;
 }
@@ -374,37 +397,6 @@ int nl_drain_events(int nl, int ifindex, unsigned mask)
     }
 }
 
-/* The driver bound to the interface's parent device. Virtual devices have
- * none and are never candidates; a test build lets them stand in for
- * hardware through their ethtool driver name (the fixture veth). */
-int sysfs_driver(const char *name, char *driver, size_t size)
-{
-    if (base_net_sysfs_driver(name, driver, size) == 0) return 0;
-#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
-    if (!base_net_ifname_valid(name)) return -1;
-    struct ethtool_drvinfo info = { .cmd = ETHTOOL_GDRVINFO };
-    struct ifreq request = { 0 };
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    snprintf(request.ifr_name, sizeof request.ifr_name, "%s", name);
-    request.ifr_data = (char *)&info;
-    int r = ioctl(fd, SIOCETHTOOL, &request);
-    close(fd);
-    if (r < 0 || strlen(info.driver) >= size) return -1;
-    strcpy(driver, info.driver);
-    return 0;
-#else
-    return -1;
-#endif
-}
-
-int sysfs_ifindex(const char *name)
-{
-    long long v;
-    return base_net_ifname_valid(name) && base_read_attr_ll("/sys/class/net", name, "ifindex", &v) == 0 &&
-           v > 0 && v <= INT_MAX ? (int)v : -1;
-}
-
 int format_hwaddr(const struct link_info *info, char *out, size_t size)
 {
     const unsigned char *a = info->perm;
@@ -415,8 +407,12 @@ int format_hwaddr(const struct link_info *info, char *out, size_t size)
         length = info->address_len;
     }
     if (length <= 0 || (size_t)length * 3 > size) return -1;
-    size_t used = 0;
-    out[0] = 0;
-    for (int i = 0; i < length; i++) used += (size_t)sprintf(out + used, i ? ":%02x" : "%02x", a[i]);
+    base_hex_encode(a, (size_t)length, out);
+    out[3 * length - 1] = '\0';
+    for (int i = length - 1; i > 0; i--) {
+        out[3 * i + 1] = out[2 * i + 1];
+        out[3 * i] = out[2 * i];
+        out[3 * i - 1] = ':';
+    }
     return 0;
 }

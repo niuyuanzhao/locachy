@@ -36,7 +36,7 @@ if [ "$(uname -s)" = Linux ]; then
     fi
 fi
 # With libva also the decoder's VPP scanout import choice (its cases SKIP without).
-$cc $cflags $va_flags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
+$cc $cflags -DEXTDISPLAY_DECODE_TEST $va_flags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
     "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) \
     $va_libs -lm -o "$out/test-extdisplay"
 "$out/test-extdisplay"
@@ -73,7 +73,7 @@ if [ "$(uname -s)" = Linux ]; then
         $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker-test"
     "$out/test-extdisplay" worker "$out/extdisplay-worker-test" ${h264:+"$h264"}
     # The pairing client against a stub broker: a real child process, fd 3 only.
-    $cc $cflags "$src/tools/test-extdisplay-setup.c" "$src/progs/extdisplay-setup.c" $link \
+    $cc $cflags "$src/tools/test-extdisplay-setup.c" $link \
         -o "$out/test-extdisplay-setup"
     "$out/test-extdisplay-setup"
     # extdisplay's side of showing this computer elsewhere: the option and the engines.
@@ -283,7 +283,7 @@ EOF
     $cc $cflags $prog "$out/raw.c" $link -o "$out/raw"
     "$out/raw"
     $cc $cflags -DEXTDISPLAY_DECODE_TEST $(pkg-config --cflags $pkgs) \
-        "$src/tools/test-extdisplay-dmabuf.c" "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
+        "$src/tools/test-extdisplay-dmabuf.c" "$src/progs/extdisplay-protocol.c" \
         $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay-dmabuf"
     "$out/test-extdisplay-dmabuf"
 else

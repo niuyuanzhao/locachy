@@ -110,6 +110,11 @@ int control_service(char *other, size_t size, int *len);
 void control_wait_take(void);
 int control_shown(void);
 
+struct audio_state;
+struct audio_node;
+struct audio_device;
+struct audio_route *audio_find_route(struct audio_state *st, const struct audio_node *n, struct audio_device **dev_out);
+
 /* The screen, program side: show the shadow buffer on this lease, or stop
  * showing it. On a view's screen: screen_take_view (view-screen.h). */
 int screen_take(int lease);
@@ -271,7 +276,6 @@ struct input_match_list {
     int count;
 };
 int input_match_parse(const char *spec, struct input_match_list *out);
-int input_match_id(const struct input_match_list *list, const struct input_id *id);
 int input_match_fd(const struct input_match_list *list, int fd);
 void input_suppress_set(const struct input_match_list *list);
 int input_suppressed_fd(int fd);

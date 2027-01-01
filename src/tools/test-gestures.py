@@ -274,7 +274,6 @@ class Gestures(unittest.TestCase):
         expected = {0: "0", 1: "3", 2: "2", 3: "1"}
         for transform, orientation in expected.items():
             with self.subTest(transform=transform):
-                self.assertEqual(glue.lisgd_orientation(transform), int(orientation))
                 children = []
                 g = glue.Gestures(lambda args, **kw: children.append(Child(args, **kw)) or children[-1],
                                   lambda name: "/usr/bin/" + name, lambda: (transform, 0, 0))

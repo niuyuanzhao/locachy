@@ -160,7 +160,7 @@ int jobs_pending(struct jobs_row *running)
 }
 const char *jobs_state_label(const char *state) { return state; }
 void base_poweroff(void) { poweroffs++; }
-void files_view(void) { files_views++; }
+void files_view(const char *target, int standalone) { assert(!target && !standalone); files_views++; }
 /* What another program asked home for: a folder (files_request), a program
  * of home's to run by name (files_program_request, taken when asked to). */
 static int folder_asked;
@@ -328,7 +328,7 @@ int main(int argc, char **argv)
     load();
     refresh();
     home_app = (struct ui_app){
-        .bar_title = _("home"), .header_rows = 1, .draw_header = draw_header_cb,
+        .bar_title = _("home"), .header_rows = 1,
         .draw_body = draw_body_cb, .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS, .raw_pointer = 1,
         .on_tick = home_on_tick, .on_event = home_on_event, .on_quit = home_on_quit,
     };
@@ -708,6 +708,13 @@ int main(int argc, char **argv)
         copy_log(1);
         assert(strstr(copied[0], "beta log line 01") && !strstr(copied[0], "seat: released in 52 ms"));
     }
+    /* Its Esc button goes back as the key does (raw pointer events reach home_on_event). */
+    draw(0);
+    assert(press(button_hit(27), BTN_LEFT, 1, 0) == 27);
+    home_on_event(&home_app, UI_APP_EV_POINTER, 0, 0, 0, NULL, NULL);
+    assert(page == HOME_GRID);
+    open_logs();
+    assert(page == HOME_LOGS);
     open_logs();
     assert(page == HOME_GRID);
     unlink(beta_log);

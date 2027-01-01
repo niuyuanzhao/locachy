@@ -87,8 +87,8 @@ static void check_sample(const struct sample *s)
         printf("FAIL %s: %s\n", s->lang, why);
         exit(1);
     }
-    struct buffer b;
-    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, s->text, strlen(s->text)) == 0);
+    struct buffer b = {0};
+    CHECK(buffer_splice(&b, 0, 0, s->text, strlen(s->text)) == 0);
     CHECK(syntax_parse(sx, &b, 0) == 1);
     const char *w[2] = { s->word1, s->word2 }, *c[2] = { s->capture1, s->capture2 };
     uint32_t want[2] = { s->colour1, s->colour2 };
@@ -96,9 +96,9 @@ static void check_sample(const struct sample *s)
         const char *at = strstr(s->text, w[i]);
         CHECK(at);
         size_t off = (size_t)(at - s->text);
-        const char *got = syntax_capture_at(sx, &b, off);
+        const char *got = "";
         uint32_t colour;
-        CHECK(syntax_paint(sx, &b, off, off + 1, &colour, NULL, NULL) == 1);
+        CHECK(syntax_paint(sx, &b, off, off + 1, &colour, NULL, &got) == 1);
         if (strcmp(got, c[i]) != 0 || colour != want[i]) {
             printf("FAIL %s: \"%s\" is @%s (#%06X), not @%s (#%06X)\n", s->lang, w[i], got, colour, c[i], want[i]);
             exit(1);
@@ -112,8 +112,8 @@ static void check_sample(const struct sample *s)
 
 static int detect(const char *path, const char *text)
 {
-    struct buffer b;
-    CHECK(buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
+    struct buffer b = {0};
+    CHECK(buffer_splice(&b, 0, 0, text, strlen(text)) == 0);
     int lang = syntax_detect(path, &b);
     buffer_free(&b);
     return lang;
@@ -147,16 +147,18 @@ int main(int argc, char **argv)
     int c = syntax_by_name("C");
     char why[640];
     struct syntax *sx = syntax_new(c, why, sizeof why);
-    struct buffer b;
+    struct buffer b = {0};
     const char *code = "int FOO = 1; int foo = 2; /* if (x) */\n";
-    CHECK(sx && buffer_init(&b) == 0 && buffer_splice(&b, 0, 0, code, strlen(code)) == 0 && syntax_parse(sx, &b, 0) == 1);
-    CHECK(strcmp(syntax_capture_at(sx, &b, 4), "constant") == 0);
-    CHECK(strcmp(syntax_capture_at(sx, &b, 17), "variable") == 0);
-    CHECK(strcmp(syntax_capture_at(sx, &b, 30), "comment") == 0);
+    const char *cap = NULL;
+    CHECK(sx && buffer_splice(&b, 0, 0, code, strlen(code)) == 0 && syntax_parse(sx, &b, 0) == 1);
+    CHECK(syntax_paint(sx, &b, 4, 5, NULL, NULL, &cap) == 1 && strcmp(cap, "constant") == 0);
+    CHECK(syntax_paint(sx, &b, 17, 18, NULL, NULL, &cap) == 1 && strcmp(cap, "variable") == 0);
+    CHECK(syntax_paint(sx, &b, 30, 31, NULL, NULL, &cap) == 1 && strcmp(cap, "comment") == 0);
     /* An edit, parsed again from the tree (ts_tree_edit). */
     buffer_splice(&b, 0, 0, "\"s\";", 4);
     syntax_edit(sx, &(struct syntax_edit){0, 0, 4, 0, 0, 0, 0, 0, 4});
-    CHECK(syntax_pending(sx) && syntax_parse(sx, &b, 0) == 1 && strcmp(syntax_capture_at(sx, &b, 8), "constant") == 0);
+    CHECK(syntax_status(sx).pending && syntax_parse(sx, &b, 0) == 1 &&
+          syntax_paint(sx, &b, 8, 9, NULL, NULL, &cap) == 1 && strcmp(cap, "constant") == 0);
     puts("PASS predicates (#match?), the innermost node and the last pattern win, an incremental edit");
     syntax_free(sx);
     buffer_free(&b);
@@ -168,7 +170,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < n; i++) {
         memcpy(big + i * unit, "static int f(int a) { return a + \"s\"[0]; }\n", unit);
     }
-    CHECK(buffer_init(&b) == 0 && buffer_set(&b, big, n * unit, 1) == 0);
+    CHECK(buffer_set(&b, big, n * unit, 1) == 0);
     sx = syntax_new(c, why, sizeof why);
     long before = rss_kib("VmRSS:");
     double t0 = ms(), worst = 0;
@@ -194,11 +196,11 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < huge; i++) {
         memcpy(big + i * unit, "static int f(int a) { return a + \"s\"[0]; }\n", unit);
     }
-    CHECK(buffer_init(&b) == 0 && buffer_set(&b, big, huge * unit, 1) == 0);
+    CHECK(buffer_set(&b, big, huge * unit, 1) == 0);
     sx = syntax_new(c, why, sizeof why);
     t0 = ms();
-    CHECK(syntax_parse(sx, &b, 30) == -1 && syntax_off(sx) && ms() - t0 < 50);
-    printf("  9 MiB of C: \"%s\"\n", syntax_off(sx));
+    CHECK(syntax_parse(sx, &b, 30) == -1 && syntax_status(sx).off && ms() - t0 < 50);
+    printf("  9 MiB of C: \"%s\"\n", syntax_status(sx).off);
     syntax_free(sx);
     buffer_free(&b);
     printf("PASS big texts: a parse in slices of 30 ms (the longest above), none past %u MiB\n", 8u);

@@ -1638,7 +1638,7 @@ static void test_correctness(const char *which)
             char **paths; int truncated, skipped;
             int n = project_files(project, &paths, 20, &truncated, &skipped);
             CHECK(n == 1 && !strcmp(paths[0], keep) && !truncated && skipped == 1);
-            project_files_free(paths, n);
+            g_strfreev(paths);
             qo_build(); CHECK(strstr(toast, "Skipped 1 project entry")); qo_free();
         }
     } else if (strcmp(which, "tree-git-submodule") == 0) {
@@ -1664,7 +1664,7 @@ static void test_correctness(const char *which)
         int n = project_files(project, &paths, 20, &truncated, &skipped), found = 0;
         for (int i = 0; i < n; i++) found |= !strcmp(paths[i], at_dir("superrepo/nested/tracked.txt"));
         CHECK(found && !truncated);
-        project_files_free(paths, n);
+        g_strfreev(paths);
     } else if (strcmp(which, "tree-empty") == 0) {
         CHECK(mkdir(at_dir("empty-tree"), 0755) == 0);
         CHECK(open_file(at_dir("empty-tree/missing.txt")));

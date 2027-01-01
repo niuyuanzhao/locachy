@@ -426,7 +426,7 @@ static void write_mature_ctrl_history(const char *pack_id, int64_t now_ts)
         };
     }
     struct bat_ctrl_power off = { false, false, 60.0, 60.0 };
-    assert(bat_ctrl_import_history(&tmp, &snap, &off, now_ts, current_boot_sec(now_ts)) == 0);
+    assert(bat_ctrl_import_history(&tmp, &snap, &off, now_ts, bat_clocks_now(now_ts, false).boot) == 0);
 
     int64_t buf[BAT_CTRL_SERIAL_MAX_I64];
     int n = bat_ctrl_serialize_history(&tmp, buf, BAT_CTRL_SERIAL_MAX_I64);

@@ -176,9 +176,6 @@ app_flag() { # NAME KEY
     [ "$(conf_value "$1" "$2")" = 1 ]
 }
 
-# rc.conf's service line KEY has a command: the service is on.
-service_on() { [[ "${RC_CONF_MAP[$1]:-}" == *[![:space:]]* ]]; }
-
 # Publish only a complete, successful NUL stream. A pair has a nonempty
 # key; its value, like an argv entry, can be empty.
 read_nul_stream() { # RESULT STRIDE CMD...
@@ -234,10 +231,11 @@ vm_set_drop() {
 }
 
 # A VM's disk hook from its configuration (vm_attach / vm_detach:
-# "PROGRAM SUBCOMMAND"), run as root around the VM, into vm_hook_cmd.
-vm_hook() { # NAME KEY
+# "PROGRAM SUBCOMMAND"), run as root around the VM, into RESULT.
+vm_hook() { # NAME KEY RESULT
+    local -n hook=$3
     local name=$1 key=$2 value prog sub extra real what path owner mode
-    vm_hook_cmd=()
+    hook=()
     value=$(conf_value "$name" "$key")
     [ -n "$value" ] || return 0
     read -r prog sub extra <<<"$value" || true
@@ -257,7 +255,7 @@ vm_hook() { # NAME KEY
         [ "$owner" = 0 ] && [[ "$mode" =~ ^[0-7]+$ ]] && [ $((8#$mode & 8#022)) = 0 ] ||
             die "$name: $what $path must be root's and writable by root alone"
     done
-    vm_hook_cmd=("$real" "$sub")
+    hook=("$real" "$sub")
 }
 
 # After launch failure or VM exit, detach the disk once; the session reaps helpers.
@@ -284,10 +282,9 @@ load_config_snapshot() {
     # locachy_config.py / base/rc.c) and parsed once into APP_CONF.
     if [ ! -e "$CONT_CONF/$1.conf" ] && [ ! -L "$CONT_CONF/$1.conf" ]; then
         APP_CONF=()
-        APP_CONFIG_NAME=$1
-        return 0
+    else
+        read_nul_stream APP_CONF 2 app_python config parse "$CONT_CONF/$1.conf" || die "$1: cannot read its configuration"
     fi
-    read_nul_stream APP_CONF 2 app_python config parse "$CONT_CONF/$1.conf" || die "$1: cannot read its configuration"
     APP_CONFIG_NAME=$1
 }
 
@@ -316,7 +313,7 @@ host_wrapper() { # NAME COMMAND...
     wrapper=$(conf_value "$1" wrapper)
     [ -n "$wrapper" ] && app_flag "$1" host && [ "${2:-}" = "$(conf_value "$1" command)" ] || return 0
     if [ -x "$wrapper" ]; then
-        wrapped_cmd=("$wrapper" "${@:3}")
+        wrapped_cmd[0]=$wrapper
     else
         printf 'locachy-app: %s: wrapper %s is not installed; its command runs without it\n' "$1" "$wrapper" >&2
     fi
@@ -410,6 +407,7 @@ stop_reclaim() {
 # Record a pause only after QEMU acknowledges it; retain it if cont fails.
 vm_pause() { # NAME stop|cont
     local qmp="$VM_STATE/$1/qmp.sock" marker="$APP_RUNTIME/$1/vm-paused"
+    local vm_drop=() user uid gid uhome
     [ "$2" != cont ] || [ -e "$marker" ] || return 0
     vm_set_drop
     [ -S "$qmp" ] && "${vm_drop[@]}" python3 -I "$LIB/locachy_vm.py" qmp "$qmp" "$2" 3 || return 1
@@ -534,8 +532,7 @@ do_stop() {
                 printf '1\n' >"$cg/cgroup.kill"
                 wait_event "$cg" populated 0 || die "timed out stopping $name after cgroup.kill"
                 if [ "$vm" = 1 ]; then
-                    vm_hook "$name" vm_detach
-                    vm_detach_cmd=("${vm_hook_cmd[@]}")
+                    vm_hook "$name" vm_detach vm_detach_cmd
                     cleanup_vm "$name" || exit 1
                 fi
             fi
@@ -582,28 +579,11 @@ setup_launch_net() { # NAME ALLOW_CLASH_PROXY(0|1)
     fi
     launch_ns=("${net_prefix[@]}" unshare --mount --pid --ipc --uts --fork --kill-child
         --propagation slave "${net_args[@]}" bash -euc)
-    if [ "$want_net" = 1 ] && [ "$2" = 1 ] && service_on service_clash && [ "${RC_CONF_MAP[clash_mode]:-}" = proxy ]; then
+    if [ "$want_net" = 1 ] && [ "$2" = 1 ] && [ "$rc_clash_on" = 1 ] && [ "${RC_CONF_MAP[clash_mode]:-}" = proxy ]; then
         export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
             all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
         export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy NO_PROXY=$no_proxy
     fi
-}
-
-# Ensure DIRS exist and are owned by UID:GID (optional MODE for first dir). Those
-# that are already so keep their mode: one stat tells ("UID:GID directory PATH MODE").
-ensure_owned_dirs() { # UID GID FIRST_MODE DIRS...
-    local _uid=$1 _gid=$2 _mode=$3 _have _d _need=()
-    shift 3
-    _have=$'\n'$(LC_ALL=C stat -c '%u:%g %F %n %a' -- "$@" 2>/dev/null || true)$'\n'
-    if [ -n "$_mode" ]; then
-        [[ "$_have" == *$'\n'"$_uid:$_gid directory $1 $_mode"$'\n'* ]] ||
-            install -d -o "$_uid" -g "$_gid" -m "$_mode" "$1"
-        shift
-    fi
-    for _d in "$@"; do
-        [[ "$_have" == *$'\n'"$_uid:$_gid directory $_d "* ]] || _need+=("$_d")
-    done
-    [ "${#_need[@]}" -eq 0 ] || install -d -o "$_uid" -g "$_gid" "${_need[@]}"
 }
 
 # Record host PID and start ticks before mounting namespace /proc.
@@ -629,10 +609,10 @@ do_open_running() { # NAME TARGET COMMAND...
         local tor_mode=system
         [ ! -r "$APP_RUNTIME/$name/tor-mode" ] || IFS= read -r tor_mode <"$APP_RUNTIME/$name/tor-mode" || tor_mode=system
         if [ "$tor_mode" = own ]; then
-            ! service_on service_tor && ! "$TOR_ENFORCE" loaded ||
+            [ "$rc_tor_on" = 0 ] && ! "$TOR_ENFORCE" loaded ||
                 die "$name is running with its own Tor while full-system Tor is on: stop $name first"
         else
-            service_on service_tor || die "$name requires full-system Tor: turn Tor on in settings first"
+            [ "$rc_tor_on" = 1 ] || die "$name requires full-system Tor: turn Tor on in settings first"
             "$TOR_ENFORCE" loaded || die "$name requires full-system Tor and its firewall is not loaded"
         fi
     fi
@@ -676,14 +656,14 @@ do_open_running() { # NAME TARGET COMMAND...
 # Only then does it take the place of the old upper, which is kept as
 # upper.prev (locachy-app rollback). Its home (data) is not touched.
 do_build() {
-    local name="$1" attempt cbase="$CONT_BASE/$1" pkg_cache=/var/cache/locachy-pkgs
+    local name="$1" attempt cbase="$CONT_BASE/$1"
     local packages repo_pkgs=() aur_pkgs=() p missing command
     read -r -a packages <<<"$(conf_value "$name" package) $(conf_value "$name" extras)" || true
     if app_flag "$name" host; then
         # The same store build action installs a recipe with real-system
         # access on the host. The configuration grants that access; packages
         # must be registered leaves so later reconciliation keeps them.
-        mkdir -p "$CONT_BASE" "$cbase"
+        mkdir -p "$cbase"
         chmod 0700 "$CONT_BASE"
         rm -f "$cbase/built" "$cbase/built.new"
         [ "${#packages[@]}" -gt 0 ] || die "$name has no package (package= in $CONT_CONF/$name.conf)"
@@ -703,7 +683,7 @@ do_build() {
             aur_pkgs+=("$p")
         fi
     done
-    mkdir -p "$CONT_BASE" "$cbase/merged" "$pkg_cache"
+    mkdir -p "$cbase/merged" /var/cache/locachy-pkgs
     chmod 0700 "$CONT_BASE"
     app_python apps generation recover "$cbase" || die "$name: cannot recover its interrupted generation"
     [ ! -L "$cbase/data" ] || die "$name: $cbase/data is a symbolic link"
@@ -807,11 +787,9 @@ do_build() {
         local found_cmd found_args
         IFS=$'\t' read -r found_cmd found_args _ < <(/usr/local/bin/locachy-pkg commands "$name" 2>/dev/null) || true
         if [ -n "${found_cmd:-}" ]; then
-            if [ -z "$(conf_value "$name" arguments)" ] && [ -n "${found_args:-}" ]; then
-                conf_set "$name" "command=$found_cmd" "arguments=$found_args"
-            else
-                conf_set "$name" "command=$found_cmd"
-            fi
+            local changes=("command=$found_cmd")
+            if [ -z "$(conf_value "$name" arguments)" ] && [ -n "${found_args:-}" ]; then changes+=("arguments=$found_args"); fi
+            conf_set "$name" "${changes[@]}"
             printf 'locachy-app: %s: command set to %s from its package\n' "$name" "$found_cmd"
         fi
     fi
@@ -930,7 +908,7 @@ finish_launch() { # PID
         fi
         unlock_app
         wait "$launcher" || status=$?
-        [ -z "$cast_pid" ] || layer_stop_child "$cast_pid" || :
+        layer_stop_child "$cast_pid" || :
         if [ "$_is_vm" = 1 ] && [ "$status" != 0 ]; then
             # Its last line that is not empty.
             err_line=$(sed -n 's/\r$//; /./h; ${x;p;}' "$APP_RUNTIME/$name.log" 2>/dev/null || true)
@@ -1130,6 +1108,10 @@ operation=start
 # XDG five when unset, empty or not valid; open.c reads the same key).
 declare -A RC_CONF_MAP=()
 read_nul_stream RC_CONF_MAP 2 app_python config read-rc "$RC_CONF" "$MACHINES_DIR" || die "cannot read $RC_CONF"
+# A service is on when its line has a command in this snapshot.
+rc_tor_on=0 rc_clash_on=0
+[[ ${RC_CONF_MAP[service_tor]:-} == *[![:space:]]* ]] && rc_tor_on=1
+[[ ${RC_CONF_MAP[service_clash]:-} == *[![:space:]]* ]] && rc_clash_on=1
 user_dirs=${RC_CONF_MAP[user_dirs]:-}
 if [[ "$user_dirs" =~ ^[[:blank:]]*([A-Za-z0-9_][A-Za-z0-9._-]*[[:blank:]]*)+$ && "$user_dirs" != *..* ]]; then
     USER_DIRS=$user_dirs
@@ -1155,7 +1137,6 @@ list|status)
     ;;
 esac
 want_own_tor=0
-cmd_from_config=0
 while [ $# -gt 0 ]; do
     case "$1" in
     -n)
@@ -1223,25 +1204,26 @@ case "$operation" in
 resume) do_resume "$name"; exit 0 ;;
 freeze) do_freeze "$name"; exit 0 ;;
 stop|kill) do_stop "$name"; exit 0 ;;
-install|-S)
+install|-S|build|rollback)
     app_flag "$name" vm && die "$name is a VM app: it has no container package build"
-    app_flag "$name" host && die "$name is a host program: its packages are the host's (locachy-pkg install)"
-    is_running "$name" && die "stop $name before installing packages"
-    [ $# -gt 0 ] || { echo "usage: locachy-app install NAME PKG..." >&2; exit 2; }
-    extras=$(printf '%s\n' $(conf_value "$name" extras) "$@" | sort -u | tr '\n' ' ')
-    conf_set "$name" "extras=${extras% }"
-    do_build "$name"
-    exit 0
-    ;;
-build|rollback)
-    app_flag "$name" vm && die "$name is a VM app: it has no container package build"
-    [ "$operation" = rollback ] && app_flag "$name" host && die "$name is a host program: it has no build to roll back"
-    is_running "$name" && die "stop $name before it is built or rolled back"
-    if [ "$operation" = build ]; then
-        do_build "$name"
-    else
+    case "$operation" in
+    install|-S)
+        app_flag "$name" host && die "$name is a host program: its packages are the host's (locachy-pkg install)"
+        is_running "$name" && die "stop $name before installing packages"
+        [ $# -gt 0 ] || { echo "usage: locachy-app install NAME PKG..." >&2; exit 2; }
+        extras=$(printf '%s\n' $(conf_value "$name" extras) "$@" | sort -u | tr '\n' ' ')
+        conf_set "$name" "extras=${extras% }"
+        ;;
+    *)
+        [ "$operation" != rollback ] || ! app_flag "$name" host || die "$name is a host program: it has no build to roll back"
+        is_running "$name" && die "stop $name before it is built or rolled back"
+        ;;
+    esac
+    if [ "$operation" = rollback ]; then
         app_python apps generation rollback "$CONT_BASE/$name" || die "$name: cannot roll back its build"
         printf 'locachy-app: %s rolled back (the other one is upper.prev)\n' "$name"
+    else
+        do_build "$name"
     fi
     exit 0
     ;;
@@ -1252,10 +1234,9 @@ remove)
     ;;
 again|new|open|start)
     [ "$operation" != new ] || exec >>"$APP_RUNTIME/$name.log" 2>&1
-    _is_vm=0 _paused_file=
+    _is_vm=0 _paused_file="$APP_RUNTIME/$name/vm-paused"
     if app_flag "$name" vm; then
         _is_vm=1
-        _paused_file="$APP_RUNTIME/$name/vm-paused"
     elif [ "$operation" != start ]; then
         saved_command "$name"
     fi
@@ -1263,7 +1244,7 @@ again|new|open|start)
         if [ "$operation" = start ] && { [ "$_is_vm" = 0 ] || { ! is_frozen "$name" && [ ! -e "$_paused_file" ]; }; }; then
             printf 'locachy-app: %s is already running; window activation is not requested\n' "$name" >&2
         else
-            if is_frozen "$name" || [ -e "$_paused_file" ]; then
+            if is_frozen "$name" || { [ "$_is_vm" = 1 ] && [ -e "$_paused_file" ]; }; then
                 do_resume "$name"
             fi
             [ "$_is_vm" = 1 ] || do_open_running "$name" "${1:-}" "${saved_cmd[@]}"
@@ -1271,15 +1252,9 @@ again|new|open|start)
         exit 0
     fi
     [ "$operation" != again ] || die "$name is not running"
-    if [ "$operation" = open ]; then
-        if [ "$_is_vm" = 1 ]; then
-            set --
-        else
-            set -- "${saved_cmd[@]}" "$1"
-            cmd_from_config=1
-        fi
+    if [ "$operation" = open ] && [ "$_is_vm" = 1 ]; then
+        set --
     fi
-    operation=start
     ;;
 esac
 
@@ -1293,7 +1268,9 @@ shared_wayland=${LOCACHY_WAYLAND_DISPLAY:-locachy-0}
 # An isolated app's sound: with the microphone or for playback only (its key
 # microphone). Bound as a directory, it also has the sockets of servers that
 # start later; closed (audio-client), it has no sound.
-if [ "$_is_vm" = 0 ] && ! app_flag "$name" host; then
+host=0
+[ "$_is_vm" = 0 ] && app_flag "$name" host && host=1
+if [ "$_is_vm" = 0 ] && [ "$host" = 0 ]; then
     tier=isolated
     [ "${APP_CONF[microphone]-1}" = 1 ] || tier=playback
     PIPEWIRE_SOCKETS=/run/pipewire/$tier PULSE_SOCKETS=/run/pulse/$tier
@@ -1311,8 +1288,8 @@ if [ "$_is_vm" = 1 ]; then
     user= uid=0 gid=0 uhome=/root
     vm_set_drop
     [ "${#vm_drop[@]}" -gt 0 ] && vm_run_as_user=1
-    vm_hook "$name" vm_attach; vm_attach_cmd=("${vm_hook_cmd[@]}")
-    vm_hook "$name" vm_detach; vm_detach_want=("${vm_hook_cmd[@]}")
+    vm_hook "$name" vm_attach vm_attach_cmd
+    vm_hook "$name" vm_detach vm_detach_want
     [ "${#vm_attach_cmd[@]}" -eq 0 ] || [ "${#vm_detach_want[@]}" -gt 0 ] ||
         die "$name: vm_attach needs vm_detach (its disk would stay attached); not started"
     vm_sdir="$VM_STATE/$name"
@@ -1417,7 +1394,7 @@ fi
 # Tor container (tor="1" on the network).
 want_tor=0 tor_mode=
 if { [ "$want_net" = 1 ] || [ "$(conf_value "$name" network)" = 1 ]; } && [ "$(conf_value "$name" tor)" = 1 ]; then
-    if service_on service_tor; then
+    if [ "$rc_tor_on" = 1 ]; then
         [ "$want_own_tor" != 1 ] || die "$name: full-system Tor is on; do not pass --own-tor (Tor over Tor); not started"
         "$TOR_ENFORCE" loaded || die "$name requires full-system Tor and its firewall is not loaded; not started"
         want_tor=1 tor_mode=system
@@ -1432,8 +1409,6 @@ if { [ "$want_net" = 1 ] || [ "$(conf_value "$name" network)" = 1 ]; } && [ "$(c
     fi
 fi
 cbase="$CONT_BASE/$name"
-host=0
-app_flag "$name" host && host=1
 mkdir -p "$CONT_BASE"
 chmod 0700 "$CONT_BASE"
 if [ "$host" != 1 ]; then
@@ -1448,7 +1423,8 @@ prepare_launch_cg "$name"
 app_user
 case "$uhome" in /home/?*) ;; *) die "the home of $user is $uhome, not under /home: fix it (usermod -d /home/$user -m $user)" ;; esac
 [ ! -L "$uhome" ] || die "$name: the user home is a symbolic link"
-ensure_owned_dirs "$uid" "$gid" 700 "$uhome"
+[ "$(LC_ALL=C stat -c '%u:%g %F %a' -- "$uhome" 2>/dev/null || true)" = "$uid:$gid directory 700" ] ||
+    install -d -o "$uid" -g "$gid" -m 700 "$uhome"
 # Only the app user creates entries beneath its home; never chown user paths as root.
 for d in $USER_DIRS; do
     [ -d "$uhome/$d" ] || setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- mkdir -p "$uhome/$d"
@@ -1459,12 +1435,14 @@ if [ "$host" = 1 ]; then
 fi
 
 setup_launch_net "$name" "$([ -z "$tor_mode" ] && echo 1 || echo 0)"
-if [ $# -eq 0 ]; then
-    saved_command "$name"
+if [ "$operation" = open ]; then
+    set -- "${saved_cmd[@]}" "$1"
+elif [ $# -eq 0 ]; then
+    [ "$operation" != start ] || saved_command "$name"
     set -- "${saved_cmd[@]}"
-    cmd_from_config=1
+elif [ "$tor_mode" = own ]; then
+    die "$name: --own-tor cannot run an alternative command; not started"
 fi
-[ "$tor_mode" != own ] || [ "$cmd_from_config" = 1 ] || die "$name: --own-tor cannot run an alternative command; not started"
 wrapped_cmd=()
 host_wrapper "$name" "$@"
 set -- "${wrapped_cmd[@]}"
@@ -1589,16 +1567,16 @@ fi
         umask 022
         chmod 0755 "$cbase" "$cbase/upper" "$cbase/merged"
         mkdir -p "$cbase/merged"/{dev,proc,sys,tmp,run,etc}
-        set_entry() { # FILE ID LINE
-            local f=$1 id=$2 line=$3 name=${3%%:*}
-            # Left as it is when LINE is all it has of that name or id.
-            [ "$(awk -F: -v id="$id" -v n="$name" "\$3 == id || \$1 == n" "$f" 2>/dev/null)" != "$line" ] || return 0
-            { [ ! -f "$f" ] || awk -F: -v id="$id" -v n="$name" "\$3 != id && \$1 != n" "$f"
+        for entry in "passwd:$uid" "group:$gid"; do
+            database=${entry%:*} id=${entry#*:}
+            f="$cbase/merged/etc/$database"
+            line=$(getent "$database" "$id" || true)
+            # Leave it as is when LINE is all it has of that name or id.
+            [ "$(awk -F: -v id="$id" -v n="${line%%:*}" "\$3 == id || \$1 == n" "$f" 2>/dev/null)" != "$line" ] || continue
+            { [ ! -f "$f" ] || awk -F: -v id="$id" -v n="${line%%:*}" "\$3 != id && \$1 != n" "$f"
               printf "%s\n" "$line"; } >"$f.new"
             mv "$f.new" "$f"
-        }
-        set_entry "$cbase/merged/etc/passwd" "$uid" "$(getent passwd "$uid")"
-        set_entry "$cbase/merged/etc/group" "$gid" "$(getent group "$gid")"
+        done
         [ ! -L "$cbase/data" ] || { printf "locachy-app: %s/data is a link\n" "$cbase" >&2; exit 125; }
         chown -h "$uid:$gid" "$cbase/data"
         chmod 0700 "$cbase/data"
@@ -1749,7 +1727,7 @@ fi
 ' bash "$cbase" "$want_net" "$shared_wayland" "$APP_INIT" 8 "$RUNTIME_DIR" "$APP_RUNTIME/$name" \
     "$user" "$uid" "$gid" "$uhome" "$USER_DIRS" "$(conf_value "$name" directories)" "$host" \
     "$extra_devs" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
-    "$(declare -f docs_bind record_reaper_id ensure_owned_dirs bind_app_resolver locachy_bind_sound \
+    "$(declare -f docs_bind record_reaper_id bind_app_resolver locachy_bind_sound \
         locachy_bind_file locachy_bind_devices locachy_mount_api_fs locachy_wait_dbus_name)" \
     "${RC_CONF_MAP[language]:-}" "$LOCACHY_NETNS_DEFAULT" "$extra_gids" "$LIB" "$cast_instance" "$@" {APP_LOCK_FD}>&- &
 finish_launch "$!"

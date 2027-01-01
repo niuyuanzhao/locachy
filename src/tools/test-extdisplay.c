@@ -36,6 +36,10 @@ static void protocol(void)
     extdisplay_parser_clear(&p);
     CHECK(extdisplay_parser_feed(&p, huge, 4, count, NULL) < 0);
     extdisplay_parser_clear(&p);
+    p.limit = EXTDISPLAY_CONTROL_MAX;
+    const unsigned char not_control[] = { 0, 0, 0x80, 0 };
+    CHECK(extdisplay_parser_feed(&p, not_control, sizeof not_control, count, NULL) < 0 && !p.payload);
+    extdisplay_parser_clear(&p);
 
     struct extdisplay_control c;
     CHECK(parse("{\"type\":\"welcome\",\"locachy\":1,\"extended\":true,\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"]}", &c) == 0 && c.type == EXTDISPLAY_MSG_WELCOME);
@@ -146,16 +150,30 @@ static void protocol(void)
     CHECK(extdisplay_select_video_caps(1u | 2u | 4u | 8u, "hw") == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420));
     CHECK(extdisplay_select_video_caps(1u | 2u | 4u | 8u | 16u, "hw") ==
           (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC));
-    CHECK(extdisplay_key_json(s, sizeof s, 5, 30, 0x61, 2, 1, 1) > 0 && strstr(s, "\"code\":30") && strstr(s, "\"state\":1"));
-    CHECK(extdisplay_key_json(s, sizeof s, 0, 30, 0x61, 0, 0, 1) < 0 && extdisplay_key_json(s, sizeof s, 1, 30, 0x61, 0, 0, 3) < 0);
-    CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 279, 1, 0, 0) > 0 && extdisplay_button_json(s, sizeof s, 280, 1, 0, 0) < 0);
-    CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 1.5, 0) < 0);
-    CHECK(extdisplay_pointer_input_json(s, sizeof s, NULL, 0, 1, 0, 0, 0) > 0 &&
-          extdisplay_pointer_input_json(s, sizeof s, NULL, -0.1, 0, 0, 0, 0) < 0);
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE) > 0 && strstr(s, "\"dx\":-7.5000"));
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT) > 0 && strstr(s, "\"edge\":\"right\""));
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, 5, 1, 0) < 0 && extdisplay_scroll_json(s, sizeof s, NULL, 1e9, 0, 2, 1, 0) < 0);
-    CHECK(extdisplay_scroll_json(s, sizeof s, NULL, 0, 0, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 5, 30, 0x61, 2, 1, 1 } }) > 0 && strstr(s, "\"code\":30") && strstr(s, "\"state\":1"));
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 0, 30, 0x61, 0, 0, 1 } }) < 0 && extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_KEY, .key = { 1, 30, 0x61, 0, 0, 3 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { 272, 1, 0.5, 1.0 } }) > 0 && extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { 279, 1, 0, 0 } }) > 0 && extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { 280, 1, 0, 0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_BUTTON, .button = { 272, 1, 1.5, 0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0, 1, 0, 0, 0 } }) > 0 &&
+          extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { -0.1, 0, 0, 0, 0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { -7.5, 0.25, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_NONE } }) > 0 && strstr(s, "\"dx\":-7.5000"));
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT } }) > 0 && strstr(s, "\"edge\":\"right\""));
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 0, 5, 1, 0 } }) < 0 && extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 1e9, 0, 2, 1, 0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 0, EXTDISPLAY_PHASE_UPDATE, EXTDISPLAY_SOURCE_FINGER, EXTDISPLAY_EDGE_RIGHT } }) < 0);
     CHECK(strcmp(EXTDISPLAY_CANCEL_JSON, "{\"type\":\"cancel\",\"scope\":\"all\"}") == 0);
     /* capsLock is offered in hello.input (and only then), and the offer reads back exactly. */
     uint32_t offered = 0;
@@ -213,23 +231,15 @@ struct nal { size_t at, len; };
 /* NAL units of an Annex-B byte stream with three- or four-byte codes. */
 static size_t nals(const unsigned char *s, size_t n, struct nal *out, size_t max)
 {
-    size_t count = 0, i = 0, start = 0;
-    int open = 0;
-    while (i + 3 <= n) {
-        if (s[i] == 0 && s[i + 1] == 0 && s[i + 2] == 1) {
-            if (open && count < max) {
-                size_t end = i;
-                while (end > start && s[end - 1] == 0) end--;
-                out[count++] = (struct nal){ start, end - start };
-            }
-            i += 3;
-            start = i;
-            open = 1;
-        } else {
-            i++;
+    size_t count = 0, end = 0, start = 0;
+    while (count < max && end < n) {
+        size_t next = extdisplay_annex_b_next(s, n, &end);
+        if (start && (next < n || start < n)) {
+            if (next < n) while (next > start && !s[next - 1]) next--;
+            out[count++] = (struct nal){ start, next - start };
         }
+        start = end;
     }
-    if (open && count < max && start < n) out[count++] = (struct nal){ start, n - start };
     return count;
 }
 
@@ -322,7 +332,7 @@ static int decode(const char *codec, uint32_t w, uint32_t h, const char *path)
             CHECK(extdisplay_decoder_prepare_dmabuf(d, 0) == 0);
             CHECK(extdisplay_decoder_prepare_dmabuf(d, EXTDISPLAY_DMABUF_SLOTS) == 0);
             CHECK(extdisplay_decoder_export_slot(d, 0, dfds, &dinfo) == 0);
-            CHECK(extdisplay_decoder_dmabuf_gen(d) == 0);
+            CHECK(extdisplay_decoder_export_slot(d, 0, NULL, &dinfo) == 0);
             if (extdisplay_decoder_render(d, direct) < 0) goto out;
             CHECK(extdisplay_decoder_size(d, &rw, &rh) == 0);
             /* The fixed source is red on the left and blue on the right.
@@ -832,7 +842,8 @@ static void worker_caps(const char *path)
     /* Both private input opcodes forward the same JSON payload bytes to the peer. */
     enum extdisplay_ipc_op op;
     char input[EXTDISPLAY_IPC_TEXT];
-    CHECK(extdisplay_pointer_input_json(input, sizeof input, &op, 0.5, 0.5, 0, 0, 0) > 0 &&
+    CHECK(extdisplay_input_json(input, sizeof input, &op,
+            &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0.5, 0.5, 0, 0, 0 } }) > 0 &&
           op == EXTDISPLAY_IPC_INPUT_MOTION);
     CHECK(ipc_send_op(&w, EXTDISPLAY_IPC_INPUT_MOTION, input, 0) == 0);
     CHECK(peer_next(&w, peer_buf, sizeof peer_buf) > 0 && strcmp(peer_buf, input) == 0);

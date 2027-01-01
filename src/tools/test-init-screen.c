@@ -97,7 +97,8 @@ void apps_list(char *buf, size_t size) { if (size) snprintf(buf, size, "%s", app
 static const char *who(int fd)
 {
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all);
+    int at = 0, n = 0;
+    for (struct frame *f; (f = frame_next(&at));) all[n++] = f;
     for (int k = 0; k < n; k++) {
         if (all[k]->ctl == fd) return all[k]->name;
     }
@@ -418,7 +419,8 @@ static void output(const char *name, int x, int y, int w, int h, int internal)
 static void reset(int screens, int keyboards, int devices)
 {
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all);
+    int at = 0, n = 0;
+    for (struct frame *f; (f = frame_next(&at));) all[n++] = f;
     for (int k = 0; k < n; k++) {
         if (all[k]->pid) close(all[k]->ctl);
     }
@@ -794,10 +796,10 @@ static void starting_display_home(void)
     display->shared_display = display->display_ready = 1;
     display_front = &tasks[2];
     handoff_step(base_monotonic_ms(), HANDOFF_ARRANGE);
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(display_front == &tasks[2] && display->screens == 1);
     display->display_ready = 0;
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(!display_front && home.screens == 1);
     puts("PASS Super+Esc goes home while the shared display is still starting; once ready the key is its own");
 }
@@ -1167,11 +1169,11 @@ static void idle_link(void)
     assert(frame_holding(ext) && focused() == ext);
     said[0] = 0;
     test_mods = 0;
-    keyboard_action(K_HOME);
-    keyboard_action(K_ACT_SEARCH);
-    keyboard_action(K_ACT_LOCK);
+    key_action_from(K_HOME, 0);
+    key_action_from(K_ACT_SEARCH, 0);
+    key_action_from(K_ACT_LOCK, 0);
     test_mods = KEYS_CTRL | KEYS_ALT;
-    keyboard_action(K_DEL);
+    key_action_from(K_DEL, 0);
     test_mods = 0;
     assert(places[0].task == &tasks[0] && !locked && !restart_asked && !strstr(said, "not installed") &&
            !strstr(said, "not locking"));
@@ -1183,10 +1185,10 @@ static void idle_link(void)
     message(ext);
     assert(places[0].task == &tasks[0]);
     holding = NULL;
-    keyboard_action(K_ACT_LOCK);
+    key_action_from(K_ACT_LOCK, 0);
     assert(strstr(said, "not locking"));
     said[0] = 0;
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(places[0].task == NULL);
     puts("PASS live link suppresses init Home/Search/Lock/Ctrl+Alt+Del while held and restores them after release");
 
@@ -1874,7 +1876,7 @@ static void nonblocking_release_test(void)
     assert(send(peer[home.ctl], "released", 8, 0) == 8);
     message(&home);
     assert(!arrange_pending && home.screens == 0 && strstr(drawn_text, "restart the computer now?") != NULL);
-    keyboard_action('n');
+    key_action_from('n', 0);
     assert(!restart_asked && home.screens == 1);
 
     silent_release = 0;
@@ -1914,20 +1916,20 @@ static void exclusive_seat_test(void)
     /* Super+Esc (K_HOME) is ignored while an exclusive gaming seat is in front;
      * exit happens cleanly inside Steam or via explicit switching/locking.
      * Hardware brightness and volume keys are handled by PID 1 since locachy-bar is not running. */
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !home.screens);
     test_bri_calls = test_bri_last = 0;
-    keyboard_action(K_BRI_UP);
+    key_action_from(K_BRI_UP, 0);
     assert(test_bri_calls == 1 && test_bri_last == K_BRI_UP);
-    keyboard_action(K_BRI_DOWN);
+    key_action_from(K_BRI_DOWN, 0);
     assert(test_bri_calls == 2 && test_bri_last == K_BRI_DOWN);
-    keyboard_action(K_VOL_UP); /* non-blocking: no hang even if pipewire socket absent */
+    key_action_from(K_VOL_UP, 0); /* non-blocking: no hang even if pipewire socket absent */
 
     /* Explicit go_home still freezes the non-labwc seat and returns home. */
     go_home(0);
     assert(display_front == NULL && !game->screens && game->frozen && home.screens == 3);
     /* Direct-program mode (not exclusive_seat) does not double-fire PID 1 brightness handler. */
-    keyboard_action(K_BRI_UP);
+    key_action_from(K_BRI_UP, 0);
     assert(test_bri_calls == 2);
 
     /* Switching back thaws and restores exclusive display_front without stay_on_display. */
@@ -1944,7 +1946,7 @@ static void exclusive_seat_test(void)
     assert(display_front == &tasks[0] && game->screens == 3 && !sh->screens);
     char *saved_lock = lock_argv[0];
     lock_argv[0] = "/proc/self/exe";
-    keyboard_action(K_ACT_LOCK);
+    key_action_from(K_ACT_LOCK, 0);
     assert(locked && locker.pid > 0 && !game->screens && game->frozen);
     kill(locker.pid, SIGKILL);
     waitpid(locker.pid, NULL, 0);
@@ -1960,7 +1962,7 @@ static void exclusive_seat_test(void)
     asked_at = -1;
     person_asked(RB_AUTOBOOT);
     assert(restart_asked == 1 && !game->screens);
-    keyboard_action('n');
+    key_action_from('n', 0);
     assert(restart_asked == 0 && display_front == &tasks[0] && game->screens == 3);
 
     /* Reclaim force-kills a non-labwc seat whose DRM master cannot be reclaimed. */
@@ -1974,7 +1976,7 @@ static void exclusive_seat_test(void)
     asked_at = -1;
     person_asked(RB_AUTOBOOT);
     assert(restart_asked == 1);
-    keyboard_action('h');
+    key_action_from('h', 0);
     assert(restart_asked == 0 && display_front == NULL && tasks[0].depth == 0 && home.screens == 3);
     puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, force-kills on stuck DRM, and exits home via Ctrl+Alt+Del -> H");
 }
@@ -2558,11 +2560,11 @@ static void view_screen_test(void)
 
     /* Home, as anywhere; at home there on to the panel, and back. A keyboard's
      * key comes once (typed, in the main loop). */
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(home.screens == VIEW_BIT && home.nkbd == 1 && term->frozen && strstr(log_, "home:back term\n"));
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(focus_place == 0 && panel->nkbd == 1 && !home.nkbd && home.screens == VIEW_BIT && places[0].task == &tasks[0]);
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(focus_place == VIEW_PLACE && home.nkbd == 1 && !panel->nkbd && panel->screens == 1);
     tell(panel, (const char *const[]){ "home", NULL }); /* touched on its bar, or Enter there */
     assert(focus_place == VIEW_PLACE && places[0].task == &tasks[0]);
@@ -2637,7 +2639,7 @@ static void view_moves_test(void)
     drawn_text[0] = 0;
     view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
     assert(term->screens == VIEW_BIT && panel->screens == 1 && !lessee_of[1] && strstr(drawn_text, "LOCachy: shown on another computer\n"));
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(home.screens == VIEW_BIT && !lessee_of[1]);
     says(holder, 0, "view-screen off");
     if (arrange_pending) handoff_step(base_monotonic_ms(), HANDOFF_NONE);
@@ -2705,8 +2707,8 @@ static void view_desktop_test(void)
     lock_after = 600;
     /* Its keys are its own, home among them; its bindings come by its seat. */
     said[0] = 0;
-    keyboard_action(K_HOME);
-    keyboard_action(K_ACT_SEARCH);
+    key_action_from(K_HOME, 0);
+    key_action_from(K_ACT_SEARCH, 0);
     assert(display_front == &tasks[1] && !strstr(said, "search"));
     /* A touch here goes to the panel: the desktop gives back this computer's own input, keeping input-viewer for the viewer's keyboard. */
     order[0] = 0;
@@ -2717,7 +2719,7 @@ static void view_desktop_test(void)
     tell(sh, (const char *const[]){ "home", NULL });
     assert(!display_front && home.screens == VIEW_BIT && panel->nkbd == 1 && focus_place == 0);
     hears(holder, "front host");
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(focus_place == VIEW_PLACE && home.nkbd == 1);
     puts("PASS the desktop in the view keeps input-viewer when the panel takes own input, and goes home from the viewer too");
 
@@ -2827,7 +2829,7 @@ static void view_lock_test(void)
     hears(holder, "front host");
     assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
     order[0] = log_[0] = 0;
-    keyboard_action(K_ACT_LOCK);
+    key_action_from(K_ACT_LOCK, 0);
     hears(holder, "front none");
     hears(holder, "locked");
     hears(holder, "front lock"); /* reclaim() overwrote view.memfd with own_page() before view_say_front() */
@@ -2860,11 +2862,10 @@ static void view_lock_test(void)
     hears(holder, "front desktop");
     silent_release = 1;
     auto_lock = 1;
-    assert(pending_sleep_step(base_monotonic_ms(), SLEEP_REQUEST) == 0 && locked && pending_sleep == SLEEP_REQUEST);
+    assert(pending_sleep_step(base_monotonic_ms(), SLEEP_REQUEST) == 0 && locked && sleep_wait.kind == SLEEP_REQUEST);
     assert(sh->screens == VIEW_BIT && !locker.screens && handoff_deadline >= 0);
-    assert(pending_sleep_step(base_monotonic_ms(), SLEEP_NONE) == 0 && pending_sleep == SLEEP_REQUEST);
-    pending_sleep = SLEEP_NONE;
-    pending_lock_deadline = -1;
+    assert(pending_sleep_step(base_monotonic_ms(), SLEEP_NONE) == 0 && sleep_wait.kind == SLEEP_REQUEST);
+    sleep_wait = (struct sleep_wait){0};
     said[0] = 0;
     handoff_step(handoff_deadline + 1, HANDOFF_NONE);
     assert(killed(sh) && !killed(panel) && !killed(term) && strstr(said, "to take the view's screen back"));
@@ -2880,7 +2881,7 @@ static void view_lock_test(void)
     assert(do_open(-1, term_argv) == 0 && term->screens == VIEW_BIT);
     silent_release = 1;
     order[0] = 0;
-    keyboard_action(K_HOME);
+    key_action_from(K_HOME, 0);
     assert(term->release_deadline > 0 && !home.screens && !strchr(order, 'V'));
     handoff_step(handoff_deadline, HANDOFF_NONE);
     assert(term->frozen && !killed(term) && home.screens == VIEW_BIT && strchr(order, 'V'));
@@ -2895,7 +2896,7 @@ static void view_lock_test(void)
     lock_argv[0] = "/proc/self/exe";
     holder = sending(1, &panel, &sh, &term);
     view_screen(holder, 0, "1920 1080 1000", 1920, 1080, RIGHT);
-    keyboard_action(K_ACT_LOCK);
+    key_action_from(K_ACT_LOCK, 0);
     const pid_t view_pid = view_locker.pid;
     assert(view_pid > 0 && locked);
     leaves(holder, 0);
@@ -3038,7 +3039,7 @@ static void view_gaming_test(void)
     assert(input_match_fd(&(struct input_match_list){ .rules = { { 6, 0x4C43, 0x5649 } }, .count = 1 }, home.kbd[0]) &&
            !strcmp(home.pointer_paths[0], "/dev/input/event2") && !strpbrk(order, "TB"));
     assert(do_open(VIEW_PLACE, term_argv) == 0 && term->screens == VIEW_BIT && game->screens == 1);
-    keyboard_action(K_HOME); /* here: the game's */
+    key_action_from(K_HOME, 0); /* here: the game's */
     assert(term->screens == VIEW_BIT);
     key_action_from(K_HOME, 1);
     assert(home.screens == VIEW_BIT && game->screens == 1);

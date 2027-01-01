@@ -136,7 +136,7 @@ int main(void)
     notes_pointer(&notes_ovl, OVERLAY_TAP, 10, 10, BTN_LEFT);
     for (int i = 0; (!closed_id || !action_id) && i < 2000; i++) pump();
     assert(nnotes == 0 && closed_id == id && closed_reason == 2 && action_id == id && strcmp(action_name, "default") == 0);
-    assert(!again.pending && !again.watch[0]);
+    assert(!again.pending && !activation.name[0]);
     puts("PASS host click sends ActionInvoked and dismissed without opening an application tray");
 
     closed_id = closed_reason = action_id = 0;

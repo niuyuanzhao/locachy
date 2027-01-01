@@ -1756,7 +1756,7 @@ static void test_view(void)
     screen_flush();
     const struct cc_rect cc = cc_rect;
     assert(view_events() == 1 && cc.w > 0 && cc.h > 0 && view_at((uint32_t)cc.x, (uint32_t)cc.y) == 0x102030);
-    direct_cc_close(1);
+    direct_cc_set(0, 0, 1);
     assert(view_events() == 1 && view_at((uint32_t)cc.x, (uint32_t)cc.y) == back);
     direct_take_screenshot(0);
     assert(screenshot_height == H && !view_events());

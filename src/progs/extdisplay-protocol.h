@@ -145,23 +145,36 @@ struct extdisplay_parser {
     unsigned char header[4], *payload;
     struct base_be_framer frame;
     int failed;
+    size_t limit; /* 0: EXTDISPLAY_WIRE_MAX; otherwise a smaller payload limit */
 };
 void extdisplay_parser_clear(struct extdisplay_parser *p);
 int extdisplay_parser_feed(struct extdisplay_parser *p, const void *data, size_t size,
                     extdisplay_frame_fn receive, void *opaque);
+/* Format JSON after a wire prefix in an existing buffer (room for NUL required).
+ * Return total frame bytes excluding that NUL, or -1. */
+ssize_t extdisplay_frame_printf(void *out, size_t size, const char *format, ...) __attribute__((format(printf, 3, 4)));
+/* Push a nonempty bounded payload with its four-byte wire prefix. */
+int extdisplay_tx_push(struct base_tx_queue *queue, const void *data, size_t len, size_t max, unsigned tag);
 int extdisplay_parser_eof(const struct extdisplay_parser *p); /* 0: ended between payloads */
 
 /* 0 and *bytes (ARGB) for a picture within the limits; -1 otherwise. */
 int extdisplay_dimensions(uint32_t width, uint32_t height, size_t *bytes);
+/* Find the next three- or four-byte Annex-B delimiter from *end (initially
+ * zero). Return its start and advance *end past it, or set both to size. */
+size_t extdisplay_annex_b_next(const unsigned char *data, size_t size, size_t *end);
 /* Every NAL starts with a four-byte code (OpenDisplay 5.1); 0 or -1. */
 int extdisplay_annex_b(const unsigned char *data, size_t size);
 
 /* Unknown control types are EXTDISPLAY_MSG_UNKNOWN (ignored); a malformed control,
  * a known type with invalid fields, or video that is not Annex-B is -1. */
 int extdisplay_control_parse(const unsigned char *data, size_t size, struct extdisplay_control *out);
-/* Negotiated input capabilities in a parsed hello or welcome object. */
 struct json_object;
+/* A strict JSON control object, or NULL. The caller owns the result. */
+struct json_object *extdisplay_json_control(const void *data, size_t size);
+/* Negotiated input capabilities in a parsed hello or welcome object. */
 int extdisplay_input_caps(struct json_object *object, uint32_t *caps);
+/* Required and selected input names as a JSON list's contents. */
+int extdisplay_input_names(char *out, size_t size, uint32_t caps);
 /* Derive the offer from the actual hello the worker will send to the peer. */
 int extdisplay_hello_input_caps(const char *data, size_t size, uint32_t *caps);
 
@@ -186,37 +199,26 @@ uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_m
  * panel's refresh rate, the most pictures a second worth sending. */
 int extdisplay_hello_full(char *out, size_t size, uint32_t width, uint32_t height, double scale, uint32_t fps,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps);
-/* A label as hello carries it: printable ASCII without quotes or backslashes,
- * runs of spaces collapsed, trimmed. Returns its length (0: nothing left). */
 #define EXTDISPLAY_HOST_NAME_MAX 64
-size_t extdisplay_label(const char *text, char *out, size_t size);
 /* This machine's name as a label: gethostname, else /etc/hostname. The one
  * source for hello "host", the LAN TXT name= and pairing records. */
 size_t extdisplay_host_name(char *out, size_t size);
-int extdisplay_key_json(char *out, size_t size, uint32_t device, uint32_t code,
-                 uint32_t keysym, uint32_t mods, uint32_t locks, int state);
-int extdisplay_button_json(char *out, size_t size, uint32_t button, int pressed,
-                    double x, double y);
-/* Classified input serializers also return the private IPC opcode (optional,
- * valid only on success); it is never sent on the wire. */
-int extdisplay_pointer_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                                  double x, double y, int delta, double dx, double dy);
-int extdisplay_scroll_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                           double dx, double dy, int phase, int source, int edge);
-/* With screenState negotiated, the sender reports its own screen after
- * streamConfig with absolute {"type":"screenState","on":BOOL}: off while its
- * displays sleep or its session is locked, on again when they are back. The
- * receiver's panel follows it; input keeps flowing to the sender either way.
- * A receiver never sends it. */
-
-/* Additive tablet, multi-touch and touchpad gesture wire formatters (used only
- * when welcome.input includes "tablet", "touch" or "gesture"). Coordinates are
- * normalized in [0, 1]. Returns message length or -1 on invalid input. */
+/* Encode one input event as JSON and optionally classify its private IPC
+ * delivery. Only motion/updates may be shed. On failure, *op is unchanged. */
 struct pointer_raw_event;
-int extdisplay_tablet_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                           const struct pointer_raw_event *event, double x, double y);
-int extdisplay_touch_input_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                                const struct extdisplay_touch_point *points, size_t count);
-int extdisplay_gesture_json(char *out, size_t size, enum extdisplay_ipc_op *op,
-                            const struct pointer_raw_event *event);
+struct extdisplay_input_event {
+    enum { EXTDISPLAY_INPUT_EVENT_KEY, EXTDISPLAY_INPUT_EVENT_BUTTON, EXTDISPLAY_INPUT_EVENT_POINTER,
+           EXTDISPLAY_INPUT_EVENT_SCROLL, EXTDISPLAY_INPUT_EVENT_TABLET, EXTDISPLAY_INPUT_EVENT_TOUCH,
+           EXTDISPLAY_INPUT_EVENT_GESTURE } kind;
+    union {
+        struct { uint32_t device, code, sym, mods, locks; int state; } key;
+        struct { uint32_t code; int pressed; double x, y; } button;
+        struct { double x, y; int delta; double dx, dy; } pointer;
+        struct { double dx, dy; int phase, source, edge; } scroll;
+        struct { const struct pointer_raw_event *event; double x, y; } tablet;
+        struct { const struct extdisplay_touch_point *points; size_t count; } touch;
+        const struct pointer_raw_event *gesture;
+    };
+};
+int extdisplay_input_json(char *out, size_t size, enum extdisplay_ipc_op *op, const struct extdisplay_input_event *event);
 #endif

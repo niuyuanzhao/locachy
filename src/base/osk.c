@@ -206,16 +206,6 @@ static unsigned osk_effective_mods(const struct osk *osk)
     return m;
 }
 
-static void osk_consume_armed(struct osk *osk)
-{
-    for (int i = 0; i < OSK_MOD_COUNT; i++) {
-        if (osk->mod_state[i] == OSK_MOD_ARMED) {
-            osk->mod_state[i] = OSK_MOD_OFF;
-            osk->dirty = 1;
-        }
-    }
-}
-
 static const struct panel_font *osk_pick_font(int row_h, int pct, int bold)
 {
     int fh = row_h * pct / 100;
@@ -259,11 +249,6 @@ static const char *osk_key_label(const struct osk *osk, const struct osk_key *k,
     return k->label;
 }
 
-static int osk_measure_text(const char *s, const struct panel_font *f, int fallback_cw)
-{
-    return (!s || !s[0]) ? 0 : f ? panel_text_width(s, f) : base_utf8_cells(s, BASE_UTF8_TOLERANT) * fallback_cw;
-}
-
 static int osk_strip_key_h(const struct osk *osk)
 {
     if (!osk || osk->row_h <= 0) return 0;
@@ -296,7 +281,8 @@ static void osk_cand_measure(struct osk *osk)
     int cw = fw > 0 ? fw : base_clamp(osk->cand_h / 3, 6, 14);
     int cx = 0;
     for (int i = 0; i < osk->cand_n && i < OSK_CAND_WIN; i++) {
-        int bw = osk_measure_text(osk->cand_text[i], f, cw) + pad_x;
+        const char *ct = osk->cand_text[i];
+        int bw = (!ct[0] ? 0 : f ? panel_text_width(ct, f) : base_utf8_cells(ct, BASE_UTF8_TOLERANT) * cw) + pad_x;
         if (bw < min_w) bw = min_w;
         osk->cand_x0[i] = cx;
         osk->cand_x1[i] = cx + bw;
@@ -372,14 +358,6 @@ static int osk_set_scroll(struct osk *osk, int cand, int value)
     return 1;
 }
 
-/* Scroll the accessory strip to pointer position x on its scrollbar. */
-static int osk_scroll_to(struct osk *osk, int x)
-{
-    int width = osk->strip_vp_x1 - osk->strip_vp_x0;
-    if (width <= 0) return 0;
-    return osk_set_scroll(osk, 0, (int)((int64_t)(x - osk->strip_vp_x0) * osk_row0_max_scroll(osk, 0) / width));
-}
-
 static void osk_layout_update(struct osk *osk)
 {
     if (!osk) return;
@@ -441,7 +419,7 @@ static void osk_layout_update(struct osk *osk)
         if (osk_key_icon(osk, &strip_keys[i], OSK_REG_STRIP) == PANEL_ICON_NONE) {
             char tmp[4];
             const char *lab = osk_key_label(osk, &strip_keys[i], tmp);
-            int tw = osk_measure_text(lab, sf, scw) + pad_x;
+            int tw = ((!lab || !lab[0]) ? 0 : sf ? panel_text_width(lab, sf) : base_utf8_cells(lab, BASE_UTF8_TOLERANT) * scw) + pad_x;
             if (tw > bw) bw = tw;
         }
         osk->strip_x0[i] = cx;
@@ -487,7 +465,7 @@ static void osk_layout_update(struct osk *osk)
             osk->cand_pre_x0 = pad;
             osk->cand_vp_x1 = pad;
         } else {
-            int pre_w = osk_measure_text(osk->cand_preedit, f, cw) + 2 * gap, max_pw = (right - pad) / 3;
+            int pre_w = (!osk->cand_preedit[0] ? 0 : f ? panel_text_width(osk->cand_preedit, f) : base_utf8_cells(osk->cand_preedit, BASE_UTF8_TOLERANT) * cw) + 2 * gap, max_pw = (right - pad) / 3;
             int pw = pre_w > max_pw ? max_pw : pre_w;
             osk->cand_pre_x0 = right - pw;
             osk->cand_vp_x1 = osk->cand_pre_x0 > pad + gap ? osk->cand_pre_x0 - gap : pad;
@@ -632,7 +610,7 @@ static void osk_build_event(struct osk *osk, const struct osk_key *k, struct osk
     }
 }
 
-enum osk_policy osk_policy_parse(const char *s)
+static enum osk_policy osk_policy_parse(const char *s)
 {
     for (size_t i = 0; s && i < sizeof policy_names / sizeof *policy_names; i++)
         if (!strcasecmp(s, policy_names[i])) return (enum osk_policy)i;
@@ -889,12 +867,6 @@ static void release_slot_mod(struct osk *osk, struct osk_slot *s)
     s->mod_idx = -1;
 }
 
-static void osk_set_vis_emit(struct osk *osk, int vis_changed, osk_emit_fn emit, void *arg)
-{
-    if (vis_changed && emit)
-        emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_VIS_CHANGED, .arg = (int)osk->vis }, arg);
-}
-
 static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn emit, void *arg)
 {
     int vis_changed = 0;
@@ -933,11 +905,14 @@ static void osk_activate(struct osk *osk, int region, int key_idx, osk_emit_fn e
         } else {
             struct osk_event ev;
             osk_build_event(osk, k, &ev);
-            if (k->type == K_CHAR || k->type == K_SPEC) osk_consume_armed(osk);
+            if (k->type == K_CHAR || k->type == K_SPEC)
+                for (int mi = 0; mi < OSK_MOD_COUNT; mi++)
+                    if (osk->mod_state[mi] == OSK_MOD_ARMED) { osk->mod_state[mi] = OSK_MOD_OFF; osk->dirty = 1; }
             if (emit && ev.kind != 0) emit(&ev, arg);
         }
     }
-    osk_set_vis_emit(osk, vis_changed, emit, arg);
+    if (vis_changed && emit)
+        emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_VIS_CHANGED, .arg = (int)osk->vis }, arg);
 }
 
 int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, long long now_ms,
@@ -982,7 +957,8 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
             else if (!cand && !in_view && osk->strip_nav_w > 0 && y < pad + key_h) { region = OSK_REG_STRIP_NAV; count = 2; }
             else if (in_view) {
                 if (!cand && osk->strip_sb_h > 0 && osk_row0_max_scroll(osk, 0) > 0 && y >= pad + key_h) {
-                    osk_scroll_to(osk, x);
+                    int sb_w = osk->strip_vp_x1 - osk->strip_vp_x0;
+                    if (sb_w > 0) osk_set_scroll(osk, 0, (int)((int64_t)(x - osk->strip_vp_x0) * osk_row0_max_scroll(osk, 0) / sb_w));
                     region = OSK_REG_STRIP_NAV; key_idx = 2;
                 } else {
                     region = cand ? OSK_REG_CAND : OSK_REG_STRIP;
@@ -1022,7 +998,10 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
         int dx_prev = x - slot->cur_x, dx_tot = x - slot->start_x, dy_tot = y - slot->start_y;
         slot->cur_x = x;
         int slop = px_scale(OSK_SLOP_LOGICAL_PX, osk->scale120);
-        if (slot->region == OSK_REG_STRIP_NAV && slot->key_idx == 2) return osk_scroll_to(osk, x);
+        if (slot->region == OSK_REG_STRIP_NAV && slot->key_idx == 2) {
+            int sb_w = osk->strip_vp_x1 - osk->strip_vp_x0;
+            return sb_w > 0 ? osk_set_scroll(osk, 0, (int)((int64_t)(x - osk->strip_vp_x0) * osk_row0_max_scroll(osk, 0) / sb_w)) : 0;
+        }
         if ((slot->region == OSK_REG_STRIP || slot->region == OSK_REG_CAND) &&
             (slot->scrolling || abs(dx_tot) > slop)) {
             int cand = slot->region == OSK_REG_CAND;
@@ -1047,8 +1026,10 @@ int osk_touch(struct osk *osk, enum osk_touch_ev phase, int id, int x, int y, lo
     if (!any) return 0;
     /* Release the capture before activation: changing visibility may rebuild
      * the keyboard synchronously in the Dock callback. */
-    if (fired) osk_consume_armed(osk);
-    else if (phase == OSK_TOUCH_UP && ended.armed && ended.key_idx >= 0 && (ended.mod_idx < 0 || !ended.mod_used))
+    if (fired) {
+        for (int mi = 0; mi < OSK_MOD_COUNT; mi++)
+            if (osk->mod_state[mi] == OSK_MOD_ARMED) { osk->mod_state[mi] = OSK_MOD_OFF; osk->dirty = 1; }
+    } else if (phase == OSK_TOUCH_UP && ended.armed && ended.key_idx >= 0 && (ended.mod_idx < 0 || !ended.mod_used))
         osk_activate(osk, ended.region, ended.key_idx, emit, arg);
     osk->dirty = 1;
     return 1;
@@ -1077,7 +1058,8 @@ int osk_nav(struct osk *osk, int key, osk_emit_fn emit, void *arg)
         break;
     case '\t': osk->layer = (enum osk_layer)((osk->layer + 1) % (OSK_LAYER_FN + 1)); break;
     case 27: case K_ACT_OSK:
-        osk_set_vis_emit(osk, osk_set_visibility(osk, OSK_VIS_HIDE), emit, arg);
+        if (osk_set_visibility(osk, OSK_VIS_HIDE) && emit)
+            emit(&(struct osk_event){ .kind = OSK_EV_ACTION, .action = OSK_ACT_VIS_CHANGED, .arg = (int)osk->vis }, arg);
         return 1;
     case '\n': osk_activate(osk, OSK_REG_MAIN, (*row << 4) | *col, emit, arg); break;
     default: return 0;

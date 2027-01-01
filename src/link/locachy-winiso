@@ -111,16 +111,18 @@ ISO_NAME = re.compile(rf"windows-{re.escape(WIN_VERSION)}-[a-z]{{2}}-[A-Z]{{2}}\
 
 
 class Failure(Exception):
-    def __init__(self, message, status=1):
+    status = 1
+
+    def __init__(self, message, status=None):
         super().__init__(message)
-        self.status = status
+        if status is not None:
+            self.status = status
 
 
 class MicrosoftFailure(Failure):
     """Microsoft refused, or one of its answers was not a success: the fetch ends."""
 
-    def __init__(self, message):
-        super().__init__(message, REFUSED)
+    status = REFUSED
 
 
 def choose_language(explicit):
@@ -434,100 +436,92 @@ def download(link, part):
                            f"kept and a later fetch continues from there")
 
 
-def published_sha(page_url, row, jar):
-    page = fetch_text(page_url, "Microsoft's download page", PAGE_MAX, cookie_jar=jar)
-    found = {m.lower() for m in re.findall(
-        r"<td[^>]*>\s*" + re.escape(row) + r"\s+64-bit\s*</td>\s*<td[^>]*>\s*([0-9A-Fa-f]{64})\s*</td>",
-        page, re.IGNORECASE)}
-    if len(found) != 1:
-        raise MicrosoftFailure(f"Microsoft's download page lists no single SHA-256 for \"{row} 64-bit\" "
-                               f"({page_url}), so a download could not be verified")
-    return page, found.pop()
-
-
-def check_windows(args, tag):
+def run_windows(tag, *, check=False, verify=False):
     name, row = LANGUAGES[tag]
-    page_url = MS_BASE + PAGE_PATH
-    # Curl must reach the cookie directory even when it runs as nobody.
-    root = real_root()
-    with tempfile.TemporaryDirectory(prefix="winiso-check.", dir="/tmp" if root else None) as tmp:
-        if root:
-            os.chown(tmp, NOBODY, NOBODY)
-        jar = Path(tmp) / "session.cookies"
-        page, expected = published_sha(page_url, row, jar)
-        link, base = download_link(page, page_url, name, jar)
-    # Curl can still report the HTTP status when it refuses an HTTP error
-    # (22) or a full response larger than the one-byte probe (63).
-    policy = locachy_network.HttpsPolicy(
-        connect_timeout=20, max_time=60, max_bytes=4096, curl_max_bytes=1, allowed_status=(0, 22, 63), cwd="/",
-        transfer=("--globoff", "--range", "0-0", "--user-agent", USER_AGENT, "--output", "/dev/null",
-                  "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n%{exitcode}\n"))
-    try:
-        fields = locachy_network.fetch_https(link, policy=policy, text=True, privilege_policy=as_nobody).splitlines()
-    except locachy_network.TransferError as exc:
-        raise MicrosoftFailure(f"Microsoft's download server: {exc}") from exc
-    code = fields[0] if fields and re.fullmatch(r"[0-9]{3}", fields[0]) else "-"
-    if not (code == "206" and len(fields) == 4 and fields[1] == "1" and fields[3] == "0"
-            and re.fullmatch(r"bytes 0-0/[1-9][0-9]*", fields[2], re.IGNORECASE)):
-        raise MicrosoftFailure(f"Microsoft's download server: Range: bytes=0-0 returned HTTP {code} "
-                               f"without a valid one-byte partial response")
-    if getattr(args, "verify", False):
-        local = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
-        if not local.exists():
-            raise Failure(f"no ISO for {tag} at {local} to verify", UNAVAILABLE)
-        if (rec := verified(local, rehash=True)) is None:
-            raise Failure(f"local ISO {local} failed SHA-256 verification against its record", 1)
-        if rec["sha256"] != expected:
-            raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes {expected}", MISMATCH)
-    print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={code}", flush=True)
-    return 0
-
-
-def fetch_windows(tag):
-    name, row = LANGUAGES[tag]
-    page_url = MS_BASE + PAGE_PATH
+    page_url, root = MS_BASE + PAGE_PATH, real_root()
     with ExitStack() as stack:
-        print(f"locachy-winiso: Windows {WIN_VERSION}, {tag} ({name})", flush=True)
-        # Nobody can traverse .partial without listing it and can write to dl/.
-        try:
-            ISO_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-            os.chmod(ISO_DIR, 0o755)
-            partial_dir, dl = ISO_DIR / ".partial", ISO_DIR / ".partial/dl"
-            root = real_root()
-            for d, mode, owner in ((partial_dir, 0o711, 0), (dl, 0o700, NOBODY)):
-                d.mkdir(mode=mode, exist_ok=True)
-                if d.is_symlink() or not d.is_dir():
-                    raise Failure(f"{d} is not a directory")
-                if root:
-                    os.chown(d, owner, owner)
-                d.chmod(mode)
-            stack.enter_context(locachy_config.file_lock((partial_dir / ".lock").absolute(), nonblocking=True))
-        except BlockingIOError:
-            raise Failure("another fetch is running") from None
-        except OSError as e:
-            raise Failure(f"cannot use {ISO_DIR}: {e}") from None
-        # Remove leftover .session.*.cookies regular files in dl/ from an earlier interrupted fetch.
-        allowed_uids = {os.geteuid(), NOBODY} if root else {os.geteuid()}
-        with suppress(OSError), locachy_sys.owned_fd(
-                os.open(dl, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)) as dfd:
-            for stale in fnmatch.filter(os.listdir(dfd), ".session.*.cookies"):
-                with suppress(OSError):
-                    st = os.lstat(stale, dir_fd=dfd)
-                    if stat.S_ISREG(st.st_mode) and st.st_uid in allowed_uids:
-                        os.unlink(stale, dir_fd=dfd)
-        jar = dl / f".session.{os.getpid()}.{uuid.uuid4().hex[:8]}.cookies"
-        try:
-            page, expected = published_sha(page_url, row, jar)
-            print(f'locachy-winiso: Microsoft publishes SHA-256 {expected} for "{row} 64-bit" ({page_url})', flush=True)
-            final = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
-            record = verified(final)
-            reused = bool(record and record["sha256"] == expected)
-            if reused:
-                print(f"locachy-winiso: {final} is that ISO already", flush=True)
-            else:
-                link, base = download_link(page, page_url, name, jar)
-        finally:
-            unlink_in_dir(jar)
+        if check:
+            # Curl must reach the cookie directory even when it runs as nobody.
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="winiso-check.", dir="/tmp" if root else None))
+            if root:
+                os.chown(tmp, NOBODY, NOBODY)
+            jar = Path(tmp) / "session.cookies"
+        else:
+            print(f"locachy-winiso: Windows {WIN_VERSION}, {tag} ({name})", flush=True)
+            # Nobody can traverse .partial without listing it and can write to dl/.
+            try:
+                ISO_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+                os.chmod(ISO_DIR, 0o755)
+                partial_dir, dl = ISO_DIR / ".partial", ISO_DIR / ".partial/dl"
+                for d, mode, owner in ((partial_dir, 0o711, 0), (dl, 0o700, NOBODY)):
+                    d.mkdir(mode=mode, exist_ok=True)
+                    if d.is_symlink() or not d.is_dir():
+                        raise Failure(f"{d} is not a directory")
+                    if root:
+                        os.chown(d, owner, owner)
+                    d.chmod(mode)
+                stack.enter_context(locachy_config.file_lock((partial_dir / ".lock").absolute(), nonblocking=True))
+            except BlockingIOError:
+                raise Failure("another fetch is running") from None
+            except OSError as e:
+                raise Failure(f"cannot use {ISO_DIR}: {e}") from None
+            # Remove leftover .session.*.cookies regular files in dl/ from an earlier interrupted fetch.
+            allowed_uids = {os.geteuid(), NOBODY} if root else {os.geteuid()}
+            with suppress(OSError), locachy_sys.owned_fd(
+                    os.open(dl, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)) as dfd:
+                for stale in fnmatch.filter(os.listdir(dfd), ".session.*.cookies"):
+                    with suppress(OSError):
+                        st = os.lstat(stale, dir_fd=dfd)
+                        if stat.S_ISREG(st.st_mode) and st.st_uid in allowed_uids:
+                            os.unlink(stale, dir_fd=dfd)
+            jar = dl / f".session.{os.getpid()}.{uuid.uuid4().hex[:8]}.cookies"
+            stack.callback(unlink_in_dir, jar)
+
+        page = fetch_text(page_url, "Microsoft's download page", PAGE_MAX, cookie_jar=jar)
+        found = {m.lower() for m in re.findall(
+            r"<td[^>]*>\s*" + re.escape(row) + r"\s+64-bit\s*</td>\s*<td[^>]*>\s*([0-9A-Fa-f]{64})\s*</td>",
+            page, re.IGNORECASE)}
+        if len(found) != 1:
+            raise MicrosoftFailure(f"Microsoft's download page lists no single SHA-256 for \"{row} 64-bit\" "
+                                   f"({page_url}), so a download could not be verified")
+        expected = found.pop()
+        if check:
+            link, base = download_link(page, page_url, name, jar)
+            # Curl can still report the HTTP status when it refuses an HTTP error
+            # (22) or a full response larger than the one-byte probe (63).
+            policy = locachy_network.HttpsPolicy(
+                connect_timeout=20, max_time=60, max_bytes=4096, curl_max_bytes=1, allowed_status=(0, 22, 63), cwd="/",
+                transfer=("--globoff", "--range", "0-0", "--user-agent", USER_AGENT, "--output", "/dev/null",
+                          "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n%{exitcode}\n"))
+            try:
+                fields = locachy_network.fetch_https(link, policy=policy, text=True, privilege_policy=as_nobody).splitlines()
+            except locachy_network.TransferError as exc:
+                raise MicrosoftFailure(f"Microsoft's download server: {exc}") from exc
+            code = fields[0] if fields and re.fullmatch(r"[0-9]{3}", fields[0]) else "-"
+            if not (code == "206" and len(fields) == 4 and fields[1] == "1" and fields[3] == "0"
+                    and re.fullmatch(r"bytes 0-0/[1-9][0-9]*", fields[2], re.IGNORECASE)):
+                raise MicrosoftFailure(f"Microsoft's download server: Range: bytes=0-0 returned HTTP {code} "
+                                       f"without a valid one-byte partial response")
+            if verify:
+                local = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
+                if not local.exists():
+                    raise Failure(f"no ISO for {tag} at {local} to verify", UNAVAILABLE)
+                if (rec := verified(local, rehash=True)) is None:
+                    raise Failure(f"local ISO {local} failed SHA-256 verification against its record", 1)
+                if rec["sha256"] != expected:
+                    raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes {expected}", MISMATCH)
+            print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={code}", flush=True)
+            return 0
+
+        print(f'locachy-winiso: Microsoft publishes SHA-256 {expected} for "{row} 64-bit" ({page_url})', flush=True)
+        final = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
+        record = verified(final)
+        reused = bool(record and record["sha256"] == expected)
+        if reused:
+            print(f"locachy-winiso: {final} is that ISO already", flush=True)
+        else:
+            link, base = download_link(page, page_url, name, jar)
+        unlink_in_dir(jar)
         if not reused:
             print(f"locachy-winiso: downloading {base} from {LINK_PREFIX}", flush=True)
             part, meta = dl / (final.name + ".part"), partial_dir / (final.name + ".part.json")
@@ -643,7 +637,7 @@ def main(argv=None):
             raise Failure("virtio-win comes from the virtio-win package (the winmaint module), not from fetch", 2)
         tag = choose_language(args.lang)
         if args.cmd == "check":
-            return check_windows(args, tag)
+            return run_windows(tag, check=True, verify=bool(getattr(args, "verify", False)))
         try:
             import locachy_jobs as jobs
             status = jobs.run_job("winiso-fetch", ["--lang", tag], lambda _: None)
@@ -651,7 +645,7 @@ def main(argv=None):
             if str(exc).startswith("job service: "):
                 raise Failure(f"fetch was refused by the job service: {str(exc).removeprefix('job service: ')}") from None
             raise Failure(f"fetch: {exc}; not run outside the job queue") from None
-        return fetch_windows(tag) if status is None else status
+        return run_windows(tag) if status is None else status
     except Failure as e:
         detail = str(e)
         if args.cmd == "fetch" and isinstance(e, MicrosoftFailure):

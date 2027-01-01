@@ -19,7 +19,7 @@
  *       -DEXTDISPLAY_DECODE_TEST -ffunction-sections -fdata-sections \
  *       -Isrc/base/include -Isrc/base -Isrc/progs \
  *       $(pkg-config --cflags libavcodec libavutil libswscale json-c) \
- *       src/tools/test-extdisplay-dmabuf.c src/progs/extdisplay-decode.c \
+ *       src/tools/test-extdisplay-dmabuf.c \
  *       src/progs/extdisplay-protocol.c src/base/key-action.c src/base/help.c \
  *       $(pkg-config --libs libavcodec libavutil libswscale json-c) -lm \
  *       -Wl,--gc-sections -o /tmp/test-extdisplay-dmabuf
@@ -36,7 +36,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef EXTDISPLAY_DECODE_TEST
-#include <libavutil/frame.h>
+#include "../progs/extdisplay-decode.c"
 #endif
 
 static int mock_ioctl(int fd, unsigned long request, ...);
@@ -593,8 +593,13 @@ static void test_handover(void)
 }
 
 #ifdef EXTDISPLAY_DECODE_TEST
-/* From progs/extdisplay-decode.c (built with -DEXTDISPLAY_DECODE_TEST). */
-int extdisplay_render_frame_for_test(const AVFrame *frame, uint32_t *dst);
+static int render_fixture(const AVFrame *f, uint32_t *dst)
+{
+    struct extdisplay_decoder d = { .width = (uint32_t)f->width, .height = (uint32_t)f->height };
+    int r = render_frame(&d, f, dst);
+    sws_free_context(&d.scale);
+    return r;
+}
 
 /* One 2560-pixel row: a white and a saturated red pixel at x=1280 and x=2550,
  * black elsewhere. Packed VUYX bytes are [V, U, Y, X] per pixel. FFmpeg's
@@ -626,7 +631,7 @@ static void test_vuyx_exact_placement(void)
                       .color_primaries = AVCOL_PRI_UNSPECIFIED, .color_trc = AVCOL_TRC_UNSPECIFIED,
                       .color_range = AVCOL_RANGE_MPEG, .colorspace = AVCOL_SPC_BT470BG,
                       .data = { src }, .linesize = { STRIDE } };
-    assert(extdisplay_render_frame_for_test(&frame, out) == 0);
+    assert(render_fixture(&frame, out) == 0);
     for (int y = 0; y < H; y++) {
         const uint32_t *row = out + (size_t)y * W;
         assert(row[1280] == 0xFFFFFFu);
@@ -660,16 +665,16 @@ static void test_420_chroma_placement(void)
         memset(f->data[2] + y * f->linesize[2], 128, W / 2);
         f->data[1][y * f->linesize[1] + X / 2] = 168;
     }
-    assert(extdisplay_render_frame_for_test(f, reference) == 0);
+    assert(render_fixture(f, reference) == 0);
     const uint32_t *left = reference + Y * W;
     /* Only Cb changes. The unclipped blue peak sits on the even luma column,
      * with matching interpolated neighbors and no color two columns away. */
     assert((left[X] & 255) > (left[X - 1] & 255) && (left[X - 1] & 255) > (left[X - 2] & 255));
     assert(left[X - 1] == left[X + 1] && left[X - 2] == left[X + 2]);
     f->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
-    assert(extdisplay_render_frame_for_test(f, out) == 0 && memcmp(reference, out, sizeof out) == 0);
+    assert(render_fixture(f, out) == 0 && memcmp(reference, out, sizeof out) == 0);
     f->chroma_location = AVCHROMA_LOC_CENTER;
-    assert(extdisplay_render_frame_for_test(f, out) == 0);
+    assert(render_fixture(f, out) == 0);
     const uint32_t *center = out + Y * W;
     assert(center[X] == center[X + 1] && (center[X] & 255) < (left[X] & 255));
     av_frame_free(&f);

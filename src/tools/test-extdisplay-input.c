@@ -19,7 +19,7 @@
 #include "../base/pointer.c"
 #include "extdisplay-protocol.h"
 #include <assert.h>
-#include <json-c/json.h>
+#include "json-helpers.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -75,18 +75,7 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)f
 static struct json_object *parse_json(const char *s, int len)
 {
     if (len <= 0 || (size_t)len != strlen(s)) return NULL;
-    struct json_tokener *tok = json_tokener_new_ex(16);
-    if (!tok) return NULL;
-    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    struct json_object *o = json_tokener_parse_ex(tok, s, len);
-    int ok = o && json_tokener_get_error(tok) == json_tokener_success &&
-             json_tokener_get_parse_end(tok) == (size_t)len && json_object_is_type(o, json_type_object);
-    json_tokener_free(tok);
-    if (!ok) {
-        json_object_put(o);
-        return NULL;
-    }
-    return o;
+    return jobj_parse_strict(s, (size_t)len, 16, 1);
 }
 
 static int parse_ctrl(const char *s, struct extdisplay_control *c)
@@ -141,9 +130,9 @@ static void test_json_formatters(void)
     struct json_object *o, *v;
 
     /* Tablet proximity. */
-    int n = extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 12345, .caps = 1991 }, 0.512345, 0.345678);
+    int n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 12345, .caps = 1991 }, 0.512345, 0.345678 } });
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -161,28 +150,29 @@ static void test_json_formatters(void)
     static const char *const names[] = { "other", "pen", "eraser", "brush", "pencil", "airbrush", "lens", "mouse" };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         struct pointer_raw_event ev = { .kind = POINTER_RAW_TABLET_PROXIMITY, .tool = (enum pointer_tablet_tool)i };
-        o = parse_json(s, extdisplay_tablet_json(s, sizeof s, NULL, &ev, 0, 0));
+        o = parse_json(s, extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &ev, 0, 0 } }));
         CHECK(o && json_object_object_get_ex(o, "tool", &v) && !strcmp(json_object_get_string(v), names[i]));
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-            .proximity_in = 0, .tool = POINTER_TOOL_ERASER, .serial = 0, .caps = 0 }, 0.0, 1.0) > 0 &&
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+            .proximity_in = 0, .tool = POINTER_TOOL_ERASER, .serial = 0, .caps = 0 }, 0.0, 1.0 } }) > 0 &&
           strstr(s, "\"in\":false") && strstr(s, "\"tool\":\"eraser\""));
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, -0.01, 0.5) < 0);
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, 0.5, 1.01) < 0);
-    CHECK(extdisplay_tablet_json(s, 16, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, 0.5, 0.5) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, -0.01, 0.5 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, 0.5, 1.01 } }) < 0);
+    CHECK(extdisplay_input_json(s, 16, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+            .proximity_in = 1, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 0 }, 0.5, 0.5 } }) < 0);
 
     /* Tablet axis (sub-pixel precision, pressure, tilt, distance, rotation, buttons). */
-    n = extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
-            .pressure = 0.4821, .tilt_x = 12.5, .tilt_y = -8.0, .distance = -0.0, .rotation = 0.0, .buttons = 1 }, 0.512437, 0.345719);
+    n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
+            .pressure = 0.4821, .tilt_x = 12.5, .tilt_y = -8.0, .distance = -0.0, .rotation = 0.0, .buttons = 1 }, 0.512437, 0.345719 } });
     CHECK(n > 0 && !strstr(s, "-0.0"));
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -199,20 +189,20 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 1);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
-            .pressure = 1.1, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, 0.5, 0.5) < 0);
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
-            .pressure = 0.5, .tilt_x = 95.0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, 0.5, 0.5) < 0);
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
-            .pressure = 0.5, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, NAN, 0.5) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
+            .pressure = 1.1, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, 0.5, 0.5 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
+            .pressure = 0.5, .tilt_x = 95.0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, 0.5, 0.5 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
+            .pressure = 0.5, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 0 }, NAN, 0.5 } }) < 0);
 
     /* Tablet tip. */
-    n = extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
-            .tip_down = 1, .pressure = 0.12, .buttons = 1 }, 0.5124, 0.34571);
+    n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
+            .tip_down = 1, .pressure = 0.12, .buttons = 1 }, 0.5124, 0.34571 } });
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -223,14 +213,14 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 1);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
-            .tip_down = 2, .pressure = 0.1, .buttons = 1 }, 0.5, 0.5) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
+            .tip_down = 2, .pressure = 0.1, .buttons = 1 }, 0.5, 0.5 } }) < 0);
 
     /* Tablet button (BTN_STYLUS = 331). */
-    n = extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
-            .button = BTN_STYLUS, .button_state = 1, .buttons = 2 }, 0.5124, 0.34571);
+    n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
+            .button = BTN_STYLUS, .button_state = 1, .buttons = 2 }, 0.5124, 0.34571 } });
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -241,18 +231,19 @@ static void test_json_formatters(void)
         CHECK(json_object_object_get_ex(o, "buttons", &v) && json_object_get_int64(v) == 2);
         json_object_put(o);
     }
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
-            .button = 10, .button_state = 1, .buttons = 0 }, 0.5, 0.5) < 0); /* not a BTN_* code */
-    CHECK(extdisplay_tablet_json(s, sizeof s, NULL,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
-            .button = BTN_STYLUS, .button_state = 2, .buttons = 0 }, 0.5, 0.5) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
+            .button = 10, .button_state = 1, .buttons = 0 }, 0.5, 0.5 } }) < 0); /* not a BTN_* code */
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
+            .button = BTN_STYLUS, .button_state = 2, .buttons = 0 }, 0.5, 0.5 } }) < 0);
 
     /* Multi-touch frame with two contacts (down + move) and mm resolution. */
     struct extdisplay_touch_frame f = { 0 };
     CHECK(extdisplay_touch_frame_add(&f, 0, EXTDISPLAY_TOUCH_DOWN, 0.5, 0.4, 12.3, 8.1) == 0);
     CHECK(extdisplay_touch_frame_add(&f, 1, EXTDISPLAY_TOUCH_MOVE, 0.52, 0.41, 13.0, 8.4) == 0);
-    n = extdisplay_touch_input_json(s, sizeof s, NULL, f.points, f.count);
+    n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TOUCH, .touch = { f.points, f.count } });
     CHECK(n > 0);
     o = parse_json(s, n);
     CHECK(o != NULL);
@@ -277,9 +268,11 @@ static void test_json_formatters(void)
         CHECK(extdisplay_touch_frame_add(&ten, i, EXTDISPLAY_TOUCH_MOVE, 0.1 * i, 0.05 * i, 100.5 + i, 200.2 + i) == 0);
     }
     CHECK(extdisplay_touch_frame_add(&ten, 0, EXTDISPLAY_TOUCH_MOVE, 0.5, 0.5, 0, 0) < 0); /* full */
-    n = extdisplay_touch_input_json(s, sizeof s, NULL, ten.points, ten.count);
+    n = extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TOUCH, .touch = { ten.points, ten.count } });
     CHECK(n > 0 && n < 1024);
-    CHECK(extdisplay_touch_input_json(s, sizeof s, NULL, NULL, 0) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TOUCH, .touch = { NULL, 0 } }) < 0);
     printf("%s: tablet and touch JSON wire formatters\n", failures ? "FAIL" : "PASS");
 }
 
@@ -288,24 +281,34 @@ static void test_droppable_rules(void)
     char s[EXTDISPLAY_IPC_TEXT];
     enum extdisplay_ipc_op op = 0;
 
-    CHECK(extdisplay_tablet_json(s, sizeof s, &op,
-        &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
-            .pressure = 0.5, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 1 }, 0.5, 0.5) > 0 &&
+    CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS,
+            .pressure = 0.5, .tilt_x = 0, .tilt_y = 0, .distance = 0, .rotation = 0, .buttons = 1 }, 0.5, 0.5 } }) > 0 &&
           op == EXTDISPLAY_IPC_INPUT_MOTION);
     for (int state = 0; state <= 1; state++) {
-        CHECK(extdisplay_tablet_json(s, sizeof s, &op,
-            &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
-                .proximity_in = state, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 7 }, 0.5, 0.5) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY,
+                .proximity_in = state, .tool = POINTER_TOOL_PEN, .serial = 1, .caps = 7 }, 0.5, 0.5 } }) > 0 &&
               op == EXTDISPLAY_IPC_INPUT);
-        CHECK(extdisplay_tablet_json(s, sizeof s, &op,
-            &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
-                .tip_down = state, .pressure = 0.2, .buttons = 1 }, 0.5, 0.5) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP,
+                .tip_down = state, .pressure = 0.2, .buttons = 1 }, 0.5, 0.5 } }) > 0 &&
               op == EXTDISPLAY_IPC_INPUT);
-        CHECK(extdisplay_tablet_json(s, sizeof s, &op,
-            &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
-                .button = BTN_STYLUS, .button_state = state, .buttons = 2 }, 0.5, 0.5) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &(struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON,
+                .button = BTN_STYLUS, .button_state = state, .buttons = 2 }, 0.5, 0.5 } }) > 0 &&
               op == EXTDISPLAY_IPC_INPUT);
     }
+
+    const struct extdisplay_input_event key = {
+        .kind = EXTDISPLAY_INPUT_EVENT_KEY, .key = { 1, 30, 97, 0, 0, 1 },
+    };
+    CHECK(extdisplay_input_json(s, sizeof s, &op, &key) > 0 && op == EXTDISPLAY_IPC_INPUT &&
+          !strcmp(s, "{\"type\":\"key\",\"device\":1,\"code\":30,\"keysym\":97,\"modifiers\":0,\"locks\":0,"
+                     "\"state\":1,\"mapping\":\"logical\"}"));
+    CHECK(extdisplay_input_json(s, 1, &op, &(const struct extdisplay_input_event){
+              .kind = EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { .x = 0.5, .y = 0.5 },
+          }) < 0 && op == EXTDISPLAY_IPC_INPUT);
 
     /* Any transition in a touch frame, even after a move, forbids shedding. */
     struct extdisplay_touch_point points[] = {
@@ -314,24 +317,30 @@ static void test_droppable_rules(void)
     };
     for (enum extdisplay_touch_state state = EXTDISPLAY_TOUCH_DOWN; state <= EXTDISPLAY_TOUCH_CANCEL; state++) {
         points[1].state = state;
-        CHECK(extdisplay_touch_input_json(s, sizeof s, &op, points, 2) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_TOUCH, .touch = { points, 2 } }) > 0 &&
               op == (state == EXTDISPLAY_TOUCH_MOVE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
     }
 
     for (int delta = 0; delta <= 1; delta++) {
-        CHECK(extdisplay_pointer_input_json(s, sizeof s, &op, 0.5, 0.5, delta, 1.25, -2.5) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { 0.5, 0.5, delta, 1.25, -2.5 } }) > 0 &&
               op == EXTDISPLAY_IPC_INPUT_MOTION);
         CHECK(strcmp(s, delta ? "{\"type\":\"pointer\",\"x\":0.500000,\"y\":0.500000,\"dx\":1.2500,\"dy\":-2.5000}"
                               : "{\"type\":\"pointer\",\"x\":0.500000,\"y\":0.500000}") == 0);
     }
     for (int phase = EXTDISPLAY_PHASE_NONE; phase <= EXTDISPLAY_PHASE_CANCEL; phase++) {
-        CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 10, phase, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_NONE) > 0 &&
+        CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 10, phase, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_NONE } }) > 0 &&
               op == (phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT));
     }
-    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT) > 0 &&
+    CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT } }) > 0 &&
           op == EXTDISPLAY_IPC_INPUT && strstr(s, "\"edge\":\"right\""));
-    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 1, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT) < 0);
-    CHECK(extdisplay_scroll_json(s, sizeof s, &op, 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_WHEEL, POINTER_EDGE_RIGHT) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 1, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_FINGER, POINTER_EDGE_RIGHT } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_SCROLL, .scroll = { 0, 0, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_SOURCE_WHEEL, POINTER_EDGE_RIGHT } }) < 0);
     /* Gesture updates are droppable; gesture begin/end/cancel/hold/tap/press never shed. */
     const struct pointer_raw_event g_cases[] = {
         { .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_BEGIN, .scale = 1.0 },
@@ -348,7 +357,8 @@ static void test_droppable_rules(void)
         { .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 5, .gesture_count = 0 },
     };
     for (size_t i = 0; i < sizeof g_cases / sizeof *g_cases; i++) {
-        int n = extdisplay_gesture_json(s, sizeof s, &op, &g_cases[i]);
+        int n = extdisplay_input_json(s, sizeof s, &op,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &g_cases[i] });
         int upd = (g_cases[i].kind == POINTER_RAW_GESTURE_PINCH || g_cases[i].kind == POINTER_RAW_GESTURE_SWIPE) &&
                   g_cases[i].gesture_phase == SCROLL_UPDATE;
         struct json_object *o = parse_json(s, n);
@@ -356,18 +366,24 @@ static void test_droppable_rules(void)
         if (o) json_object_put(o);
     }
     /* Invalid gesture shapes are rejected. */
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 1, .gesture_phase = SCROLL_BEGIN, .scale = 1.0 }) < 0);
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_BEGIN, .scale = 1.5 }) < 0);
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE, .dx = 1.0 }) < 0);
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_HOLD, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE }) < 0);
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_TAP, .gesture_fingers = 1, .gesture_count = 1 }) < 0);
-    CHECK(extdisplay_gesture_json(s, sizeof s, NULL, &(struct pointer_raw_event){
-        .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 2, .gesture_count = 1 }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 1, .gesture_phase = SCROLL_BEGIN, .scale = 1.0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PINCH, .gesture_fingers = 2, .gesture_phase = SCROLL_BEGIN, .scale = 1.5 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_SWIPE, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE, .dx = 1.0 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_HOLD, .gesture_fingers = 2, .gesture_phase = SCROLL_UPDATE } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_TAP, .gesture_fingers = 1, .gesture_count = 1 } }) < 0);
+    CHECK(extdisplay_input_json(s, sizeof s, NULL,
+        &(const struct extdisplay_input_event){ EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &(struct pointer_raw_event){
+        .kind = POINTER_RAW_GESTURE_PRESS, .gesture_fingers = 2, .gesture_count = 1 } }) < 0);
     printf("%s: input opcodes shed only pointer motion, tablet axis, touch moves, scroll and gesture updates\n",
            failures ? "FAIL" : "PASS");
 }

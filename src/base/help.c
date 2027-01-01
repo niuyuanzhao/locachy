@@ -4,7 +4,7 @@
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
 
-#include "ui-form.h"
+#include "ui-app.h"
 
 static const struct ui_help_line every_program[] = {
     { "Ctrl+Q", N_("Quit, asking first when work would be lost") },
@@ -87,6 +87,14 @@ int ui_help(const char *title, const struct ui_help_line *lines)
         if (r == UI_PANE_BACK) return ACT_NONE;
         redraw = r == UI_PANE_REDRAW;
     }
+}
+
+int ui_app_help(const struct ui_app *app)
+{
+    if (!app || (!app->on_help && !app->help.lines)) return ACT_NONE;
+    if (app->on_help) app->on_help(app->arg);
+    else if (ui_help(_(app->help.title), app->help.lines) == ACT_QUIT) return ACT_QUIT;
+    return ACT_HELP;
 }
 
 int ui_command_help(const struct ui_command_set *set, const char *title)

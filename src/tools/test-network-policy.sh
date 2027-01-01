@@ -411,6 +411,19 @@ want() {
 }
 [ "$ids" != 0 ] || skip "nobody, the tor user and group 2022 (no subordinate ids): their batteries and section 9"
 
+# One rc snapshot serves both the configured front and Clash's active front.
+printf '%s\n' 'service_tor=""' 'tor_front="bridges"' 'service_clash="clash-client"' 'clash_mode="proxy"' >"$RC"
+check 'rc reader preserves the configured front, masks an inactive front on request, and keeps the snapshot on failure' '
+    (
+        . "$src/link/locachy_rc.sh" &&
+        locachy_read_network_rc && [ "$rc_tor_on:$rc_tor_front:$rc_clash_on:$rc_clash_mode" = 0:bridges:1:proxy ] &&
+        locachy_read_network_rc active-front && [ "$rc_tor_front" = none ] &&
+        LOCACHY_CONFIG_TOOL="$out/missing-config-tool" &&
+        ! locachy_read_network_rc active-front 2>/dev/null &&
+        locachy_read_rc_state active-front 2>/dev/null &&
+        [ "$rc_tor_on:$rc_tor_front:$rc_clash_on:$rc_clash_mode" = 0:none:1:proxy ]
+    )'
+
 # 1. A request before locachy-net exists: committed, applied when it comes.
 : >"$RC"
 pol set --clash tun

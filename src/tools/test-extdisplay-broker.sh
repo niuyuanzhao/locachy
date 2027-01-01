@@ -75,7 +75,7 @@ else
 fi
 gcc $cflags $(pkg-config --cflags $pkgs) -DEXTDISPLAY_BROKER_TEST_LOOPBACK \
     -o "$out/test-extdisplay-broker-tls" "$src/tools/test-extdisplay-broker-tls.c" \
-    "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-pair.c" \
+    "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-pair.c" \
     "$src/progs/extdisplay-protocol.c" $BASE_TEST_LINK $(pkg-config --libs $pkgs)
 LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdisplay-discovery.sh" --build-only "$out"
 gcc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
@@ -85,7 +85,7 @@ sender_pkgs="libavcodec libavutil libswscale libavfilter libva egl glesv2 json-c
 if [ -n "$BASE_WAYLAND" ] && pkg-config --exists $sender_pkgs; then
     if gcc $cflags $(pkg-config --cflags $sender_pkgs) -o "$out/locachy-extdisplay-send" \
         "$src/progs/extdisplay-sender.c" "$src/progs/extdisplay-encode.c" "$src/progs/extdisplay-audio.c" "$src/progs/extdisplay-broker-tls.c" \
-        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" "$src/progs/extdisplay-setup.c" \
+        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-pair.c" \
         $BASE_TEST_LINK $(pkg-config --libs $sender_pkgs) \
         2>"$out/sender-build.log"; then
         note PASS "build: locachy-extdisplay-send builds with the production flags"

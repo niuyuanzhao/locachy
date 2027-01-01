@@ -183,8 +183,7 @@ struct bat_ctrl {
 
     enum bat_ctrl_state state;
     bool started;
-    bool is_sustain_set;
-    int sustain_percent;         /* Last active sustain upper percent, or -1 */
+    int sustain_percent;         /* Active sustain upper percent, or -1 when inactive. */
 
     /* Boot-time seconds: negative means unset, zero is valid. Only the full
      * charge target can be unbounded (+INFINITY, upstream TimeTicks::Max()). */
@@ -193,9 +192,7 @@ struct bat_ctrl {
     double target_full_boot_sec;
     double hold_start_boot_sec;
 
-    /* Set true when the controller wants the caller to run the ML model and
-     * feed the 9 probabilities back via bat_ctrl_on_prediction(). */
-    bool prediction_requested;
+    /* Nonzero reason requests an inference via bat_ctrl_on_prediction(). */
     enum bat_ctrl_reason prediction_reason;
 };
 
@@ -229,9 +226,6 @@ int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h,
 
 /* Fill cfg with upstream defaults (supported=true, enabled=true). */
 void bat_ctrl_default_config(struct bat_ctrl_config *cfg);
-
-/* Fill ctx with safe defaults (mode=LAPTOP, brightness=0, reason=PERIODIC_LOG). */
-void bat_ctrl_default_context(struct bat_ctrl_context *ctx);
 
 /* Initialize controller with cfg (NULL uses bat_ctrl_default_config).
  * Returns 0 on success, -1 if cfg values are out of valid bounds. */
@@ -268,8 +262,7 @@ void bat_ctrl_set_config(struct bat_ctrl *c, const struct bat_ctrl_config *cfg,
                          int64_t wall_sec, double boot_sec);
 
 /* Supply a new power/battery snapshot (AC plug/unplug, pct, full state).
- * Updates ChargeHistory and state machine. If c->prediction_requested becomes
- * true, the caller should extract features via bat_ctrl_features(), run the
+ * Updates ChargeHistory and state machine. If c->prediction_reason is nonzero, the caller should extract features via bat_ctrl_features(), run the
  * model, and pass the 9 outputs to bat_ctrl_on_prediction(). */
 enum bat_ctrl_action bat_ctrl_on_power(struct bat_ctrl *c,
                                        const struct bat_ctrl_power *power,
@@ -278,7 +271,7 @@ enum bat_ctrl_action bat_ctrl_on_power(struct bat_ctrl *c,
 
 /* Advance timers / periodic tick (e.g., every 15 min or when an alarm is due).
  * Handles charge_alarm expiry (stops hold -> RESUME), recheck_alarm expiry
- * (sets prediction_requested with PERIODIC_LOG), clock jumps, and retention
+ * (requests a PERIODIC_LOG prediction), clock jumps, and retention
  * pruning. */
 enum bat_ctrl_action bat_ctrl_tick(struct bat_ctrl *c,
                                    int64_t wall_sec,
@@ -299,13 +292,11 @@ enum bat_ctrl_action bat_ctrl_charge_now(struct bat_ctrl *c,
                                          int64_t wall_sec,
                                          double boot_sec);
 
-/* Resume from suspend: checks clock step and prunes stale history. */
-void bat_ctrl_on_resume(struct bat_ctrl *c, int64_t wall_sec, double boot_sec);
-
-enum bat_low_power { BAT_LOW_POWER_SUSPEND, BAT_LOW_POWER_SHUTDOWN };
-/* Flush history before sleep or exit. Suspend requests a synchronous SUSPEND
- * prediction when running; shutdown clears hold and reports whether to resume charging. */
-enum bat_ctrl_action bat_ctrl_enter_low_power(struct bat_ctrl *c, enum bat_low_power event,
+enum bat_low_power { BAT_LOW_POWER_SUSPEND, BAT_LOW_POWER_SHUTDOWN, BAT_LOW_POWER_RESUME };
+/* Flush history before sleep or exit, or reconcile clock/retention on resume.
+ * Suspend requests a synchronous SUSPEND prediction when running; shutdown
+ * clears hold and reports whether to resume charging; resume returns NONE. */
+enum bat_ctrl_action bat_ctrl_power_transition(struct bat_ctrl *c, enum bat_low_power event,
                                                int64_t wall_sec, double boot_sec);
 
 /* Extract the 201 RankerExample features matching upstream

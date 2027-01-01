@@ -206,18 +206,11 @@ static void *buf_grow(void *ptr, size_t *cap, size_t need, size_t max_cap)
     return p;
 }
 
-static char *out_reserve(size_t len)
-{
-    char *p = buf_grow(T.out.data, &T.out.cap, T.out.len + len, 64u * 1024 * 1024);
-    if (!p) return NULL;
-    T.out.data = p;
-    return p + T.out.len;
-}
-
 static void out_append(const void *data, size_t len)
 {
     if (len == 0) return;
-    char *dst = out_reserve(len);
+    char *dst = buf_grow(T.out.data, &T.out.cap, T.out.len + len, 64u * 1024 * 1024);
+    if (dst) { T.out.data = dst; dst += T.out.len; }
     if (!dst) return;
     memcpy(dst, data, len);
     T.out.len += len;
@@ -260,7 +253,8 @@ static void out_base64_chunk(const uint8_t *src, size_t len)
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if (len == 0) return;
     size_t enc_len = ((len + 2) / 3) * 4;
-    char *dst = out_reserve(enc_len);
+    char *dst = buf_grow(T.out.data, &T.out.cap, T.out.len + enc_len, 64u * 1024 * 1024);
+    if (dst) { T.out.data = dst; dst += T.out.len; }
     if (!dst) return;
     for (size_t i = 0; i < len; i += 3) {
         size_t rem = len - i;
@@ -357,15 +351,6 @@ static struct tty_escape scan_escape(uint8_t kind, const uint8_t *body, size_t l
     return (struct tty_escape){ 0 };
 }
 
-static int update_pixel_size(const char *params)
-{
-    int kind, h, w;
-    if (sscanf(params, "%d;%d;%d", &kind, &h, &w) != 3 || kind != 4 || h <= 0 || w <= 0 ||
-        (h == T.px_h && w == T.px_w)) return 0;
-    T.px_h = h; T.px_w = w;
-    return 1;
-}
-
 /* Single round-trip in-band capability probe (terminated by DA1 "\x1b[c").
  * Works across SSH and sudo without relying on TERM_PROGRAM. */
 static int probe_capabilities(int want_mode)
@@ -445,7 +430,8 @@ static int probe_capabilities(int want_mode)
                         }
                     }
                 } else if (fin == 't') {
-                    update_pixel_size(body);
+                    int tk, th, tw;
+                    if (sscanf(body, "%d;%d;%d", &tk, &th, &tw) == 3 && tk == 4 && th > 0 && tw > 0) { T.px_h = th; T.px_w = tw; }
                 } else {
                     goto typeahead;
                 }
@@ -1001,7 +987,12 @@ static void handle_key_escape(uint8_t kind, const uint8_t *seq, size_t plen)
             memcpy(tmp, params + mouse, plen - mouse);
             tmp[plen - mouse] = '\0';
             if (fin == 't') {
-                if (update_pixel_size(tmp) && tty_backend_pixel_mode()) apply_geometry();
+                int tk, th, tw;
+                if (sscanf(tmp, "%d;%d;%d", &tk, &th, &tw) == 3 && tk == 4 && th > 0 && tw > 0 &&
+                    (th != T.px_h || tw != T.px_w)) {
+                    T.px_h = th; T.px_w = tw;
+                    if (tty_backend_pixel_mode()) apply_geometry();
+                }
                 return;
             }
             if (mouse) {
@@ -1269,7 +1260,9 @@ int tty_backend_clipboard_set(const char *text, size_t len)
         for (int k = 0; k < 3 && len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80; k++) len--;
         cut = 1;
     }
-    if (!out_reserve(sizeof "\x1b]52;c;\x07" + (len + 2) / 3 * 4)) return -1;
+    char *dst = buf_grow(T.out.data, &T.out.cap, T.out.len + sizeof "\x1b]52;c;\x07" + (len + 2) / 3 * 4, 64u * 1024 * 1024);
+    if (!dst) return -1;
+    T.out.data = dst;
     out_puts("\x1b]52;c;");
     out_base64_chunk((const uint8_t *)text, len);
     out_puts("\x07");

@@ -229,7 +229,6 @@ static void setup_case(const char *sub)
     daemon_mode = 0;
     sw_behaviour_allow_inhibit = 1;
     charge_suspending = false;
-    recovery_failures = 0;
     sw_near_cap_poll = 0;
     g_behav_write_count = 0;
     g_behav_fail_readback = g_current_fail_readback = 0;
@@ -1025,11 +1024,8 @@ static void run_real_artifacts_test(void)
     }
 
     /* Verify direct inference probabilities sum to ~1.0 on real 201 features. */
-    struct bat_ctrl_context ctx;
-    bat_ctrl_default_context(&ctx);
-    ctx.local_hour = 23;
-    ctx.day_of_week = 2;
-    ctx.day_of_month = 15;
+    struct bat_ctrl_context ctx = { .local_hour = 23, .day_of_week = 2, .day_of_month = 15,
+                                    .mode = BAT_CTRL_MODE_LAPTOP, .reason = BAT_CTRL_REASON_PERIODIC_LOG };
     struct bat_feature feats[BAT_CTRL_FEATURE_COUNT];
     double probs[BAT_ADAPTIVE_OUTPUTS] = {0};
     int nf = bat_ctrl_features(&adaptive_ctrl, &ctx, t0, 500.0, feats, BAT_CTRL_FEATURE_COUNT);

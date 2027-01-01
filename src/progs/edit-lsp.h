@@ -90,7 +90,7 @@ typedef struct {
     int severity;
     gboolean unnecessary;
     GPtrArray *related;          /* EdLspLocation*. */
-    char *payload_json;          /* Opaque original Diagnostic, for codeAction context. */
+    JsonNode *payload;           /* Original Diagnostic, for codeAction context. */
 } EdLspDiagnostic;
 typedef struct {
     char *label, *detail, *documentation, *insert_text;
@@ -99,7 +99,8 @@ typedef struct {
     gboolean has_edit, has_insert_range;
     EdLspRange edit_range;
     GPtrArray *additional_edits; /* EdLspTextEdit*. */
-    char *command, *command_arguments_json, *payload_json;
+    char *command;
+    JsonNode *arguments, *payload;
     JsonNode *resolve_default_data; /* Shared immutable value, owned by the item. */
 } EdLspCompletion;
 typedef struct {
@@ -116,7 +117,8 @@ typedef struct {
     char *title, *disabled_reason;
     gboolean preferred;
     EdLspWorkspaceEdit *edit;
-    char *command, *arguments_json, *payload_json;
+    char *command;
+    JsonNode *arguments, *payload;
 } EdLspCodeAction;
 typedef struct { EdLspRange range; } EdLspHighlight;
 
@@ -141,7 +143,7 @@ typedef struct {
     uint64_t revision;          /* Client revision when generated; workspace edit guard. */
     char *uri, *message;
     int error_code;             /* JSON-RPC error code or message severity. */
-    EdLspResult *result;
+    EdLspResult result;         /* Method and, on ED_LSP_OK, decoded response. */
     GPtrArray *diagnostics;     /* EdLspDiagnostic*; empty array clears old diagnostics. */
     EdLspWorkspaceEdit *edit;   /* workspace/applyEdit; reply explicitly with the token. */
 } EdLspEvent;
@@ -155,9 +157,10 @@ typedef struct {
     gboolean retrigger, include_declaration;
     gboolean insert_spaces;
     GPtrArray *diagnostics;     /* Optional EdLspDiagnostic* for codeAction context. */
-    const char *payload_json;   /* Resolve: completion/action's opaque payload_json. */
+    JsonNode *payload;         /* Code action resolve: borrow the original item. */
     const EdLspCompletion *completion; /* Completion resolve: payload including shared default data. */
-    const char *command, *arguments_json; /* workspace/executeCommand. */
+    const char *command;       /* workspace/executeCommand. */
+    JsonNode *arguments;      /* Optional argument array, borrowed. */
 } EdLspRequest;
 
 /* Launch configuration is consumed here. Child sandbox/exec errors arrive

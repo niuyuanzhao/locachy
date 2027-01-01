@@ -129,6 +129,7 @@ static void test_folding_mapping_split_and_edit(void)
         CHECK(fold_map_line(t, visible[i], FOLD_TO_INDEX) == i);
     }
     CHECK(fold_map_line(t, 3, FOLD_TO_INDEX) == 2 && fold_map_line(t, 4, FOLD_TO_INDEX) == 2);
+    CHECK(fold_map_line(t, SIZE_MAX, FOLD_TO_DOCUMENT) == t->doc->buf.lines - 1);
     /* A separate actual editor view of the same doc has independent state. */
     split_direction(1);
     CHECK(nspaces == 2);

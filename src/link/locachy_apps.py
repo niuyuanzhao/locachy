@@ -333,24 +333,22 @@ def packages(values):
     return " ".join(((values.get("package") or "") + " " + (values.get("extras") or "")).split())
 
 
-def _is_privilege_escalation(key, current_val, new_val):
-    """Return True if changing key from current_val to new_val widens access."""
-    if key in ESCALATION_BOOL_KEYS:
-        enabled = ("1", None) if key == "microphone" else ("1",)
-        return new_val in enabled and current_val not in enabled
-    if key == "directories":
-        old_dirs = {d for d in (current_val or "").split(":") if d}
-        new_dirs = {d for d in (new_val or "").split(":") if d}
-        return bool(new_dirs - old_dirs)
-    return False
-
-
 def merge_changes(current, base, new):
     """Updates for keys still following their base preset; never change grants
     or silently escalate container privileges."""
-    return {key: new.get(key) for key in sorted(set(base) | set(new))
-            if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)
-            and not _is_privilege_escalation(key, current.get(key), new.get(key))}
+    changes = {}
+    for key in sorted((set(base) | set(new)) - set(GRANT_KEYS)):
+        before, after = current.get(key), new.get(key)
+        if before != base.get(key) or before == after:
+            continue
+        if key in ESCALATION_BOOL_KEYS:
+            enabled = ("1", None) if key == "microphone" else ("1",)
+            if after in enabled and before not in enabled:
+                continue
+        if key == "directories" and set((after or "").split(":")) - set((before or "").split(":")) - {""}:
+            continue
+        changes[key] = after
+    return changes
 
 
 def _preset_base(path, old):

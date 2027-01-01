@@ -22,6 +22,21 @@
 #define screen_hover test_screen_hover
 #define screen_output_cell_at test_screen_output_cell_at
 #define screen_window_top test_screen_window_top
+#include <linux/input.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+/* The lease process 1 can revoke, on a pipe standing for the lent device. */
+static int lease_fd = -1, lease_held;
+static int test_ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (fd == lease_fd && request == EVIOCGVERSION) return lease_held ? 0 : -1;
+    return ioctl(fd, request, arg);
+}
+#define ioctl test_ioctl
 #include "../base/pointer.c"
 #include <assert.h>
 
@@ -98,8 +113,69 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 int control_fd(void) { return -1; }
 int control_send_fields(int fd, const char *const *fields) { (void)fd; (void)fields; abort(); }
 
+/* The observer as pointer_dispatch drives it: each wakeup starts from the
+ * buttons still held, and nothing is read once process 1 took the lease back. */
+static void test_touchpad_observer_dispatch(void)
+{
+    int lent[2], seen[2];
+    assert(pipe2(lent, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(seen, O_CLOEXEC | O_NONBLOCK) == 0);
+    struct device one = { .fd = lent[0] }, *const saved = devices;
+    struct tp_obs *tp = &one.tp;
+    const size_t saved_count = ndevices;
+    const int saved_epoll = epoll_fd;
+    devices = &one;
+    lease_fd = lent[0];
+    lease_held = 1;
+    tp->fd = seen[0];
+    tp->max_x = 4000; tp->max_y = 2400; tp->res_x = tp->res_y = 40.0;
+    ndevices = 1;
+    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event want = { .events = EPOLLIN, .data.fd = tp->fd };
+    assert(epoll_fd >= 0 && epoll_ctl(epoll_fd, EPOLL_CTL_ADD, tp->fd, &want) == 0);
+    assert(pointer_raw_direct(POINTER_RAW_GESTURE) == 0);
+
+    struct input_event press[16];
+    int n = 0;
+    for (int f = 0; f < 3; f++) {
+        press[n++] = (struct input_event){ .type = EV_ABS, .code = ABS_MT_SLOT, .value = f };
+        press[n++] = (struct input_event){ .type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = f + 1 };
+        press[n++] = (struct input_event){ .type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 1000 + f * 500 };
+        press[n++] = (struct input_event){ .type = EV_ABS, .code = ABS_MT_POSITION_Y, .value = 1000 };
+    }
+    press[n++] = (struct input_event){ .type = EV_KEY, .code = BTN_LEFT, .value = 1 };
+    press[n++] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+    assert(write(seen[1], press, (size_t)n * sizeof *press) == (ssize_t)((size_t)n * sizeof *press));
+    pointer_dispatch();
+    assert(tp->press_fingers == 3 && tp->press_latch && tp->phys_latch);
+    const struct input_event up[] = { { .type = EV_KEY, .code = BTN_LEFT }, { .type = EV_SYN, .code = SYN_REPORT } };
+    assert(write(seen[1], up, sizeof up) == (ssize_t)sizeof up);
+    pointer_dispatch();
+    assert(!tp->press_fingers && tp->press_latch && tp->phys_latch); /* the release itself is still the press's */
+    const struct input_event idle = { .type = EV_SYN, .code = SYN_REPORT };
+    assert(write(seen[1], &idle, sizeof idle) == (ssize_t)sizeof idle);
+    pointer_dispatch();
+    assert(!tp->press_latch && !tp->phys_latch); /* later clicks and taps are judged by themselves */
+
+    struct pointer_raw_event re;
+    while (pointer_raw_next(&re)) {}
+    lease_held = 0;
+    assert(write(seen[1], press, (size_t)n * sizeof *press) == (ssize_t)((size_t)n * sizeof *press));
+    pointer_dispatch();
+    assert(tp->fd == -1 && !tp->press_fingers && !pointer_raw_pending());
+
+    pointer_raw_direct(0);
+    close(epoll_fd);
+    close(lent[0]); close(lent[1]); close(seen[1]);
+    epoll_fd = saved_epoll;
+    ndevices = saved_count;
+    devices = saved;
+    lease_fd = -1;
+    puts("PASS touchpad observer: clicks after a multi-finger press, and the lease process 1 revokes");
+}
+
 int main(void)
 {
+    test_touchpad_observer_dispatch(); /* before there is a libinput context */
     const char *path = "/dev/input/event5";
     int pair[2];
     assert(pipe2(pair, O_NONBLOCK | O_CLOEXEC) == 0);

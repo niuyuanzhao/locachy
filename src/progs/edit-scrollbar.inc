@@ -80,34 +80,16 @@ static void anchors_mark(struct doc *d, struct anchors *a, size_t first, size_t 
     free(old);
 }
 
-/* After an edit of [at, at + removed) into inserted bytes: anchors move as
- * marks move with their lines (one at the start of a line text is put at
- * goes on with that line; one in removed text to the line left), those in
- * the changed text made line starts again, two on one line made one. */
-static void anchors_moved(struct doc *d, struct anchors *a, size_t at, size_t removed, size_t inserted)
-{
-    size_t i;
-    anchors_get(a, at, &i);
-    size_t w = i;
-    for (size_t k = i; k < a->n; k++) {
-        size_t p = moved_pos(a->v[k].at, at, removed, inserted, 1);
-        if (p >= at && p <= at + inserted) p = buffer_line_start(&d->buf, buffer_line_of(&d->buf, p));
-        if (w > 0 && a->v[w - 1].at >= p) { a->v[w - 1].flag |= a->v[k].flag; continue; } /* joined: the line keeps both */
-        a->v[w++] = (struct anchor){ p, a->v[k].flag };
-    }
-    a->n = w;
-}
-
 /* Undo/redo reaching the saved state restores its flags. On save, drain
  * any pending restore first, then change modified lines to saved ones. */
 static void lines_sync(struct doc *d, int saving)
 {
     struct docui *u = d->ui;
-    for (int restore = u->lines_restore; restore || saving; restore = 0) {
+    while (u->restore_at || saving) {
         struct anchors *from = &u->lines, *to = &u->saved_lines;
-        if (restore) {
+        if (u->restore_at) {
             from = &u->saved_lines; to = &u->lines;
-            u->lines_restore = 0;
+            u->restore_at = 0;
         } else {
             saving = 0;
             for (size_t i = 0; i < from->n; i++)
@@ -128,12 +110,25 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     if (!d->open && d->count == 0) {
         /* The text set or read anew (load, reload): no marks, nothing modified. */
         u->bookmarks.n = u->lines.n = u->saved_lines.n = 0;
-        u->lines_restore = 0; u->autobrace = 0;
+        u->restore_at = 0; u->autobrace = 0;
         return;
     }
-    if (u->lines_restore && (d->open || d->done != u->restore_done)) lines_sync(d, 0);
-    anchors_moved(d, &u->bookmarks, at, removed, inserted);
-    anchors_moved(d, &u->lines, at, removed, inserted);
+    if (u->restore_at && (d->open || d->done != u->restore_at - 1)) lines_sync(d, 0);
+    /* Move both live anchor sets; joined lines keep both marks. Saved
+     * anchors stay in the coordinates of the saved text. */
+    struct anchors *sets[] = { &u->bookmarks, &u->lines };
+    for (size_t k = 0; k < G_N_ELEMENTS(sets); k++) {
+        struct anchors *a = sets[k];
+        size_t w;
+        anchors_get(a, at, &w);
+        for (size_t i = w; i < a->n; i++) {
+            size_t p = moved_pos(a->v[i].at, at, removed, inserted, 1);
+            if (p >= at && p <= at + inserted) p = buffer_line_start(&d->buf, buffer_line_of(&d->buf, p));
+            if (w && a->v[w - 1].at >= p) a->v[w - 1].flag |= a->v[i].flag;
+            else a->v[w++] = (struct anchor){ p, a->v[i].flag };
+        }
+        a->n = w;
+    }
     if (u->autobrace) {
         u->ab_start = moved_pos(u->ab_start, at, removed, inserted, 1);
         u->ab_end = moved_pos(u->ab_end, at, removed, inserted, 0);
@@ -142,8 +137,7 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     /* The lines the edit touched are modified (editInsertText, editWrapLine). */
     size_t end = at + inserted <= buffer_length(&d->buf) ? at + inserted : buffer_length(&d->buf);
     anchors_mark(d, &u->lines, buffer_line_of(&d->buf, at), buffer_line_of(&d->buf, end), LINE_MODIFIED);
-    if (!d->open && !doc_modified(d)) { u->lines_restore = 1; u->restore_done = d->done; }
-    else if (!d->open) u->lines_restore = 0;
+    if (!d->open) u->restore_at = doc_modified(d) ? 0 : d->done + 1;
     if (d->open) u->edited = ++edit_clock; /* the Documents list's edit history */
 }
 
@@ -277,7 +271,7 @@ static void scroll_geometry(int s, struct tab *t, struct scroll_geom *g)
     g->h = MAX(1, view.base_rows);
     g->width = t->wrap ? MAX(view.width, 2) : 0;
     g->offsets = NULL;
-    const struct edit_folding *f = g->width || t->minimap || t->marks ? fold_sync(t) : NULL;
+    const struct edit_folding *f = fold_sync(t);
     size_t hidden = f && f->live ? f->nhidden : 0;
     g->folds = hidden ? f->hidden_key : 0;
     if (g->width) {
@@ -335,59 +329,19 @@ static void scroll_to(int s, struct tab *t, long value)
 /* Map a visual row to the byte range drawn in the minimap and preview. */
 static void scroll_row_range(const struct tab *t, const struct scroll_geom *g, size_t row, size_t *ls, size_t *le)
 {
-    int sub, shift;
+    int sub;
     size_t line = scroll_position(t, g, row, &sub);
-    *ls = buffer_line_start(&t->doc->buf, line);
-    *le = buffer_line_end(&t->doc->buf, line);
-    if (g->width && line_rows(t, g->width, line) > 1) {
-        int rows = layout(t, g->width, line, row_buf, MAX_ROWS, &shift);
-        *ls = row_buf[sub];
-        if (sub + 1 < rows) *le = row_buf[sub + 1];
-    }
-}
-
-static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct scroll_geom *g,
-                                            const struct view_key *view)
-{
-    int rows = view->rows;
-    if (rows <= 0) return NULL;
-    struct scroll_marks_cache *mc = &scroll_marks_cache[s];
-    struct doc *d = t->doc;
-    struct docui *u = d->ui;
-    struct view_key key;
-    memcpy(&key, view, sizeof key);
-    key.hl_gen = u->hl_gen; key.bm_gen = u->bm_gen;
-    key.text = C_TEXT; key.bookmark = C_BOOKMARK;
-    if (mc->marks && memcmp(&mc->key, &key, sizeof key) == 0) return mc->marks;
-    if (rows > mc->cap) {
-        uint32_t *buf = realloc(mc->marks, (size_t)rows * sizeof *buf);
-        if (!buf) return NULL;
-        mc->marks = buf; mc->cap = rows;
-    }
-    /* Bookmarks and Find/Replace All matches over rows cells. */
-    size_t lines = g->total > 1 ? g->total - 1 : 1;
-    memset(mc->marks, 0, (size_t)rows * sizeof *mc->marks);
-    for (size_t i = 0; i < u->nhl; i++) {
-        size_t line = buffer_line_of(&d->buf, u->hl[2 * i]);
-        int sub = 0, x;
-        if (g->width && fold_map_line(t, line, FOLD_TO_HEADER) == line) place_of(t, g->width, u->hl[2 * i], &sub, &x);
-        int r = (int)((double)(rows - 1) * (double)scroll_value(t, g, line, sub) / (double)lines + 0.5);
-        if (r >= 0 && r < rows) mc->marks[r] = C_TEXT;
-    }
-    for (size_t i = 0; i < u->bookmarks.n; i++) {
-        size_t vis = scroll_value(t, g, buffer_line_of(&d->buf, u->bookmarks.v[i].at), 0);
-        int r = (int)((double)(rows - 1) * (double)vis / (double)lines + 0.5);
-        if (r >= 0 && r < rows) mc->marks[r] = C_BOOKMARK;
-    }
-    mc->key = key;
-    return mc->marks;
+    int rows = line_rows(t, g->width, line);
+    *ls = rows > 1 ? row_buf[sub] : buffer_line_start(&t->doc->buf, line);
+    *le = sub + 1 < rows ? row_buf[sub + 1] : buffer_line_end(&t->doc->buf, line);
 }
 
 static void draw_scrollbar(int s, struct tab *t)
 {
-    if (!scroll_cols(s, t)) return;
+    if (!t->scrollbar) return;
     struct scroll_geom g;
     scroll_geometry(s, t, &g);
+    if (!g.w) return;
     struct view_key key;
     view_key_init(&key, t->doc, 0);
     key.total = g.total; key.folds = g.folds; key.width = g.width;
@@ -457,11 +411,39 @@ static void draw_scrollbar(int s, struct tab *t)
             c->key = key; c->cells = out; c->marks = marks;
         } else { free(out); free(marks); }
     }
-    const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, &key) : NULL;
+    const uint32_t *mark = NULL;
+    if (t->marks && g.doc_rows > 0) {
+        struct scroll_marks_cache *mc = &scroll_marks_cache[s];
+        struct doc *d = t->doc;
+        struct docui *u = d->ui;
+        struct view_key mkey = key;
+        mkey.hl_gen = u->hl_gen; mkey.bm_gen = u->bm_gen;
+        mkey.text = C_TEXT; mkey.bookmark = C_BOOKMARK;
+        if (mc->marks && !memcmp(&mc->key, &mkey, sizeof mkey)) mark = mc->marks;
+        else if (g.doc_rows <= mc->cap || base_grow(&mc->marks, &mc->cap, (size_t)g.doc_rows, sizeof *mc->marks)) {
+            size_t lines = g.total > 1 ? g.total - 1 : 1;
+            memset(mc->marks, 0, (size_t)g.doc_rows * sizeof *mc->marks);
+            /* Draw bookmarks second, so they win when two marks share a cell. */
+            for (int bookmarks = 0; bookmarks < 2; bookmarks++) {
+                size_t count = bookmarks ? u->bookmarks.n : u->nhl;
+                for (size_t i = 0; i < count; i++) {
+                    size_t at = bookmarks ? u->bookmarks.v[i].at : u->hl[2 * i];
+                    size_t line = buffer_line_of(&d->buf, at);
+                    int sub = 0;
+                    if (!bookmarks && g.width && fold_map_line(t, line, FOLD_TO_HEADER) == line) place_of(t, g.width, at, &sub, NULL);
+                    int r = (int)((double)(g.doc_rows - 1) * (double)scroll_value(t, &g, line, sub) / (double)lines + 0.5);
+                    if (r >= 0 && r < g.doc_rows) mc->marks[r] = bookmarks ? mkey.bookmark : mkey.text;
+                }
+            }
+            mc->key = mkey;
+            mark = mc->marks;
+        }
+    }
+    int cached = c->cells && !memcmp(&c->key, &key, sizeof key);
     uint32_t slider = t->minimap ? theme_mix(C_BG, C_FOCUS, 50) : C_SLIDER;
     for (int r = 0; r < g.h; r++) {
         int on = r >= g.slider_a && r < g.slider_b;
-        int in_doc = r < g.doc_rows && c->cells;
+        int in_doc = r < g.doc_rows && cached;
         if (!t->minimap) {
             uint32_t bg = on ? slider : C_GROOVE, m = mark ? mark[r] : 0;
             /* A mark fills its cell of the groove; on the slider it is a "-". */
@@ -474,7 +456,7 @@ static void draw_scrollbar(int s, struct tab *t)
             if (k == 0) {
                 unsigned char f = in_doc ? c->marks[r] : 0;
                 bg = f & LINE_MODIFIED ? C_MODIFIED : f & LINE_SAVED ? C_SAVED : C_BG;
-            } else if (mark && in_doc && mark[r] && k < g.w - 1) {
+            } else if (mark && r < g.doc_rows && mark[r] && k < g.w - 1) {
                 bg = mark[r];
             } else if (on) {
                 bg = bg == C_BG ? slider : theme_mix(bg, C_FOCUS, 50);
@@ -508,15 +490,12 @@ static int scroll_pointer(int id, const struct pointer_event *e)
     struct scroll_geom g;
     scroll_geometry(s, t, &g);
     int row = e->row - g.y, rows = g.doc_rows;
-    if (e->button == BTN_LEFT && row >= g.slider_a && row < g.slider_b) {
-        /* dragging the slider */
-    } else if (!t->minimap || row < rows) {
+    if (e->button != BTN_LEFT || row < g.slider_a || row >= g.slider_b) {
+        if (t->minimap && row >= rows) return 1;
         /* Kate centers the line at the clicked cell, not the rounded thumb. */
         size_t range = g.max + g.page;
         scroll_to(s, t, (long)(((double)row + 0.5) / rows * (double)range) - (long)g.page / 2);
         scroll_geometry(s, t, &g);
-    } else {
-        return 1;
     }
     /* Even without a scroll range, consume the matching release. */
     scroll_drag = (typeof(scroll_drag)){ .space = s, .row = e->row, .rows = rows,
@@ -540,9 +519,7 @@ static int scroll_pointer(int id, const struct pointer_event *e)
  */
 static void preview_hide(void)
 {
-    preview.space = -1;
-    preview.shown = 0;
-    preview.due = 0;
+    preview = (typeof(preview)){ .space = -1 };
 }
 
 static void preview_draw(void)
@@ -554,11 +531,11 @@ static void preview_draw(void)
     }
     int s = preview.space;
     struct tab *t = s < nspaces ? tab_of(s) : NULL;
-    if (!t || !scroll_cols(s, t)) { preview_hide(); return; }
+    if (!t || !t->scrollbar) { preview_hide(); return; }
     struct scroll_geom g;
     scroll_geometry(s, t, &g);
-    if (g.max == 0) { preview_hide(); return; }
-    int rows = t->minimap ? g.doc_rows : g.h, cw, ch, top;
+    if (!g.w || !g.max) { preview_hide(); return; }
+    int rows = g.doc_rows, cw, ch, top;
     screen_cells(&cw, &ch, &top);
     double pos = cw > 0 && ch > 0 ? (double)(preview.y - top - g.y * ch) / ((double)rows * ch) :
                                     ((double)(preview.row - g.y) + 0.5) / rows;

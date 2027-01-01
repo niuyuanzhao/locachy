@@ -44,12 +44,15 @@ static struct {
     uint32_t base, focus;
 } docs_shade_cache;
 
-/* on < 0: query; on == 0: collapse; on > 0: expand. Returns 1 if expanded. */
-static int docs_expanded_op(const char *path, int on)
+enum docs_expansion { DOCS_QUERY = -1, DOCS_TOGGLE = -2, DOCS_SHUT = 0, DOCS_OPEN_DIR };
+
+/* Returns 1 if the directory is expanded after the operation. */
+static int docs_expanded_op(const char *path, enum docs_expansion action)
 {
     if (!path) return 0;
     int open = docs_open_dirs && g_hash_table_contains(docs_open_dirs, path);
-    if (on < 0 || on == open) return open;
+    int on = action == DOCS_TOGGLE ? !open : action == DOCS_OPEN_DIR;
+    if (action == DOCS_QUERY || on == open) return open;
     if (on == 0) g_hash_table_remove(docs_open_dirs, path);
     else {
         char *copy = strdup(path);
@@ -58,7 +61,7 @@ static int docs_expanded_op(const char *path, int on)
         g_hash_table_add(docs_open_dirs, copy);
     }
     docs_rows_valid = 0;
-    return on != 0;
+    return on;
 }
 
 struct docchild {
@@ -82,8 +85,7 @@ static int docchild_cmp(const void *pa, const void *pb)
 }
 
 /* Sorted children of either the virtual root or a folder in Tree Mode. */
-static void docs_children(struct docrow *rows, int *n, int max, struct docchild *kids, int nk, const char *dir,
-                          int depth, int all, struct doc *reveal)
+static void docs_children(struct docchild *kids, int nk, const char *dir, int depth, int all, struct doc *reveal)
 {
     if (dir) {
         kids = calloc((size_t)ndocs + 1, sizeof *kids);
@@ -92,7 +94,7 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
             struct doc *d = docs[i];
             if (!d->path[0] || !base_path_has_prefix(d->path, dir)) continue;
             const char *rest = d->path + dl + 1, *slash = strchr(rest, '/');
-            if (!slash) { kids[nk++] = (struct docchild){ d, NULL, base_path_name(d->path), i }; continue; }
+            if (!slash) { kids[nk++] = (struct docchild){ d, NULL, rest, i }; continue; }
             char sub[PATH_MAX];
             snprintf(sub, sizeof sub, "%.*s", (int)(slash - d->path), d->path);
             int k = 0;
@@ -107,15 +109,13 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
     for (int k = 0; k < nk; k++) {
         struct docchild *c = &kids[k];
         if (!c->doc && reveal && reveal->path[0] && base_path_has_prefix(reveal->path, c->path))
-            docs_expanded_op(c->path, 1);
-        if (*n < max) {
-            struct docrow *r = &rows[(*n)++];
-            r->doc = c->doc;
-            r->path = c->path ? strdup(c->path) : NULL;
+            docs_expanded_op(c->path, DOCS_OPEN_DIR);
+        if (ndocs_rows < DOCS_MAX_ROWS) {
+            struct docrow *r = &docs_rows[ndocs_rows++];
+            r->doc = c->doc; r->path = c->path ? strdup(c->path) : NULL; r->depth = depth;
             base_copy_z(r->name, sizeof r->name, c->name);
-            r->depth = depth;
         }
-        if (!c->doc && (all || docs_expanded_op(c->path, -1))) docs_children(rows, n, max, NULL, 0, c->path, depth + 1, all, reveal);
+        if (!c->doc && (all || docs_expanded_op(c->path, DOCS_QUERY))) docs_children(NULL, 0, c->path, depth + 1, all, reveal);
     }
     if (dir) {
         for (int k = 0; k < nk; k++) free(kids[k].path);
@@ -129,7 +129,8 @@ static void docs_build(int all, struct doc *reveal)
 {
     for (int i = 0; i < ndocs_rows; i++) free(docs_rows[i].path);
     docs_rows_valid = 0;
-    int n = 0, nroots = 0, nt = 0;
+    ndocs_rows = 0;
+    int nroots = 0, nt = 0;
     struct docchild *top = calloc((size_t)ndocs + 1, sizeof *top);
     char **roots = docs_list_mode ? NULL : calloc((size_t)(ndocs ? ndocs : 1), sizeof *roots);
     for (int i = 0; roots && i < ndocs; i++) {
@@ -176,11 +177,10 @@ static void docs_build(int all, struct doc *reveal)
         doc_name(docs[i], dname[i], sizeof dname[i]); /* List Mode, and documents without a file: documentName */
         top[nt++] = (struct docchild){ docs[i], NULL, dname[i], i };
     }
-    docs_children(docs_rows, &n, DOCS_MAX_ROWS, top, nt, NULL, 0, all, reveal);
+    docs_children(top, nt, NULL, 0, all, reveal);
     for (int i = 0; i < nroots; i++) free(roots[i]);
     free(roots);
     free(top);
-    ndocs_rows = n;
 }
 
 static const struct { const char *label; enum editor_action action; } docs_toolbar[] = {
@@ -194,7 +194,7 @@ static void docs_draw_row(int i, struct ui_rect area, int selected, void *arg)
     struct docrow *r = &docs_rows[i];
     int on = r->doc && r->doc == arg;
     uint32_t bg = on ? C_FOCUS : docs_shade_cache.valid && r->doc ? r->doc->ui->shade : C_WINDOW;
-    const char *mark = !r->doc ? (docs_expanded_op(r->path, -1) ? "- " : "+ ") :
+    const char *mark = !r->doc ? (docs_expanded_op(r->path, DOCS_QUERY) ? "- " : "+ ") :
                        r->doc->disk != DISK_NONE ? "! " : doc_modified(r->doc) ? "* " : "  ";
     side_row(area, r->depth, mark, r->name, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
 }
@@ -323,12 +323,13 @@ static unsigned docs_command_state(int id, void *arg)
 static int docs_command(int id, void *arg)
 {
     int row = *(const int *)arg;
-    struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
+    const struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
     if (id >= DOCS_TREE) {
         if (id >= DOCS_BY_NAME) docs_sort = id - DOCS_BY_NAME; else docs_list_mode = id - DOCS_TREE;
         docs_rows_valid = 0;
         return 1;
     }
+    if (!r) return 0;
     if (id == DOCS_RELOAD || id == DOCS_CLOSE || id == DOCS_CLOSE_OTHER) {
         const struct docrow *parent = r;
         if (id == DOCS_CLOSE_OTHER) {
@@ -362,19 +363,18 @@ static int docs_command(int id, void *arg)
     case DOCS_OPEN: editor_dispatch(EA_OPEN, active, 0); break;
     case DOCS_COPY: clipboard_set(0, r->doc->path, strlen(r->doc->path)); break;
     case DOCS_EXPAND:
-    case DOCS_COLLAPSE:
-        for (int i = row; i < ndocs_rows && (i == row || docs_rows[i].depth > r->depth); i++)
-            if (!docs_rows[i].doc) docs_expanded_op(docs_rows[i].path, id == DOCS_EXPAND);
-        if (id == DOCS_EXPAND) {
-            /* Expand the unseen descendants of this folder, too. */
-            char path[PATH_MAX];
-            base_copy_z(path, sizeof path, r->path);
-            docs_build(1, NULL);
-            for (int i = 0; i < ndocs_rows; i++)
-                if (!docs_rows[i].doc && base_path_has_prefix(docs_rows[i].path, path))
-                    docs_expanded_op(docs_rows[i].path, 1);
-        }
+    case DOCS_COLLAPSE: {
+        /* Expand also visits unseen descendants; collapse keeps the
+         * remembered state below already closed folders. */
+        char path[PATH_MAX];
+        if (!r->path) break;
+        base_copy_z(path, sizeof path, r->path);
+        if (id == DOCS_EXPAND) docs_build(1, NULL);
+        for (int i = 0; i < ndocs_rows; i++)
+            if (!docs_rows[i].doc && docs_rows[i].path && base_path_has_prefix(docs_rows[i].path, path))
+                docs_expanded_op(docs_rows[i].path, id == DOCS_EXPAND ? DOCS_OPEN_DIR : DOCS_SHUT);
         break;
+    }
     }
     return 1;
 }
@@ -397,7 +397,7 @@ static int docs_pointer(int id, const struct pointer_event *e)
         struct ui_command rows[G_N_ELEMENTS(labels)];
         for (size_t i = 0; i < G_N_ELEMENTS(rows); i++) rows[i] =
             (struct ui_command){ .id = (int)i, .projections = UI_CMD_MENU, .name = labels[i], .state = docs_command_state };
-        edit_menu_run(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), docs_command, &target }, e->col, e->row);
+        edit_menu_run(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), docs_command, &target }, NULL, e->col, e->row);
         return 1;
     }
     if (e->button != BTN_LEFT) return 0;
@@ -405,7 +405,7 @@ static int docs_pointer(int id, const struct pointer_event *e)
     if (ui_list_step(&sidebar_rows, &in)) {
         struct docrow *r = &docs_rows[sidebar_rows.selected];
         if (r->doc) docs_activate(r->doc);
-        else if (side_row_opens(e, 1, r->depth)) docs_expanded_op(r->path, !docs_expanded_op(r->path, -1));
+        else if (side_row_opens(e, 1, r->depth)) docs_expanded_op(r->path, DOCS_TOGGLE);
     }
     return 1;
 }
@@ -471,21 +471,14 @@ static int display_folder(const char *file, char *out, size_t size)
     return slash != NULL;
 }
 
-/* A row's two columns (TabswitcherFilesModel): the folder after the common
- * prefix of all, and the document's name. */
-static void switcher_texts(int i, size_t prefix, char *name, size_t nsize, char *path, size_t psize)
-{
-    struct doc *d = doc_switcher.list[i];
-    doc_name(d, name, nsize);
-    display_folder(d->path + MIN(strlen(d->path), prefix), path, psize);
-}
-
 static void switcher_row(int i, struct ui_rect r, int selected, void *arg)
 {
     (void)arg;
+    struct doc *d = doc_switcher.list[i];
     uint32_t bg = selected ? C_FOCUS : C_WINDOW;
     char name[256], path[512];
-    switcher_texts(i, doc_switcher.prefix, name, sizeof name, path, sizeof path);
+    doc_name(d, name, sizeof name);
+    display_folder(d->path + MIN(strlen(d->path), doc_switcher.prefix), path, sizeof path);
     screen_fill(r.col, r.row, r.cols, 1, bg);
     int pw = doc_switcher.path_cols, pc = ui_cells(path);
     ui_put_fit(r.col + 1 + MAX(pw - pc, 0), r.row, path, MIN(pw, pc), 0, selected ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
@@ -511,7 +504,9 @@ static void switcher_draw(void)
     else { while (prefix > 0 && first[prefix - 1] != '/') prefix--; if (prefix <= 1) prefix = 0; }
     char name[256], path[512];
     for (int i = 0; i < doc_switcher.rows.count; i++) {
-        switcher_texts(i, prefix, name, sizeof name, path, sizeof path);
+        struct doc *d = doc_switcher.list[i];
+        doc_name(d, name, sizeof name);
+        display_folder(d->path + MIN(strlen(d->path), prefix), path, sizeof path);
         int n = ui_cells(name), p = ui_cells(path);
         wide = n > wide ? n : wide;
         wpath = p > wpath ? p : wpath;
@@ -527,15 +522,15 @@ static void switcher_draw(void)
     ui_list_draw(&doc_switcher.rows);
 }
 
-static int switcher_pointer(int id, const struct pointer_event *e)
+static int switcher_pointer(const struct ui_input *in)
 {
     if (editor_focus != FOCUS_SWITCHER) return 0;
+    const struct pointer_event *e = in->pointer.event;
     struct ui_rect area = doc_switcher.rows.area;
-    struct ui_input in = ui_input_decode(K_POINTER, keys_modifiers(), 0);
     int inside = e->col >= area.col && e->col < area.col + area.cols &&
                  e->row >= area.row && e->row < area.row + area.rows;
-    if (inside && ui_list_step(&doc_switcher.rows, &in)) {
-        if (id >= HIT_SWITCHER && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE))
+    if (inside && ui_list_step(&doc_switcher.rows, in)) {
+        if (in->pointer.hit >= HIT_SWITCHER && (in->pointer_kind == UI_POINTER_CLICK || in->pointer_kind == UI_POINTER_DOUBLE))
             switcher_close(1);
     } else if (!inside && e->button && e->pressed && !e->cancelled) switcher_close(0);
     screen_cursor(CURSOR_ARROW);

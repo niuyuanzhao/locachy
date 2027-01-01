@@ -69,19 +69,14 @@ int edit_session_save(const char *name, const struct edit_session_state *state, 
 int edit_session_load(const char *name, struct edit_session_state *state);
 void edit_session_free(struct edit_session_state *state);
 int edit_session_remove(const char *name);
-/* The last explicitly selected session. ENOENT means no selection yet. */
-int edit_session_selected(char **name);
-int edit_session_select(const char *name);
+/* Get (out != NULL) or set (out == NULL) the last explicitly selected session.
+ * ENOENT on get means no selection yet; NULL set_name selects "default". */
+int edit_session_selection(const char *set_name, char **out);
+/* Sorted NULL-terminated list of saved session names (free with g_strfreev). */
 int edit_session_list(char ***names, size_t *count);
-void edit_session_list_free(char **names, size_t count);
-/* One edit window per session. The window recording NAME holds an exclusive
- * flock on the session's private lock file (".NAME.owner" in the sessions
- * directory, which is created as by save; never listed, never unlinked) for
- * as long as it records it. Returns 0 with *fd holding the lock, EBUSY when
- * another process (or another open of the same lock file) holds it, or
- * another errno; *fd is -1 unless 0 is returned. Removing or saving a
- * session does not check this lock: callers claim the session first.
- * edit_session_disown releases the lock (fd < 0 is ignored). */
-int edit_session_own(const char *name, int *fd);
-void edit_session_disown(int fd);
+/* One edit window per session. With claim set, acquires an exclusive flock on
+ * ".NAME.owner" (creating the sessions directory; never listed or unlinked)
+ * and stores the fd in *fd (or -1 on error, EBUSY if already held). With
+ * claim == 0, unlocks and closes *fd (ignored if < 0) and sets *fd = -1. */
+int edit_session_lock(const char *name, int claim, int *fd);
 #endif

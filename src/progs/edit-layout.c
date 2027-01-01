@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base.h"
 #include "edit-layout.h"
 
 static struct edit_split *leaf(int view)
@@ -91,7 +92,7 @@ struct edit_split *edit_layout_locate(struct edit_split *s, struct edit_rect are
     } else {
         int full = s->vertical ? area.w : area.h, usable = full > 0 ? full - 1 : 0;
         int first = (int)((long long)usable * s->ratio / 10000);
-        if (usable >= 2) first = first < 1 ? 1 : first > usable - 1 ? usable - 1 : first;
+        if (usable >= 2) first = base_clamp(first, 1, usable - 1);
         struct edit_rect a = area, b = area;
         if (s->vertical) { a.w = first; b.x += first + (full > 0); b.w = usable - first; }
         else { a.h = first; b.y += first + (full > 0); b.h = usable - first; }
@@ -109,51 +110,42 @@ void edit_layout_resize(struct edit_split *s, struct edit_rect area, int x, int 
     if (!s || s->view >= 0) return;
     int available = (s->vertical ? area.w : area.h) - 1;
     if (available < 2) return;
-    int size = s->vertical ? x - area.x : y - area.y;
-    int min = minimum > 0 ? minimum : 1;
-    if (min > available / 2) min = available / 2;
-    if (size < min) size = min;
-    if (size > available - min) size = available - min;
+    int min = base_clamp(minimum, 1, available / 2);
+    int size = base_clamp(s->vertical ? x - area.x : y - area.y, min, available - min);
     s->ratio = (int)((long long)size * 10000 / available);
 }
 
-static int encode_split(const struct edit_split *s, char *buf, size_t size, size_t *at)
+static int encode_split(const struct edit_split *s, struct conf_buf *out)
 {
-    if (!s || *at >= size) return -1;
-    int n = s->view >= 0 ? snprintf(buf + *at, size - *at, "%d", s->view) :
-            snprintf(buf + *at, size - *at, "%c(%d,", s->vertical ? 'V' : 'H', s->ratio);
-    if (n < 0 || (size_t)n >= size - *at) return -1;
-    *at += (size_t)n;
+    char head[32];
+    if (!s) return -1;
+    int n = s->view >= 0 ? snprintf(head, sizeof head, "%d", s->view) :
+            snprintf(head, sizeof head, "%c(%d,", s->vertical ? 'V' : 'H', s->ratio);
+    if (n < 0 || (size_t)n >= sizeof head || conf_buf_add(out, head, (size_t)n) < 0) return -1;
     if (s->view >= 0) return 0;
-    if (encode_split(s->first, buf, size, at) < 0 || *at + 1 >= size) return -1;
-    buf[(*at)++] = ',';
-    if (encode_split(s->second, buf, size, at) < 0 || *at + 1 >= size) return -1;
-    buf[(*at)++] = ')';
-    buf[*at] = '\0';
-    return 0;
+    return encode_split(s->first, out) < 0 || conf_buf_add(out, ",", 1) < 0 ||
+           encode_split(s->second, out) < 0 || conf_buf_add(out, ")", 1) < 0 ? -1 : 0;
 }
 
 char *edit_layout_encode(const struct edit_layout *layout)
 {
-    size_t size = 65536, at = 0;
-    char *text = malloc(size);
-    if (!text) return NULL;
-    if (encode_split(layout->root, text, size, &at) < 0) { free(text); return NULL; }
-    return text;
+    struct conf_buf out = {0};
+    if (encode_split(layout->root, &out) < 0 || out.len > 65535) { free(out.data); return NULL; }
+    return out.data;
 }
 
-static int number(const char **text, int *out)
+static int number(const char **text, int min, int max, int *out)
 {
     const char *p = *text;
-    if (*p < '0' || *p > '9') return -1;
-    unsigned value = 0;
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) return -1;
+    int value = 0;
     for (; *p >= '0' && *p <= '9'; p++) {
-        if (value > 100000) return -1;
-        value = value * 10 + (unsigned)(*p - '0');
+        int d = *p - '0';
+        if (d > max || value > (max - d) / 10) return -1;
+        value = value * 10 + d;
     }
-    if (**text == '0' && p != *text + 1) return -1; /* no leading zeros (canonical form) */
-    if (value > 1000000) return -1;
-    *out = (int)value;
+    if (value < min) return -1;
+    *out = value;
     *text = p;
     return 0;
 }
@@ -164,7 +156,7 @@ static struct edit_split *decode_split(const char **text, int views, unsigned ch
     const char *p = *text;
     if (*p >= '0' && *p <= '9') {
         int view;
-        if (number(&p, &view) < 0 || view >= views || seen[view]) return NULL;
+        if (number(&p, 0, views - 1, &view) < 0 || seen[view]) return NULL;
         struct edit_split *s = leaf(view);
         if (!s) return NULL;
         seen[view] = 1;
@@ -175,7 +167,7 @@ static struct edit_split *decode_split(const char **text, int views, unsigned ch
     if ((*p != 'V' && *p != 'H') || p[1] != '(') return NULL;
     p += 2;
     int ratio;
-    if (number(&p, &ratio) < 0 || ratio < 1 || ratio >= 10000 || *p++ != ',') return NULL;
+    if (number(&p, 1, 9999, &ratio) < 0 || *p++ != ',') return NULL;
     struct edit_split *s = leaf(-1);
     if (!s) return NULL;
     s->vertical = vertical;

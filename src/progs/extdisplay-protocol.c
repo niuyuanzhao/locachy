@@ -7,6 +7,7 @@
 #include "base.h"
 #include "file-io.h"
 #include "json-helpers.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,14 +22,24 @@ int extdisplay_dimensions(uint32_t w, uint32_t h, size_t *bytes)
     return 0;
 }
 
+size_t extdisplay_annex_b_next(const unsigned char *s, size_t n, size_t *end)
+{
+    for (size_t i = *end + 2; i < n; i++) {
+        if (s[i] != 1 || s[i - 1] || s[i - 2]) continue;
+        *end = i + 1;
+        return i - (i >= 3 && !s[i - 3] ? 3 : 2);
+    }
+    *end = n;
+    return n;
+}
+
 int extdisplay_annex_b(const unsigned char *s, size_t n)
 {
     if (!s || n < 5 || n > EXTDISPLAY_WIRE_MAX || memcmp(s, "\0\0\0\1", 4) != 0) return -1;
-    /* Emulation prevention leaves 00 00 01 only in start codes: each must
-     * be the long form. */
-    for (size_t i = 4; i + 2 < n; i++) {
-        if (s[i] == 0 && s[i + 1] == 0 && s[i + 2] == 1 && s[i - 1] != 0) return -1;
-    }
+    /* Emulation prevention leaves 00 00 01 only in start codes: each must be long. */
+    size_t end = 4;
+    for (size_t start; (start = extdisplay_annex_b_next(s, n, &end)) < n;)
+        if (end - start != 4) return -1;
     return 0;
 }
 
@@ -41,20 +52,25 @@ void extdisplay_parser_clear(struct extdisplay_parser *p)
 int extdisplay_parser_feed(struct extdisplay_parser *p, const void *buffer, size_t n, extdisplay_frame_fn receive, void *opaque)
 {
     const unsigned char *s = buffer;
+    size_t max = p->limit && p->limit < EXTDISPLAY_WIRE_MAX ? p->limit : EXTDISPLAY_WIRE_MAX;
     if (p->failed || (!buffer && n) || !receive) return -1;
     while (n) {
         struct base_be_framer *f = &p->frame;
-        size_t take = base_be_frame_want(f);
-        if (take > n) take = n;
-        memcpy(f->size ? p->payload + (f->used - sizeof p->header) : p->header + f->used, s, take);
-        int header = !f->size;
-        int done = base_be_frame_take(f, p->header, take, 1, EXTDISPLAY_WIRE_MAX);
+        size_t want = base_be_frame_want(f), take = want < n ? want : n;
+        /* Only a payload split across feeds needs owned storage. */
+        const unsigned char *payload = s;
+        if (!f->size) memcpy(p->header + f->used, s, take);
+        else if (p->payload || take < want) {
+            if (!p->payload && !(p->payload = malloc(f->size - sizeof p->header))) goto fail;
+            memcpy(p->payload + (f->used - sizeof p->header), s, take);
+            payload = p->payload;
+        }
+        int done = base_be_frame_take(f, p->header, take, 1, max);
         if (done < 0) goto fail;
         s += take;
         n -= take;
-        if (header && f->size && !(p->payload = malloc(f->size - sizeof p->header))) goto fail;
         if (done) {
-            int r = receive(opaque, p->payload, f->size - sizeof p->header);
+            int r = receive(opaque, payload, f->size - sizeof p->header);
             free(p->payload);
             p->payload = NULL;
             *f = (struct base_be_framer){0};
@@ -68,6 +84,27 @@ fail:
     p->payload = NULL;
     p->failed = 1;
     return -1;
+}
+
+ssize_t extdisplay_frame_printf(void *out, size_t size, const char *format, ...)
+{
+    unsigned char *frame = out;
+    va_list ap;
+    if (size <= sizeof(uint32_t)) return -1;
+    va_start(ap, format);
+    int n = vsnprintf((char *)frame + sizeof(uint32_t), size - sizeof(uint32_t), format, ap);
+    va_end(ap);
+    if (n <= 0 || (size_t)n >= size - sizeof(uint32_t) || (size_t)n > EXTDISPLAY_WIRE_MAX) return -1;
+    const uint32_t header = htonl((uint32_t)n);
+    memcpy(frame, &header, sizeof header);
+    return (ssize_t)(sizeof header + (size_t)n);
+}
+
+int extdisplay_tx_push(struct base_tx_queue *q, const void *data, size_t len, size_t max, unsigned tag)
+{
+    if (!len || len > max || len > EXTDISPLAY_WIRE_MAX) { errno = EMSGSIZE; return -1; }
+    const uint32_t header = htonl((uint32_t)len);
+    return base_tx_push(q, &header, sizeof header, data, len, tag);
 }
 
 int extdisplay_parser_eof(const struct extdisplay_parser *p)
@@ -110,10 +147,15 @@ int extdisplay_input_caps(struct json_object *o, uint32_t *caps_out)
     return 0;
 }
 
+struct json_object *extdisplay_json_control(const void *data, size_t n)
+{
+    const char *s = data;
+    return s && n && n <= EXTDISPLAY_CONTROL_MAX && s[0] == '{' && !memchr(s, 0, n) ? jobj_parse_strict(s, n, 16, 1) : NULL;
+}
+
 int extdisplay_hello_input_caps(const char *s, size_t n, uint32_t *caps)
 {
-    if (!s || !n || n > EXTDISPLAY_CONTROL_MAX || s[0] != '{' || memchr(s, 0, n)) return -1;
-    struct json_object *o = jobj_parse_strict(s, n, 16, 1);
+    struct json_object *o = extdisplay_json_control(s, n);
     if (!o) return -1;
     const char *type = jobj_str_strict(o, "type");
     int r = type && strcmp(type, "hello") == 0 ? extdisplay_input_caps(o, caps) : -1;
@@ -161,7 +203,6 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
     if (!o) return -1;
     int r = -1;
     const char *name = jobj_str_strict(o, "type");
-    struct json_object *v;
     if (!name) goto done;
     static const char *const names[] = {
         [EXTDISPLAY_MSG_WELCOME] = "welcome", [EXTDISPLAY_MSG_CONFIG] = "streamConfig",
@@ -176,7 +217,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         if (names[i] && !strcmp(name, names[i])) { type = (enum extdisplay_message)i; break; }
     switch (type) {
     case EXTDISPLAY_MSG_WELCOME: {
-        v = jobj_get(o, "extended");
+        struct json_object *v = jobj_get(o, "extended");
         if (jobj_int_range(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, NULL) < 0 ||
             !json_object_is_type(v, json_type_boolean) || !json_object_get_boolean(v) ||
             extdisplay_input_caps(o, &out->input_caps) < 0) goto done;
@@ -204,8 +245,8 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         /* Two keys: the type and one absolute boolean. */
         const char *field = type == EXTDISPLAY_MSG_SCREEN_STATE ? "on" :
                             type == EXTDISPLAY_MSG_POINTER_LOCK ? "locked" : "caps";
-        if (!json_object_is_type(v = jobj_get(o, field), json_type_boolean) ||
-            json_object_object_length(o) != 2) goto done;
+        struct json_object *v = jobj_get(o, field);
+        if (!json_object_is_type(v, json_type_boolean) || json_object_object_length(o) != 2) goto done;
         *(type == EXTDISPLAY_MSG_SCREEN_STATE ? &out->screen_on :
           type == EXTDISPLAY_MSG_POINTER_LOCK ? &out->pointer_locked : &out->caps_lock) = json_object_get_boolean(v);
         break;
@@ -248,7 +289,7 @@ uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_m
     return out;
 }
 
-size_t extdisplay_label(const char *text, char *out, size_t size)
+static size_t extdisplay_label(const char *text, char *out, size_t size)
 {
     size_t used = 0;
     if (!out || !size) return 0;
@@ -268,6 +309,18 @@ size_t extdisplay_host_name(char *out, size_t size)
     if (!host[0] || !strcmp(host, "(none)") || !strcmp(host, "localhost"))
         base_read_attr("/etc", NULL, "hostname", host, sizeof host);
     return extdisplay_label(host, out, size);
+}
+
+int extdisplay_input_names(char *out, size_t size, uint32_t caps)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof inputs / sizeof *inputs; i++) {
+        if (inputs[i].bit && !(caps & inputs[i].bit)) continue;
+        int n = format_json(out + used, size - used, "%s\"%s\"", used ? "," : "", inputs[i].name);
+        if (n < 0) return -1;
+        used += (size_t)n;
+    }
+    return (int)used;
 }
 
 int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double scale, uint32_t fps,
@@ -295,13 +348,7 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         vpos += (size_t)added;
     }
     if (!vpos) return -1;
-    size_t ipos = 0;
-    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
-        if (inputs[i].bit && !(input_caps & inputs[i].bit)) continue;
-        int n = format_json(input + ipos, sizeof input - ipos, "%s\"%s\"", ipos ? "," : "", inputs[i].name);
-        if (n < 0) return -1;
-        ipos += (size_t)n;
-    }
+    if (extdisplay_input_names(input, sizeof input, input_caps) < 0) return -1;
     return format_json(s, size,
         "{\"type\":\"hello\",\"pv\":3,\"locachy\":%d,\"device\":\"LOCachy\",\"extendedOnly\":true,\"frameAck\":true%s,"
         "\"pixelsWide\":%u,\"pixelsHigh\":%u,\"scale\":%.3f,"
@@ -312,108 +359,6 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         vcaps, input);
 }
 
-int extdisplay_key_json(char *s, size_t size, uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
-                 uint32_t locks, int state)
-{
-    if (!device || code > 767 || state < 0 || state > 2 || mods > 127 || locks > 3) return -1;
-    return format_json(s, size,
-        "{\"type\":\"key\",\"device\":%u,\"code\":%u,\"keysym\":%u,\"modifiers\":%u,\"locks\":%u,"
-        "\"state\":%d,\"mapping\":\"logical\"}", device, code, sym, mods, locks, state);
-}
-
-int extdisplay_button_json(char *s, size_t size, uint32_t button, int pressed, double x, double y)
-{
-    if (button < 272 || button > 279 || (pressed != 0 && pressed != 1) || !within(x, 0, 1) || !within(y, 0, 1)) return -1;
-    return format_json(s, size, "{\"type\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f}",
-                         button, pressed, x, y);
-}
-
-int extdisplay_pointer_input_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                                  double x, double y, int delta, double dx, double dy)
-{
-    if (!within(x, 0, 1) || !within(y, 0, 1) ||
-        (delta && (!within(dx, -16384, 16384) || !within(dy, -16384, 16384)))) return -1;
-    if (op) *op = EXTDISPLAY_IPC_INPUT_MOTION;
-    return delta ? format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy)
-                 : format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
-}
-
-int extdisplay_scroll_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                           double dx, double dy, int phase, int source, int edge)
-{
-    _Static_assert((int)EXTDISPLAY_EDGE_NONE == (int)POINTER_EDGE_NONE &&
-                   (int)EXTDISPLAY_EDGE_BOTTOM == (int)POINTER_EDGE_BOTTOM,
-                   "scroll edge enum must match base.h");
-    static const char *const edges[] = {
-        [EXTDISPLAY_EDGE_LEFT] = "left", [EXTDISPLAY_EDGE_RIGHT] = "right",
-        [EXTDISPLAY_EDGE_TOP] = "top", [EXTDISPLAY_EDGE_BOTTOM] = "bottom",
-    };
-    if (!within(dx, -100000, 100000) || !within(dy, -100000, 100000) ||
-        phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL ||
-        source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH ||
-        edge < EXTDISPLAY_EDGE_NONE || edge > EXTDISPLAY_EDGE_BOTTOM) return -1;
-    if (edge != EXTDISPLAY_EDGE_NONE &&
-        (phase != EXTDISPLAY_PHASE_BEGIN || source != EXTDISPLAY_SOURCE_FINGER || dx != 0 || dy != 0)) return -1;
-    if (op) *op = phase == EXTDISPLAY_PHASE_UPDATE ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
-    double x = dx == 0 ? 0.0 : dx, y = dy == 0 ? 0.0 : dy;
-    return edge == EXTDISPLAY_EDGE_NONE
-        ? format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d}",
-                      x, y, phase, source)
-        : format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d,\"edge\":\"%s\"}",
-                      x, y, phase, source, edges[edge]);
-}
-
-/* ---- tablet tools and multi-touch (peer capabilities "tablet" and "touch") ---- */
-
-int extdisplay_tablet_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                           const struct pointer_raw_event *event, double x, double y)
-{
-    static const char *const tools[] = {
-        [POINTER_TOOL_OTHER] = "other", [POINTER_TOOL_PEN] = "pen", [POINTER_TOOL_ERASER] = "eraser",
-        [POINTER_TOOL_BRUSH] = "brush", [POINTER_TOOL_PENCIL] = "pencil", [POINTER_TOOL_AIRBRUSH] = "airbrush",
-        [POINTER_TOOL_LENS] = "lens", [POINTER_TOOL_MOUSE] = "mouse",
-    };
-    if (!within(x, 0, 1) || !within(y, 0, 1)) return -1;
-    if (x == 0) x = 0.0;
-    if (y == 0) y = 0.0;
-    uint32_t buttons = event->buttons, button = event->button;
-    double pressure = event->pressure == 0 ? 0.0 : event->pressure;
-    int n;
-    switch (event->kind) {
-    case POINTER_RAW_TABLET_PROXIMITY:
-        if ((unsigned)event->tool >= sizeof tools / sizeof *tools || !tools[event->tool]) return -1;
-        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
-                        "\"x\":%.6f,\"y\":%.6f}", event->proximity_in ? "true" : "false", tools[event->tool],
-                        (unsigned long long)(event->serial ? event->serial : event->tool_id), event->caps, x, y);
-        break;
-    case POINTER_RAW_TABLET_AXIS: {
-        double tx = event->tilt_x, ty = event->tilt_y, d = event->distance, r = event->rotation;
-        if (!within(pressure, 0, 1) || !within(d, 0, 1) || !within(tx, -90, 90) ||
-            !within(ty, -90, 90) || !within(r, -360, 360) || buttons > 0xffu) return -1;
-        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
-                        "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
-                        x, y, pressure, tx == 0 ? 0.0 : tx, ty == 0 ? 0.0 : ty,
-                        d == 0 ? 0.0 : d, r == 0 ? 0.0 : r, buttons);
-        break;
-    }
-    case POINTER_RAW_TABLET_TIP:
-        if ((unsigned)event->tip_down > 1 || !within(pressure, 0, 1) || buttons > 0xffu) return -1;
-        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":%s,"
-                        "\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
-                        event->tip_down ? "true" : "false", x, y, pressure, buttons);
-        break;
-    case POINTER_RAW_TABLET_BUTTON:
-        if (button < 0x100 || button > 0x2ff || (unsigned)event->button_state > 1 || buttons > 0xffu) return -1;
-        n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,"
-                        "\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}", button, event->button_state, x, y, buttons);
-        break;
-    default:
-        return -1;
-    }
-    if (n >= 0 && op) *op = event->kind == POINTER_RAW_TABLET_AXIS ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
-    return n;
-}
-
 int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enum extdisplay_touch_state state,
                                double x, double y, double xmm, double ymm)
 {
@@ -422,80 +367,166 @@ int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enu
     return 0;
 }
 
-int extdisplay_touch_input_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                                const struct extdisplay_touch_point *points, size_t count)
-{
-    static const char *const state_names[] = { "down", "move", "up", "cancel" };
-    if (!points || !count || count > EXTDISPLAY_TOUCH_POINTS_MAX || !size) return -1;
-    int n = format_json(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
-    if (n < 0) return -1;
-    size_t used = (size_t)n;
-    int all_move = 1;
-    for (size_t i = 0; i < count; i++) {
-        const struct extdisplay_touch_point *p = &points[i];
-        if (p->id < 0 || p->id >= (int32_t)EXTDISPLAY_TOUCH_POINTS_MAX || (unsigned)p->state > EXTDISPLAY_TOUCH_CANCEL ||
-            !within(p->x, 0, 1) || !within(p->y, 0, 1) || !within(p->xmm, -10000, 10000) || !within(p->ymm, -10000, 10000)) return -1;
-        all_move &= p->state == EXTDISPLAY_TOUCH_MOVE;
-        n = format_json(s + used, size - used,
-            "%s{\"id\":%d,\"state\":\"%s\",\"x\":%.6f,\"y\":%.6f,\"xmm\":%.1f,\"ymm\":%.1f}",
-            i ? "," : "", (int)p->id, state_names[p->state], (p->x == 0 ? 0.0 : p->x), (p->y == 0 ? 0.0 : p->y),
-            (p->xmm == 0 ? 0.0 : p->xmm), (p->ymm == 0 ? 0.0 : p->ymm));
-        if (n < 0) return -1;
-        used += (size_t)n;
-    }
-    n = format_json(s + used, size - used, "]}");
-    if (n < 0) return -1;
-    if (op) *op = all_move ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
-    return (int)(used + (size_t)n);
-}
-
-int extdisplay_gesture_json(char *s, size_t size, enum extdisplay_ipc_op *op,
-                            const struct pointer_raw_event *e)
+int extdisplay_input_json(char *s, size_t size, enum extdisplay_ipc_op *op, const struct extdisplay_input_event *e)
 {
     if (!s || !size || !e) return -1;
-    int f = e->gesture_fingers, p = e->gesture_phase, n = -1;
-    double dx = e->dx == 0 ? 0.0 : e->dx, dy = e->dy == 0 ? 0.0 : e->dy;
-    double angle = e->angle == 0 ? 0.0 : e->angle, scale = e->scale;
+    int n, motion = 0;
     switch (e->kind) {
-    case POINTER_RAW_GESTURE_PINCH:
-        if (f < 2 || f > 5 || p < EXTDISPLAY_PHASE_BEGIN || p > EXTDISPLAY_PHASE_CANCEL ||
-            !within(scale, 0.01, 100.0) || !within(angle, -360.0, 360.0) ||
-            !within(dx, -16384.0, 16384.0) || !within(dy, -16384.0, 16384.0)) return -1;
-        if (p == EXTDISPLAY_PHASE_BEGIN && !(scale >= 0.999999 && scale <= 1.000001)) return -1;
-        if (p != EXTDISPLAY_PHASE_UPDATE && (angle != 0.0 || dx != 0.0 || dy != 0.0)) return -1;
+    case EXTDISPLAY_INPUT_EVENT_KEY: {
+        uint32_t device = e->key.device, code = e->key.code, sym = e->key.sym, mods = e->key.mods, locks = e->key.locks;
+        int state = e->key.state;
+        if (!device || code > 767 || state < 0 || state > 2 || mods > 127 || locks > 3) return -1;
         n = format_json(s, size,
-            "{\"type\":\"gesture\",\"kind\":\"pinch\",\"fingers\":%d,\"phase\":%d,"
-            "\"scale\":%.4f,\"angle\":%.3f,\"dx\":%.4f,\"dy\":%.4f}",
-            f, p, scale, angle, dx, dy);
+            "{\"type\":\"key\",\"device\":%u,\"code\":%u,\"keysym\":%u,\"modifiers\":%u,\"locks\":%u,"
+            "\"state\":%d,\"mapping\":\"logical\"}", device, code, sym, mods, locks, state);
         break;
-    case POINTER_RAW_GESTURE_SWIPE:
-        if (f < 3 || f > 5 || p < EXTDISPLAY_PHASE_BEGIN || p > EXTDISPLAY_PHASE_CANCEL ||
-            !within(dx, -16384.0, 16384.0) || !within(dy, -16384.0, 16384.0)) return -1;
-        if (p != EXTDISPLAY_PHASE_UPDATE && (dx != 0.0 || dy != 0.0)) return -1;
-        n = format_json(s, size,
-            "{\"type\":\"gesture\",\"kind\":\"swipe\",\"fingers\":%d,\"phase\":%d,\"dx\":%.4f,\"dy\":%.4f}",
-            f, p, dx, dy);
-        break;
-    case POINTER_RAW_GESTURE_HOLD:
-        if (f < 1 || f > 5 || (p != EXTDISPLAY_PHASE_BEGIN && p != EXTDISPLAY_PHASE_END && p != EXTDISPLAY_PHASE_CANCEL))
-            return -1;
-        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"hold\",\"fingers\":%d,\"phase\":%d}", f, p);
-        break;
-    case POINTER_RAW_GESTURE_TAP:
-        if (f < 2 || f > 5 || e->gesture_count < 1 || e->gesture_count > 3) return -1;
-        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"tap\",\"fingers\":%d,\"count\":%d}",
-                        f, e->gesture_count);
-        break;
-    case POINTER_RAW_GESTURE_PRESS:
-        if (f < 3 || f > 5 || (e->gesture_count != 0 && e->gesture_count != 1)) return -1;
-        n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"press\",\"fingers\":%d,\"state\":%d}",
-                        f, e->gesture_count);
-        break;
-    default:
-        return -1;
     }
-    if (n >= 0 && op)
-        *op = ((e->kind == POINTER_RAW_GESTURE_PINCH || e->kind == POINTER_RAW_GESTURE_SWIPE) &&
-               p == EXTDISPLAY_PHASE_UPDATE) ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
+    case EXTDISPLAY_INPUT_EVENT_BUTTON: case EXTDISPLAY_INPUT_EVENT_POINTER: {
+        motion = e->kind == EXTDISPLAY_INPUT_EVENT_POINTER;
+        double x = motion ? e->pointer.x : e->button.x, y = motion ? e->pointer.y : e->button.y;
+        if (!within(x, 0, 1) || !within(y, 0, 1)) return -1;
+        if (!motion) {
+            if (e->button.code < 272 || e->button.code > 279 || (unsigned)e->button.pressed > 1) return -1;
+            n = format_json(s, size, "{\"type\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f}",
+                            e->button.code, e->button.pressed, x, y);
+        } else if (e->pointer.delta) {
+            double dx = e->pointer.dx, dy = e->pointer.dy;
+            if (!within(dx, -16384, 16384) || !within(dy, -16384, 16384)) return -1;
+            n = format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f,\"dx\":%.4f,\"dy\":%.4f}", x, y, dx, dy);
+        } else n = format_json(s, size, "{\"type\":\"pointer\",\"x\":%.6f,\"y\":%.6f}", x, y);
+        break;
+    }
+    case EXTDISPLAY_INPUT_EVENT_SCROLL: {
+        double dx = e->scroll.dx, dy = e->scroll.dy;
+        int phase = e->scroll.phase, source = e->scroll.source, edge = e->scroll.edge;
+        _Static_assert((int)EXTDISPLAY_EDGE_NONE == (int)POINTER_EDGE_NONE &&
+                       (int)EXTDISPLAY_EDGE_BOTTOM == (int)POINTER_EDGE_BOTTOM,
+                       "scroll edge enum must match base.h");
+        static const char *const edge_fields[] = {
+            [EXTDISPLAY_EDGE_NONE] = "", [EXTDISPLAY_EDGE_LEFT] = ",\"edge\":\"left\"", [EXTDISPLAY_EDGE_RIGHT] = ",\"edge\":\"right\"",
+            [EXTDISPLAY_EDGE_TOP] = ",\"edge\":\"top\"", [EXTDISPLAY_EDGE_BOTTOM] = ",\"edge\":\"bottom\"",
+        };
+        if (!within(dx, -100000, 100000) || !within(dy, -100000, 100000) ||
+            phase < EXTDISPLAY_PHASE_NONE || phase > EXTDISPLAY_PHASE_CANCEL ||
+            source < EXTDISPLAY_SOURCE_NONE || source > EXTDISPLAY_SOURCE_TOUCH ||
+            edge < EXTDISPLAY_EDGE_NONE || edge > EXTDISPLAY_EDGE_BOTTOM) return -1;
+        if (edge != EXTDISPLAY_EDGE_NONE && (phase != EXTDISPLAY_PHASE_BEGIN || source != EXTDISPLAY_SOURCE_FINGER || dx || dy)) return -1;
+        motion = phase == EXTDISPLAY_PHASE_UPDATE;
+        n = format_json(s, size, "{\"type\":\"scroll\",\"dx\":%.4f,\"dy\":%.4f,\"phase\":%d,\"source\":%d%s}",
+                           dx == 0 ? 0.0 : dx, dy == 0 ? 0.0 : dy, phase, source, edge_fields[edge]);
+        break;
+    }
+    case EXTDISPLAY_INPUT_EVENT_TABLET: {
+        const struct pointer_raw_event *event = e->tablet.event;
+        double x = e->tablet.x, y = e->tablet.y;
+        static const char *const tools[] = {
+            [POINTER_TOOL_OTHER] = "other", [POINTER_TOOL_PEN] = "pen", [POINTER_TOOL_ERASER] = "eraser",
+            [POINTER_TOOL_BRUSH] = "brush", [POINTER_TOOL_PENCIL] = "pencil", [POINTER_TOOL_AIRBRUSH] = "airbrush",
+            [POINTER_TOOL_LENS] = "lens", [POINTER_TOOL_MOUSE] = "mouse",
+        };
+        if (!event || !within(x, 0, 1) || !within(y, 0, 1)) return -1;
+        if (x == 0) x = 0.0;
+        if (y == 0) y = 0.0;
+        uint32_t buttons = event->buttons, button = event->button;
+        double pressure = event->pressure == 0 ? 0.0 : event->pressure;
+        switch (event->kind) {
+        case POINTER_RAW_TABLET_PROXIMITY:
+            if ((unsigned)event->tool >= sizeof tools / sizeof *tools || !tools[event->tool]) return -1;
+            n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"proximity\",\"in\":%s,\"tool\":\"%s\",\"id\":%llu,\"caps\":%u,"
+                            "\"x\":%.6f,\"y\":%.6f}", event->proximity_in ? "true" : "false", tools[event->tool],
+                            (unsigned long long)(event->serial ? event->serial : event->tool_id), event->caps, x, y);
+            break;
+        case POINTER_RAW_TABLET_AXIS: {
+            double tx = event->tilt_x, ty = event->tilt_y, d = event->distance, r = event->rotation;
+            if (!within(pressure, 0, 1) || !within(d, 0, 1) || !within(tx, -90, 90) ||
+                !within(ty, -90, 90) || !within(r, -360, 360) || buttons > 0xffu) return -1;
+            n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"axis\",\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,"
+                            "\"tiltX\":%.1f,\"tiltY\":%.1f,\"distance\":%.4f,\"rotation\":%.1f,\"buttons\":%u}",
+                            x, y, pressure, tx == 0 ? 0.0 : tx, ty == 0 ? 0.0 : ty,
+                            d == 0 ? 0.0 : d, r == 0 ? 0.0 : r, buttons);
+            break;
+        }
+        case POINTER_RAW_TABLET_TIP:
+            if ((unsigned)event->tip_down > 1 || !within(pressure, 0, 1) || buttons > 0xffu) return -1;
+            n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"tip\",\"down\":%s,"
+                            "\"x\":%.6f,\"y\":%.6f,\"pressure\":%.4f,\"buttons\":%u}",
+                            event->tip_down ? "true" : "false", x, y, pressure, buttons);
+            break;
+        case POINTER_RAW_TABLET_BUTTON:
+            if (button < 0x100 || button > 0x2ff || (unsigned)event->button_state > 1 || buttons > 0xffu) return -1;
+            n = format_json(s, size, "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,"
+                            "\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}", button, event->button_state, x, y, buttons);
+            break;
+        default:
+            return -1;
+        }
+        motion = event->kind == POINTER_RAW_TABLET_AXIS;
+        break;
+    }
+    case EXTDISPLAY_INPUT_EVENT_TOUCH: {
+        const struct extdisplay_touch_point *points = e->touch.points;
+        size_t count = e->touch.count;
+        static const char *const state_names[] = { "down", "move", "up", "cancel" };
+        if (!points || !count || count > EXTDISPLAY_TOUCH_POINTS_MAX) return -1;
+        n = format_json(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
+        if (n < 0) return -1;
+        size_t used = (size_t)n;
+        int all_move = 1;
+        for (size_t i = 0; i < count; i++) {
+            const struct extdisplay_touch_point *p = &points[i];
+            if (p->id < 0 || p->id >= (int32_t)EXTDISPLAY_TOUCH_POINTS_MAX || (unsigned)p->state > EXTDISPLAY_TOUCH_CANCEL ||
+                !within(p->x, 0, 1) || !within(p->y, 0, 1) || !within(p->xmm, -10000, 10000) || !within(p->ymm, -10000, 10000)) return -1;
+            all_move &= p->state == EXTDISPLAY_TOUCH_MOVE;
+            n = format_json(s + used, size - used,
+                "%s{\"id\":%d,\"state\":\"%s\",\"x\":%.6f,\"y\":%.6f,\"xmm\":%.1f,\"ymm\":%.1f}",
+                i ? "," : "", (int)p->id, state_names[p->state], (p->x == 0 ? 0.0 : p->x), (p->y == 0 ? 0.0 : p->y),
+                (p->xmm == 0 ? 0.0 : p->xmm), (p->ymm == 0 ? 0.0 : p->ymm));
+            if (n < 0) return -1;
+            used += (size_t)n;
+        }
+        n = format_json(s + used, size - used, "]}");
+        if (n < 0) return -1;
+        motion = all_move;
+        n += (int)used;
+        break;
+    }
+    case EXTDISPLAY_INPUT_EVENT_GESTURE: {
+        const struct pointer_raw_event *gesture = e->gesture;
+        if (!gesture) return -1;
+        int f = gesture->gesture_fingers, p = gesture->gesture_phase;
+        double dx = gesture->dx == 0 ? 0.0 : gesture->dx, dy = gesture->dy == 0 ? 0.0 : gesture->dy;
+        double angle = gesture->angle == 0 ? 0.0 : gesture->angle, scale = gesture->scale;
+        int pinch = gesture->kind == POINTER_RAW_GESTURE_PINCH;
+        int moving = pinch || gesture->kind == POINTER_RAW_GESTURE_SWIPE;
+        if (f > 5 || (moving && (f < (pinch ? 2 : 3) || p < EXTDISPLAY_PHASE_BEGIN || p > EXTDISPLAY_PHASE_CANCEL ||
+                                !within(dx, -16384, 16384) || !within(dy, -16384, 16384) ||
+                                (p != EXTDISPLAY_PHASE_UPDATE && (dx || dy))))) return -1;
+        if (moving) {
+            if (pinch) {
+                if (!within(scale, 0.01, 100.0) || !within(angle, -360.0, 360.0) ||
+                    (p == EXTDISPLAY_PHASE_BEGIN && !within(scale, 0.999999, 1.000001)) ||
+                    (p != EXTDISPLAY_PHASE_UPDATE && angle)) return -1;
+                n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"pinch\",\"fingers\":%d,\"phase\":%d,"
+                               "\"scale\":%.4f,\"angle\":%.3f,\"dx\":%.4f,\"dy\":%.4f}", f, p, scale, angle, dx, dy);
+            } else n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"swipe\",\"fingers\":%d,\"phase\":%d,"
+                                   "\"dx\":%.4f,\"dy\":%.4f}", f, p, dx, dy);
+        } else {
+            static const struct { const char *kind, *field; int fingers, min, max; } steps[] = {
+                { "hold", "phase", 1, EXTDISPLAY_PHASE_BEGIN, EXTDISPLAY_PHASE_CANCEL },
+                { "tap", "count", 2, 1, 3 }, { "press", "state", 3, 0, 1 },
+            };
+            unsigned k = (unsigned)gesture->kind - POINTER_RAW_GESTURE_HOLD;
+            int value = k ? gesture->gesture_count : p;
+            if (k >= sizeof steps / sizeof *steps || f < steps[k].fingers || value < steps[k].min ||
+                value > steps[k].max || (!k && p == EXTDISPLAY_PHASE_UPDATE)) return -1;
+            n = format_json(s, size, "{\"type\":\"gesture\",\"kind\":\"%s\",\"fingers\":%d,\"%s\":%d}",
+                            steps[k].kind, f, steps[k].field, value);
+        }
+        motion = moving && p == EXTDISPLAY_PHASE_UPDATE;
+        break;
+    }
+    default: return -1;
+    }
+    if (n >= 0 && op) *op = motion ? EXTDISPLAY_IPC_INPUT_MOTION : EXTDISPLAY_IPC_INPUT;
     return n;
 }

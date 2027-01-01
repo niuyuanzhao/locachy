@@ -919,8 +919,7 @@ class Keyring(unittest.TestCase):
 
         old_umask = os.umask(0o077)
         try:
-            with mock.patch.dict(sys.modules, {
-                "locachy_stack": fake_stack,
+            with mock.patch.multiple(r.locachy_stack, **vars(fake_stack)), mock.patch.dict(sys.modules, {
                 "locachy_install_keys": fake_install_keys,
                 "locachy_transaction": fake_tx,
             }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \
@@ -1005,8 +1004,7 @@ class Keyring(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
 
-        with mock.patch.dict(sys.modules, {
-            "locachy_stack": fake_stack,
+        with mock.patch.multiple(r.locachy_stack, **vars(fake_stack)), mock.patch.dict(sys.modules, {
             "locachy_install_keys": fake_install_keys,
             "locachy_transaction": fake_tx,
         }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \
@@ -1050,8 +1048,7 @@ class Keyring(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout=str(self.gnupg) + "\n", stderr="")
             raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
 
-        with mock.patch.dict(sys.modules, {
-            "locachy_stack": fake_stack,
+        with mock.patch.multiple(r.locachy_stack, **vars(fake_stack)), mock.patch.dict(sys.modules, {
             "locachy_install_keys": fake_install_keys,
             "locachy_transaction": fake_tx,
         }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \

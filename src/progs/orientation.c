@@ -270,9 +270,7 @@ static int discover_accelerometer(struct accel_device *out)
     DIR *d = opendir(ORIENTATION_IIO_DIR);
     if (!d) return 0;
     struct dirent *e;
-    int found = 0;
-    struct accel_device best;
-    memset(&best, 0, sizeof best);
+    struct accel_device best = {0};
 
     static const struct { const char *key; int is_udev, is_label; } loc_src[3] = {
         { "ACCEL_LOCATION", 1, 0 },
@@ -302,15 +300,13 @@ static int discover_accelerometer(struct accel_device *out)
                     e->d_name, loc_src[i].is_udev ? "udev" : "sysfs", loc_src[i].key, buf);
         }
         if (in_base) continue;
-        if (!found || strcmp(e->d_name, best.name) < 0) {
-            memset(&best, 0, sizeof best);
+        if (!best.name[0] || strcmp(e->d_name, best.name) < 0) {
             base_copy_z(best.path, sizeof best.path, path);
             base_copy_z(best.name, sizeof best.name, e->d_name);
-            found = 1;
         }
     }
     closedir(d);
-    if (!found) return 0;
+    if (!best.name[0]) return 0;
 
     setup_mount_matrix(best.path, best.name, best.matrix);
     best.described = read_udev_property(best.path, best.name, NULL, NULL, 0);
@@ -523,28 +519,23 @@ int main(void)
             }
         }
 
-        if (active) {
-            int64_t now = base_monotonic_ms();
-            if (now >= next_sample_ms) {
-                struct accel_vec3 raw;
-                if (read_accel_raw(accel.path, &raw) < 0) {
-                    fprintf(stderr, "orientation: %s: cannot read accelerometer: %s\n",
-                            accel.name, strerror(errno));
-                } else if (orient_filter_step(&filter, accel.matrix, accel.scale, raw, now)) {
-                    int t = filter.settled;
-                    if (t != applied_transform) {
-                        char cur_conn[64];
-                        if (monitor_internal_connected(ORIENTATION_DRM_SYSFS, cur_conn, sizeof cur_conn)) {
-                            if (connector[0] && strcmp(connector, cur_conn) != 0 && applied_transform >= 0)
-                                write_runtime_transform(connector, ORIENT_UNDEFINED);
-                            base_copy_z(connector, sizeof connector, cur_conn);
-                        }
-                        if (connector[0] && write_runtime_transform(connector, t) == 0)
-                            applied_transform = t;
-                    }
+        int64_t now = active ? base_monotonic_ms() : 0;
+        if (active && now >= next_sample_ms) {
+            struct accel_vec3 raw;
+            if (read_accel_raw(accel.path, &raw) < 0) {
+                fprintf(stderr, "orientation: %s: cannot read accelerometer: %s\n",
+                        accel.name, strerror(errno));
+            } else if (orient_filter_step(&filter, accel.matrix, accel.scale, raw, now) && filter.settled != applied_transform) {
+                char cur_conn[64];
+                if (monitor_internal_connected(ORIENTATION_DRM_SYSFS, cur_conn, sizeof cur_conn)) {
+                    if (connector[0] && strcmp(connector, cur_conn) != 0 && applied_transform >= 0)
+                        write_runtime_transform(connector, ORIENT_UNDEFINED);
+                    base_copy_z(connector, sizeof connector, cur_conn);
                 }
-                next_sample_ms = now + ORIENTATION_SAMPLE_MS;
+                if (connector[0] && write_runtime_transform(connector, filter.settled) == 0)
+                    applied_transform = filter.settled;
             }
+            next_sample_ms = now + ORIENTATION_SAMPLE_MS;
         }
 
         int timeout_ms = -1;

@@ -49,7 +49,6 @@ struct xscale_output {
 	struct wl_listener wl_output_res_destroy;
 	struct wl_listener wlr_output_destroy;
 	struct wlr_box last_box;
-	bool has_last_box;
 	bool dirty;
 };
 
@@ -68,34 +67,33 @@ static struct wlr_xdg_output_manager_v1 *stock_xdg_output_mgr;
 static struct wl_global *xdg_output_global;
 static struct wl_list xdg_outputs;
 static struct wl_list scaled_surfaces;
-static bool initialized;
 
-static double xscale = 1.0;
-static int origin_x;
-static int origin_y;
-static int root_w;
-static int root_h;
+static struct xscale_layout {
+	double scale;
+	int x, y, width, height;
+} xlayout = { .scale = 1.0 };
 
-/* X11 DPI / XSettings publisher state on Xwayland's display. */
-static xcb_connection_t *xconn;
-static struct wl_event_source *xconn_source;
-static xcb_window_t xsettings_win;
-static xcb_atom_t atom_resource_manager;
-static xcb_atom_t atom_xsettings_s0;
-static xcb_atom_t atom_xsettings_settings;
-static xcb_atom_t atom_manager;
-static uint32_t xsettings_serial;
-static bool xsettings_owned;
-static bool xft_dpi_written;
+static struct xscale_x11 {
+	/* X11 DPI / XSettings publisher state on Xwayland's display. */
+	xcb_connection_t *conn;
+	struct wl_event_source *source;
+	xcb_window_t xsettings_win;
+	xcb_atom_t atom_resource_manager;
+	xcb_atom_t atom_xsettings_s0;
+	xcb_atom_t atom_xsettings_settings;
+	uint32_t xsettings_serial;
+	bool xsettings_owned;
+	bool xft_dpi_written;
+} x11;
 
-/* Scaled cursor adapter for Xwayland's SHM cursor surfaces. */
-static struct wlr_cursor *cursor_cur;
-static struct wlr_surface *cursor_surface;
-static int32_t cursor_hx;
-static int32_t cursor_hy;
-static struct wl_listener cursor_commit;
-static struct wl_listener cursor_destroy;
-static struct wl_event_source *cursor_frame_idle;
+static struct xscale_cursor {
+	/* Scaled cursor adapter for Xwayland's SHM cursor surfaces. */
+	struct wlr_cursor *cursor;
+	struct wlr_surface *surface;
+	int32_t hx, hy;
+	struct wl_listener commit, destroy;
+	struct wl_event_source *frame_idle;
+} xcursor;
 
 static struct wl_client *
 xwayland_client(void)
@@ -114,13 +112,13 @@ is_active_at(double scale)
 double
 locachy_xscale_factor(void)
 {
-	return xscale;
+	return xlayout.scale;
 }
 
 bool
 locachy_xscale_active(void)
 {
-	return is_active_at(xscale);
+	return is_active_at(xlayout.scale);
 }
 
 bool
@@ -136,47 +134,25 @@ locachy_xscale_is_xwayland_surface(const struct wlr_surface *surface)
 /* ---- Coordinate conversions ---- */
 
 static int
-size_to_logical_at(int x_size, double scale)
+scale_size(int size, double scale, bool to_x)
 {
-	if (x_size <= 0) {
+	if (size <= 0) {
 		return 0;
 	}
 	if (!is_active_at(scale)) {
-		return x_size;
+		return size;
 	}
-	int v = (int)lround((double)x_size / scale);
-	return v < 1 ? 1 : v;
+	return MAX(1, (int)lround(to_x ? (double)size * scale : (double)size / scale));
 }
 
 static int
-size_to_x_at(int l_size, double scale)
-{
-	if (l_size <= 0) {
-		return 0;
-	}
-	if (!is_active_at(scale)) {
-		return l_size;
-	}
-	int v = (int)lround((double)l_size * scale);
-	return v < 1 ? 1 : v;
-}
-
-static int
-pos_to_logical_at(int x, int ox, double scale)
+scale_position(int pos, int origin, double scale, bool to_x)
 {
 	if (!is_active_at(scale)) {
-		return x;
+		return pos;
 	}
-	return (int)lround((double)x / scale) + ox;
-}
-
-static int
-pos_to_x_at(int l, int ox, double scale)
-{
-	if (!is_active_at(scale)) {
-		return l;
-	}
-	return (int)lround((double)(l - ox) * scale);
+	return to_x ? (int)lround((double)(pos - origin) * scale)
+		: (int)lround((double)pos / scale) + origin;
 }
 
 /*
@@ -184,102 +160,70 @@ pos_to_x_at(int l, int ox, double scale)
  * adjacent outputs and maximized/fullscreen windows tile without 1-px seams.
  */
 static struct wlr_box
-rect_to_x_at(struct wlr_box l_box, int ox, int oy, double scale)
+scale_rect(struct wlr_box box, int ox, int oy, double scale, bool to_x)
 {
 	if (!is_active_at(scale)) {
-		return l_box;
+		return box;
 	}
-	int x1 = pos_to_x_at(l_box.x, ox, scale);
-	int y1 = pos_to_x_at(l_box.y, oy, scale);
-	int w = 0;
-	int h = 0;
-	if (l_box.width > 0) {
-		int x2 = pos_to_x_at(l_box.x + l_box.width, ox, scale);
-		w = x2 - x1;
-		if (w < 1) {
-			w = 1;
-		}
+	int x = scale_position(box.x, ox, scale, to_x);
+	int y = scale_position(box.y, oy, scale, to_x);
+	if (!to_x) {
+		return (struct wlr_box){ x, y, scale_size(box.width, scale, false),
+			scale_size(box.height, scale, false) };
 	}
-	if (l_box.height > 0) {
-		int y2 = pos_to_x_at(l_box.y + l_box.height, oy, scale);
-		h = y2 - y1;
-		if (h < 1) {
-			h = 1;
-		}
-	}
-	return (struct wlr_box){ .x = x1, .y = y1, .width = w, .height = h };
-}
-
-static struct wlr_box
-rect_to_logical_at(struct wlr_box x_box, int ox, int oy, double scale)
-{
-	if (!is_active_at(scale)) {
-		return x_box;
-	}
-	return (struct wlr_box){
-		.x = pos_to_logical_at(x_box.x, ox, scale),
-		.y = pos_to_logical_at(x_box.y, oy, scale),
-		.width = size_to_logical_at(x_box.width, scale),
-		.height = size_to_logical_at(x_box.height, scale),
+	return (struct wlr_box){ .x = x, .y = y,
+		.width = box.width > 0 ? MAX(1, scale_position(box.x + box.width, ox, scale, true) - x) : 0,
+		.height = box.height > 0 ? MAX(1, scale_position(box.y + box.height, oy, scale, true) - y) : 0,
 	};
 }
 
 int
 locachy_xscale_size_to_logical(int x_size)
 {
-	return size_to_logical_at(x_size, xscale);
+	return scale_size(x_size, xlayout.scale, false);
 }
 
 int
 locachy_xscale_size_to_x(int l_size)
 {
-	return size_to_x_at(l_size, xscale);
+	return scale_size(l_size, xlayout.scale, true);
 }
 
 int
 locachy_xscale_pos_x_to_logical(int x)
 {
-	return pos_to_logical_at(x, origin_x, xscale);
+	return scale_position(x, xlayout.x, xlayout.scale, false);
 }
 
 int
 locachy_xscale_pos_y_to_logical(int y)
 {
-	return pos_to_logical_at(y, origin_y, xscale);
+	return scale_position(y, xlayout.y, xlayout.scale, false);
 }
 
 struct wlr_box
 locachy_xscale_rect_to_logical(struct wlr_box x_box)
 {
-	return rect_to_logical_at(x_box, origin_x, origin_y, xscale);
+	return scale_rect(x_box, xlayout.x, xlayout.y, xlayout.scale, false);
 }
 
 struct wlr_box
 locachy_xscale_rect_to_x(struct wlr_box l_box)
 {
-	return rect_to_x_at(l_box, origin_x, origin_y, xscale);
+	return scale_rect(l_box, xlayout.x, xlayout.y, xlayout.scale, true);
 }
 
 struct wlr_box
 locachy_xscale_root_box_x(void)
 {
-	if (root_w > 0 && root_h > 0) {
-		return (struct wlr_box){ .x = 0, .y = 0, .width = root_w, .height = root_h };
+	if (xlayout.width > 0 && xlayout.height > 0) {
+		return (struct wlr_box){ .x = 0, .y = 0, .width = xlayout.width, .height = xlayout.height };
 	}
 	struct wlr_box lb = { 0 };
 	if (server.output_layout) {
 		wlr_output_layout_get_box(server.output_layout, NULL, &lb);
 	}
-	return rect_to_x_at(lb, origin_x, origin_y, xscale);
-}
-
-static int
-round_inc(int val, int base, int inc)
-{
-	if (base < 0 || inc <= 0) {
-		return val;
-	}
-	return base + (val - base + inc / 2) / inc * inc;
+	return scale_rect(lb, xlayout.x, xlayout.y, xlayout.scale, true);
 }
 
 void
@@ -287,56 +231,32 @@ locachy_xscale_adjust_size(int *w, int *h, int min_w, int min_h,
 		int base_w, int base_h, int inc_w, int inc_h,
 		int default_min_w, int default_min_h)
 {
-	int xw = size_to_x_at(*w, xscale);
-	int xh = size_to_x_at(*h, xscale);
-
-	if (!min_w) {
-		min_w = base_w;
-	} else if (!base_w) {
-		base_w = min_w;
+	struct {
+		int *logical;
+		int min, base, inc, default_min;
+	} axes[] = {
+		{ w, min_w, base_w, inc_w, default_min_w },
+		{ h, min_h, base_h, inc_h, default_min_h },
+	};
+	int adjusted[ARRAY_SIZE(axes)];
+	for (size_t i = 0; i < ARRAY_SIZE(axes); ++i) {
+		int val = scale_size(*axes[i].logical, xlayout.scale, true);
+		int min = axes[i].min ? axes[i].min : axes[i].base;
+		int base = axes[i].base ? axes[i].base : min;
+		int inc = axes[i].inc;
+		if (base >= 0 && inc > 0) {
+			val = base + (val - base + inc / 2) / inc * inc;
+		}
+		if (min < 1) {
+			min = scale_size(axes[i].default_min, xlayout.scale, true);
+		}
+		adjusted[i] = scale_size(MAX(val, min), xlayout.scale, false);
 	}
-	if (!min_h) {
-		min_h = base_h;
-	} else if (!base_h) {
-		base_h = min_h;
-	}
-
-	xw = round_inc(xw, base_w, inc_w);
-	xh = round_inc(xh, base_h, inc_h);
-
-	if (min_w < 1) {
-		min_w = size_to_x_at(default_min_w, xscale);
-	}
-	if (min_h < 1) {
-		min_h = size_to_x_at(default_min_h, xscale);
-	}
-	if (xw < min_w) {
-		xw = min_w;
-	}
-	if (xh < min_h) {
-		xh = min_h;
-	}
-	*w = size_to_logical_at(xw, xscale);
-	*h = size_to_logical_at(xh, xscale);
+	*w = adjusted[0];
+	*h = adjusted[1];
 }
 
 /* ---- Private zxdg_output_manager_v1 for Xwayland ---- */
-
-static void
-xscale_output_destroy_record(struct xscale_output *xo)
-{
-	wl_list_remove(&xo->link);
-	if (xo->wl_output_res_destroy.link.next) {
-		wl_list_remove(&xo->wl_output_res_destroy.link);
-	}
-	if (xo->wlr_output_destroy.link.next) {
-		wl_list_remove(&xo->wlr_output_destroy.link);
-	}
-	if (xo->resource) {
-		wl_resource_set_user_data(xo->resource, NULL);
-	}
-	free(xo);
-}
 
 static void
 xscale_output_res_destroy(struct wl_resource *resource)
@@ -345,8 +265,11 @@ xscale_output_res_destroy(struct wl_resource *resource)
 	if (!xo) {
 		return;
 	}
-	xo->resource = NULL;
-	xscale_output_destroy_record(xo);
+	wl_resource_set_user_data(resource, NULL);
+	wl_list_remove(&xo->link);
+	wl_list_remove(&xo->wl_output_res_destroy.link);
+	wl_list_remove(&xo->wlr_output_destroy.link);
+	free(xo);
 }
 
 static void
@@ -365,10 +288,9 @@ static void
 xscale_output_wl_output_res_destroy(struct wl_listener *listener, void *data)
 {
 	(void)data;
-	struct xscale_output *xo =
-		wl_container_of(listener, xo, wl_output_res_destroy);
-	wl_list_remove(&xo->wl_output_res_destroy.link);
-	xo->wl_output_res_destroy.link.next = NULL;
+	struct xscale_output *xo = wl_container_of(listener, xo, wl_output_res_destroy);
+	wl_list_remove(&listener->link);
+	wl_list_init(&listener->link);
 	xo->wl_output_resource = NULL;
 }
 
@@ -376,17 +298,15 @@ static void
 xscale_output_wlr_output_destroy(struct wl_listener *listener, void *data)
 {
 	(void)data;
-	struct xscale_output *xo =
-		wl_container_of(listener, xo, wlr_output_destroy);
-	wl_list_remove(&xo->wlr_output_destroy.link);
-	xo->wlr_output_destroy.link.next = NULL;
-	xo->wlr_output = NULL;
+	struct xscale_output *xo = wl_container_of(listener, xo, wlr_output_destroy);
+	/* Leave the protocol object inert until its client destroys it. */
+	xscale_output_res_destroy(xo->resource);
 }
 
 static bool
-xscale_output_compute_box(struct xscale_output *xo, struct wlr_box *out)
+xscale_output_send_box(struct xscale_output *xo, bool force)
 {
-	if (!xo->wlr_output || !server.output_layout) {
+	if (!server.output_layout) {
 		return false;
 	}
 	struct wlr_box lb = { 0 };
@@ -394,16 +314,19 @@ xscale_output_compute_box(struct xscale_output *xo, struct wlr_box *out)
 	if (wlr_box_empty(&lb)) {
 		return false;
 	}
-	*out = rect_to_x_at(lb, origin_x, origin_y, xscale);
+	struct wlr_box xb = locachy_xscale_rect_to_x(lb);
+	if (!force && wlr_box_equal(&xo->last_box, &xb)) {
+		return false;
+	}
+	zxdg_output_v1_send_logical_position(xo->resource, xb.x, xb.y);
+	zxdg_output_v1_send_logical_size(xo->resource, xb.width, xb.height);
+	xo->last_box = xb;
 	return true;
 }
 
 static void
 xscale_output_send_done(struct xscale_output *xo)
 {
-	if (!xo->resource) {
-		return;
-	}
 	uint32_t ver = wl_resource_get_version(xo->resource);
 	/* zxdg_output_v1.done is deprecated since v3; v3 uses wl_output.done. */
 	if (ver >= 3) {
@@ -415,43 +338,6 @@ xscale_output_send_done(struct xscale_output *xo)
 	} else {
 		zxdg_output_v1_send_done(xo->resource);
 	}
-}
-
-static void
-xscale_output_send_all(bool force)
-{
-	struct xscale_output *xo;
-	wl_list_for_each(xo, &xdg_outputs, link) {
-		xo->dirty = false;
-		if (!xo->resource) {
-			continue;
-		}
-		struct wlr_box xb = { 0 };
-		if (!xscale_output_compute_box(xo, &xb)) {
-			continue;
-		}
-		if (!force && xo->has_last_box && wlr_box_equal(&xo->last_box, &xb)) {
-			continue;
-		}
-		zxdg_output_v1_send_logical_position(xo->resource, xb.x, xb.y);
-		zxdg_output_v1_send_logical_size(xo->resource, xb.width, xb.height);
-		xo->last_box = xb;
-		xo->has_last_box = true;
-		xo->dirty = true;
-	}
-	wl_list_for_each(xo, &xdg_outputs, link) {
-		if (xo->dirty) {
-			xscale_output_send_done(xo);
-			xo->dirty = false;
-		}
-	}
-}
-
-static void
-xscale_mgr_destroy_req(struct wl_client *client, struct wl_resource *resource)
-{
-	(void)client;
-	wl_resource_destroy(resource);
 }
 
 static void
@@ -485,14 +371,7 @@ xscale_mgr_get_xdg_output(struct wl_client *client,
 	wl_list_insert(&xdg_outputs, &xo->link);
 	wl_resource_set_user_data(res, xo);
 
-	struct wlr_box xb = { 0 };
-	bool has_box = xscale_output_compute_box(xo, &xb);
-	if (has_box) {
-		zxdg_output_v1_send_logical_position(res, xb.x, xb.y);
-		zxdg_output_v1_send_logical_size(res, xb.width, xb.height);
-		xo->last_box = xb;
-		xo->has_last_box = true;
-	}
+	bool has_box = xscale_output_send_box(xo, true);
 	if (ver >= ZXDG_OUTPUT_V1_NAME_SINCE_VERSION && wlr_output->name) {
 		zxdg_output_v1_send_name(res, wlr_output->name);
 	}
@@ -505,7 +384,7 @@ xscale_mgr_get_xdg_output(struct wl_client *client,
 }
 
 static const struct zxdg_output_manager_v1_interface xscale_mgr_impl = {
-	.destroy = xscale_mgr_destroy_req,
+	.destroy = xscale_output_handle_destroy_req,
 	.get_xdg_output = xscale_mgr_get_xdg_output,
 };
 
@@ -525,25 +404,31 @@ xscale_mgr_bind(struct wl_client *client, void *data, uint32_t version,
 
 /* ---- Scene buffer scaling and input hit-testing ---- */
 
+static void
+xscale_buffer_coordinates(const struct wlr_scene_buffer *buffer, const struct wlr_surface *surface,
+		double *x, double *y, double fallback)
+{
+	int ww = surface->current.width, wh = surface->current.height;
+	int dw = buffer->dst_width, dh = buffer->dst_height;
+	if (ww > 0 && wh > 0 && dw > 0 && dh > 0) {
+		if (fallback != 1.0 || dw != ww || dh != wh) {
+			*x = *x * (double)ww / (double)dw;
+			*y = *y * (double)wh / (double)dh;
+		}
+	} else {
+		*x *= fallback;
+		*y *= fallback;
+	}
+}
+
 static bool
-xscale_point_accepts_input(struct wlr_scene_buffer *buffer,
-		double *sx, double *sy)
+xscale_point_accepts_input(struct wlr_scene_buffer *buffer, double *sx, double *sy)
 {
 	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
-	if (!ss || !ss->surface) {
+	if (!ss || !ss->surface || ss->surface->current.width <= 0 || ss->surface->current.height <= 0) {
 		return false;
 	}
-	int ww = ss->surface->current.width;
-	int wh = ss->surface->current.height;
-	int dw = buffer->dst_width;
-	int dh = buffer->dst_height;
-	if (ww <= 0 || wh <= 0) {
-		return false;
-	}
-	if (dw > 0 && dh > 0 && (dw != ww || dh != wh)) {
-		*sx = (*sx) * (double)ww / (double)dw;
-		*sy = (*sy) * (double)wh / (double)dh;
-	}
+	xscale_buffer_coordinates(buffer, ss->surface, sx, sy, 1.0);
 	return wlr_surface_point_accepts_input(ss->surface, *sx, *sy);
 }
 
@@ -557,29 +442,25 @@ xscale_surface_apply(struct xscale_surface *xs)
 
 	if (xs->stale_w && (ww != xs->stale_w || wh != xs->stale_h)) {
 		xs->stale_w = 0;
-		xs->stale_h = 0;
-		xs->stale_scale = 0.0;
 	}
-	double eff_scale = xs->stale_w ? xs->stale_scale : xscale;
+	double eff_scale = xs->stale_w ? xs->stale_scale : xlayout.scale;
 
-	if (!is_active_at(eff_scale) && !is_active_at(xscale)) {
-		buf->point_accepts_input = xs->orig_point_accepts_input;
-		if (ww > 0 && wh > 0 && (buf->dst_width != ww || buf->dst_height != wh)) {
-			wlr_scene_buffer_set_dest_size(buf, ww, wh);
-			wlr_scene_buffer_set_opaque_region(buf, &surface->opaque_region);
-		}
-		return;
-	}
-
-	buf->point_accepts_input = xscale_point_accepts_input;
+	bool scaled = is_active_at(eff_scale) || is_active_at(xlayout.scale);
+	buf->point_accepts_input = scaled ? xscale_point_accepts_input : xs->orig_point_accepts_input;
 	if (ww <= 0 || wh <= 0) {
 		return;
 	}
 
-	int dw = size_to_logical_at(ww, eff_scale);
-	int dh = size_to_logical_at(wh, eff_scale);
+	int dw = scale_size(ww, eff_scale, false);
+	int dh = scale_size(wh, eff_scale, false);
 	if (buf->dst_width != dw || buf->dst_height != dh) {
 		wlr_scene_buffer_set_dest_size(buf, dw, dh);
+		if (!scaled) {
+			wlr_scene_buffer_set_opaque_region(buf, &surface->opaque_region);
+		}
+	}
+	if (!scaled) {
+		return;
 	}
 
 	/*
@@ -603,8 +484,8 @@ void
 locachy_xscale_surface_size_to_logical(const struct wlr_surface *surface,
 		int ww, int wh, int *out_w, int *out_h)
 {
-	double eff_scale = xscale;
-	if (initialized && surface) {
+	double eff_scale = xlayout.scale;
+	if (xdg_output_global && surface) {
 		struct xscale_surface *xs;
 		wl_list_for_each(xs, &scaled_surfaces, link) {
 			if (xs->surface != surface) {
@@ -616,22 +497,20 @@ locachy_xscale_surface_size_to_logical(const struct wlr_surface *surface,
 			break;
 		}
 	}
-	*out_w = size_to_logical_at(ww, eff_scale);
-	*out_h = size_to_logical_at(wh, eff_scale);
+	*out_w = scale_size(ww, eff_scale, false);
+	*out_h = scale_size(wh, eff_scale, false);
 }
 
 void
 locachy_xscale_clear_stale(const struct wlr_surface *surface)
 {
-	if (!initialized || !surface) {
+	if (!xdg_output_global || !surface) {
 		return;
 	}
 	struct xscale_surface *xs;
 	wl_list_for_each(xs, &scaled_surfaces, link) {
 		if (xs->surface == surface) {
 			xs->stale_w = 0;
-			xs->stale_h = 0;
-			xs->stale_scale = 0.0;
 		}
 	}
 }
@@ -658,7 +537,7 @@ xscale_surface_handle_destroy(struct wl_listener *listener, void *data)
 void
 locachy_xscale_attach_buffer(struct wlr_scene_buffer *buffer)
 {
-	if (!initialized || !buffer) {
+	if (!xdg_output_global || !buffer) {
 		return;
 	}
 	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
@@ -687,7 +566,7 @@ locachy_xscale_attach_buffer(struct wlr_scene_buffer *buffer)
 void
 locachy_xscale_attach_tree(struct wlr_scene_tree *tree)
 {
-	if (!initialized || !tree) {
+	if (!xdg_output_global || !tree) {
 		return;
 	}
 	struct wlr_scene_node *node;
@@ -706,7 +585,7 @@ locachy_xscale_node_to_surface(struct wlr_scene_node *node,
 {
 	*sx = dx;
 	*sy = dy;
-	if (!node || node->type != WLR_SCENE_NODE_BUFFER || !is_active_at(xscale)) {
+	if (!node || node->type != WLR_SCENE_NODE_BUFFER || !is_active_at(xlayout.scale)) {
 		return;
 	}
 	struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(node);
@@ -714,17 +593,7 @@ locachy_xscale_node_to_surface(struct wlr_scene_node *node,
 	if (!ss || !ss->surface || !locachy_xscale_is_xwayland_surface(ss->surface)) {
 		return;
 	}
-	int ww = ss->surface->current.width;
-	int wh = ss->surface->current.height;
-	int dw = buf->dst_width;
-	int dh = buf->dst_height;
-	if (ww > 0 && wh > 0 && dw > 0 && dh > 0) {
-		*sx = dx * (double)ww / (double)dw;
-		*sy = dy * (double)wh / (double)dh;
-	} else {
-		*sx = dx * xscale;
-		*sy = dy * xscale;
-	}
+	xscale_buffer_coordinates(buf, ss->surface, sx, sy, xlayout.scale);
 }
 
 /* ---- Xwayland client cursor surface scaling ---- */
@@ -733,84 +602,73 @@ static void
 xscale_cursor_frame_idle_cb(void *data)
 {
 	(void)data;
-	cursor_frame_idle = NULL;
-	if (!cursor_surface) {
+	xcursor.frame_idle = NULL;
+	if (!xcursor.surface) {
 		return;
 	}
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	wlr_surface_send_frame_done(cursor_surface, &now);
+	wlr_surface_send_frame_done(xcursor.surface, &now);
 }
 
 static void
 xscale_cursor_apply(void)
 {
-	if (!cursor_cur || !cursor_surface) {
+	if (!xcursor.cursor || !xcursor.surface) {
 		return;
 	}
-	if (!cursor_surface->buffer) {
-		wlr_cursor_unset_image(cursor_cur);
+	if (!xcursor.surface->buffer) {
+		wlr_cursor_unset_image(xcursor.cursor);
 		return;
 	}
-	int32_t hx = (int32_t)lround((double)cursor_hx / xscale);
-	int32_t hy = (int32_t)lround((double)cursor_hy / xscale);
+	int32_t hx = (int32_t)lround((double)xcursor.hx / xlayout.scale);
+	int32_t hy = (int32_t)lround((double)xcursor.hy / xlayout.scale);
 
 	/*
 	 * Copy SHM cursor pixels so we never keep Xwayland's reusable SHM buffer
 	 * locked across frames, then deliver frame_done for animated cursors.
 	 */
 	struct lab_data_buffer *copy =
-		buffer_create_from_wlr_buffer(&cursor_surface->buffer->base);
+		buffer_create_from_wlr_buffer(&xcursor.surface->buffer->base);
+	struct wlr_buffer *buf = copy ? &copy->base : &xcursor.surface->buffer->base;
+	wlr_cursor_set_buffer(xcursor.cursor, buf, hx, hy, (float)xlayout.scale);
 	if (copy) {
-		wlr_cursor_set_buffer(cursor_cur, &copy->base, hx, hy, (float)xscale);
 		wlr_buffer_drop(&copy->base);
-	} else {
-		wlr_cursor_set_buffer(cursor_cur, &cursor_surface->buffer->base,
-			hx, hy, (float)xscale);
 	}
 
-	if (!cursor_frame_idle && server.wl_event_loop) {
-		cursor_frame_idle = wl_event_loop_add_idle(server.wl_event_loop,
+	if (!xcursor.frame_idle && server.wl_event_loop) {
+		xcursor.frame_idle = wl_event_loop_add_idle(server.wl_event_loop,
 			xscale_cursor_frame_idle_cb, NULL);
 	}
 }
 
 static void
-xscale_cursor_handle_commit(struct wl_listener *listener, void *data)
+xscale_cursor_event(struct wl_listener *listener, void *data)
 {
-	(void)listener;
 	(void)data;
-	if (!cursor_surface) {
+	if (listener == &xcursor.destroy) {
+		locachy_xscale_clear_cursor();
 		return;
 	}
-	cursor_hx -= cursor_surface->current.dx;
-	cursor_hy -= cursor_surface->current.dy;
+	if (!xcursor.surface) {
+		return;
+	}
+	xcursor.hx -= xcursor.surface->current.dx;
+	xcursor.hy -= xcursor.surface->current.dy;
 	xscale_cursor_apply();
-}
-
-static void
-xscale_cursor_handle_destroy(struct wl_listener *listener, void *data)
-{
-	(void)listener;
-	(void)data;
-	locachy_xscale_clear_cursor();
 }
 
 void
 locachy_xscale_clear_cursor(void)
 {
-	if (cursor_frame_idle) {
-		wl_event_source_remove(cursor_frame_idle);
-		cursor_frame_idle = NULL;
+	if (xcursor.frame_idle) {
+		wl_event_source_remove(xcursor.frame_idle);
 	}
-	if (cursor_surface) {
-		wl_list_remove(&cursor_commit.link);
-		wl_list_remove(&cursor_destroy.link);
-		cursor_surface = NULL;
+	if (xcursor.surface) {
+		wl_list_remove(&xcursor.commit.link);
+		wl_list_remove(&xcursor.destroy.link);
 	}
-	cursor_cur = NULL;
-	cursor_hx = 0;
-	cursor_hy = 0;
+	xcursor = (struct xscale_cursor){ 0 };
 }
 
 void
@@ -818,19 +676,19 @@ locachy_xscale_set_cursor(struct wlr_cursor *cursor,
 		struct wlr_surface *surface, int32_t hotspot_x, int32_t hotspot_y)
 {
 	locachy_xscale_clear_cursor();
-	if (!surface || !is_active_at(xscale)
+	if (!surface || !is_active_at(xlayout.scale)
 			|| !locachy_xscale_is_xwayland_surface(surface)) {
 		wlr_cursor_set_surface(cursor, surface, hotspot_x, hotspot_y);
 		return;
 	}
-	cursor_cur = cursor;
-	cursor_surface = surface;
-	cursor_hx = hotspot_x;
-	cursor_hy = hotspot_y;
-	cursor_commit.notify = xscale_cursor_handle_commit;
-	wl_signal_add(&surface->events.commit, &cursor_commit);
-	cursor_destroy.notify = xscale_cursor_handle_destroy;
-	wl_signal_add(&surface->events.destroy, &cursor_destroy);
+	xcursor.cursor = cursor;
+	xcursor.surface = surface;
+	xcursor.hx = hotspot_x;
+	xcursor.hy = hotspot_y;
+	xcursor.commit.notify = xscale_cursor_event;
+	wl_signal_add(&surface->events.commit, &xcursor.commit);
+	xcursor.destroy.notify = xscale_cursor_event;
+	wl_signal_add(&surface->events.destroy, &xcursor.destroy);
 	xscale_cursor_apply();
 }
 
@@ -840,14 +698,14 @@ xscale_update_root_cursor(void)
 	if (!server.xwayland || !server.seat.xcursor_manager) {
 		return;
 	}
-	float s = (float)(is_active_at(xscale) ? xscale : 1.0);
+	float s = (float)(is_active_at(xlayout.scale) ? xlayout.scale : 1.0);
 	wlr_xcursor_manager_load(server.seat.xcursor_manager, s);
-	struct wlr_xcursor *xcursor = wlr_xcursor_manager_get_xcursor(
+	struct wlr_xcursor *theme_cursor = wlr_xcursor_manager_get_xcursor(
 		server.seat.xcursor_manager, XCURSOR_DEFAULT, s);
-	if (!xcursor || xcursor->image_count == 0) {
+	if (!theme_cursor || theme_cursor->image_count == 0) {
 		return;
 	}
-	struct wlr_xcursor_image *image = xcursor->images[0];
+	struct wlr_xcursor_image *image = theme_cursor->images[0];
 	struct wlr_buffer *buf = wlr_xcursor_image_get_buffer(image);
 	if (buf) {
 		wlr_xwayland_set_cursor(server.xwayland, buf,
@@ -857,187 +715,126 @@ xscale_update_root_cursor(void)
 
 /* ---- X11 RESOURCE_MANAGER (Xft.dpi) & _XSETTINGS_S0 publisher ---- */
 
-static xcb_atom_t
-xconn_intern(const char *name)
-{
-	xcb_intern_atom_cookie_t c = xcb_intern_atom(xconn, 0, strlen(name), name);
-	xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(xconn, c, NULL);
-	xcb_atom_t atom = r ? r->atom : XCB_ATOM_NONE;
-	free(r);
-	return atom;
-}
-
 static void
 xconn_disconnect(void)
 {
-	if (xconn_source) {
-		wl_event_source_remove(xconn_source);
-		xconn_source = NULL;
+	if (x11.source) {
+		wl_event_source_remove(x11.source);
 	}
-	if (xconn) {
-		if (xsettings_win != XCB_NONE) {
-			xcb_destroy_window(xconn, xsettings_win);
-			xcb_flush(xconn);
+	if (x11.conn) {
+		if (x11.xsettings_win != XCB_NONE) {
+			xcb_destroy_window(x11.conn, x11.xsettings_win);
+			xcb_flush(x11.conn);
 		}
-		xcb_disconnect(xconn);
-		xconn = NULL;
+		xcb_disconnect(x11.conn);
 	}
-	xsettings_win = XCB_NONE;
-	atom_resource_manager = XCB_ATOM_NONE;
-	atom_xsettings_s0 = XCB_ATOM_NONE;
-	atom_xsettings_settings = XCB_ATOM_NONE;
-	atom_manager = XCB_ATOM_NONE;
-	xsettings_owned = false;
-	xft_dpi_written = false;
+	uint32_t serial = x11.xsettings_serial;
+	x11 = (struct xscale_x11){ .xsettings_serial = serial };
 }
 
 static void
-xsettings_append_int(uint8_t **buf, size_t *len, size_t *cap,
-		const char *name, uint32_t serial, int32_t value)
+xconn_update_xsettings(void)
 {
-	uint16_t nlen = (uint16_t)strlen(name);
-	size_t padded = (nlen + 3u) & ~3u;
-	size_t need = 4u + padded + 8u;
-	if (*len + need > *cap) {
-		size_t ncap = (*cap ? *cap : 256u) + need;
-		*buf = xrealloc(*buf, ncap);
-		*cap = ncap;
-	}
-	uint8_t *p = *buf + *len;
-	memset(p, 0, need);
-	p[0] = 0; /* XSettingsTypeInteger */
-	p[1] = 0;
-	memcpy(p + 2, &nlen, sizeof(nlen));
-	memcpy(p + 4, name, nlen);
-	memcpy(p + 4 + padded, &serial, sizeof(serial));
-	memcpy(p + 4 + padded + 4, &value, sizeof(value));
-	*len += need;
-}
-
-static void
-xconn_update_resource_manager(xcb_window_t root)
-{
-	if (atom_resource_manager == XCB_ATOM_NONE) {
+	if (!x11.xsettings_owned || x11.xsettings_win == XCB_NONE
+			|| x11.atom_xsettings_settings == XCB_ATOM_NONE) {
 		return;
 	}
-	bool want_dpi = is_active_at(xscale);
-	if (!want_dpi && !xft_dpi_written) {
-		return;
-	}
-
-	xcb_get_property_cookie_t cookie = xcb_get_property(xconn, 0, root,
-		atom_resource_manager, XCB_ATOM_STRING, 0, 1u << 16);
-	xcb_get_property_reply_t *reply = xcb_get_property_reply(xconn, cookie, NULL);
-
-	const char *old = NULL;
-	size_t old_len = 0;
-	if (reply && reply->type == XCB_ATOM_STRING && reply->format == 8) {
-		old = xcb_get_property_value(reply);
-		old_len = (size_t)xcb_get_property_value_length(reply);
-	}
-
-	char *out = NULL;
-	size_t out_len = 0;
-	FILE *f = open_memstream(&out, &out_len);
-	if (!f) {
-		free(reply);
-		return;
-	}
-
-	/* Preserve every resource line other than our Xft.dpi entry. */
-	size_t pos = 0;
-	while (old && pos < old_len) {
-		const char *nl = memchr(old + pos, '\n', old_len - pos);
-		size_t line_len = nl ? (size_t)(nl - (old + pos)) : (old_len - pos);
-		const char *line = old + pos;
-		size_t skip = 0;
-		while (skip < line_len && (line[skip] == ' ' || line[skip] == '\t')) {
-			skip++;
-		}
-		bool is_xft_dpi = line_len - skip >= 8
-			&& !strncmp(line + skip, "Xft.dpi:", 8);
-		if (!is_xft_dpi && line_len > 0) {
-			fwrite(line, 1, line_len, f);
-			fputc('\n', f);
-		}
-		pos += line_len + (nl ? 1 : 0);
-	}
-	free(reply);
-
-	if (want_dpi) {
-		long dpi = lround(XSCALE_BASE_DPI * xscale);
-		fprintf(f, "Xft.dpi:\t%ld\n", dpi);
-		xft_dpi_written = true;
-	} else {
-		xft_dpi_written = false;
-	}
-	fclose(f);
-
-	if (out) {
-		if (out_len > 0) {
-			xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, root,
-				atom_resource_manager, XCB_ATOM_STRING, 8,
-				(uint32_t)out_len, out);
-		} else {
-			xcb_delete_property(xconn, root, atom_resource_manager);
-		}
-		free(out);
-	}
-}
-
-static void
-xconn_update_xsettings(xcb_window_t root)
-{
-	if (!xsettings_owned || xsettings_win == XCB_NONE
-			|| atom_xsettings_settings == XCB_ATOM_NONE) {
-		return;
-	}
-	(void)root;
-	uint32_t serial = ++xsettings_serial;
-	uint32_t count = 3;
-	int32_t dpi_1024 = (int32_t)lround(XSCALE_BASE_DPI
-		* (is_active_at(xscale) ? xscale : 1.0) * 1024.0);
-
-	uint8_t *buf = xmalloc(256);
-	size_t cap = 256;
-	size_t len = 12;
-	memset(buf, 0, len);
-	buf[0] = xcb_get_setup(xconn)->image_byte_order;
+	uint32_t serial = ++x11.xsettings_serial;
+	int32_t dpi = (int32_t)lround(XSCALE_BASE_DPI
+		* (is_active_at(xlayout.scale) ? xlayout.scale : 1.0) * 1024.0);
+	/* Keep the integer window scale at one and carry fractional DPI separately. */
+	const struct {
+		char name[sizeof("Gdk/WindowScalingFactor")];
+		int32_t value;
+	} settings[] = {
+		{ "Gdk/UnscaledDPI", dpi }, { "Gdk/WindowScalingFactor", 1 }, { "Xft/DPI", dpi },
+	};
+	const uint32_t count = ARRAY_SIZE(settings);
+	uint8_t buf[12 + ARRAY_SIZE(settings) * (12 + ((sizeof(settings[0].name) + 3) & ~3u))] = { 0 };
+	buf[0] = xcb_get_setup(x11.conn)->image_byte_order;
 	memcpy(buf + 4, &serial, sizeof(serial));
 	memcpy(buf + 8, &count, sizeof(count));
-
-	/*
-	 * Keep Gdk/WindowScalingFactor at 1 so GTK/JUCE never multiply an
-	 * integer factor on top of fractional DPI; carry the full scale in
-	 * Xft/DPI and Gdk/UnscaledDPI.
-	 */
-	xsettings_append_int(&buf, &len, &cap, "Gdk/UnscaledDPI", serial, dpi_1024);
-	xsettings_append_int(&buf, &len, &cap, "Gdk/WindowScalingFactor", serial, 1);
-	xsettings_append_int(&buf, &len, &cap, "Xft/DPI", serial, dpi_1024);
-
-	xcb_change_property(xconn, XCB_PROP_MODE_REPLACE, xsettings_win,
-		atom_xsettings_settings, atom_xsettings_settings, 8,
-		(uint32_t)len, buf);
-	free(buf);
+	uint8_t *next = buf + 12;
+	for (size_t i = 0; i < count; ++i) {
+		uint16_t len = strlen(settings[i].name);
+		size_t padded = (len + 3u) & ~3u;
+		/* The zero-initialized type byte identifies XSettingsTypeInteger. */
+		memcpy(next + 2, &len, sizeof(len));
+		memcpy(next + 4, settings[i].name, len);
+		next += 4 + padded;
+		memcpy(next, &serial, sizeof(serial));
+		memcpy(next + 4, &settings[i].value, sizeof(settings[i].value));
+		next += 8;
+	}
+	xcb_change_property(x11.conn, XCB_PROP_MODE_REPLACE, x11.xsettings_win,
+		x11.atom_xsettings_settings, x11.atom_xsettings_settings, 8,
+		(uint32_t)(next - buf), buf);
 }
 
 static void
 xconn_publish_dpi(bool sync)
 {
-	if (!xconn || xcb_connection_has_error(xconn)) {
+	if (!x11.conn || xcb_connection_has_error(x11.conn)) {
 		return;
 	}
-	const xcb_setup_t *setup = xcb_get_setup(xconn);
+	const xcb_setup_t *setup = xcb_get_setup(x11.conn);
 	xcb_screen_t *screen = xcb_setup_roots_iterator(setup).data;
 	if (!screen) {
 		return;
 	}
-	xconn_update_resource_manager(screen->root);
-	xconn_update_xsettings(screen->root);
-	xcb_flush(xconn);
+	bool want_dpi = is_active_at(xlayout.scale);
+	if (x11.atom_resource_manager != XCB_ATOM_NONE && (want_dpi || x11.xft_dpi_written)) {
+		xcb_get_property_cookie_t cookie = xcb_get_property(x11.conn, 0, screen->root,
+			x11.atom_resource_manager, XCB_ATOM_STRING, 0, 1u << 16);
+		xcb_get_property_reply_t *reply = xcb_get_property_reply(x11.conn, cookie, NULL);
+		const char *old = NULL;
+		size_t old_len = 0;
+		if (reply && reply->type == XCB_ATOM_STRING && reply->format == 8) {
+			old = xcb_get_property_value(reply);
+			old_len = (size_t)xcb_get_property_value_length(reply);
+		}
+		char *out = NULL;
+		size_t out_len = 0;
+		FILE *f = open_memstream(&out, &out_len);
+		if (f) {
+			/* Preserve every resource line other than our Xft.dpi entry. */
+			for (size_t pos = 0; old && pos < old_len; ) {
+				const char *nl = memchr(old + pos, '\n', old_len - pos);
+				size_t line_len = nl ? (size_t)(nl - (old + pos)) : (old_len - pos);
+				const char *line = old + pos;
+				size_t skip = 0;
+				while (skip < line_len && (line[skip] == ' ' || line[skip] == '\t')) {
+					skip++;
+				}
+				if (line_len > 0 && !(line_len - skip >= 8 && !strncmp(line + skip, "Xft.dpi:", 8))) {
+					fwrite(line, 1, line_len, f);
+					fputc('\n', f);
+				}
+				pos += line_len + (nl ? 1 : 0);
+			}
+			if (want_dpi) {
+				fprintf(f, "Xft.dpi:\t%ld\n", lround(XSCALE_BASE_DPI * xlayout.scale));
+			}
+			x11.xft_dpi_written = want_dpi;
+			fclose(f);
+		}
+		free(reply);
+		if (out) {
+			if (out_len > 0) {
+				xcb_change_property(x11.conn, XCB_PROP_MODE_REPLACE, screen->root,
+					x11.atom_resource_manager, XCB_ATOM_STRING, 8,
+					(uint32_t)out_len, out);
+			} else {
+				xcb_delete_property(x11.conn, screen->root, x11.atom_resource_manager);
+			}
+			free(out);
+		}
+	}
+	xconn_update_xsettings();
+	xcb_flush(x11.conn);
 	if (sync) {
-		free(xcb_get_input_focus_reply(xconn,
-			xcb_get_input_focus(xconn), NULL));
+		free(xcb_get_input_focus_reply(x11.conn,
+			xcb_get_input_focus(x11.conn), NULL));
 	}
 }
 
@@ -1046,30 +843,28 @@ xconn_handle_events(int fd, uint32_t mask, void *data)
 {
 	(void)fd;
 	(void)data;
-	if (!xconn) {
+	if (!x11.conn) {
 		return 0;
 	}
 	if ((mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))
-			|| xcb_connection_has_error(xconn)) {
+			|| xcb_connection_has_error(x11.conn)) {
 		xconn_disconnect();
 		return 0;
 	}
 	xcb_generic_event_t *ev;
-	while ((ev = xcb_poll_for_event(xconn)) != NULL) {
-		uint8_t type = ev->response_type & 0x7f;
-		if (type == XCB_SELECTION_CLEAR) {
-			xcb_selection_clear_event_t *sc =
-				(xcb_selection_clear_event_t *)ev;
-			if (sc->selection == atom_xsettings_s0
-					&& sc->owner == xsettings_win) {
+	while ((ev = xcb_poll_for_event(x11.conn)) != NULL) {
+		if ((ev->response_type & 0x7f) == XCB_SELECTION_CLEAR) {
+			xcb_selection_clear_event_t *sc = (xcb_selection_clear_event_t *)ev;
+			if (sc->selection == x11.atom_xsettings_s0
+					&& sc->owner == x11.xsettings_win) {
 				wlr_log(WLR_INFO,
 					"locachy-xscale: yielding _XSETTINGS_S0 to another manager");
-				xsettings_owned = false;
+				x11.xsettings_owned = false;
 			}
 		}
 		free(ev);
 	}
-	if (xcb_connection_has_error(xconn)) {
+	if (xcb_connection_has_error(x11.conn)) {
 		xconn_disconnect();
 	}
 	return 0;
@@ -1082,8 +877,8 @@ locachy_xscale_xwayland_ready(void)
 	if (!server.xwayland || !server.xwayland->display_name) {
 		return;
 	}
-	xconn = xcb_connect(server.xwayland->display_name, NULL);
-	if (!xconn || xcb_connection_has_error(xconn)) {
+	x11.conn = xcb_connect(server.xwayland->display_name, NULL);
+	if (!x11.conn || xcb_connection_has_error(x11.conn)) {
 		wlr_log(WLR_ERROR,
 			"locachy-xscale: cannot connect XCB to %s for DPI sync",
 			server.xwayland->display_name);
@@ -1091,50 +886,62 @@ locachy_xscale_xwayland_ready(void)
 		return;
 	}
 
-	const xcb_setup_t *setup = xcb_get_setup(xconn);
+	const xcb_setup_t *setup = xcb_get_setup(x11.conn);
 	xcb_screen_t *screen = xcb_setup_roots_iterator(setup).data;
 	if (!screen) {
 		xconn_disconnect();
 		return;
 	}
 
-	atom_resource_manager = xconn_intern("RESOURCE_MANAGER");
-	atom_xsettings_s0 = xconn_intern("_XSETTINGS_S0");
-	atom_xsettings_settings = xconn_intern("_XSETTINGS_SETTINGS");
-	atom_manager = xconn_intern("MANAGER");
+	xcb_atom_t manager = XCB_ATOM_NONE;
+	const struct { const char *name; xcb_atom_t *atom; } atoms[] = {
+		{ "RESOURCE_MANAGER", &x11.atom_resource_manager },
+		{ "_XSETTINGS_S0", &x11.atom_xsettings_s0 },
+		{ "_XSETTINGS_SETTINGS", &x11.atom_xsettings_settings },
+		{ "MANAGER", &manager },
+	};
+	xcb_intern_atom_cookie_t cookies[ARRAY_SIZE(atoms)];
+	for (size_t i = 0; i < ARRAY_SIZE(atoms); ++i) {
+		cookies[i] = xcb_intern_atom(x11.conn, 0, strlen(atoms[i].name), atoms[i].name);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(atoms); ++i) {
+		xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(x11.conn, cookies[i], NULL);
+		*atoms[i].atom = reply ? reply->atom : XCB_ATOM_NONE;
+		free(reply);
+	}
 
 	/* Claim _XSETTINGS_S0 only if no other XSettings daemon owns it. */
-	if (atom_xsettings_s0 != XCB_ATOM_NONE
-			&& atom_xsettings_settings != XCB_ATOM_NONE) {
+	if (x11.atom_xsettings_s0 != XCB_ATOM_NONE
+			&& x11.atom_xsettings_settings != XCB_ATOM_NONE) {
 		xcb_get_selection_owner_reply_t *owner =
-			xcb_get_selection_owner_reply(xconn,
-				xcb_get_selection_owner(xconn, atom_xsettings_s0), NULL);
+			xcb_get_selection_owner_reply(x11.conn,
+				xcb_get_selection_owner(x11.conn, x11.atom_xsettings_s0), NULL);
 		bool free_slot = !owner || owner->owner == XCB_NONE;
 		free(owner);
 
 		if (free_slot) {
-			xsettings_win = xcb_generate_id(xconn);
+			x11.xsettings_win = xcb_generate_id(x11.conn);
 			uint32_t mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
-			xcb_create_window(xconn, XCB_COPY_FROM_PARENT, xsettings_win,
+			xcb_create_window(x11.conn, XCB_COPY_FROM_PARENT, x11.xsettings_win,
 				screen->root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
 				XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &mask);
-			xcb_set_selection_owner(xconn, xsettings_win, atom_xsettings_s0,
+			xcb_set_selection_owner(x11.conn, x11.xsettings_win, x11.atom_xsettings_s0,
 				XCB_CURRENT_TIME);
-			owner = xcb_get_selection_owner_reply(xconn,
-				xcb_get_selection_owner(xconn, atom_xsettings_s0), NULL);
-			if (owner && owner->owner == xsettings_win) {
-				xsettings_owned = true;
-				xconn_update_xsettings(screen->root);
-				if (atom_manager != XCB_ATOM_NONE) {
-					xcb_client_message_event_t msg = { 0 };
-					msg.response_type = XCB_CLIENT_MESSAGE;
-					msg.format = 32;
-					msg.window = screen->root;
-					msg.type = atom_manager;
-					msg.data.data32[0] = XCB_CURRENT_TIME;
-					msg.data.data32[1] = atom_xsettings_s0;
-					msg.data.data32[2] = xsettings_win;
-					xcb_send_event(xconn, 0, screen->root,
+			owner = xcb_get_selection_owner_reply(x11.conn,
+				xcb_get_selection_owner(x11.conn, x11.atom_xsettings_s0), NULL);
+			if (owner && owner->owner == x11.xsettings_win) {
+				x11.xsettings_owned = true;
+				xconn_update_xsettings();
+				if (manager != XCB_ATOM_NONE) {
+					xcb_client_message_event_t msg = {
+						.response_type = XCB_CLIENT_MESSAGE,
+						.format = 32,
+						.window = screen->root,
+						.type = manager,
+						.data.data32 = { XCB_CURRENT_TIME, x11.atom_xsettings_s0,
+							x11.xsettings_win },
+					};
+					xcb_send_event(x11.conn, 0, screen->root,
 						XCB_EVENT_MASK_STRUCTURE_NOTIFY,
 						(const char *)&msg);
 				}
@@ -1147,9 +954,9 @@ locachy_xscale_xwayland_ready(void)
 	xconn_publish_dpi(/* sync */ true);
 	xscale_update_root_cursor();
 
-	int fd = xcb_get_file_descriptor(xconn);
+	int fd = xcb_get_file_descriptor(x11.conn);
 	if (fd >= 0 && server.wl_event_loop) {
-		xconn_source = wl_event_loop_add_fd(server.wl_event_loop, fd,
+		x11.source = wl_event_loop_add_fd(server.wl_event_loop, fd,
 			WL_EVENT_READABLE, xconn_handle_events, NULL);
 	}
 }
@@ -1163,14 +970,11 @@ locachy_xscale_xwayland_finish(void)
 
 /* ---- Scale calculation and live updates ---- */
 
-static void
-compute_target(double *out_scale, int *out_ox, int *out_oy,
-		int *out_rw, int *out_rh)
+static struct xscale_layout
+compute_target(void)
 {
 	double scale = 1.0;
-	int min_x = INT_MAX, min_y = INT_MAX;
-	int max_x = INT_MIN, max_y = INT_MIN;
-	bool any = false;
+	int min_x = 0, min_y = 0, max_x = INT_MIN, max_y = INT_MIN;
 
 	struct output *output;
 	wl_list_for_each(output, &server.outputs, link) {
@@ -1188,54 +992,26 @@ compute_target(double *out_scale, int *out_ox, int *out_oy,
 		if (wlr_box_empty(&lb)) {
 			continue;
 		}
-		any = true;
-		if (lb.x < min_x) {
-			min_x = lb.x;
-		}
-		if (lb.y < min_y) {
-			min_y = lb.y;
-		}
-		if (lb.x + lb.width > max_x) {
-			max_x = lb.x + lb.width;
-		}
-		if (lb.y + lb.height > max_y) {
-			max_y = lb.y + lb.height;
-		}
+		min_x = MIN(min_x, lb.x);
+		min_y = MIN(min_y, lb.y);
+		max_x = MAX(max_x, lb.x + lb.width);
+		max_y = MAX(max_y, lb.y + lb.height);
 		if (rc.xwayland_native_scale && output->wlr_output->scale > scale) {
 			scale = output->wlr_output->scale;
 		}
 	}
 
-	if (!rc.xwayland_native_scale || !any || !is_active_at(scale)) {
-		*out_scale = 1.0;
-		*out_ox = 0;
-		*out_oy = 0;
-		*out_rw = any ? MAX(0, max_x) : 0;
-		*out_rh = any ? MAX(0, max_y) : 0;
-		return;
-	}
-
-	int ox = min_x < 0 ? min_x : 0;
-	int oy = min_y < 0 ? min_y : 0;
-	long rw = lround((double)(max_x - ox) * scale);
-	long rh = lround((double)(max_y - oy) * scale);
-	if (rw > XSCALE_MAX_COORD || rh > XSCALE_MAX_COORD) {
+	if (is_active_at(scale)) {
+		long rw = lround((double)(max_x - min_x) * scale);
+		long rh = lround((double)(max_y - min_y) * scale);
+		if (rw <= XSCALE_MAX_COORD && rh <= XSCALE_MAX_COORD) {
+			return (struct xscale_layout){ scale, min_x, min_y, (int)rw, (int)rh };
+		}
 		wlr_log(WLR_ERROR,
 			"locachy-xscale: scaled layout %ldx%ld exceeds X11 limit %d; falling back to 1.0",
 			rw, rh, XSCALE_MAX_COORD);
-		*out_scale = 1.0;
-		*out_ox = 0;
-		*out_oy = 0;
-		*out_rw = MAX(0, max_x);
-		*out_rh = MAX(0, max_y);
-		return;
 	}
-
-	*out_scale = scale;
-	*out_ox = ox;
-	*out_oy = oy;
-	*out_rw = (int)rw;
-	*out_rh = (int)rh;
+	return (struct xscale_layout){ .scale = 1.0, .width = MAX(0, max_x), .height = MAX(0, max_y) };
 }
 
 struct unmanaged_snapshot {
@@ -1244,7 +1020,7 @@ struct unmanaged_snapshot {
 };
 
 static void
-reconfigure_all_xwayland(double old_scale, int old_ox, int old_oy)
+reconfigure_all_xwayland(struct xscale_layout old)
 {
 	/* Snapshot unmanaged surfaces in L under old mapping before updating them. */
 	size_t nunmanaged = wl_list_length(&server.unmanaged_surfaces);
@@ -1259,20 +1035,20 @@ reconfigure_all_xwayland(double old_scale, int old_ox, int old_oy)
 		struct wlr_xwayland_surface *xs = u->xwayland_surface;
 		struct wlr_box old_x = { xs->x, xs->y, xs->width, xs->height };
 		snaps[n].unmanaged = u;
-		snaps[n].logical = rect_to_logical_at(old_x, old_ox, old_oy, old_scale);
+		snaps[n].logical = scale_rect(old_x, old.x, old.y, old.scale, false);
 		n++;
 	}
 
 	/* Update all tracked scene buffers, holding old-scale dest size until resized. */
 	struct xscale_surface *surf;
 	wl_list_for_each(surf, &scaled_surfaces, link) {
-		if (fabs(xscale - old_scale) > XSCALE_EPS
+		if (fabs(xlayout.scale - old.scale) > XSCALE_EPS
 				&& surf->surface->current.width > 0
 				&& surf->surface->current.height > 0
 				&& !surf->stale_w) {
 			surf->stale_w = surf->surface->current.width;
 			surf->stale_h = surf->surface->current.height;
-			surf->stale_scale = old_scale;
+			surf->stale_scale = old.scale;
 		}
 		xscale_surface_apply(surf);
 	}
@@ -1306,56 +1082,50 @@ reconfigure_all_xwayland(double old_scale, int old_ox, int old_oy)
 	xwayland_flush();
 }
 
-void
-locachy_xscale_update(bool force_outputs)
+static bool
+update_layout(bool force_outputs)
 {
-	if (!initialized) {
-		return;
+	if (!xdg_output_global) {
+		return false;
 	}
-	double new_scale;
-	int new_ox, new_oy, new_rw, new_rh;
-	compute_target(&new_scale, &new_ox, &new_oy, &new_rw, &new_rh);
-
-	bool changed = fabs(new_scale - xscale) > XSCALE_EPS
-		|| new_ox != origin_x || new_oy != origin_y;
-	double old_scale = xscale;
-	int old_ox = origin_x;
-	int old_oy = origin_y;
-
-	xscale = new_scale;
-	origin_x = new_ox;
-	origin_y = new_oy;
-	root_w = new_rw;
-	root_h = new_rh;
-
+	struct xscale_layout old = xlayout;
+	xlayout = compute_target();
+	bool changed = fabs(xlayout.scale - old.scale) > XSCALE_EPS || xlayout.x != old.x || xlayout.y != old.y;
 	if (changed) {
 		wlr_log(WLR_INFO,
 			"locachy-xscale: mode=%s scale=%.4f origin=%d,%d root=%dx%d",
 			rc.xwayland_native_scale ? "native" : "system",
-			xscale, origin_x, origin_y, root_w, root_h);
+			xlayout.scale, xlayout.x, xlayout.y, xlayout.width, xlayout.height);
 	}
 
-	xscale_output_send_all(force_outputs || changed);
-
+	struct xscale_output *xo;
+	wl_list_for_each(xo, &xdg_outputs, link) {
+		xo->dirty = xscale_output_send_box(xo, force_outputs || changed);
+	}
+	wl_list_for_each(xo, &xdg_outputs, link) {
+		if (xo->dirty) {
+			xscale_output_send_done(xo);
+			xo->dirty = false;
+		}
+	}
 	if (changed) {
-		reconfigure_all_xwayland(old_scale, old_ox, old_oy);
+		reconfigure_all_xwayland(old);
 		cursor_update_focus();
 		cursor_update_image(&server.seat);
 	}
+	return changed;
+}
+
+void
+locachy_xscale_update(bool force_outputs)
+{
+	update_layout(force_outputs);
 }
 
 void
 locachy_xscale_reconfigure(void)
 {
-	if (!initialized) {
-		return;
-	}
-	double old_scale = xscale;
-	int old_ox = origin_x;
-	int old_oy = origin_y;
-	locachy_xscale_update(/* force_outputs */ false);
-	if (fabs(xscale - old_scale) > XSCALE_EPS
-			|| origin_x != old_ox || origin_y != old_oy) {
+	if (update_layout(false)) {
 		output_update_all_usable_areas(/* layout_changed */ false);
 	}
 }
@@ -1364,7 +1134,7 @@ bool
 locachy_xscale_global_visible(const struct wl_client *client,
 		const struct wl_global *global)
 {
-	if (!initialized || !xdg_output_global || !stock_xdg_output_mgr) {
+	if (!xdg_output_global || !stock_xdg_output_mgr) {
 		return true;
 	}
 	struct wl_client *xw = xwayland_client();
@@ -1383,11 +1153,7 @@ locachy_xscale_init(struct wlr_xdg_output_manager_v1 *stock_xdg_output)
 	wl_list_init(&xdg_outputs);
 	wl_list_init(&scaled_surfaces);
 	stock_xdg_output_mgr = stock_xdg_output;
-	xscale = 1.0;
-	origin_x = 0;
-	origin_y = 0;
-	root_w = 0;
-	root_h = 0;
+	xlayout = (struct xscale_layout){ .scale = 1.0 };
 
 	xdg_output_global = wl_global_create(server.wl_display,
 		&zxdg_output_manager_v1_interface, XSCALE_XDG_OUTPUT_VERSION,
@@ -1395,9 +1161,7 @@ locachy_xscale_init(struct wlr_xdg_output_manager_v1 *stock_xdg_output)
 	if (!xdg_output_global) {
 		wlr_log(WLR_ERROR,
 			"locachy-xscale: failed to create private zxdg_output_manager_v1; keeping system scaling");
-		return;
 	}
-	initialized = true;
 }
 
 void
@@ -1407,15 +1171,12 @@ locachy_xscale_finish(void)
 
 	struct xscale_surface *xs, *xs_tmp;
 	wl_list_for_each_safe(xs, xs_tmp, &scaled_surfaces, link) {
-		wl_list_remove(&xs->link);
-		wl_list_remove(&xs->commit.link);
-		wl_list_remove(&xs->destroy.link);
-		free(xs);
+		xscale_surface_handle_destroy(&xs->destroy, NULL);
 	}
 
 	struct xscale_output *xo, *xo_tmp;
 	wl_list_for_each_safe(xo, xo_tmp, &xdg_outputs, link) {
-		xscale_output_destroy_record(xo);
+		xscale_output_res_destroy(xo->resource);
 	}
 
 	if (xdg_output_global) {
@@ -1423,7 +1184,6 @@ locachy_xscale_finish(void)
 		xdg_output_global = NULL;
 	}
 	stock_xdg_output_mgr = NULL;
-	initialized = false;
 }
 
 #endif /* HAVE_XWAYLAND */

@@ -301,77 +301,77 @@ static void settings_test(void)
 static void button_test(void)
 {
     strcpy(power_button, "sleep");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_REQUEST && reboots == 0);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_REQUEST && reboots == 0);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 1);
     /* The press that woke it, reported once awake (cros_ec_keyb), whatever the
      * button does; another within the second does not put the second off. */
     strcpy(power_button, "poweroff");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     strcpy(power_button, "sleep");
     mono_ms += AGAIN_MS * 3 / 5;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_NONE && suspends == 1 && reboots == 0);
     mono_ms += AGAIN_MS * 2 / 5;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_REQUEST);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_REQUEST);
     /* A sleep the kernel refused woke nothing: the next press counts at once. */
     short_sleep_write = 1;
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
     short_sleep_write = 0;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_REQUEST);
-    pending_sleep = SLEEP_NONE;
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_REQUEST);
+    sleep_wait = (struct sleep_wait){0};
     suspends = 1;
     puts("PASS power button: the press that woke the machine is no new request; one second later a press counts");
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "ignore");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_NONE && suspends == 1 && reboots == 0 && !locked && !restart_asked);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_NONE && suspends == 1 && reboots == 0 && !locked && !restart_asked);
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "lock");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(locked == LOCK_STARTING && reboots == 0 && suspends == 1);
     if (locker.ctl >= 0) close(locker.ctl);
     locker = (struct frame){ .ctl = -1 };
     locked = 0;
     starts = 0;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER); /* the same press again (bounce) */
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0); /* the same press again (bounce) */
     assert(!locked && !starts);
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "ask");
     locked = 1;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(!restart_asked && reboots == 0);
     locked = 0;
     mono_ms += AGAIN_MS;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(restart_asked == PROMPT_POWER && reboots == 0);
-    keyboard_action('n');
+    key_action_from('n', 0);
     assert(restart_asked == PROMPT_NONE && reboots == 0);
     mono_ms += AGAIN_MS;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(restart_asked == PROMPT_POWER);
-    keyboard_action('s');
-    assert(restart_asked == PROMPT_NONE && pending_sleep == SLEEP_REQUEST);
+    key_action_from('s', 0);
+    assert(restart_asked == PROMPT_NONE && sleep_wait.kind == SLEEP_REQUEST);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
     mono_ms += AGAIN_MS;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(restart_asked == PROMPT_POWER);
-    keyboard_action('r');
+    key_action_from('r', 0);
     assert(restart_asked == PROMPT_NONE && reboots == 1 && how_last == RB_AUTOBOOT);
     mono_ms += AGAIN_MS;
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(restart_asked == PROMPT_POWER);
-    keyboard_action('p');
+    key_action_from('p', 0);
     assert(restart_asked == PROMPT_NONE && reboots == 2 && how_last == RB_POWER_OFF);
 
     mono_ms += AGAIN_MS;
     strcpy(power_button, "poweroff");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
     assert(reboots == 3 && how_last == RB_POWER_OFF && suspends == 2);
     suspends = 1;
     reboots = 1;
@@ -386,11 +386,11 @@ static void keep_awake_test(void)
     keep_awake_set(1, "test");
     mono_ms += AGAIN_MS;
     strcpy(power_button, "sleep");
-    keyboard_action(KEYBOARD_PHYSICAL_POWER);
-    assert(pending_sleep == SLEEP_REQUEST);
+    key_action_from(KEYBOARD_PHYSICAL_POWER, 0);
+    assert(sleep_wait.kind == SLEEP_REQUEST);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 2);
     dispatch(&home, &ask, DISPATCH_NORMAL);
-    assert(pending_sleep == SLEEP_REQUEST);
+    assert(sleep_wait.kind == SLEEP_REQUEST);
     assert(pending_sleep_step(mono_ms, SLEEP_NONE) && suspends == 3 && reboots == 1);
     assert(keep_awake);
     keep_awake_set(0, "test");

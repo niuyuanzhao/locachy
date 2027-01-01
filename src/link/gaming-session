@@ -185,9 +185,11 @@ run_as_user() {
         elif [ -e "$reboot_sentinel" ]; then power_action=Reboot
         fi
     fi
-    if [ -n "$power_action" ]; then
+    if [ -n "$power_action" ] || { [ "$steam_status" != 0 ] && [ -n "$exited_who" ]; }; then
         cleanup
         trap - EXIT
+    fi
+    if [ -n "$power_action" ]; then
         # The private mounts leave the host system bus socket visible.
         if ! power_error=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
             dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.login1 \
@@ -197,11 +199,8 @@ run_as_user() {
         exit 0
     fi
     if [ "$steam_status" != 0 ] && [ -n "$exited_who" ]; then
-        cleanup
-        trap - EXIT
-        if [ "$steam_status" -gt 128 ]; then
+        [ "$steam_status" -le 128 ] ||
             report "$steam_status" "$exited_who exited with status $steam_status (signal $((steam_status - 128)))"
-        fi
         report "$steam_status" "$exited_who exited with status $steam_status"
     fi
     exit "$steam_status"

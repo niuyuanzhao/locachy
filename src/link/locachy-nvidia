@@ -197,26 +197,23 @@ def normalize_pci_hex4(raw):
     return text.zfill(4) if re.fullmatch(r"[0-9a-f]{1,4}", text) else ""
 
 
-def pci_names():
-    """{device ID: name} of NVIDIA's devices in hwdata's pci.ids; none where it cannot be read."""
-    names, ours = {}, False
-    path = lsys.env_path("LOCACHY_NVIDIA_PCI_IDS", root_path() / "usr/share/hwdata/pci.ids")
-    with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
-        for line in lines:
-            if line[0] not in "#\t\n":  # a vendor, or the classes after the last one
-                if ours:
-                    break
-                ours = line[:4].lower() == "10de"
-            elif ours and (match := re.match(r"\t([0-9a-fA-F]{4})[ \t]+(.+?)\s*$", line)):
-                names[match[1].lower()] = match[2]
-    return names
-
-
 def detect_nvidia_gpus():
     pci = lsys.env_path("LOCACHY_NVIDIA_SYS_PCI", "/sys/bus/pci/devices")
     laptop = lsys.read_text_or(lsys.env_path("LOCACHY_NVIDIA_DMI_CHASSIS", "/sys/class/dmi/id/chassis_type")) in LAPTOP_CHASSIS_TYPES
     gpus = lsys.detect_nvidia_pci(pci)
-    names = pci_names() if gpus else {}
+    names = {}
+    if gpus:
+        # Names come from hwdata's NVIDIA section; absent pci.ids leaves IDs alone.
+        path = lsys.env_path("LOCACHY_NVIDIA_PCI_IDS", root_path() / "usr/share/hwdata/pci.ids")
+        ours = False
+        with suppress(OSError), path.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if line[0] not in "#\t\n":
+                    if ours:
+                        break
+                    ours = line[:4].lower() == "10de"
+                elif ours and (match := re.match(r"\t([0-9a-fA-F]{4})[ \t]+(.+?)\s*$", line)):
+                    names[match[1].lower()] = match[2]
     for gpu in gpus:
         name = names.get(normalize_pci_hex4(gpu["device"]), "")
         words = name.split()
@@ -230,15 +227,14 @@ def detect_nvidia_gpus():
 
 
 def summarize_gpu_recommendation(gpus, drivers, *, fetch=False, requested=None):
-    root = root_path()
     errors, supported, indexes = [], [], {}
     recommended, unknown = "", False
-    multilib_off = bool(gpus) and lsys.read_rc_layered("repo_multilib", root=root) == "0"
+    multilib_off = bool(gpus) and lsys.read_rc_layered("repo_multilib", root=root_path()) == "0"
     for branch, info in drivers.items() if gpus else ():
         if requested not in (None, "auto", branch):
             continue
         version = info["version"]
-        if multilib_off and package_needs_multilib(info["utils"]):
+        if multilib_off and any(dep.startswith("lib32-") for dep in repo_info(info["utils"], check=True, timeout=10).get("Depends On", "").split()):
             errors.append(f"{branch}: {info['utils']} requires Multilib; enable it in Software Sources")
             continue
         if version not in indexes:
@@ -289,11 +285,6 @@ def detect_installed_branch(records):
     return "mixed" if names else "off"
 
 
-def configured_gsp_policy():
-    raw = lsys.read_rc_layered("nvidia_gsp", root=root_path()).strip().lower()
-    return "off" if raw in ("0", "off") else ("on" if raw in ("1", "on") else "auto")
-
-
 def proprietary_gsp(branch):
     """Check whether installed proprietary release data confirm a GSP toggle."""
     if branch.endswith("open") or not BRANCH_ID.fullmatch(branch):
@@ -314,7 +305,8 @@ def proprietary_gsp(branch):
 def write_dropin(branch):
     text = None
     if BRANCH_ID.fullmatch(branch):
-        gsp_policy = configured_gsp_policy()
+        raw = lsys.read_rc_layered("nvidia_gsp", root=root_path()).strip().lower()
+        gsp_policy = "off" if raw in ("0", "off") else ("on" if raw in ("1", "on") else "auto")
         lines = [
             f"# Managed by locachy-nvidia (branch: {branch}, gsp: {gsp_policy})",
             "blacklist nouveau", "options nouveau modeset=0",
@@ -326,23 +318,18 @@ def write_dropin(branch):
     locachy_config.write_dropin(root_path() / "etc/modprobe.d" / MODPROBE_NAME, text)
 
 
-def package_needs_multilib(pkg_name):
-    info = repo_info(pkg_name, check=True, timeout=10)
-    return any(dep.startswith("lib32-") for dep in info.get("Depends On", "").split())
-
-
 def mutate(args):
+    root = root_path()
     converged = True
     if args.cmd == "gsp":
-        branch = detect_installed_branch(local_db_records(str(root_path() / "var/lib/pacman/local")))
+        branch = detect_installed_branch(local_db_records(str(root / "var/lib/pacman/local")))
         if args.mode != "auto" and not proprietary_gsp(branch):
             raise RuntimeError(f"GSP cannot be adjusted on the installed branch ({branch}); keep Auto")
-        lsys.write_rc_key("nvidia_gsp", args.mode, root=root_path())
+        lsys.write_rc_key("nvidia_gsp", args.mode, root=root)
         if BRANCH_ID.fullmatch(branch):
             write_dropin(branch)
         message = f"nvidia_gsp set to {args.mode} (active branch: {branch})"
     else:
-        root = root_path()
         requested = args.branch
         if requested not in ("auto", "off") and not BRANCH_ID.fullmatch(requested):
             raise ValueError(f"invalid NVIDIA driver branch: {requested!r}")
@@ -379,7 +366,8 @@ def mutate(args):
             info = drivers[branch]
             target_pkgs = [info["kernel"], info["utils"]]
             opposite_pkgs = [p for p in managed if p not in target_pkgs]
-            if args.force and lsys.read_rc_layered("repo_multilib", root=root) == "0" and package_needs_multilib(info["utils"]):
+            if args.force and lsys.read_rc_layered("repo_multilib", root=root) == "0" and any(
+                    dep.startswith("lib32-") for dep in repo_info(info["utils"], check=True, timeout=10).get("Depends On", "").split()):
                 raise RuntimeError(f"{info['utils']} requires Multilib; enable it in Software Sources first")
 
             # Resolve and install from the published host view, not the un-applied
@@ -478,7 +466,8 @@ def main(argv=None):
         inst = detect_installed_branch(local_recs)
         raw_cfg = lsys.read_rc_layered("nvidia_driver", root=root).strip().lower()
         cfg = raw_cfg if raw_cfg in ("auto", "off") or BRANCH_ID.fullmatch(raw_cfg) else inst
-        gsp = configured_gsp_policy()
+        raw_gsp = lsys.read_rc_layered("nvidia_gsp", root=root).strip().lower()
+        gsp = "off" if raw_gsp in ("0", "off") else ("on" if raw_gsp in ("1", "on") else "auto")
         rec = summary["recommended_branch"]
         active_branch = (cfg if BRANCH_ID.fullmatch(cfg) else
                          inst if BRANCH_ID.fullmatch(inst) else

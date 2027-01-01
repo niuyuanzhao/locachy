@@ -161,12 +161,6 @@ struct kq_item {
 static struct kq_item kq[KQ_CAP];
 static int kq_head, kq_len, kq_has_mods, kq_mods;
 
-static uint32_t fd_raw_id(int fd)
-{
-    struct stat identity;
-    return fstat(fd, &identity) == 0 && S_ISCHR(identity.st_mode) ?
-           (uint32_t)identity.st_rdev + 1u : (uint32_t)fd + 1u;
-}
 /* The tables of keyboards this process reads that are not among those
  * (the shared display's bar reads the ones process 1 lends it), by id. */
 static struct {
@@ -433,24 +427,13 @@ static void format_device_id(unsigned vendor, unsigned product, const char *devi
     snprintf(out, size, "%u:%u:%s", vendor, product, s);
 }
 
-int keys_device_id(int fd, char *out, size_t size)
+static int keys_device_id(int fd, char *out, size_t size)
 {
     struct input_id id;
     char name[256] = "";
     if (ioctl(fd, EVIOCGID, &id) < 0 || ioctl(fd, EVIOCGNAME(sizeof name - 1), name) < 0) return -1;
     format_device_id(id.vendor, id.product, name, out, size);
     return 0;
-}
-
-/* A console keymap's name as keyboards.conf and the tables' file names have
- * it: letters, digits, . _ -, not first a dot. */
-static int keymap_name(const char *s)
-{
-    if (!s[0] || s[0] == '.' || strlen(s) >= sizeof tables[0].keymap) return 0;
-    for (; *s; s++) {
-        if (!isalnum((unsigned char)*s) && !strchr("._-", *s)) return 0;
-    }
-    return 1;
 }
 
 /* keyboards.conf's keymap for the keyboard id: 0, or -1 when it has none. */
@@ -461,7 +444,10 @@ static int device_keymap(const char *id, char *keymap, size_t size)
     int found = -1;
     while (f && found < 0 && fgets(line, sizeof line, f)) {
         if (line[0] == '#' || sscanf(line, "%299s %63s", name, map) != 2) continue;
-        if (strcmp(name, id) == 0 && keymap_name(map)) {
+        size_t mlen = strlen(map);
+        int ok = mlen > 0 && map[0] != '.' && mlen < sizeof tables[0].keymap;
+        for (size_t k = 0; ok && k < mlen; k++) ok = isalnum((unsigned char)map[k]) || strchr("._-", map[k]) != NULL;
+        if (strcmp(name, id) == 0 && ok) {
             base_copy_z(keymap, size, map);
             found = 0;
         }
@@ -492,31 +478,22 @@ static int resolve(const char *id)
     return ntables++;
 }
 
-static int find_device(int fd)
-{
-    for (int i = 0; i < count; i++) {
-        if (keyboards[i] == fd) return i;
-    }
-    return -1;
-}
-
-static struct table *device_table_of(int i)
+/* A known keyboard uses its slot's cache (dev >= 0). Other devices are cached
+ * by ID (fd >= 0, dev < 0); callers without a device use the system's table. */
+static struct table *table_of(int fd, int dev)
 {
     read_table();
-    if (kbd[i].table < 0) {
-        char id[KEYS_ID_SIZE];
-        kbd[i].table = keys_device_id(keyboards[i], id, sizeof id) < 0 ? 0 : (signed char)resolve(id);
+    if (dev < 0) {
+        if (fd < 0) return &tables[0];
+        for (int i = 0; i < count && dev < 0; i++) if (keyboards[i] == fd) dev = i;
     }
-    return &tables[kbd[i].table];
-}
-
-/* The table fd types with: a keyboard's of those, or another's by its id
- * (looked up once until keys_reload); not a keyboard, the system's. */
-static struct table *table_of(int fd)
-{
-    int dev = find_device(fd);
-    if (dev >= 0) return device_table_of(dev);
-    read_table();
+    if (dev >= 0) {
+        if (kbd[dev].table < 0) {
+            char id[KEYS_ID_SIZE];
+            kbd[dev].table = keys_device_id(keyboards[dev], id, sizeof id) < 0 ? 0 : (signed char)resolve(id);
+        }
+        return &tables[kbd[dev].table];
+    }
     char id[KEYS_ID_SIZE];
     if (keys_device_id(fd, id, sizeof id) < 0) return &tables[0];
     for (int i = 0; i < nothers; i++) {
@@ -531,8 +508,7 @@ static struct table *table_of(int fd)
 
 const char *keys_device_layout(int fd, const char *field)
 {
-    if (fd < 0) read_table();
-    const struct table *tb = fd < 0 ? &tables[0] : table_of(fd);
+    const struct table *tb = table_of(fd, -1);
     int i = base_text_index(layout_fields, 0, sizeof layout_fields / sizeof *layout_fields, field);
     return i >= 0 && tb->layout_names[i][0] ? tb->layout_names[i] : NULL;
 }
@@ -541,18 +517,12 @@ const char *keys_layout_name(const char *field) { return keys_device_layout(-1, 
 
 int keys_device_char(int fd, int code, int with_shift)
 {
-    uint32_t c = code > 0 && code < 256 ? table_of(fd)->chars[!!with_shift][code] : 0;
+    uint32_t c = code > 0 && code < 256 ? table_of(fd, -1)->chars[!!with_shift][code] : 0;
     return c < 0x80 ? (int)c : 0;
 }
 
 struct transport;
 static const struct transport *key_transport(void);
-
-/* Keys that never stand alone in a binding: the modifiers, the locks, Esc. */
-static int never_alone(uint32_t sym)
-{
-    return keys_sym_is_modifier(sym) || sym == 0xff14 || sym == 0xff1b; /* Scroll_Lock, Escape */
-}
 
 /* The system's key table's keysym of a key named name (exact case first,
  * then any); 0 when no key has it: keys_parse's (key-action.c). */
@@ -687,9 +657,7 @@ static int match_action(struct table *tb, int ev_code, int mods)
 
 int keys_action_for(int fd, int ev_code, int mods)
 {
-    if (fd >= 0) return match_action(table_of(fd), ev_code, mods);
-    read_table();
-    return match_action(&tables[0], ev_code, mods);
+    return match_action(table_of(fd, -1), ev_code, mods);
 }
 
 int keys_open(void)
@@ -724,11 +692,18 @@ static void update_modifiers(void)
     int held = 0;
     for (int code = 1; code < 256; code++) {
         if (unowned_modifiers[code]) held |= tables[0].modifier_role[code];
-        for (int i = 0; i < count; i++) {
-            if (kbd[i].modifiers[code]) held |= device_table_of(i)->modifier_role[code];
-        }
+        for (int i = 0; i < count; i++)
+            if (kbd[i].modifiers[code]) held |= table_of(-1, i)->modifier_role[code];
     }
     mod_mask = held & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR);
+}
+
+/* A device's id in raw events; 0 is none, so a pipe has one too. */
+static uint32_t fd_raw_id(int fd)
+{
+    struct stat identity;
+    return fstat(fd, &identity) == 0 && S_ISCHR(identity.st_mode) ?
+           (uint32_t)identity.st_rdev + 1u : (uint32_t)fd + 1u;
 }
 
 static void kbd_add_slot(int fd, const char *path)
@@ -872,31 +847,13 @@ int keys_fds(int *fds, int max)
     return n;
 }
 
-/* Finish a keyboard record from either inventory and append each ID once. */
-static int keyboard_append(struct keys_keyboard *out, int n, int device)
-{
-    struct keys_keyboard *k = &out[n];
-    for (int i = 0; i < n; i++) if (!strcmp(out[i].id, k->id)) return n;
-    const char *fallback = tables[0].layout_names[0];
-    k->own = device_keymap(k->id, k->keymap, sizeof k->keymap) == 0;
-    if (!k->own) base_copy_z(k->keymap, sizeof k->keymap, fallback);
-    if (k->own && strcmp(k->keymap, fallback)) {
-        if (device >= 0) k->missing = device_table_of(device) == &tables[0];
-        else {
-            char table[sizeof KEYS_TABLES + 72];
-            snprintf(table, sizeof table, "%s/%s.table", KEYS_TABLES, k->keymap);
-            k->missing = access(table, R_OK) != 0;
-        }
-    }
-    return n + 1;
-}
-
 int keys_keyboards(struct keys_keyboard *out, int max)
 {
     int n = 0;
     read_table();
-    if (count == 0) {
-        for (int i = 0; i < 64 && n < max; i++) { /* a number without a device has no name to read */
+    for (int i = 0; i < (count ? count : 64) && n < max; i++) {
+        struct keys_keyboard *k = &out[n];
+        if (!count) {
             char event[16], name[256], vendor[16], product[16], bits[1024];
             snprintf(event, sizeof event, "event%d/device", i);
             if (base_read_attr(KEYS_SYSFS_INPUT, event, "name", name, sizeof name) < 0 ||
@@ -906,22 +863,31 @@ int keys_keyboards(struct keys_keyboard *out, int max)
             const char *last = strrchr(bits, ' ');
             unsigned long long word = strtoull(last ? last + 1 : bits, NULL, 16);
             if (!((word >> KEY_A) & 1) || !((word >> KEY_ENTER) & 1)) continue;
-            struct keys_keyboard *k = &out[n];
             memset(k, 0, sizeof *k);
             format_device_id((unsigned)strtoul(vendor, NULL, 16), (unsigned)strtoul(product, NULL, 16), name, k->id, sizeof k->id);
             base_copy_z(k->name, sizeof k->name, name);
-            n = keyboard_append(out, n, -1);
+        } else {
+            unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
+            memset(k, 0, sizeof *k);
+            if (ioctl(keyboards[i], EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0 || !base_input_bit(bits, KEY_A) ||
+                !base_input_bit(bits, KEY_ENTER) || keys_device_id(keyboards[i], k->id, sizeof k->id) < 0) continue;
+            if (ioctl(keyboards[i], EVIOCGNAME(sizeof k->name - 1), k->name) < 0) k->name[0] = '\0';
         }
-        return n;
-    }
-    for (int i = 0; i < count && n < max; i++) {
-        unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
-        struct keys_keyboard *k = &out[n];
-        memset(k, 0, sizeof *k);
-        if (ioctl(keyboards[i], EVIOCGBIT(EV_KEY, sizeof bits), bits) < 0 || !base_input_bit(bits, KEY_A) ||
-            !base_input_bit(bits, KEY_ENTER) || keys_device_id(keyboards[i], k->id, sizeof k->id) < 0) continue;
-        if (ioctl(keyboards[i], EVIOCGNAME(sizeof k->name - 1), k->name) < 0) k->name[0] = '\0';
-        n = keyboard_append(out, n, i);
+        int j = 0;
+        while (j < n && strcmp(out[j].id, k->id)) j++;
+        if (j < n) continue;
+        const char *fallback = tables[0].layout_names[0];
+        k->own = device_keymap(k->id, k->keymap, sizeof k->keymap) == 0;
+        if (!k->own) base_copy_z(k->keymap, sizeof k->keymap, fallback);
+        else if (strcmp(k->keymap, fallback)) {
+            if (count) k->missing = table_of(-1, i) == &tables[0];
+            else {
+                char table[sizeof KEYS_TABLES + 72];
+                snprintf(table, sizeof table, "%s/%s.table", KEYS_TABLES, k->keymap);
+                k->missing = access(table, R_OK) != 0;
+            }
+        }
+        n++;
     }
     return n;
 }
@@ -974,12 +940,39 @@ fail:
 
 int keys_set_keyboard(const char *id, const char *keymap)
 {
-    if (!id || !id[0] || strpbrk(id, " \t\r\n") || (keymap && !keymap_name(keymap))) {
+    int bad_km = 0;
+    if (keymap) {
+        size_t mlen = strlen(keymap);
+        bad_km = !mlen || keymap[0] == '.' || mlen >= sizeof tables[0].keymap;
+        for (size_t k = 0; !bad_km && k < mlen; k++) bad_km = !isalnum((unsigned char)keymap[k]) && !strchr("._-", keymap[k]);
+    }
+    if (!id || !id[0] || strpbrk(id, " \t\r\n") || bad_km) {
         errno = EINVAL;
         return -1;
     }
     struct kb_change chg = { .id = id, .keymap = keymap };
     return conf_transaction(KEYS_DEVICES, keyboard_transform, &chg);
+}
+
+struct key_control {
+    int (*apply)(int key, char *toast, size_t size);
+    int repeat;
+};
+
+_Static_assert(K_BRI_DOWN - K_VOL_UP == 5, "control keys must remain contiguous");
+static const struct key_control key_controls[] = {
+    [K_VOL_UP - K_VOL_UP] = { base_audio_key, 1 },
+    [K_VOL_DOWN - K_VOL_UP] = { base_audio_key, 1 },
+    [K_VOL_MUTE - K_VOL_UP] = { base_audio_key, 0 },
+    [K_MIC_MUTE - K_VOL_UP] = { base_audio_key, 0 },
+    [K_BRI_UP - K_VOL_UP] = { base_brightness_key, 1 },
+    [K_BRI_DOWN - K_VOL_UP] = { base_brightness_key, 1 },
+};
+
+static const struct key_control *key_control(int key)
+{
+    if (key < K_VOL_UP || key > K_BRI_DOWN) return NULL;
+    return &key_controls[key - K_VOL_UP];
 }
 
 /* The key for a press (or repeat) of code on a keyboard with table tb, or 0
@@ -988,8 +981,10 @@ static int translate(struct table *tb, int code, int repeat)
 {
     int mods = mod_mask & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META);
     int act = match_action(tb, code, mods);
-    if (act != 0)
-        return repeat && act != K_VOL_UP && act != K_VOL_DOWN && act != K_BRI_UP && act != K_BRI_DOWN ? 0 : act;
+    if (act != 0) {
+        const struct key_control *c = key_control(act);
+        return !repeat || (c && c->repeat) ? act : 0;
+    }
     int bare = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) && !name_any;
     int st = ((mod_mask & KEYS_SHIFT) ? 1 : 0) | (caps ? 2 : 0) | ((mod_mask & KEYS_ALTGR) ? 4 : 0) | (num ? 8 : 0);
     if (bare && npending > 0 && code > 0 && code < 256) {
@@ -1013,14 +1008,14 @@ static int translate(struct table *tb, int code, int repeat)
     uint32_t sym = table_key(tb, st, code, &name);
     int key = keys_sym_to_key(sym, code, mods);
     if (key) return key;
-    if (code < 1 || code > 255) return name_any && name && !never_alone(sym) ? K_NAMED : 0;
+    if (code < 1 || code > 255) return name_any && name && !(keys_sym_is_modifier(sym) || sym == 0xff14 || sym == 0xff1b) ? K_NAMED : 0;
     uint32_t c = tb->chars[st][code];
     if (c == 0 && bare && sym) {
         for (int i = 0; i < tb->nsequences; i++) {
             if (tb->sequences[i].keys[0] == sym) { pending[0] = sym; npending = 1; return 0; }
         }
     }
-    if (c == 0 && name_any && name && !never_alone(sym)) return K_NAMED;
+    if (c == 0 && name_any && name && !(keys_sym_is_modifier(sym) || sym == 0xff14 || sym == 0xff1b)) return K_NAMED;
     if (c < 0x80) return (int)c;
     if (!bare) return 0;
     typed_text[base_utf8_encode(c, typed_text)] = '\0';
@@ -1057,7 +1052,7 @@ int keys_last_name(char *out, size_t size)
             base_copy_z(key, sizeof key, last_code == KEY_SPACE ? "Space" : last_code == KEY_ENTER ? "Enter" : "Tab");
         } else if (c && c < 0x80 && isalnum((int)c)) {
             snprintf(key, sizeof key, "%c", toupper((int)c));
-        } else if (!c && name && !never_alone(sym)) {
+        } else if (!c && name && !(keys_sym_is_modifier(sym) || sym == 0xff14 || sym == 0xff1b)) {
             base_copy_z(key, sizeof key, name); /* Henkan_Mode, XF86AudioMicMute */
         } else {
             return -1;
@@ -1086,7 +1081,7 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
             dropping[device] = 0;
             if (gamepad) return 0;
             /* Resync held modifiers from the kernel, without typing a key. */
-            const struct table *tb = device_table_of(device);
+            const struct table *tb = table_of(-1, device);
             uint8_t check[KEY_CNT] = {0};
             int caps = caps_code;
             for (int code = 1; code < 256; code++) {
@@ -1124,8 +1119,7 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
         return key;
     }
     if (ev->type != EV_KEY || ev->value < 0 || ev->value > 2) return 0;
-    read_table();
-    struct table *tb = device >= 0 ? device_table_of(device) : &tables[0];
+    struct table *tb = table_of(-1, device);
     int role = ev->code > 0 && ev->code < 256 ? tb->modifier_role[ev->code] : 0;
     if (!role && ev->code > 0 && ev->code < 256 && ev->value == 1 &&
         tb->syms[(mod_mask & KEYS_SHIFT) ? 1 : 0][ev->code] == 0xffe5) { /* Caps_Lock */
@@ -1136,12 +1130,11 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
         if (ev->value == 0) caps_code = 0;
     }
     int exclusive = base_raw_exclusive && base_raw_exclusive();
-    int live = mod_mask & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META);
     if (base_raw_emit && !(ev->value == 2 && role)) {
-        int st = ((mod_mask & KEYS_SHIFT) ? 1 : 0) | (caps ? 2 : 0) | ((mod_mask & KEYS_ALTGR) ? 4 : 0) | (num ? 8 : 0);
-        uint32_t sym = table_key(tb, st, ev->code, NULL);
+        int level = ((mod_mask & KEYS_SHIFT) ? 1 : 0) | (caps ? 2 : 0) | ((mod_mask & KEYS_ALTGR) ? 4 : 0) | (num ? 8 : 0);
+        uint32_t sym = table_key(tb, level, ev->code, NULL);
         uint32_t id = device >= 0 ? kbd[device].rdev : fd_raw_id(fd);
-        int local = !exclusive && ev->value == 1 && key_action_is_system(match_action(tb, ev->code, live | role));
+        int local = !exclusive && ev->value == 1 && key_action_is_system(match_action(tb, ev->code, mod_mask | role));
         uint32_t raw_mods = (uint32_t)(mod_mask | (caps ? KEYS_CAPS : 0) | (num ? KEYS_NUM : 0));
         base_raw_emit(id, ev->code, sym, raw_mods, (caps ? 1u : 0u) | (num ? 2u : 0u), (uint32_t)ev->value, local);
     }
@@ -1153,7 +1146,7 @@ static int process_input_event(int fd, int device, const struct input_event *ev)
         unsigned char *held = device >= 0 ? kbd[device].modifiers : unowned_modifiers;
         held[ev->code] = ev->value != 0;
         update_modifiers();
-        return !exclusive && ev->value == 1 ? match_action(tb, ev->code, mod_mask & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META)) : 0;
+        return !exclusive && ev->value == 1 ? match_action(tb, ev->code, mod_mask) : 0;
     }
     if (role == KEYS_CAPS) { /* locks at a press, unlocks at the next */
         if (caps_owned) return 0; /* the link's state: keys_caps_owner */
@@ -1178,23 +1171,14 @@ int keys_event(int fd)
     struct input_event ev;
     if (read(fd, &ev, sizeof ev) != sizeof ev) return 0;
     kq_has_mods = 0;
-    int device = find_device(fd);
+    int device = -1;
+    for (int i = 0; i < count && device < 0; i++) if (keyboards[i] == fd) device = i;
     int key = process_input_event(fd, device, &ev);
     if (key && device >= 0 && kbd[device].gp.active) {
         kq_has_mods = 1;
         kq_mods = 0;
     }
     return key;
-}
-
-typedef int (*queued_control_fn)(int key, char *toast, size_t size);
-static queued_control_fn queued_control(int key)
-{
-    switch (key) {
-    case K_VOL_UP: case K_VOL_DOWN: case K_VOL_MUTE: case K_MIC_MUTE: return base_audio_key;
-    case K_BRI_UP: case K_BRI_DOWN: return base_brightness_key;
-    default: return NULL;
-    }
 }
 
 int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint32_t code)
@@ -1214,7 +1198,7 @@ int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint
 static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat, uint8_t injected)
 {
     /* Coalesce navigation and hardware-control repeats, not printable keys. */
-    if (repeat && ((key >= K_UP && key <= K_PGDN) || queued_control(key))) {
+    if (repeat && ((key >= K_UP && key <= K_PGDN) || key_control(key))) {
         for (int i = 0; i < kq_len; i++) {
             const struct key_queued *q = &kq[(kq_head + i) % KQ_CAP].q;
             if (q->repeat && q->key == key && q->code == code) return;
@@ -1263,13 +1247,13 @@ static int kq_take_key(void)
     last_code = (int)item.q.code;
     last_table = item.tb ? item.tb : &tables[0];
     if (item.q.key == K_TEXT) memcpy(typed_text, item.text, sizeof typed_text);
-    queued_control_fn control = queued_control(item.q.key);
+    const struct key_control *control = key_control(item.q.key);
     if (!control) {
         if (!item.injected && screen_cc_key && screen_cc_key(item.q.key)) return 0;
         return item.q.key;
     }
     if (screen_is_locked && screen_is_locked()) return 0;
-    control(item.q.key, NULL, 0);
+    control->apply(item.q.key, NULL, 0);
     if (screen_bar_poll_dispatch) screen_bar_poll_dispatch(NULL, 0, 1);
     return 0;
 }

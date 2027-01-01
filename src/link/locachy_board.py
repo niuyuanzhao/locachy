@@ -120,11 +120,6 @@ def _name(dependency):
     return re.split("[<>=~]", dependency)[0]
 
 
-def _exact(board):
-    """board without its last string: the chip's, which every board with that chip has."""
-    return board[:-1] or board
-
-
 class _Index:
     """The repository's index, signed by an accepted key and no older than the last one. work: a new
     directory for this run; what is downloaded is in work/net."""
@@ -208,33 +203,35 @@ class _Index:
             raise BoardError(f"{self.url}: no device package could be read that names a DeviceTree file")
         return found
 
-    def ways(self, board, known):
-        """The device packages for the board, surest first: the last answer while it is unchanged; the name, or
-        a name provided; the DeviceTree file an installed kernel has for the board; the chip in such a name."""
-        yield [name for name, entry in self.packages.items() if f"{name}-{entry['version']}" == known]
-        for name in _exact(board):
-            called = self.called["device-" + name.replace(",", "-")]
-            yield [name for name in self.packages if name in called or name.startswith(tuple(c + "-kernel-" for c in called))]
-        wanted = self.device_trees()
-        files = collections.defaultdict(list)
-        for tree in (tree for pattern in DEVICE_TREES for tree in Path("/").glob(pattern)):
-            for path in tree.rglob("*.dtb"):
-                files[(compatible(path.read_bytes()) or [""])[0]].append(f"/{path.relative_to(tree)}")
-        for name in _exact(board):
-            yield [device for device, patterns in wanted.items() if any(
-                fnmatch.fnmatchcase(file, f"*/{pattern}.dtb") for file in files[name] for pattern in patterns)]
-        chips = [name.rpartition(",")[2] for name in board[1:] or board]
-        yield [device for device, patterns in wanted.items() if any(chip in p for chip in chips for p in patterns)]
-
     def find(self, board, known=""):
         """The board's kernel: {name, version, device, url, size}. A device package may prefer one of several."""
-        for devices in self.ways(board, known):
+        exact = board[:-1] or board  # the last compatible string names the chip, not the board
+
+        def device_candidates():
+            # Prior answer, board names, DeviceTrees, then the chip name.
+            yield [name for name, entry in self.packages.items() if f"{name}-{entry['version']}" == known]
+            for name in exact:
+                called = self.called["device-" + name.replace(",", "-")]
+                yield [name for name in self.packages if name in called or name.startswith(tuple(c + "-kernel-" for c in called))]
+            wanted = self.device_trees()
+            files = collections.defaultdict(list)
+            for tree in (tree for pattern in DEVICE_TREES for tree in Path("/").glob(pattern)):
+                for path in tree.rglob("*.dtb"):
+                    files[(compatible(path.read_bytes()) or [""])[0]].append(f"/{path.relative_to(tree)}")
+            for name in exact:
+                yield [device for device, patterns in wanted.items() if any(
+                    fnmatch.fnmatchcase(file, f"*/{pattern}.dtb") for file in files[name] for pattern in patterns)]
+            chips = [name.rpartition(",")[2] for name in board[1:] or board]
+            yield [device for device, patterns in wanted.items() if any(chip in p for chip in chips for p in patterns)]
+
+        for devices in device_candidates():
             asked = [(priority, kernel, device) for device in devices for kernel, priority in self.kernels(device).items()]
             if asked:
                 break
         else:
             raise BoardError(f"{self.url} (index of {self.date}) has no kernel for this board ({', '.join(board)})")
-        preferred = {kernel: device for priority, kernel, device in asked if priority == max(asked)[0]}
+        best = max(asked)[0]
+        preferred = {kernel: device for priority, kernel, device in asked if priority == best}
         if len(preferred) > 1:
             raise BoardError(f"{self.url} has several kernels for this board, and prefers none: {', '.join(sorted(preferred))}")
         (name, device), = preferred.items()
@@ -288,7 +285,7 @@ def convert(apk, outdir, board, version=""):
         if image[:2] != b"MZ" or image[header:header + 4] != b"PE\0\0":
             raise BoardError(f"{info['pkgname']} is not an EFI program, so this system cannot start it")
         trees = {dtb: compatible(dtb.read_bytes()) for dtb in tree.glob("boot/**/*.dtb") if dtb.is_file() and not dtb.is_symlink()}
-        if not any(names[:1] == [name] for names in trees.values() for name in _exact(board)):
+        if not any(names and names[0] in (board[:-1] or board) for names in trees.values()):
             raise BoardError(f"{info['pkgname']} {info['pkgver']} has no DeviceTree for this board ({', '.join(board)})")
         modules = root / "usr/lib/modules" / releases[0].name
         (modules / "dtbs").mkdir(parents=True)
@@ -321,21 +318,6 @@ def convert(apk, outdir, board, version=""):
         return made.rename(outdir / made.name)
 
 
-def _publish(work, made, previous):
-    """Put the package and its databases in the layer, each by rename, and remove all but it and the previous one."""
-    target = LAYER_DIR / made.name
-    os.replace(made, target)
-    lsys.check_trusted_path(target, owners=(os.geteuid(), lsys.NOBODY_ID))  # a regular file, not a link
-    os.chown(target, os.geteuid(), os.getegid())
-    target.chmod(0o644)
-    _run("repo-add", "--quiet", work / "board.db.tar.gz", target)
-    for name in ("board.files", "board.db"):
-        locachy_stack.place_file(work / f"{name}.tar.gz", LAYER_DIR / name)
-    for path in LAYER_DIR.glob("*.pkg.tar.zst"):
-        if path.name not in (made.name, previous) and made.name != previous:
-            path.unlink()
-
-
 def _update(last):
     """Make the layer have the newest kernel for this board, and record what it was made from."""
     board = _board()
@@ -352,7 +334,18 @@ def _update(last):
             _nobody(sys.executable, "-I", Path(work) / "locachy_board.py", "convert", "--version", version, "--",
                     index.net / f"{kernel['name']}-{kernel['version']}.apk", index.net, *board)
             made, = index.net.glob("*.pkg.tar.zst")
-            _publish(Path(work), made, file)
+            # Replace each database whole and retain the previous package.
+            target = LAYER_DIR / made.name
+            os.replace(made, target)
+            lsys.check_trusted_path(target, owners=(os.geteuid(), lsys.NOBODY_ID))  # a regular file, not a link
+            os.chown(target, os.geteuid(), os.getegid())
+            target.chmod(0o644)
+            _run("repo-add", "--quiet", Path(work) / "board.db.tar.gz", target)
+            for name in ("board.files", "board.db"):
+                locachy_stack.place_file(Path(work) / f"{name}.tar.gz", LAYER_DIR / name)
+            for path in LAYER_DIR.glob("*.pkg.tar.zst"):
+                if path.name not in (made.name, file) and made.name != file:
+                    path.unlink()
             file = made.name
         locachy_config.write_json_atomic(LAYER_DIR / ".state.json", {
             "repository": index.url, "date": index.date.isoformat(), "board": board, "device": kernel["device"],

@@ -375,7 +375,10 @@ class Tpm(unittest.TestCase):
         self.patch("SB_DB_KEY", Path(self.tmp.name) / "db.key")
         self.patch("PCR_PRIVATE", Path(self.tmp.name) / "pcr.key")
         self.patch("rebuild_boot", lambda *a: made.append("boot") or 0)
-        self.patch("image_on_esp", lambda: True)
+        image = Path(self.tmp.name) / "locachy.efi"
+        image.write_bytes(b"EFI")
+        self.patch("BOOT_IMAGE", image)
+        self.patch("ESP_IMAGES", (image,))
         args = types.SimpleNamespace(enroll=True, microsoft=False, passphrase_stdin=False)
         with self.quiet() as out:
             self.assertEqual(tpm.cmd_secure_boot(args), 1)
@@ -416,7 +419,7 @@ class Tpm(unittest.TestCase):
         self.patch("SB_DB_KEY", Path(self.tmp.name) / "db.key")
         self.patch("PCR_PRIVATE", Path(self.tmp.name) / "pcr.key")
         self.patch("rebuild_boot", lambda *a: 0)
-        self.patch("image_on_esp", lambda: False)
+        self.patch("BOOT_IMAGE", Path(self.tmp.name) / "missing.efi")
         self.vars["SetupMode"] = b"\x01"
         args = types.SimpleNamespace(enroll=True, microsoft=False, passphrase_stdin=False)
         with self.quiet():
@@ -427,7 +430,13 @@ class Tpm(unittest.TestCase):
         self.patch("SB_DB_KEY", Path(self.tmp.name) / "db.key")
         self.patch("PCR_PRIVATE", Path(self.tmp.name) / "pcr.key")
         self.patch("rebuild_boot", lambda *a: 0)
-        self.patch("image_on_esp", lambda: True)
+        image = Path(self.tmp.name) / "locachy.efi"
+        image.write_bytes(b"EFI")
+        esp = [Path(self.tmp.name) / f"esp-{n}.efi" for n in (1, 2)]
+        for p in esp:
+            p.write_bytes(b"EFI")
+        self.patch("BOOT_IMAGE", image)
+        self.patch("ESP_IMAGES", tuple(esp))
         self.vars["SetupMode"] = b"\x01"
         args = types.SimpleNamespace(enroll=True, microsoft=False, passphrase_stdin=False)
 
@@ -582,12 +591,12 @@ class Tpm(unittest.TestCase):
         tpm.prepare_pending(["/dev/root"], {"/dev/root": ("passphrase", "pw")})
         request = tpm.pending_request()
         key = tpm.PENDING / request["devices"][DISKS["/dev/root"]]
-        real_save = tpm.save_pending_request
-        def fail_empty(request):
-            if not request["devices"]:
+        real_write = tpm.locachy_config.write_json_record
+        def fail_empty(path, request, *args, **kwargs):
+            if path == tpm.PENDING / "request.json" and not request["devices"]:
                 raise OSError("stopped after removing the slot")
-            real_save(request)
-        with mock.patch.object(tpm, "save_pending_request", fail_empty), self.quiet():
+            return real_write(path, request, *args, **kwargs)
+        with mock.patch.object(tpm.locachy_config, "write_json_record", fail_empty), self.quiet():
             self.assertEqual(tpm.cmd_pending(), 1)
         self.assertTrue(key.is_file())
         self.assertEqual(self.pending_slots, set())

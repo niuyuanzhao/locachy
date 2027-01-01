@@ -1990,16 +1990,16 @@ static void test_keyboards(void)
     assert(nkeyboards_seen == 2 && category == CAT_INPUT);
     assert(canvas_has("AT Translated Set 2 keyboard") && canvas_has("jp106, the system's"));
     assert(canvas_has("USB Keyboard") && canvas_has("us, its own"));
-    set_keyboard_keymap(&keyboards_seen[1], NULL);
+    apply_keymap(&keyboards_seen[1], NULL);
     assert(!strcmp(keyboard_log, "1133:49948:USB_Keyboard=;") && keys_reloads == 1);
     assert(hups == hups_before + 1 && bar_hups == bar_before + 1);
     assert(!strcmp(notice, "USB Keyboard: the system's layout again."));
     draw();
     assert(canvas_has("USB Keyboard") && !canvas_has("us, its own"));
-    set_keyboard_keymap(&keyboards_seen[1], "us"); /* its table made (keytable), then keyboards.conf */
+    apply_keymap(&keyboards_seen[1], "us"); /* its table made (keytable), then keyboards.conf */
     assert(strstr(keyboard_log, "1133:49948:USB_Keyboard=us;") && keys_reloads == 2);
     assert(!strcmp(notice, "USB Keyboard: layout us from now on; the boot unlock takes it from the next boot image."));
-    set_keyboard_keymap(&keyboards_seen[0], "jp106"); /* equal to the default remains explicit */
+    apply_keymap(&keyboards_seen[0], "jp106"); /* equal to the default remains explicit */
     assert(strstr(keyboard_log, "1:1:AT_Translated_Set_2_keyboard=jp106;"));
     assert(fake_keyboards[0].own);
     fake_keyboards[1].missing = 1;
@@ -2442,7 +2442,7 @@ static void test_power_and_hwinfo(void)
     /* Draw the collected rows using the hardware page renderer. */
     hw_ui = hw_template;
     hw_ui.sidebar_width = 22;
-    hw_forget_readings();
+    hw_populate_category(-1);
     hw_populate_category(HWCAT_CPU);
     hw_ui.sidebar_sel = HWCAT_CPU;
     ui_app_draw(&hw_ui);
@@ -2475,7 +2475,7 @@ static void test_power_and_hwinfo(void)
 
     hw_populate_category(HWCAT_SENSORS);
     hw_ui.sidebar_sel = HWCAT_SENSORS;
-    hw_update_sensor_spark();
+    hw_sensor_spark(1);
     ui_app_draw(&hw_ui);
     assert(canvas_has("Package id 0") && canvas_has("47.5") && canvas_has("2650 RPM"));
 
@@ -2519,7 +2519,7 @@ static void test_power_and_hwinfo(void)
     file_text("sys/bus/pci/devices/0000:ff:00.0/class", "0x030200\n");
     file_text("sys/bus/pci/devices/0000:ff:00.0/vendor", "0x8086\n");
     file_text("sys/bus/pci/devices/0000:ff:00.0/device", "0x9a49\n");
-    hw_forget_readings();
+    hw_populate_category(-1);
     hw_populate_category(HWCAT_GRAPHICS);
     hw_ui.sidebar_sel = HWCAT_GRAPHICS;
     ui_app_draw(&hw_ui);
@@ -2729,7 +2729,7 @@ static void test_adaptive_charging(void)
     selected = SR_BAT_ADAPTIVE;
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_job(0);
+    power_model_job(0, 'r');
     assert(jobs_double_count == jobs_before && !jobs_double_last[0] && !bat_model_job &&
            strstr(notice, "Turn Adaptive Charging on first"));
 
@@ -2770,7 +2770,7 @@ static void test_adaptive_charging(void)
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    power_model_job(0);
+    power_model_job(0, 'r');
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch"));
     jobs_double_ended = 1;
@@ -2779,7 +2779,7 @@ static void test_adaptive_charging(void)
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 model-invalid 85 85 0\n");
     jobs_before = jobs_double_count;
     jobs_double_ended = 0;
-    power_model_job(0);
+    power_model_job(0, 'r');
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch"));
     jobs_double_ended = 1;
@@ -2795,7 +2795,7 @@ static void test_adaptive_charging(void)
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 inactive 85 85 0\n");
     fake_model_status = "{\"state\":\"ready\"}";
     jobs_before = jobs_double_count;
-    power_model_job(0);
+    power_model_job(0, 'r');
     assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "already installed"));
 
     /* An invalid installation can still be removed. */
@@ -2803,11 +2803,11 @@ static void test_adaptive_charging(void)
     ui_repeat_clear(&settings_repeat);
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_job(1);
+    power_model_job(0, K_DEL);
     assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && !bat_model_job && jobs_double_count == jobs_before &&
            strstr(notice, "Delete again"));
     jobs_double_ended = 0;
-    power_model_job(1);
+    power_model_job(0, K_DEL);
     assert(!settings_repeat.action && bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-remove") &&
            strstr(notice, "Removing adaptive charging model"));
@@ -2839,7 +2839,7 @@ static void test_adaptive_charging(void)
     assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_TFLITE_NAME) == 0);
     assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_PREPROC_NAME) == 0);
     file_text("battery/model/manifest.installed.json", "{}\n");
-    power_model_job(1);
+    power_model_job(0, K_DEL);
     assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && strstr(notice, "Delete again"));
     ui_repeat_clear(&settings_repeat);
     assert(unlink(metadata) == 0 && rmdir(model_dir) == 0);
@@ -2847,11 +2847,11 @@ static void test_adaptive_charging(void)
     /* Remove when absent submits nothing; clean up fixture state. */
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    power_model_job(1);
+    power_model_job(0, K_DEL);
     assert(!bat_model_job && jobs_double_count == jobs_before && !jobs_double_last[0] &&
            strstr(notice, "not installed"));
     fake_model_status = NULL;
-    power_model_job(1);
+    power_model_job(0, K_DEL);
     assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "Model status unknown"));
     ui_repeat_clear(&settings_repeat);
     assert(fixture_unlink("/var/lib/locachy/battery/charge-status") == 0);
@@ -2873,7 +2873,7 @@ static void test_system_keymap(void)
     file_text("keymap.table", original_table);
     file_text("labwc-environment", original_env);
     file_text("vconsole.conf", original_console);
-    set_keyboard_keymap(&fake_keyboards[1], NULL);
+    apply_keymap(&fake_keyboards[1], NULL);
     int before = keys_reloads, hup_before = hups, bar_before = bar_hups, labwc_before = labwc_hups;
     selected = SR_SYSTEM_KEYMAP;
     settings_focus = SETTINGS_ROW;
@@ -2882,24 +2882,24 @@ static void test_system_keymap(void)
     assert(fake_keyboards[0].own && !fake_keyboards[1].own);
 
     fail_keymap = 1;
-    set_system_keymap("us");
+    apply_keymap(NULL, "us");
     fail_keymap = 0;
     assert(strstr(notice, "nothing changed") && keys_reloads == before);
     fail_rc = 1;
-    set_system_keymap("us");
+    apply_keymap(NULL, "us");
     fail_rc = 0;
     assert(strstr(notice, "nothing applied") && keys_reloads == before && hups == hup_before);
     for (int i = 0; i < 3; i++) {
         static const char *const paths[] = { SYSTEM_KEYMAP_TABLE, LABWC_ENV, "/etc/vconsole.conf" };
         fail_rename_target = paths[i];
-        set_system_keymap("us");
+        apply_keymap(NULL, "us");
         assert(keys_reloads == before && hups == hup_before && !strcmp(system_keymap, "jp106"));
         read_fixture("keymap.table", table, sizeof table);
         read_fixture("labwc-environment", environment, sizeof environment);
         read_fixture("vconsole.conf", console, sizeof console);
         assert(!strcmp(table, original_table) && !strcmp(environment, original_env) && !strcmp(console, original_console));
     }
-    set_system_keymap("us");
+    apply_keymap(NULL, "us");
     assert(!strcmp(system_keymap, "us") && keys_reloads == before + 1);
     assert(hups == hup_before + 1 && bar_hups == bar_before + 1 && labwc_hups == labwc_before + 1);
     assert(strstr(rc_log, "keymap=us;") && strstr(notice, "Explicit keyboard layouts stay unchanged"));
@@ -2934,11 +2934,11 @@ static void test_system_keymap(void)
     /* The same picker handles the system default, including Enter and cancel. */
     nkeys = keypos = 0;
     press('\n', 0, NULL);
-    pick_keymap(NULL);
+    pick_keymap(-1, '\n');
     assert(keypos == nkeys && keys_reloads == before + 2 && !strcmp(system_keymap, "us"));
     nkeys = keypos = 0;
     press(27, 0, NULL);
-    pick_keymap(NULL);
+    pick_keymap(-1, '\n');
     assert(keypos == nkeys && keys_reloads == before + 2 && !strcmp(system_keymap, "us"));
     char path[1400];
     for (int i = 0; i < 3; i++) {
@@ -5901,18 +5901,18 @@ int main(int argc, char **argv)
     assert(setting_opens(setting_row_at(SR_FC_CAMERA)));
     file_text("howdy.ini", "[video]\ndevice_path=/dev/missing\n");
     face_choice_loaded = 0;
-    load_face_camera(0);
+    load_face_state(2);
     assert(!face_choice[0]);
     file_text("howdy.ini", "[video]\ndevice_path=/dev/video128\n");
     face_choice_loaded = 0;
-    load_face_camera(0);
+    load_face_state(2);
     assert(!strcmp(face_choice, "/dev/video128") && camera_commands > 0);
-    test_face_camera();
+    face_term_row(2);
     assert(face_term_calls == 1 && strstr(face_term_args, "test /dev/video128 --user ") &&
            strstr(face_term_args, "--apply --interactive") && strstr(notice, "tested and saved"));
     face_choice[0] = '\0';
     term_status = 1;
-    test_face_camera();
+    face_term_row(2);
     assert(face_term_calls == 2 && strstr(face_term_args, "auto --user ") && strstr(notice, "failed"));
     term_status = fake_howdy = 0;
     packages_changed();

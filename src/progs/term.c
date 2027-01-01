@@ -298,8 +298,9 @@ static void feed(uint8_t b)
                         if (on || mouse_tracking == p) mouse_tracking = on ? p : 0;
                     } else if ((p == 1049 || p == 47 || p == 1047) && on != in_alt) {
                         selection.active = selection.dragging = 0;
-                        memcpy(on ? alt_grid : grid, on ? grid : alt_grid, sizeof *grid * (size_t)(cols * rows));
-                        if (soft && alt_soft) memcpy(on ? alt_soft : soft, on ? soft : alt_soft, (size_t)rows);
+                        struct cell *plane = grid;
+                        grid = alt_grid; alt_grid = plane;
+                        if (soft && alt_soft) { uint8_t *lines = soft; soft = alt_soft; alt_soft = lines; }
                         if (on) {
                             alt_cx = cx; alt_cy = cy;
                             for (int r = 0; r < rows; r++) clear_span(r, 0, cols);
@@ -437,10 +438,9 @@ static struct paint_snapshot {
     char overlay[2][512], note[64];
 } painted = { .y = -1, .mouse = -1 };
 
-static int sel_drawn, sel_drawn_a, sel_drawn_b;
-
 static void paint(int redraw)
 {
+    static int sel_drawn_a = -1, sel_drawn_b;
     if (toast_expire && uptime() >= toast_expire) toast_expire = 0;
     struct paint_snapshot now = {
         .x = cx, .y = cy + view, .visible = cursor_vis, .mouse = mouse_tracking, .mode = ime_mode(),
@@ -463,9 +463,9 @@ static void paint(int redraw)
         if (painted.toast && (unsigned)painted.toast_row < (unsigned)rows) dirty[painted.toast_row] = 1;
         if (now.toast && (unsigned)now.toast_row < (unsigned)rows) dirty[now.toast_row] = 1;
     }
-    if (sel_drawn && !selection.active) {
+    if (sel_drawn_a >= 0 && !selection.active) {
         dirty_row_range(sel_drawn_a / cols, sel_drawn_b / cols);
-        sel_drawn = 0;
+        sel_drawn_a = -1;
     }
     if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode && !memchr(dirty, 1, (size_t)rows)) return;
     screen_bar("term", ime_mode_label());
@@ -504,7 +504,6 @@ static void paint(int redraw)
             buf[base_utf8_encode(cell.ch, buf)] = '\0';
             screen_text(i % cols, r + 1, buf, fg, bg);
         }
-        sel_drawn = 1;
         sel_drawn_a = a;
         sel_drawn_b = b;
     }
@@ -848,8 +847,8 @@ static pid_t wait_child_grace(pid_t pid, int *status)
         ready = poll(&child, 1, left);
         if (ready >= 0 || errno != EINTR) break;
     }
-    if (ready < 0 && errno != EINTR) { base_close(child.fd); return -1; }
     base_close(child.fd);
+    if (ready < 0 && errno != EINTR) return -1;
     do { done = waitpid(pid, status, WNOHANG); } while (done < 0 && errno == EINTR);
     return done;
 }

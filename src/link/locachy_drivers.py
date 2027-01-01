@@ -174,8 +174,7 @@ def sync(root="/", gpu=None):
             return failed
         record.parent.mkdir(parents=True, exist_ok=True)
         with lsys.flock_at(None, f"{record}.running", lsys.LockSpec()):  # .lock is the record's own, for its writes
-            for why in update(Path(root), gpu):
-                failed.append(why)
+            failed.extend(update(Path(root), gpu))
     except (OSError, RuntimeError, ValueError) as exc:
         failed.append(str(exc))
     for why in failed:

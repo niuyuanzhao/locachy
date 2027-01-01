@@ -418,7 +418,7 @@ prepare_state || exit 1
 until locachy_wait_netns "$NS" 5 1; do :; done
 wait_policy=
 until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
-    locachy_read_rc_state active-front
+    locachy_read_network_rc active-front || true
     if [ "$rc_clash_mode:$rc_tor_front" != "$wait_policy" ]; then
         layer_policy reconcile || exit 1
         wait_policy="$rc_clash_mode:$rc_tor_front"
@@ -427,11 +427,9 @@ until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
 done
 while :; do
     layer_policy reconcile || exit 1
-    locachy_read_rc_state active-front
+    locachy_read_network_rc active-front || true
     mode=$rc_clash_mode
     tor=$rc_tor_front
-    prev_policy=
-    [ ! -r "$STATE/config.policy" ] || IFS= read -r prev_policy <"$STATE/config.policy" || true
     layer_watch_file "$STATE/subscription" "$POLICY_STATE/clash-sub.$$.stamp"
     # As Tor's front, a fetch now would wait for Tor, which waits for mihomo.
     candidate=$(mktemp -- "$STATE/.config.XXXXXXXX") || exit 1
@@ -492,15 +490,13 @@ fi
 # inherits the lifecycle lock (fd 9), so no next generation starts while it lives.
 # Only runtime/ is writable to mihomo; root's files stay in the parent.
 mihomo_priv=(--reuid=nobody --regid="$LOCACHY_CLASH_GID" --clear-groups --no-new-privs --pdeathsig KILL)
-if [ "$tor" = mihomo ]; then
-    # Tor front needs SO_MARK (CAP_NET_ADMIN) only; no TUN or mixed-port.
-    mihomo_priv+=(--inh-caps="-all,+net_admin" --ambient-caps="-all,+net_admin" --bounding-set="-all,+net_admin")
-elif [ "$mode" = tun ]; then
-    mihomo_priv+=(--inh-caps="-all,+net_admin,+net_bind_service" --ambient-caps="-all,+net_admin,+net_bind_service" --bounding-set="-all,+net_admin,+net_bind_service")
-else
-    mihomo_priv+=(--inh-caps="-all" --ambient-caps="-all" --bounding-set="-all")
-fi
-ip netns exec "$NS" setpriv "${mihomo_priv[@]}" -- \
+# Tor front needs SO_MARK (CAP_NET_ADMIN) only; no TUN or mixed-port.
+case "$tor:$mode" in
+    mihomo:*) caps=-all,+net_admin ;;
+    *:tun) caps=-all,+net_admin,+net_bind_service ;;
+    *) caps=-all ;;
+esac
+ip netns exec "$NS" setpriv "${mihomo_priv[@]}" --inh-caps="$caps" --ambient-caps="$caps" --bounding-set="$caps" -- \
     "$MIHOMO" -d "$RUNTIME" -f "$STATE/config.yaml" 8<&- &
 pid=$!
 echo "clash-client: mihomo running ($mode) in $NS (pid $pid)"
@@ -509,7 +505,7 @@ locachy_epoch_now fetched
 while kill -0 "$pid" 2>/dev/null; do
     idle_wait 5
     changed=
-    locachy_read_rc_state active-front
+    locachy_read_network_rc active-front || true
     [ "$rc_clash_mode" = "$mode" ] || changed="the mode"
     [ "$rc_tor_front" = "$tor" ] || changed="Tor's arrangement"
     if [ ! -r "$STATE/subscription" ] || layer_file_changed; then

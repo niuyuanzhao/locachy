@@ -69,7 +69,8 @@ libraries are installed.
   not yet read `K_CLOSE` adds nothing.
   - A program that stays open on purpose (work in progress, unsaved changes)
     calls `key_close_kept()` after reading `K_CLOSE`. The next close is a new
-    `K_CLOSE`.
+    `K_CLOSE`. The shared dialogs (`base/ui-form.c`) do it when they open: a
+    question is the answer to a close, and another close goes to the question.
   - The safety net: a second close within 3 s of the program reading `K_CLOSE`,
     with no `key_close_kept()` in between, ends the program at once (status 0).
     This is for programs that do not know `K_CLOSE` yet. After 3 s, a close is

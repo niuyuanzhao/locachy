@@ -12,6 +12,7 @@ import errno
 import hashlib
 import os
 from pathlib import Path
+from itertools import chain
 import re
 import shutil
 import signal
@@ -111,22 +112,18 @@ def sync_sources(rime_src: Path, user_dir: Path, shared_dir: Path, words_file: P
 def compute_stamp(user_dir: Path, shared_dir: Path, librime: Path, deployer: Path, plugins_dir: Path) -> str:
     """Hash librime, deployer, plugins, shared Rime data, and user YAML inputs."""
     entries = []
-    if librime.exists() and (real := librime.resolve()).is_file():
-        st = real.stat()
-        entries.append(f"engine:{real} {st.st_size} {st.st_mtime_ns}")
-    if deployer.exists():
-        st = deployer.stat()
-        entries.append(f"deployer:{st.st_size} {st.st_mtime_ns}")
-    if plugins_dir.is_dir():
-        for p in plugins_dir.iterdir():
-            if p.name.endswith(".so") and p.is_file():
-                st = p.stat()
-                entries.append(f"plugin:{p.name} {st.st_size} {st.st_mtime_ns}")
-    if shared_dir.is_dir():
-        for p in shared_dir.rglob("*"):
-            if p.is_file():
-                st = p.stat()
-                entries.append(f"data:{p.relative_to(shared_dir).as_posix()} {st.st_size} {st.st_mtime_ns}")
+    for label, paths, names in (
+        ("engine", [real] if librime.exists() and (real := librime.resolve()).is_file() else (), str),
+        ("deployer", [deployer] if deployer.exists() else (), lambda _p: ""),
+        ("plugin", (p for p in plugins_dir.iterdir() if p.name.endswith(".so") and p.is_file())
+         if plugins_dir.is_dir() else (), lambda p: p.name),
+        ("data", (p for p in shared_dir.rglob("*") if p.is_file())
+         if shared_dir.is_dir() else (), lambda p: p.relative_to(shared_dir).as_posix()),
+    ):
+        for path in paths:
+            st = path.stat()
+            name = names(path)
+            entries.append(f"{label}:{name + ' ' if name else ''}{st.st_size} {st.st_mtime_ns}")
     for p in user_dir.glob("*.yaml"):
         if p.is_file() and not p.is_symlink():
             entries.append(f"user:{p.name} {cfg.sha256_file(p)}")
@@ -159,23 +156,6 @@ def _missing_outputs(build_dir: Path, shared_dir: Path, active: list[tuple[str, 
         if not has_prism:
             missing.append(f"{prism_name}.prism.bin")
     return missing
-
-
-def _signal_bar() -> None:
-    if not lsys.is_host_init_root():
-        return
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit() and lsys.read_text_or(entry / "comm") == "locachy-bar":
-            with contextlib.suppress(OSError):
-                if os.path.samestat(os.stat(entry / "root"), os.stat("/")):
-                    os.kill(int(entry.name), signal.SIGHUP)
-
-
-def _rime(deployer: Path, *arguments) -> None:
-    command = [str(deployer), *map(str, arguments)]
-    res = subprocess.run(command, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"{' '.join(command)} failed (exit {res.returncode}):\n{lsys.command_detail(res)}")
 
 
 def deploy(args) -> int:
@@ -219,11 +199,15 @@ def deploy(args) -> int:
                 for p in user_dir.glob("*.yaml"):
                     if p.is_file() and not p.is_symlink():
                         shutil.copy2(p, stage / p.name)
-                _rime(deployer, "--build", stage, shared_dir)
                 stage_build = stage / "build"
-                for sid, is_local, _ in active:
-                    if is_local and not (stage_build / f"{sid}.prism.bin").is_file():
-                        _rime(deployer, "--compile", stage / f"{sid}.schema.yaml", stage, shared_dir)
+                compile_missing = (("--compile", stage / f"{sid}.schema.yaml", stage, shared_dir)
+                                   for sid, is_local, _custom in active
+                                   if is_local and not (stage_build / f"{sid}.prism.bin").is_file())
+                for arguments in chain((("--build", stage, shared_dir),), compile_missing):
+                    command = [str(deployer), *map(str, arguments)]
+                    res = subprocess.run(command, capture_output=True, text=True)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"{' '.join(command)} failed (exit {res.returncode}):\n{lsys.command_detail(res)}")
                 if missing := _missing_outputs(stage_build, shared_dir, active):
                     raise RuntimeError("incomplete build (missing: " + ", ".join(missing) + ")")
                 (stage_build / ".shared-stamp").write_text(stamp + "\n", encoding="utf-8")
@@ -253,8 +237,12 @@ def deploy(args) -> int:
                 print("locachy-ime-deploy: deployed " + ", ".join(sid for sid, _, _ in active), flush=True)
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-    if not args.no_signal and (deployed or args.force):
-        _signal_bar()
+    if not args.no_signal and (deployed or args.force) and lsys.is_host_init_root():
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and lsys.read_text_or(entry / "comm") == "locachy-bar":
+                with contextlib.suppress(OSError):
+                    if os.path.samestat(os.stat(entry / "root"), os.stat("/")):
+                        os.kill(int(entry.name), signal.SIGHUP)
     return 0
 
 

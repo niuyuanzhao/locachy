@@ -14,6 +14,9 @@
 #define SO_BINDTOIFINDEX 62
 #endif
 
+/* The broker's internal channels (display session, remote view, remote update). */
+enum extdisplay_channel { CH_DISPLAY, CH_VIEW, CH_UPDATE, CH_COUNT };
+
 enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
 
 /* glibc's net/if.h stops at IFF_DYNAMIC; linux/if.h, which has the rest,
@@ -22,42 +25,10 @@ enum { BROKER_LISTENERS = 1 + EXTDISPLAY_BROKER_LAN_MAX }; /* cable is ID 0 */
 #define IFF_LOWER_UP (1 << 16)
 #endif
 
-/* Compile-time configuration, with no runtime override of any of these. A test
- * build (EXTDISPLAY_BROKER_TEST_DRIVER) has fixtures instead: it never reads the
- * host's paired devices or configuration and never toggles its real Thunderbolt
- * runtime PM. One without the pairing tool has none of the last four. */
 #ifdef EXTDISPLAY_BROKER_TEST_DRIVER
 #define BROKER_DRIVER EXTDISPLAY_BROKER_TEST_DRIVER
-#define BROKER_HOME_NETNS EXTDISPLAY_BROKER_TEST_HOME_NETNS
-#define BROKER_STATE_DIR EXTDISPLAY_BROKER_TEST_STATE_DIR
-#define BROKER_PEERS_DIR EXTDISPLAY_BROKER_TEST_PEERS_DIR
-#define BROKER_RC_CONF EXTDISPLAY_BROKER_TEST_RC_CONF
-#ifdef EXTDISPLAY_BROKER_TEST_PAIR_TOOL
-#define BROKER_PAIR_TOOL EXTDISPLAY_BROKER_TEST_PAIR_TOOL
-#define BROKER_TB_PCI_DIR EXTDISPLAY_BROKER_TEST_TB_PCI_DIR
-#define BROKER_TB_BUS_DIR EXTDISPLAY_BROKER_TEST_TB_BUS_DIR
-#define BROKER_WIRELESS_DIR EXTDISPLAY_BROKER_TEST_WIRELESS_DIR
-#else
-#define BROKER_PAIR_TOOL "/nonexistent/locachy-test-pair"
-#define BROKER_TB_PCI_DIR "/nonexistent/locachy-test-tb-pci"
-#define BROKER_TB_BUS_DIR "/nonexistent/locachy-test-tb-bus"
-#define BROKER_WIRELESS_DIR "/nonexistent/locachy-test-wireless"
-#endif
 #else
 #define BROKER_DRIVER "thunderbolt-net"
-/* Where NetworkManager has the network (link/network-client). Required: the
- * broker refuses to start without it, never using the host's namespace. */
-#define BROKER_HOME_NETNS "/run/netns/locachy-net"
-#define BROKER_STATE_DIR "/run/locachy/extdisplay-broker"
-#define BROKER_PEERS_DIR "/etc/locachy/peers"
-#define BROKER_RC_CONF "/etc/locachy/rc.conf"
-/* The one save path for pairing and remember (link/locachy-pair). */
-#define BROKER_PAIR_TOOL "/usr/local/bin/locachy-pair"
-#define BROKER_TB_PCI_DIR "/sys/bus/pci/drivers/thunderbolt"
-#define BROKER_TB_BUS_DIR "/sys/bus/thunderbolt/devices"
-/* Where a LAN interface's wireless marks (IFNAME/phy80211, IFNAME/wireless)
- * are looked up. */
-#define BROKER_WIRELESS_DIR "/sys/class/net"
 #endif
 #define HWADDR_MAX 32
 
@@ -99,8 +70,9 @@ int nl_default_route(int nl);
 enum { NL_EV_LINK = 1, NL_EV_ADDRESS = 2, NL_EV_CARRIER_LOST = 4 };
 int nl_drain_events(int nl, int ifindex, unsigned mask);
 
-int sysfs_driver(const char *name, char *driver, size_t size);
-int sysfs_ifindex(const char *name);
+/* Positive kernel index for the requested source (cable or LAN); 0 for a
+ * different driver or no match, -1 if its index cannot be read. */
+int broker_interface_index(const char *name, int cable);
 /* What names a device whatever its name or namespace: its permanent hardware
  * address, or the current one when it has none. */
 int format_hwaddr(const struct link_info *info, char *out, size_t size);
@@ -153,9 +125,5 @@ struct pump_args {
 };
 /* Runs in the forked child and never returns. */
 void pump_main(struct pump_args *args) __attribute__((noreturn));
-#ifdef EXTDISPLAY_BROKER_TEST_LOOPBACK
-/* Run the real pump loop without sandboxing for the local TLS relay test. */
-int extdisplay_broker_pump_test(struct extdisplay_broker_key *key, int status);
-#endif
 
 #endif

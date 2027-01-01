@@ -156,28 +156,38 @@ static void test_pragmas_and_schema(void)
     remove_db_files(db_path);
 }
 
+/* The connection search_index_open makes: the test ends its transaction as SQLite itself does. */
+static sqlite3 *opened_db;
+static int note_db(sqlite3 *db, char **error, const void *api)
+{
+    (void)error; (void)api;
+    opened_db = db;
+    return SQLITE_OK;
+}
+
 static void test_dirs_moves_and_subtrees(void)
 {
     char db_path[PATH_MAX];
     snprintf(db_path, sizeof db_path, "%s/dirs.db", g_tmpdir);
 
     struct search_index *idx = NULL;
+    CHECK(sqlite3_auto_extension((void (*)(void))note_db) == SQLITE_OK);
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
+    sqlite3_cancel_auto_extension((void (*)(void))note_db);
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
-    CHECK(search_index_in_tx(idx) == 1);
 
     int64_t gen = search_index_next_gen(idx);
     CHECK(gen == 1);
-    int64_t root = search_index_upsert_dir(idx, 0, "/home/alice", 100, gen);
-    int64_t docs = search_index_upsert_dir(idx, root, "Documents", 101, gen);
-    int64_t work = search_index_upsert_dir(idx, docs, "Work", 102, gen);
-    int64_t arch = search_index_upsert_dir(idx, root, "Archive", 103, gen);
+    int64_t root = search_index_upsert_dir(idx, 0, "/home/alice", 100);
+    int64_t docs = search_index_upsert_dir(idx, root, "Documents", 101);
+    int64_t work = search_index_upsert_dir(idx, docs, "Work", 102);
+    int64_t arch = search_index_upsert_dir(idx, root, "Archive", 103);
     CHECK(root > 0 && docs > 0 && work > 0 && arch > 0);
 
     int64_t f1 = search_index_upsert_file(idx, work, "quarterly-report.pdf", 4096, 200,
-                                          SEARCH_KIND_DOC, gen, SEARCH_TEXT_PENDING);
+                                          SEARCH_KIND_DOC, SEARCH_TEXT_PENDING);
     int64_t f2 = search_index_upsert_file(idx, work, "notes.md", 128, 201,
-                                          SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
+                                          SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     CHECK(f1 > 0 && f2 > 0);
     CHECK(search_index_set_text(idx, f1, SEARCH_TEXT_INDEXED, "alpha beta quarterly revenue summary", 36) == SEARCH_OK);
     CHECK(search_index_set_text(idx, f2, SEARCH_TEXT_INDEXED, "meeting notes for architecture review", 37) == SEARCH_OK);
@@ -204,13 +214,29 @@ static void test_dirs_moves_and_subtrees(void)
 
     /* Rolling back a directory move also drops the cached destination path. */
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
+    CHECK(search_index_next_gen(idx) == gen + 1);
     CHECK(search_index_move(idx, 1, work, arch, "Temporary") == SEARCH_OK);
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
     CHECK(strcmp(path, "/home/alice/Archive/Temporary") == 0);
     CHECK(search_index_tx(idx, SEARCH_TX_ROLLBACK) == SEARCH_OK);
-    CHECK(search_index_in_tx(idx) == 0);
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
     CHECK(strcmp(path, "/home/alice/Documents/Work") == 0);
+
+    /* SQLite ends a transaction by itself on a full disk: the commit that follows fails, and the
+     * rollback after it drops the cached path although no transaction is left. */
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
+    CHECK(search_index_move(idx, 1, work, arch, "Temporary") == SEARCH_OK);
+    CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
+    CHECK(opened_db && sqlite3_exec(opened_db, "ROLLBACK;", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) != SEARCH_OK);
+    CHECK(search_index_tx(idx, SEARCH_TX_ROLLBACK) == SEARCH_OK);
+    CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);
+    CHECK(strcmp(path, "/home/alice/Documents/Work") == 0);
+
+    /* Rolling back the generation change leaves the next crawl number unchanged. */
+    CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
+    CHECK(search_index_next_gen(idx) == gen + 1);
+    CHECK(search_index_tx(idx, SEARCH_TX_ROLLBACK) == SEARCH_OK);
 
     /* Moving a directory into its own descendant must be refused. */
     CHECK(search_index_move(idx, 1, docs, work, "BadMove") == SEARCH_ERR_INVAL);
@@ -266,18 +292,18 @@ static void test_queries_and_escaping(void)
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
 
-    int64_t gen = search_index_next_gen(idx);
-    int64_t root = search_index_upsert_dir(idx, 0, "/home/alice", 10, gen);
+    CHECK(search_index_next_gen(idx) == 1);
+    int64_t root = search_index_upsert_dir(idx, 0, "/home/alice", 10);
     int64_t f_exact = search_index_upsert_file(idx, root, "Makefile", 100, 500,
-                                               SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     int64_t f_pref  = search_index_upsert_file(idx, root, "Makefile.local", 100, 400,
-                                               SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     int64_t f_sub   = search_index_upsert_file(idx, root, "backup_Makefile_old", 100, 600,
-                                               SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     int64_t f_cjk   = search_index_upsert_file(idx, root, "\xe8\xae\xa1\xe5\x88\x92\xe6\x96\x87\xe6\xa1\xa3.md",
-                                               200, 550, SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING); /* 计划文档.md */
+                                               200, 550, SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING); /* 计划文档.md */
     int64_t f_quote = search_index_upsert_file(idx, root, "a\"b_100%_test.txt", 90, 510,
-                                               SEARCH_KIND_TEXT, gen, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     CHECK(f_exact > 0 && f_pref > 0 && f_sub > 0 && f_cjk > 0 && f_quote > 0);
 
     const char *body_en = "First line\twith\ttabs\nSecond line mentions trigonometry and quantum mechanics.";
@@ -364,10 +390,10 @@ static void test_generation_sweep_and_cap(void)
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
 
     int64_t gen1 = search_index_next_gen(idx);
-    int64_t root = search_index_upsert_dir(idx, 0, "/home/bob", 1, gen1);
-    int64_t stale_dir = search_index_upsert_dir(idx, root, "old_dir", 1, gen1);
+    int64_t root = search_index_upsert_dir(idx, 0, "/home/bob", 1);
+    int64_t stale_dir = search_index_upsert_dir(idx, root, "old_dir", 1);
     int64_t stale_file = search_index_upsert_file(idx, stale_dir, "vanished_item.txt",
-                                                  50, 10, SEARCH_KIND_TEXT, gen1, SEARCH_TEXT_PENDING);
+                                                  50, 10, SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
     CHECK(search_index_set_text(idx, stale_file, SEARCH_TEXT_INDEXED, "vanished secret phrase", 22) == SEARCH_OK);
 
     /* Insert 250 matching files to verify the 200-result cap. */
@@ -375,7 +401,7 @@ static void test_generation_sweep_and_cap(void)
         char fname[64];
         snprintf(fname, sizeof fname, "matchtoken_%03d.txt", i);
         int64_t fid = search_index_upsert_file(idx, root, fname, 100, 1000 + i,
-                                               SEARCH_KIND_TEXT, gen1, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
         CHECK(fid > 0);
         if (i < 210) {
             CHECK(search_index_set_text(idx, fid, SEARCH_TEXT_INDEXED, "commonbodyneedle text", 21) == SEARCH_OK);
@@ -402,17 +428,17 @@ static void test_generation_sweep_and_cap(void)
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     int64_t gen2 = search_index_next_gen(idx);
     CHECK(gen2 == gen1 + 1);
-    CHECK(search_index_upsert_dir(idx, 0, "/home/bob", 2, gen2) == root);
+    CHECK(search_index_upsert_dir(idx, 0, "/home/bob", 2) == root);
     for (int i = 0; i < 10; i++) {
         char fname[64];
         snprintf(fname, sizeof fname, "matchtoken_%03d.txt", i);
         /* Unchanged (mtime, size) must keep INDEXED text_state intact. */
         int64_t fid = search_index_upsert_file(idx, root, fname, 100, 1000 + i,
-                                               SEARCH_KIND_TEXT, gen2, SEARCH_TEXT_PENDING);
+                                               SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING);
         CHECK(fid > 0);
     }
     int64_t df = 0, dd = 0;
-    CHECK(search_index_sweep_gen(idx, gen2, &df, &dd) == SEARCH_OK);
+    CHECK(search_index_sweep_gen(idx, &df, &dd) == SEARCH_OK);
     CHECK(df == 241); /* 240 matchtokens + 1 vanished_item.txt */
     CHECK(dd == 1);   /* old_dir */
     CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
@@ -428,7 +454,7 @@ static void test_generation_sweep_and_cap(void)
 
     /* Modified file transitions INDEXED -> STALE and shows up in pending docs. */
     CHECK(search_index_upsert_file(idx, root, "matchtoken_000.txt", 150, 9999,
-                                   SEARCH_KIND_TEXT, gen2, SEARCH_TEXT_PENDING) > 0);
+                                   SEARCH_KIND_TEXT, SEARCH_TEXT_PENDING) > 0);
     CHECK(search_index_next_pending_docs(idx, pending, 64, &npend) == SEARCH_OK);
     CHECK(npend == 1);
 
@@ -449,8 +475,8 @@ static void test_ghost_filter_and_unwatched_prune(void)
     struct search_index *idx = NULL;
     CHECK(search_index_open(db_path, &idx) == SEARCH_OK);
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
-    int64_t gen = search_index_next_gen(idx);
-    int64_t dir = search_index_upsert_dir(idx, 0, fs_root, 1, gen);
+    CHECK(search_index_next_gen(idx) == 1);
+    int64_t dir = search_index_upsert_dir(idx, 0, fs_root, 1);
 
     int64_t ids[25];
     for (int i = 0; i < 25; i++) {
@@ -461,7 +487,7 @@ static void test_ghost_filter_and_unwatched_prune(void)
         CHECK(fd >= 0);
         if (fd >= 0) close(fd);
         ids[i] = search_index_upsert_file(idx, dir, name, 0, 1000 - i,
-                                          SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED);
+                                          SEARCH_KIND_TEXT, SEARCH_TEXT_SKIPPED);
         CHECK(ids[i] > 0);
     }
     CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
@@ -492,7 +518,7 @@ static void test_ghost_filter_and_unwatched_prune(void)
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     CHECK(search_index_mark_dir_children_stale(idx, dir) == SEARCH_OK);
     CHECK(search_index_upsert_file(idx, dir, "ghostcase_01.txt", 0, 999,
-                                   SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED) == ids[1]);
+                                   SEARCH_KIND_TEXT, SEARCH_TEXT_SKIPPED) == ids[1]);
     CHECK(search_index_prune_dir_stale(idx, dir) == SEARCH_OK);
     CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
 
@@ -517,7 +543,7 @@ static void test_pipelined_queries(void)
     snprintf(db, sizeof db, "%s/pipeline.db", g_tmpdir);
     CHECK(search_index_open(db, &idx) == SEARCH_OK);
     if (!idx) return;
-    int64_t gen = search_index_next_gen(idx);
+    CHECK(search_index_next_gen(idx) == 1);
     /* Long valid result paths make a small batch of replies exceed the
      * single-reply bound; use real files so ghost pruning cannot mask it. */
     size_t prefix = (size_t)snprintf(directory, sizeof directory, "%s", g_tmpdir);
@@ -529,7 +555,7 @@ static void test_pipelined_queries(void)
         directory[end] = '\0';
         CHECK(mkdir(directory, 0700) == 0);
     }
-    int64_t parent = search_index_upsert_dir(idx, 0, directory, 0, gen);
+    int64_t parent = search_index_upsert_dir(idx, 0, directory, 0);
     CHECK(parent > 0);
     CHECK(search_index_tx(idx, SEARCH_TX_BEGIN) == SEARCH_OK);
     for (int i = 0; i < SEARCH_MAX_RESULTS; i++) {
@@ -541,7 +567,7 @@ static void test_pipelined_queries(void)
         int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
         CHECK(fd >= 0);
         if (fd >= 0) close(fd);
-        CHECK(search_index_upsert_file(idx, parent, name, 0, i, SEARCH_KIND_TEXT, gen, SEARCH_TEXT_SKIPPED) > 0);
+        CHECK(search_index_upsert_file(idx, parent, name, 0, i, SEARCH_KIND_TEXT, SEARCH_TEXT_SKIPPED) > 0);
     }
     CHECK(search_index_tx(idx, SEARCH_TX_COMMIT) == SEARCH_OK);
     const char requests[] = "Q names pipeline\nQ names pipeline\nQ names pipeline\nQ names pipeline\nQ names pipeline\n";
@@ -558,7 +584,7 @@ static void test_pipelined_queries(void)
         char begin[2] = {0};
         size_t col = 0;
         for (int step = 0; replies < REPLIES && step < 128; step++) {
-            status = client_step(&ds, &c, c.outlen ? POLLOUT : POLLIN);
+            status = client_step(&ds, &c, c.out.len ? POLLOUT : POLLIN);
             if (status < 0) break;
             char buffer[8192];
             ssize_t n;
@@ -579,7 +605,7 @@ static void test_pipelined_queries(void)
         }
         CHECK(status == 0 && replies == REPLIES && rows == 0);
         if (status == 0 && replies == REPLIES) puts("PASS pipelined search queries each receive the full bounded reply");
-        free(c.outbuf);
+        free(c.out.data);
         close(fds[0]); close(fds[1]);
     }
     search_index_close(idx);

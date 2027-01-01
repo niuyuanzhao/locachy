@@ -147,9 +147,11 @@ static struct {
 } sending = { .views = { .fd = -1 }, .rc = -1 };
 
 static int remote_update_enabled, reloading, need_pointer_open;
+enum updater_signal { UPDATER_REQUESTED = 1, UPDATER_FLUSHED = 2, UPDATER_DONE = UPDATER_REQUESTED | UPDATER_FLUSHED };
 static struct {
     pid_t pid;
-    int fd, slot, requested, flushed;
+    int fd, slot;
+    unsigned reload;
 } updater = { .fd = -1, .slot = -1 };
 
 static void updater_close(void)
@@ -162,7 +164,16 @@ static void updater_close(void)
     }
     updater.pid = 0;
     updater.fd = updater.slot = -1;
-    updater.requested = updater.flushed = 0;
+    updater.reload = 0;
+}
+
+/* Either the agent's request or the broker's flush can arrive first. */
+static int updater_reload(enum updater_signal signal)
+{
+    updater.reload |= (unsigned)signal;
+    if (updater.reload != UPDATER_DONE) return 0;
+    reloading = stop = 1;
+    return 1;
 }
 
 static void on_rc_load(void)
@@ -260,10 +271,9 @@ static int send_events(const struct pollfd p[SEND_FDS])
         char verb[sizeof EXTDISPLAY_UPDATE_RELOAD];
         ssize_t n = recv(updater.fd, verb, sizeof verb, MSG_DONTWAIT);
         if (n == (ssize_t)sizeof verb - 1 && !memcmp(verb, EXTDISPLAY_UPDATE_RELOAD, sizeof verb - 1))
-            updater.requested = 1;
+            (void)updater_reload(UPDATER_REQUESTED);
         else if (n >= 0 || (errno != EAGAIN && errno != EINTR)) updater_close();
     }
-    if (updater.requested && updater.flushed) { reloading = 1; stop = 1; }
     return p[SEND_ENGINES].revents || changed;
 }
 
@@ -381,6 +391,12 @@ static int draw(struct session_state *s, enum flip_kind kind)
     return 0;
 }
 
+static double pointer_position(double pixel, int origin, int span)
+{
+    if (span <= 1) return 0;
+    return isnan(pixel) ? pixel : fmin(1, fmax(0, (pixel - origin) / (span - 1)));
+}
+
 /* Raw multi-touch and stylus events when negotiated with the peer. */
 static int raw_pointer_input(struct session_state *s)
 {
@@ -390,37 +406,41 @@ static int raw_pointer_input(struct session_state *s)
         if (!s->active) continue;
         int is_gesture = re.kind >= POINTER_RAW_GESTURE_PINCH && re.kind <= POINTER_RAW_GESTURE_PRESS;
         if (!is_gesture && re.kind != POINTER_RAW_CANCEL && (s->vw < 1 || s->vh < 1)) continue;
-        double x = s->vw <= 1 ? 0 : isnan(re.x) ? re.x : fmin(1, fmax(0, (re.x - s->vx) / (double)(s->vw - 1)));
-        double y = s->vh <= 1 ? 0 : isnan(re.y) ? re.y : fmin(1, fmax(0, (re.y - s->vy) / (double)(s->vh - 1)));
+        double x = pointer_position(re.x, s->vx, s->vw);
+        double y = pointer_position(re.y, s->vy, s->vh);
         s->outside_cancelled = 0;
-        int n = -1;
-        enum extdisplay_ipc_op op = EXTDISPLAY_IPC_INPUT;
+        struct extdisplay_input_event event;
+        int add = 0;
+        enum extdisplay_touch_state st = EXTDISPLAY_TOUCH_DOWN;
         switch (re.kind) {
         case POINTER_RAW_TOUCH_DOWN: case POINTER_RAW_TOUCH_MOVE:
-        case POINTER_RAW_TOUCH_UP: case POINTER_RAW_TOUCH_CANCEL: case POINTER_RAW_TOUCH_FRAME: {
-            int add = re.kind != POINTER_RAW_TOUCH_FRAME;
-            if (add && (re.slot < 0 || re.slot >= (int)EXTDISPLAY_TOUCH_POINTS_MAX)) break;
-            enum extdisplay_touch_state st = (enum extdisplay_touch_state)(re.kind - POINTER_RAW_TOUCH_DOWN);
-            if (add && extdisplay_touch_frame_add(&s->touch_frame, re.slot, st, x, y, re.xmm, re.ymm) == 0) break;
-            n = extdisplay_touch_input_json(text, sizeof text, &op, s->touch_frame.points, s->touch_frame.count);
-            s->touch_frame.count = 0;
-            if (add) (void)extdisplay_touch_frame_add(&s->touch_frame, re.slot, st, x, y, re.xmm, re.ymm);
+        case POINTER_RAW_TOUCH_UP: case POINTER_RAW_TOUCH_CANCEL: case POINTER_RAW_TOUCH_FRAME:
+            add = re.kind != POINTER_RAW_TOUCH_FRAME;
+            if (add && (re.slot < 0 || re.slot >= (int)EXTDISPLAY_TOUCH_POINTS_MAX)) continue;
+            st = (enum extdisplay_touch_state)(re.kind - POINTER_RAW_TOUCH_DOWN);
+            if (add && extdisplay_touch_frame_add(&s->touch_frame, re.slot, st, x, y, re.xmm, re.ymm) == 0) continue;
+            event = (struct extdisplay_input_event){ .kind = EXTDISPLAY_INPUT_EVENT_TOUCH,
+                .touch = { s->touch_frame.points, s->touch_frame.count } };
             break;
-        }
         case POINTER_RAW_TABLET_PROXIMITY: case POINTER_RAW_TABLET_AXIS:
         case POINTER_RAW_TABLET_TIP: case POINTER_RAW_TABLET_BUTTON:
-            n = extdisplay_tablet_json(text, sizeof text, &op, &re, x, y);
+            event = (struct extdisplay_input_event){ .kind = EXTDISPLAY_INPUT_EVENT_TABLET, .tablet = { &re, x, y } };
             break;
         case POINTER_RAW_GESTURE_PINCH: case POINTER_RAW_GESTURE_SWIPE:
-        case POINTER_RAW_GESTURE_HOLD: case POINTER_RAW_GESTURE_TAP:
-        case POINTER_RAW_GESTURE_PRESS:
-            n = extdisplay_gesture_json(text, sizeof text, &op, &re);
+        case POINTER_RAW_GESTURE_HOLD: case POINTER_RAW_GESTURE_TAP: case POINTER_RAW_GESTURE_PRESS:
+            event = (struct extdisplay_input_event){ .kind = EXTDISPLAY_INPUT_EVENT_GESTURE, .gesture = &re };
             break;
         case POINTER_RAW_CANCEL:
             s->touch_frame.count = 0;
             if (send_worker(s, EXTDISPLAY_IPC_INPUT, 0, NULL, 0, NULL) < 0) return -1;
-            break;
-        default: break;
+            continue;
+        default: continue;
+        }
+        enum extdisplay_ipc_op op;
+        int n = extdisplay_input_json(text, sizeof text, &op, &event);
+        if (event.kind == EXTDISPLAY_INPUT_EVENT_TOUCH) {
+            s->touch_frame.count = 0;
+            if (add) (void)extdisplay_touch_frame_add(&s->touch_frame, re.slot, st, x, y, re.xmm, re.ymm);
         }
         if (n >= 0 && send_worker(s, op, 0, text, n, NULL) < 0) return -1;
     }
@@ -428,7 +448,7 @@ static int raw_pointer_input(struct session_state *s)
 }
 
 /* Pure pointer motion, coalesced: the latest position and the summed deltas. */
-struct motion { int have, delta; double x, y, dx, dy; };
+struct motion { int have, delta, x, y; double dx, dy; };
 
 /* Sends the coalesced motion when there is one (send), and starts anew: 0, or -1. */
 static int motion_flush(struct session_state *s, struct motion *m)
@@ -436,7 +456,10 @@ static int motion_flush(struct session_state *s, struct motion *m)
     char text[256];
     enum extdisplay_ipc_op op;
     if (!m->have) return 0;
-    int n = extdisplay_pointer_input_json(text, sizeof text, &op, m->x, m->y, m->delta, m->dx, m->dy);
+    int n = extdisplay_input_json(text, sizeof text, &op, &(const struct extdisplay_input_event){
+        .kind = EXTDISPLAY_INPUT_EVENT_POINTER, .pointer = { pointer_position(m->x, s->vx, s->vw),
+            pointer_position(m->y, s->vy, s->vh), m->delta, m->dx, m->dy },
+    });
     *m = (struct motion){0};
     return n < 0 ? 0 : send_worker(s, op, 0, text, n, NULL);
 }
@@ -472,7 +495,9 @@ static int raw_input(struct session_state *s)
         uint32_t mods = e.modifiers, locks = e.locks;
         if (s->peer_input & EXTDISPLAY_INPUT_CAPS_LOCK) { mods &= ~EXTDISPLAY_MOD_CAPS; locks &= ~EXTDISPLAY_LOCK_CAPS; }
         char text[256];
-        int n = extdisplay_key_json(text, sizeof text, e.device, e.code, e.keysym, mods, locks, (int)e.state);
+        int n = extdisplay_input_json(text, sizeof text, NULL, &(const struct extdisplay_input_event){
+            .kind = EXTDISPLAY_INPUT_EVENT_KEY, .key = { e.device, e.code, e.keysym, mods, locks, (int)e.state },
+        });
         if (n >= 0 && send_worker(s, EXTDISPLAY_IPC_INPUT, 0, text, n, NULL) < 0) return -1;
     }
     return pressed;
@@ -800,9 +825,8 @@ static int drain_broker(struct pollfd q, int streaming)
         }
         if (ev == EXTDISPLAY_SETUP_EV_UPDATER_ENDED || ev == EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED) {
             if (updater.slot == setup.updater_slot) {
-                if (ev == EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED || updater.requested) {
-                    updater.flushed = 1;
-                    if (updater.requested) { reloading = 1; stop = 1; break; }
+                if (ev == EXTDISPLAY_SETUP_EV_UPDATER_FLUSHED || (updater.reload & UPDATER_REQUESTED)) {
+                    if (updater_reload(UPDATER_FLUSHED)) break;
                 } else updater_close();
             }
             continue;
@@ -1013,28 +1037,30 @@ static void session_run(int transport)
                         input_err = 1;
                     continue;
                 }
-                double x = s.vw > 1 ? fmin(1, fmax(0, (pe->x - s.vx) / (double)(s.vw - 1))) : 0;
-                double y = s.vh > 1 ? fmin(1, fmax(0, (pe->y - s.vy) / (double)(s.vh - 1))) : 0;
                 s.outside_cancelled = 0;
                 if (!pe->button && !pe->gesture && !pe->wheel && !pe->hwheel && !pe->scroll_dx && !pe->scroll_dy) {
                     int is_delta = pe->dx != 0 || pe->dy != 0;
                     if (m.have && (m.delta != is_delta || fabs(m.dx + pe->dx) > 16000 || fabs(m.dy + pe->dy) > 16000) &&
                         motion_flush(&s, &m) < 0) { input_err = 1; break; }
-                    m = (struct motion){ 1, is_delta, x, y, m.dx + pe->dx, m.dy + pe->dy };
+                    m = (struct motion){ 1, is_delta, pe->x, pe->y, m.dx + pe->dx, m.dy + pe->dy };
                     continue;
                 }
                 if (motion_flush(&s, &m) < 0) { input_err = 1; break; }
-                char text[256];
-                int n;
-                enum extdisplay_ipc_op op = EXTDISPLAY_IPC_INPUT;
-                if (pe->button) n = extdisplay_button_json(text, sizeof text, (uint32_t)pe->button, pe->pressed, x, y);
-                else if (pe->scroll_dx || pe->scroll_dy || (pe->gesture == GESTURE_SCROLL && pe->scroll_source != SCROLL_TOUCH)) {
+                struct extdisplay_input_event event;
+                if (pe->button) {
+                    event = (struct extdisplay_input_event){ .kind = EXTDISPLAY_INPUT_EVENT_BUTTON,
+                        .button = { (uint32_t)pe->button, pe->pressed,
+                            pointer_position(pe->x, s.vx, s.vw), pointer_position(pe->y, s.vy, s.vh) } };
+                } else if (pe->scroll_dx || pe->scroll_dy || (pe->gesture == GESTURE_SCROLL && pe->scroll_source != SCROLL_TOUCH)) {
                     double kx = s.frame_w ? (double)s.frame_w / s.vw : 1, ky = s.frame_h ? (double)s.frame_h / s.vh : 1;
                     int edge = (s.peer_input & EXTDISPLAY_INPUT_GESTURE) && pe->scroll_phase == SCROLL_BEGIN
                                ? pe->scroll_edge : POINTER_EDGE_NONE;
-                    n = extdisplay_scroll_json(text, sizeof text, &op, -pe->scroll_dx * kx, -pe->scroll_dy * ky,
-                                               pe->scroll_phase, pe->scroll_source, edge);
+                    event = (struct extdisplay_input_event){ .kind = EXTDISPLAY_INPUT_EVENT_SCROLL,
+                        .scroll = { -pe->scroll_dx * kx, -pe->scroll_dy * ky, pe->scroll_phase, pe->scroll_source, edge } };
                 } else continue;
+                char text[256];
+                enum extdisplay_ipc_op op;
+                int n = extdisplay_input_json(text, sizeof text, &op, &event);
                 if (n >= 0 && send_worker(&s, op, 0, text, n, NULL) < 0) input_err = 1;
             }
             if (!input_err && (motion_flush(&s, &m) < 0 || (pointer_raw_pending() && raw_pointer_input(&s) < 0))) input_err = 1;
@@ -1100,27 +1126,6 @@ static int lobby_list(int slots[EXTDISPLAY_BROKER_SLOTS], struct ui_list *list)
     return list->count;
 }
 
-/* s in large type from cell (col, row): bold Terminus about three text rows
- * high (panel_font), drawn through a pixel buffer. Plain text when no such
- * font can be read. Returns the rows it covers. */
-static int big_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
-{
-    int cw, ch, top, glyph_w, h;
-    screen_cells(&cw, &ch, &top);
-    const struct panel_font *f = panel_font(3 * ch, 1);
-    panel_font_size(f, &glyph_w, &h);
-    int w = panel_text_width(s, f);
-    uint32_t *px = w > 0 && h > 0 ? calloc((size_t)w * (size_t)h, sizeof *px) : NULL;
-    if (!px) {
-        screen_text(col, row, s, fg, bg);
-        return 1;
-    }
-    panel_text(px, w, h, w, 0, 0, s, fg, bg, f);
-    screen_blit(col * cw, top + row * ch, w, h, px, w);
-    free(px);
-    return (h + ch - 1) / ch;
-}
-
 /* The view that runs as a table from row on: over what, and what its engine has
  * told, each fact "not known yet" until then. Returns the row after it. */
 static int view_draw(int row, int cols)
@@ -1164,39 +1169,25 @@ static int view_draw(int row, int cols)
     return row;
 }
 
-/* How many footer rows the button list needs at cols (at least 1, at most max_rows). */
-static int setup_button_rows(const struct setup_button *b, int n, int cols, int max_rows)
+/* Measure with no origin, or draw and register hits at that row. */
+static int setup_buttons(const struct setup_button *b, int n, const int *row, int max_rows, int cols)
 {
-    if (n <= 0 || cols <= 4 || max_rows <= 1) return 1;
-    int rows = 1, x = 1;
-    for (int i = 0; i < n; i++) {
-        int w = ui_cells(_(b[i].label)) + 2;
-        if (x > 1 && x + w > cols - 1) {
-            if (rows >= max_rows) break;
-            rows++;
-            x = 1;
-        }
-        x += w + 1;
-    }
-    return rows;
-}
-
-/* Draw clickable action buttons wrapped across up to max_rows rows starting at row. */
-static void setup_buttons_draw(const struct setup_button *b, int n, int row, int max_rows, int cols)
-{
-    int r = row, x = 1;
+    if (!row && (cols <= 4 || max_rows <= 1)) return 1;
+    int r = 0, x = 1;
     for (int i = 0; i < n; i++) {
         const char *label = _(b[i].label);
         int w = ui_cells(label) + 2;
         if (x > 1 && x + w > cols - 1) {
-            if (r + 1 >= row + max_rows) break;
+            if (r + 1 >= max_rows) break;
             r++;
             x = 1;
         }
-        if (x + w > cols - 1) continue;
-        x = b[i].accent ? ui_button_colored(x, r, label, b[i].hit, ON_ACCENT, ACCENT) :
-                          ui_button(x, r, label, b[i].hit);
+        if (!row) x += w + 1;
+        else if (x + w <= cols - 1)
+            x = b[i].accent ? ui_button_colored(x, *row + r, label, b[i].hit, ON_ACCENT, ACCENT) :
+                              ui_button(x, *row + r, label, b[i].hit);
     }
+    return r + 1;
 }
 
 /* Build the clickable footer buttons for the current state (max 8 entries). */
@@ -1229,31 +1220,26 @@ static int setup_buttons_build(struct setup_button out[10], int broken, int pair
         } else if (t->state == TRUST_ASKING) {
             out[n++] = (struct setup_button){ N_("Esc: don't"), HIT_ESC, 0 };
         }
-    } else if (shown) {
-        if (selected_host == setup.active_slot && keys_here())
-            out[n++] = (struct setup_button){ N_("Enter: to that screen"), HIT_ENTER, 1 };
-        else if (listed && selected_host >= 0 && selected_host != setup.active_slot && !unpaired(selected_host))
-            out[n++] = (struct setup_button){ N_("Enter: show it there"), HIT_ENTER, 1 };
-        else if (listed && unpaired(selected_host))
-            out[n++] = (struct setup_button){ N_("R: remember"), HIT_REMEMBER, 1 };
-        if (listed && selected_host >= 0 && !unpaired(selected_host))
-            out[n++] = (struct setup_button){ N_("D: default"), HIT_DEFAULT, 0 };
-        if (t->state == TRUST_IDLE && setup.pending_slot < 0)
-            out[n++] = (struct setup_button){ N_("P: pair"), HIT_PAIR, 0 };
-        out[n++] = (struct setup_button){ N_("F2: details"), HIT_DETAILS, 0 };
     } else {
-        if (listed && unpaired(selected_host)) {
-            if (!way->sends) out[n++] = (struct setup_button){ N_("Enter: connect"), HIT_ENTER, 1 };
-            out[n++] = (struct setup_button){ N_("R: remember"), HIT_REMEMBER, way->sends };
-        } else if (listed || setup.wait || (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0)) {
+        int unpaired_host = listed && selected_host >= 0 && unpaired(selected_host);
+        if (shown && selected_host == setup.active_slot && keys_here())
+            out[n++] = (struct setup_button){ N_("Enter: to that screen"), HIT_ENTER, 1 };
+        else if (shown && listed && selected_host >= 0 && selected_host != setup.active_slot && !unpaired_host)
+            out[n++] = (struct setup_button){ N_("Enter: show it there"), HIT_ENTER, 1 };
+        else if (unpaired_host) {
+            if (!shown && !way->sends) out[n++] = (struct setup_button){ N_("Enter: connect"), HIT_ENTER, 1 };
+            out[n++] = (struct setup_button){ N_("R: remember"), HIT_REMEMBER, shown || way->sends };
+        } else if (!shown && (listed || setup.wait || (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0))) {
             out[n++] = (struct setup_button){ N_("Enter: connect"), HIT_ENTER, 1 };
         }
-        if (listed && selected_host >= 0 && !unpaired(selected_host))
+        if (listed && selected_host >= 0 && !unpaired_host)
             out[n++] = (struct setup_button){ N_("D: default"), HIT_DEFAULT, 0 };
         if (t->state == TRUST_IDLE && setup.pending_slot < 0)
             out[n++] = (struct setup_button){ N_("P: pair"), HIT_PAIR, 0 };
-        if (!setup.wait) out[n++] = (struct setup_button){ N_("Esc: cancel"), HIT_ESC, 0 };
-        out[n++] = (struct setup_button){ N_("F5: rescan"), HIT_RESCAN, 0 };
+        if (!shown) {
+            if (!setup.wait) out[n++] = (struct setup_button){ N_("Esc: cancel"), HIT_ESC, 0 };
+            out[n++] = (struct setup_button){ N_("F5: rescan"), HIT_RESCAN, 0 };
+        }
         out[n++] = (struct setup_button){ N_("F2: details"), HIT_DETAILS, 0 };
     }
     out[n++] = (struct setup_button){ N_("F1: help"), HIT_HELP, 0 };
@@ -1278,10 +1264,10 @@ static void setup_draw(double now)
     hit_item_count = hit_item_is_iface = 0;
     screen_bar(_(way->title), NULL);
     int rows = screen_rows(), cols = screen_cols();
+    struct setup_button btns[10];
     if (quit_viewer) {
-        struct setup_button btns[10];
         int nbtns = setup_buttons_build(btns, 0, 0, 0, 0, 0);
-        int btn_rows = setup_button_rows(btns, nbtns, cols, rows > 10 ? 2 : 1);
+        int btn_rows = setup_buttons(btns, nbtns, NULL, rows > 10 ? 2 : 1, cols);
         ui_draw_fit(1, 2, _("Stop sending and quit?"), cols - 2, 0, ACCENT_TEXT, BG);
         snprintf(text, sizeof text, _("%s shows this computer's screen. Quitting ends that."), quit_viewer);
         char *p = text;
@@ -1294,18 +1280,17 @@ static void setup_draw(double now)
             p += next;
         }
         screen_fill(0, rows - btn_rows, cols, btn_rows, PANEL);
-        setup_buttons_draw(btns, nbtns, rows - btn_rows, btn_rows, cols);
+        setup_buttons(btns, nbtns, &(const int){ rows - btn_rows }, btn_rows, cols);
         screen_flush();
         return;
     }
     if (auto_state.selected >= setup.count) auto_state.selected = setup.count ? setup.count - 1 : 0;
     int slots[EXTDISPLAY_BROKER_SLOTS];
-    struct ui_list probe = {0};
-    int listed = lobby_list(slots, &probe);
-    struct setup_button btns[10];
+    struct ui_list lobby = {0};
+    int listed = lobby_list(slots, &lobby);
     int nbtns = setup_buttons_build(btns, setup.state == EXTDISPLAY_SETUP_BROKEN, pairing, remembering, shown, listed);
     int max_btn_rows = rows > 18 ? 3 : rows > 14 ? 2 : 1;
-    int btn_rows = setup_button_rows(btns, nbtns, cols, max_btn_rows);
+    int btn_rows = setup_buttons(btns, nbtns, NULL, max_btn_rows, cols);
     int foot_rows = 2 + btn_rows;
     int foot = rows - foot_rows;
     int top = foot - (shown && !diagnostics ? 3 : 6), list_row = 4;
@@ -1319,8 +1304,7 @@ static void setup_draw(double now)
         list_row = view_draw(list_row, cols) + 1;
         screen_text(1, list_row++, _("Paired computers"), ACCENT_TEXT, BG);
     }
-    struct ui_list lobby = { .area = { .col = 1, .row = list_row, .rows = top - list_row, .cols = cols - 2 } };
-    listed = lobby_list(slots, &lobby);
+    lobby.area = (struct ui_rect){ .col = 1, .row = list_row, .rows = top - list_row, .cols = cols - 2 };
     if (pairing) {
         /* The pairing window: the code to type on the host, then who typed it. */
         int row = 4;
@@ -1328,7 +1312,22 @@ static void setup_draw(double now)
             char code[2 * sizeof t->code]; /* the digits split by a space */
             int half = EXTDISPLAY_PAIR_DIGITS / 2, left = (int)ceil(fmax(0, t->deadline - now));
             snprintf(code, sizeof code, "%.*s %s", half, t->code, t->code + half);
-            row += big_text(1, row, code, ACCENT_TEXT, BG) + 1;
+            /* Bold type about three text rows high, or plain text without the font. */
+            int cw, ch, top_px, font_w, h;
+            screen_cells(&cw, &ch, &top_px);
+            const struct panel_font *font = panel_font(3 * ch, 1);
+            panel_font_size(font, &font_w, &h);
+            int w = panel_text_width(code, font);
+            uint32_t *px = w > 0 && h > 0 ? calloc((size_t)w * (size_t)h, sizeof *px) : NULL;
+            if (px) {
+                panel_text(px, w, h, w, 0, 0, code, ACCENT_TEXT, BG, font);
+                screen_blit(cw, top_px + row * ch, w, h, px, w);
+                free(px);
+                row += (h + ch - 1) / ch + 1;
+            } else {
+                screen_text(1, row, code, ACCENT_TEXT, BG);
+                row += 2;
+            }
             snprintf(text, sizeof text, _("Type this code on the host within %d:%02d"), left / 60, left % 60);
             screen_text(1, row++, text, FG, BG);
             if (t->wrong) {
@@ -1531,7 +1530,7 @@ static void setup_draw(double now)
         message_fg = FG;
     }
     if (message[0]) textsel_put_fit(1, foot + 1, message, cols - 2, 0, message_fg, PANEL);
-    setup_buttons_draw(btns, nbtns, foot + 2, btn_rows, cols);
+    setup_buttons(btns, nbtns, &(const int){ foot + 2 }, btn_rows, cols);
     textsel_draw(ON_ACCENT, ACCENT);
     screen_flush();
 }
@@ -1548,7 +1547,6 @@ static const struct ui_help_line setup_keys[] = {
     { "Ctrl+Q", N_("Quit") }, { NULL, NULL },
 };
 
-/* Ask before releasing a live view. Only a yes or the end of the view proceeds. */
 static int quit_action(int act, int key, int plain)
 {
     if (!quit_viewer && act != ACT_QUIT) return act;
@@ -1707,9 +1705,6 @@ static int setup_handle_key(int key, int act, int plain, int broken, int asking)
     return 1;
 }
 
-/* The end of a turn, its events taken in: the next step
- * (with the screens as they are now, so that it sees them come back), the engine's
- * next stats. 1: something was done, which may have left more to do. */
 static int turn_end(double now)
 {
     const int visible = screen_output_count() > 0;
@@ -1856,6 +1851,7 @@ int main(int argc, char **argv)
             if (stop) break;
             redraw = 1;
         }
+        /* Ask before releasing a live view. Only yes or the view's end proceeds. */
         const int asking = quit_viewer != NULL;
         act = quit_action(act, key, plain);
         redraw |= asking != (quit_viewer != NULL);
@@ -1871,6 +1867,7 @@ int main(int argc, char **argv)
             continue;
         }
         redraw |= setup_handle_key(key, act, plain, broken, asking);
+        /* The end of a turn: update visibility, advance auto policy, poll view stats. */
         now = uptime();
         stepped = !broken && turn_end(now);
         redraw |= stepped;

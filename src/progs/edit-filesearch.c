@@ -68,7 +68,6 @@ struct worker {
     struct search *search;
     struct edit_filesearch_stats stats;
     size_t matches, bytes;
-    GHashTable *directories, *overlays;
 };
 struct search_folder {
     char *path;
@@ -76,45 +75,39 @@ struct search_folder {
     ino_t ino;
 };
 
-/* Root initializes the user's supplementary groups via the sandbox. A caller
- * without that privilege must already have the user's IDs and no extra groups. */
-static int worker_sandbox(struct base_child_sandbox *sandbox, struct base_user *user)
-{
-    if (base_user(EDIT_USER, user) < 0 || user->uid != EDIT_USER) return EACCES;
-    if (!user->gid) return EINVAL;
-    *sandbox = (struct base_child_sandbox){ .uid = EDIT_USER, .gid = user->gid, .user = user->name,
-        .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_NNP | BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NO_ROOT };
-    if (geteuid() == 0) {
-        sandbox->flags |= *user->name ? BASE_SANDBOX_INITGROUPS : BASE_SANDBOX_CLEAR_GROUPS;
-        return 0;
-    }
-    if (getuid() != EDIT_USER || geteuid() != EDIT_USER || getgid() != user->gid || getegid() != user->gid)
-        return EACCES;
-    int have = getgroups(0, NULL), n = 0;
-    if (have <= 0) return have < 0 ? EACCES : 0;
-    (void)getgrouplist(user->name, user->gid, NULL, &n);
-    if (n <= 0 || n > 65536) return EACCES;
-    gid_t *groups = malloc(((size_t)n + (size_t)have) * sizeof *groups);
-    if (!groups) return ENOMEM;
-    gid_t *actual = groups + n;
-    int ok = getgrouplist(user->name, user->gid, groups, &n) >= 0 && getgroups(have, actual) == have;
-    for (int i = 0; i < have && ok; i++) {
-        int j = 0;
-        while (j < n && actual[i] != groups[j]) j++;
-        ok = j < n;
-    }
-    free(groups);
-    return ok ? 0 : EACCES;
-}
-
 static int start_worker(struct base_child *child, int (*entry)(void *), const void *arg, char *error, size_t size)
 {
+    int err;
+    /* Root initializes the user's supplementary groups via the sandbox. A caller
+     * without that privilege must already have the user's IDs and no extra groups. */
     struct base_user user;
-    struct base_child_sandbox sandbox;
-    int err = worker_sandbox(&sandbox, &user);
-    if (err) {
-        base_copy_z(error, size, _("Cannot permanently switch file search to uid 1000"));
-        errno = err; return -1;
+    if (base_user(EDIT_USER, &user) < 0 || user.uid != EDIT_USER) { err = EACCES; goto fail_uid; }
+    if (!user.gid) { err = EINVAL; goto fail_uid; }
+    struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = user.gid, .user = user.name,
+        .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_NNP | BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NO_ROOT };
+    if (geteuid() == 0) {
+        sandbox.flags |= *user.name ? BASE_SANDBOX_INITGROUPS : BASE_SANDBOX_CLEAR_GROUPS;
+    } else {
+        if (getuid() != EDIT_USER || geteuid() != EDIT_USER || getgid() != user.gid || getegid() != user.gid) {
+            err = EACCES; goto fail_uid;
+        }
+        int have = getgroups(0, NULL), n = 0;
+        if (have < 0) { err = EACCES; goto fail_uid; }
+        if (have > 0) {
+            (void)getgrouplist(user.name, user.gid, NULL, &n);
+            if (n <= 0 || n > 65536) { err = EACCES; goto fail_uid; }
+            gid_t *groups = malloc(((size_t)n + (size_t)have) * sizeof *groups);
+            if (!groups) { err = ENOMEM; goto fail_uid; }
+            gid_t *actual = groups + n;
+            int ok = getgrouplist(user.name, user.gid, groups, &n) >= 0 && getgroups(have, actual) == have;
+            for (int i = 0; i < have && ok; i++) {
+                int j = 0;
+                while (j < n && actual[i] != groups[j]) j++;
+                ok = j < n;
+            }
+            free(groups);
+            if (!ok) { err = EACCES; goto fail_uid; }
+        }
     }
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
@@ -130,11 +123,15 @@ static int start_worker(struct base_child *child, int (*entry)(void *), const vo
     } else err = errno;
     base_copy_z(error, size, strerror(err));
     errno = err; return -1;
+fail_uid:
+    base_copy_z(error, size, _("Cannot permanently switch file search to uid 1000"));
+    errno = err; return -1;
 }
 
 static void close_worker(struct base_child *child, int *fd)
 {
-    if (*fd >= 0) { close(*fd); *fd = -1; }
+    base_close(*fd);
+    *fd = -1;
     if (child->pid > 0) base_child_dispose(child);
 }
 
@@ -265,7 +262,7 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
     if (source) {
         if (source_len > FILE_MAX) { w->stats.skipped++; warning(w, path, EFBIG); return; }
         image.length = source_len;
-        file_blob_digest(source, source_len, image.digest);
+        file_blob_digest(source, source_len, NULL, image.digest);
     } else {
         int err = load_snapshot(search_open(dir, entry, w->o->follow_links, 0), &image);
         if (err == EILSEQ) { w->stats.binary++; free(image.text); return; }
@@ -275,13 +272,14 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
     const char *text = source ? source : image.text;
     size_t len = image.length;
     struct buffer b = {0};
-    if (buffer_init(&b) < 0 || buffer_set(&b, text, len, 0) < 0) {
+    if (buffer_set(&b, text, len, 0) < 0) {
         buffer_free(&b); warning(w, path, ENOMEM); free(image.text); return;
     }
     struct file_matches m = { .worker = w, .buf = &b, .path = path, .text = text,
         .digest = image.digest, .len = len, .line = 1, .col = 1, .overlay = source != NULL };
-    file_blob_digest(text, len, m.text_digest);
-    if (!w->stopped) search_each(w->search, &b, 0, len, emit_file_match, &m);
+    if (m.overlay) memcpy(m.text_digest, image.digest, DIGEST_SIZE);
+    else file_blob_digest(text, len, NULL, m.text_digest);
+    if (!w->stopped) search_walk(w->search, &b, 0, 0, 0, len, NULL, NULL, emit_file_match, &m);
     buffer_free(&b);
     free(image.text);
 }
@@ -293,14 +291,13 @@ static int run_worker(void *arg)
         text_frame(WORKER_FD, MSG_ERROR, pattern.error); search_free(&pattern); return 0;
     }
     struct worker w = {.fd = WORKER_FD, .o = o, .search = &pattern};
-    w.directories = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    w.overlays = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *overlays = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (size_t i = 0; i < o->noverlays; i++) {
         const struct edit_search_source *overlay = &o->overlays[i];
         if (!overlay->path || !*overlay->path || !overlay->text) {
             warning(&w, _("Invalid open-document overlay"), EINVAL); continue;
         }
-        g_hash_table_replace(w.overlays, g_canonicalize_filename(overlay->path, NULL), (gpointer)overlay);
+        g_hash_table_replace(overlays, g_canonicalize_filename(overlay->path, NULL), (gpointer)overlay);
     }
     if (o->sources) {
         GHashTable *paths = g_hash_table_new(g_str_hash, g_str_equal);
@@ -315,14 +312,15 @@ static int run_worker(void *arg)
         for (size_t i = 0; i < o->nsources && !w.stopped; i++) {
             const struct edit_search_source *s = &o->sources[i];
             if (!s->path || g_hash_table_lookup(paths, s->path) != s) continue;
-            const char *rel = s->path, *slash = strrchr(s->path, '/');
+            const char *rel = s->path;
             if (rn == 1 && o->root[0] == '/' && s->path[0] == '/') rel = s->path + 1;
             else if (rn && !strncmp(s->path, o->root, rn) && s->path[rn] == '/') rel = s->path + rn + 1;
-            if (selected(&w, rel, slash ? slash + 1 : s->path, 0))
+            if (selected(&w, rel, base_path_name(s->path), 0))
                 scan_file(&w, s->path, s->text, s->length, AT_FDCWD, s->path);
         }
         g_hash_table_unref(paths);
     } else {
+        GHashTable *directories = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
         /* Every queued path starts with this root and a separator, so its
          * relative spelling can be read from the same allocation. */
         size_t root_len = strlen(o->root);
@@ -344,12 +342,12 @@ static int run_worker(void *arg)
             if (err) { warning(&w, folder, err); close(dfd); continue; }
             char key[100];
             snprintf(key, sizeof key, "%ju:%ju", (uintmax_t)self.st_dev, (uintmax_t)self.st_ino);
-            if (g_hash_table_contains(w.directories, key)) { close(dfd); continue; }
-            if (g_hash_table_size(w.directories) >= SOURCE_MAX) {
+            if (g_hash_table_contains(directories, key)) { close(dfd); continue; }
+            if (g_hash_table_size(directories) >= SOURCE_MAX) {
                 text_frame(w.fd, MSG_ERROR, _("Directory limit reached (100000)")); w.stopped = 1;
                 close(dfd); break;
             }
-            g_hash_table_add(w.directories, g_strdup(key));
+            g_hash_table_add(directories, g_strdup(key));
             DIR *dir = fdopendir(dfd);
             if (!dir) { warning(&w, folder, errno); close(dfd); continue; }
             size_t dp = strlen(folder);
@@ -360,43 +358,40 @@ static int run_worker(void *arg)
                 if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..") ||
                     (!o->hidden && ent->d_name[0] == '.')) continue;
                 size_t dn = strlen(ent->d_name);
-                char *path = dp <= SIZE_MAX - dn - 2 ? malloc(dp + dn + 2) : NULL;
+                g_autofree char *path = dp <= SIZE_MAX - dn - 2 ? malloc(dp + dn + 2) : NULL;
                 if (!path) { warning(&w, folder, ENOMEM); break; }
                 snprintf(path, dp + dn + 2, "%s%s%s", folder, folder[dp - 1] != '/' ? "/" : "", ent->d_name);
-                const char *rel = path + prefix;
                 struct stat st;
-                if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) warning(&w, path, errno);
-                else {
-                    int link = S_ISLNK(st.st_mode);
-                    if (link && !o->follow_links) { free(path); continue; }
-                    if (link && fstatat(dfd, ent->d_name, &st, 0) < 0) warning(&w, path, errno);
-                    else if (S_ISDIR(st.st_mode)) {
-                        if (o->recursive && selected(&w, rel, ent->d_name, 1)) {
-                            if (stack->len >= SOURCE_MAX) { text_frame(w.fd, MSG_ERROR, _("Directory queue limit reached")); w.stopped = 1; }
-                            else {
-                                struct search_folder next = {path, st.st_dev, st.st_ino};
-                                g_array_append_val(stack, next); path = NULL;
-                            }
-                        }
-                    } else if (S_ISREG(st.st_mode) && selected(&w, rel, ent->d_name, 0)) {
-                        char *ckey = g_canonicalize_filename(path, NULL);
-                        const struct edit_search_source *overlay = g_hash_table_lookup(w.overlays, ckey);
-                        g_free(ckey);
-                        /* Keep the buffer's canonical UI path so replacement finds
-                         * the open document rather than a different path spelling. */
-                        scan_file(&w, overlay ? overlay->path : path, overlay ? overlay->text : NULL,
-                                  overlay ? overlay->length : 0, dfd, ent->d_name);
-                    }
+                if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) { warning(&w, path, errno); continue; }
+                if (S_ISLNK(st.st_mode)) {
+                    if (!o->follow_links) continue;
+                    if (fstatat(dfd, ent->d_name, &st, 0) < 0) { warning(&w, path, errno); continue; }
                 }
-                free(path);
+                int folder_entry = S_ISDIR(st.st_mode);
+                if (folder_entry ? !o->recursive : !S_ISREG(st.st_mode)) continue;
+                if (!selected(&w, path + prefix, ent->d_name, folder_entry)) continue;
+                if (folder_entry) {
+                    if (stack->len >= SOURCE_MAX) { text_frame(w.fd, MSG_ERROR, _("Directory queue limit reached")); w.stopped = 1; }
+                    else {
+                        struct search_folder next = {g_steal_pointer(&path), st.st_dev, st.st_ino};
+                        g_array_append_val(stack, next);
+                    }
+                } else {
+                    g_autofree char *key = g_canonicalize_filename(path, NULL);
+                    const struct edit_search_source *overlay = g_hash_table_lookup(overlays, key);
+                    /* Keep the buffer's canonical UI path for replacement. */
+                    scan_file(&w, overlay ? overlay->path : path, overlay ? overlay->text : NULL,
+                              overlay ? overlay->length : 0, dfd, ent->d_name);
+                }
             }
             closedir(dir);
         }
         for (guint i = 0; i < stack->len; i++) g_free(g_array_index(stack, struct search_folder, i).path);
         g_array_unref(stack);
+        g_hash_table_unref(directories);
     }
     if (!w.stopped) (void)frame(w.fd, MSG_DONE, &w.stats, sizeof w.stats);
-    g_hash_table_unref(w.overlays); g_hash_table_unref(w.directories); search_free(&pattern);
+    g_hash_table_unref(overlays); search_free(&pattern);
     return 0;
 }
 
@@ -449,6 +444,7 @@ int edit_filesearch_read(struct edit_filesearch *s)
     struct edit_filesearch_state *state = (struct edit_filesearch_state *)s;
     size_t budget = READ_BUDGET;
     int changed = 0;
+    const char *failure;
     while (!s->done) {
         while (state->used >= sizeof(struct frame_header)) {
             struct frame_header header;
@@ -500,22 +496,24 @@ int edit_filesearch_read(struct edit_filesearch *s)
         if (n <= 0) {
             int rc = state->child.pid > 0 ? base_child_step(&state->child, NULL, 0) : 1;
             if (n == 0 && rc == 0) break; /* EOF can precede the child's final exit. */
-            base_copy_z(s->error, sizeof s->error, rc < 0 ? _("Cannot permanently switch file search to uid 1000") :
-                        _("File search worker stopped before completing"));
-            s->done = 1; break;
+            failure = rc < 0 ? _("Cannot permanently switch file search to uid 1000") :
+                               _("File search worker stopped before completing");
+            goto failed;
         }
         state->used += (size_t)n; budget -= (size_t)n;
     }
+    if (!s->done) return *s->error ? -1 : changed;
     goto finish;
 malformed:
-    base_copy_z(s->error, sizeof s->error, _("Malformed or oversized file search result"));
+    failure = _("Malformed or oversized file search result");
     goto failed;
 no_memory:
-    base_copy_z(s->error, sizeof s->error, _("No memory"));
+    failure = _("No memory");
 failed:
+    base_copy_z(s->error, sizeof s->error, failure);
     s->done = 1;
 finish:
-    if (s->done) close_worker(&state->child, &s->fd);
+    close_worker(&state->child, &s->fd);
     return *s->error ? -1 : changed;
 }
 void edit_filesearch_free(struct edit_filesearch *s)
@@ -586,49 +584,61 @@ static int user_snapshot(const char *path, int follow_links, char **text, size_t
     memcpy(digest, header.digest, DIGEST_SIZE);
     return 0;
 }
-/* The text a replacement is checked against: *CURRENT (an open buffer) or
- * PATH's disk snapshot (user_snapshot, then owned by *OWNED). Its disk and
- * normalized digests must still be WANT and WANT_TEXT: 0, ESTALE or an errno. */
-static int recheck(const char *path, int follow_links, const char **current, size_t *len, char **owned, struct file_format *format,
-                   const uint8_t want[DIGEST_SIZE], const uint8_t want_text[DIGEST_SIZE], uint8_t digest[DIGEST_SIZE], uint8_t td[DIGEST_SIZE])
-{
-    if (*current) {
-        if (*len > FILE_MAX) return EFBIG;
-        file_blob_digest(*current, *len, digest);
-    } else {
-        int err = user_snapshot(path, follow_links, owned, len, format, digest);
-        *current = *owned;
-        if (err) return err;
-    }
-    file_blob_digest(*current, *len, td);
-    return memcmp(want, digest, DIGEST_SIZE) || memcmp(want_text, td, DIGEST_SIZE) ? ESTALE : 0;
-}
+/* Build a plan for PATH when S is non-NULL, or recheck an existing plan before
+ * applying it when S and REPLACE are both NULL. In both cases *CURRENT is an
+ * open buffer snapshot, or NULL to inspect disk through the unprivileged worker. */
 int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const char *replace,
                             const char *current, size_t len, struct edit_filesearch_plan *plan, char *error, size_t size)
 {
     if (!error) size = 0;
     base_copy_z(error, size, "");
     if (!plan) return EINVAL;
-    memset(plan, 0, sizeof *plan);
-    if (!s || !path || !replace || !s->done || *s->error) {
-        base_copy_z(error, size, s ? _("Wait for a successful search before replacing") : _("No search")); return EINVAL;
-    }
-    struct edit_filesearch_state *state = (struct edit_filesearch_state *)s;
+    int validate_only = !s && !replace;
     const struct edit_filematch *first = NULL;
     size_t count = 0;
-    for (size_t i = 0; i < s->count; i++) if (s->matches[i].checked && !strcmp(s->matches[i].path, path)) {
-        if (!first) first = &s->matches[i];
-        count++;
+    int follow_links, from_buffer;
+    const uint8_t *want_digest, *want_text;
+    if (validate_only) {
+        if (!plan->path || !plan->text || !!current != plan->from_buffer) return EINVAL;
+        path = plan->path;
+        follow_links = plan->follow_links;
+        from_buffer = plan->from_buffer;
+        want_digest = plan->digest;
+        want_text = plan->text_digest;
+    } else {
+        memset(plan, 0, sizeof *plan);
+        if (!s || !path || !replace || !s->done || *s->error) {
+            base_copy_z(error, size, s ? _("Wait for a successful search before replacing") : _("No search")); return EINVAL;
+        }
+        for (size_t i = 0; i < s->count; i++) if (s->matches[i].checked && !strcmp(s->matches[i].path, path)) {
+            if (!first) first = &s->matches[i];
+            count++;
+        }
+        if (!first) { base_copy_z(error, size, _("No checked matches for this file")); return ENOENT; }
+        if (!!current != first->from_buffer) { base_copy_z(error, size, _("Open-document snapshot must be replaced in its buffer")); return EINVAL; }
+        follow_links = ((struct edit_filesearch_state *)s)->follow_links;
+        from_buffer = first->from_buffer;
+        want_digest = first->digest;
+        want_text = first->text_digest;
     }
-    if (!first) { base_copy_z(error, size, _("No checked matches for this file")); return ENOENT; }
-    if (!!current != first->from_buffer) { base_copy_z(error, size, _("Open-document snapshot must be replaced in its buffer")); return EINVAL; }
     char *owned = NULL;
     struct file_format format = {ENC_UTF8, 0, EOL_LF};
     uint8_t digest[DIGEST_SIZE], td[DIGEST_SIZE];
-    int err = recheck(path, state->follow_links, &current, &len, &owned, &format, first->digest, first->text_digest, digest, td);
+    int err = 0;
+    if (current) {
+        if (len > FILE_MAX) err = EFBIG;
+        else { file_blob_digest(current, len, NULL, digest); memcpy(td, digest, DIGEST_SIZE); }
+    } else {
+        err = user_snapshot(path, follow_links, &owned, &len, &format, digest);
+        current = owned;
+        if (!err) file_blob_digest(current, len, NULL, td);
+    }
+    if (!err && (memcmp(want_digest, digest, DIGEST_SIZE) || memcmp(want_text, td, DIGEST_SIZE))) err = ESTALE;
+    if (validate_only) { free(owned); return err; }
+    struct edit_filesearch_state *state = (struct edit_filesearch_state *)s;
     struct buffer b = {0};
     struct replacement *r = NULL;
-    if (!err && (buffer_init(&b) < 0 || buffer_set(&b, current, len, 0) < 0)) err = ENOMEM;
+    if (!err && (buffer_set(&b, current, len, 0) < 0)) err = ENOMEM;
     /* The worker compiles under the user's IDs. The editor only needs its
      * own copy for checked replacements, and reuses it across files. */
     if (!err && !state->pattern.re && search_compile(&state->pattern, state->source_pattern, state->mode, state->match_case) < 0) err = EINVAL;
@@ -638,9 +648,9 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         const struct edit_filematch *m = &s->matches[i];
         if (!m->checked || strcmp(m->path, path)) continue;
         size_t start, end;
-        if (memcmp(m->digest, digest, DIGEST_SIZE) || memcmp(m->text_digest, td, DIGEST_SIZE) || m->from_buffer != first->from_buffer ||
+        if (memcmp(m->digest, digest, DIGEST_SIZE) || memcmp(m->text_digest, td, DIGEST_SIZE) || m->from_buffer != from_buffer ||
             m->start < previous || m->end < m->start || m->end > len ||
-            !search_find(&state->pattern, &b, m->start, 0, 0, len, &start, &end) || start != m->start || end != m->end) { err = ESTALE; break; }
+            !search_walk(&state->pattern, &b, m->start, 0, 0, len, &start, &end, NULL, NULL) || start != m->start || end != m->end) { err = ESTALE; break; }
         size_t rn;
         char *replacement = search_replacement(&state->pattern, &b, replace, (int)used + 1, &rn);
         if (!replacement) { err = ENOMEM; break; }
@@ -653,8 +663,8 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         plan->length = buffer_length(&b); plan->text = buffer_dup(&b, 0, plan->length); plan->path = strdup(path);
         if (!plan->text || !plan->path) err = ENOMEM;
         else {
-            plan->replacements = used; plan->format = format; plan->from_buffer = first->from_buffer;
-            plan->follow_links = state->follow_links;
+            plan->replacements = used; plan->format = format; plan->from_buffer = from_buffer;
+            plan->follow_links = follow_links;
             memcpy(plan->digest, digest, DIGEST_SIZE); memcpy(plan->text_digest, td, DIGEST_SIZE);
         }
     }
@@ -665,14 +675,6 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
         base_copy_z(error, size, err == ESTALE ? _("File or buffer changed since the search; search again") : strerror(err));
     }
     return err;
-}
-int edit_filesearch_plan_validate(const struct edit_filesearch_plan *p, const char *current, size_t len)
-{
-    if (!p || !p->path || !p->text || !!current != p->from_buffer) return EINVAL;
-    uint8_t digest[DIGEST_SIZE], td[DIGEST_SIZE];
-    char *owned = NULL; struct file_format f;
-    int err = recheck(p->path, p->follow_links, &current, &len, &owned, &f, p->digest, p->text_digest, digest, td);
-    free(owned); return err;
 }
 void edit_filesearch_plan_free(struct edit_filesearch_plan *p)
 {

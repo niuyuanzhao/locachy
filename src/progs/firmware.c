@@ -99,6 +99,7 @@ static struct fw_table mdevs = {
     N_("No peripheral device firmware is declared for this machine profile."), ""
 };
 static char mdev_var[MAX_DEVICES][64];
+static unsigned char mdev_has_choices[MAX_DEVICES];
 static int fwupd_missing, rel_dev_idx, flashrom_missing;
 
 struct spi_prog { char spec[96], label[96]; int detected; };
@@ -159,8 +160,7 @@ static int split_trimmed(const char *src, const char *delim, char *copy, size_t 
 
 static void add_region_opt(const char *spec, const char *label)
 {
-    for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, spec) == 0) return;
-    if (nregion_opts >= MAX_REGION_OPTIONS) return;
+    if (nregion_opts >= MAX_REGION_OPTIONS || base_text_index(region_opts, sizeof *region_opts, nregion_opts, spec) >= 0) return;
     snprintf(region_opts[nregion_opts].spec, sizeof region_opts[0].spec, "%s", spec);
     snprintf(region_opts[nregion_opts++].label, sizeof region_opts[0].label, "%s", label);
 }
@@ -170,13 +170,12 @@ static void add_region_opt(const char *spec, const char *label)
 static void rebuild_region_opts(int reset_chip)
 {
     if (reset_chip) { detected_chip[0] = detected_ifd[0] = '\0'; detected_bytes = 0; }
-    static const char *const ifd_names[][2] = {
+    static const struct base_label ifd_names[] = {
         { "bios", N_("IFD: bios region only") }, { "fd", N_("IFD: flash descriptor (fd) only") },
         { "gbe", N_("IFD: Ethernet NVM (gbe) only") }, { "me", N_("IFD: Management Engine (me) only") },
     };
     char prev[64] = "", copy[64], *toks[MAX_REGION_OPTIONS], lbl[96];
-    if (cur_region_opt >= 0 && cur_region_opt < nregion_opts)
-        snprintf(prev, sizeof prev, "%s", region_opts[cur_region_opt].spec);
+    if (cur_region_opt >= 0 && cur_region_opt < nregion_opts) base_copy_z(prev, sizeof prev, region_opts[cur_region_opt].spec);
     nregion_opts = cur_region_opt = 0;
     add_region_opt("", _("Full chip"));
     int ntoks = split_trimmed(detected_ifd, ",", copy, sizeof copy, toks, MAX_REGION_OPTIONS);
@@ -190,13 +189,14 @@ static void rebuild_region_opts(int reset_chip)
         add_region_opt(all_spec, lbl);
     }
     for (int i = 0; i < ntoks; i++) {
-        snprintf(lbl, sizeof lbl, _("IFD: %.48s region only"), toks[i]);
-        for (size_t k = 0; k < sizeof ifd_names / sizeof ifd_names[0]; k++)
-            if (strcmp(toks[i], ifd_names[k][0]) == 0) snprintf(lbl, sizeof lbl, "%s", _(ifd_names[k][1]));
+        const char *label = base_label_lookup(ifd_names, sizeof ifd_names / sizeof *ifd_names, toks[i], NULL);
+        if (label) base_copy_z(lbl, sizeof lbl, _(label));
+        else snprintf(lbl, sizeof lbl, _("IFD: %.48s region only"), toks[i]);
         add_region_opt(toks[i], lbl);
     }
     if (custom_region[0]) { snprintf(lbl, sizeof lbl, _("custom: %.63s"), custom_region); add_region_opt(custom_region, lbl); }
-    for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, prev) == 0) cur_region_opt = i;
+    int at = base_text_index(region_opts, sizeof *region_opts, nregion_opts, prev);
+    if (at >= 0) cur_region_opt = at;
 }
 
 static const struct spi_region_opt *cur_region(void)
@@ -226,14 +226,15 @@ static int load_table(struct fw_table *t, char *const argv[])
     char *cur = buf, *f[NFIELDS];
     int nf, rc = run_capture(argv, buf, sizeof buf, t->error, sizeof t->error);
     t->n = 0;
-    while (rc == 0 && t->n < t->max && (nf = base_tsv_next(&cur, f, NFIELDS)) > 0) {
+    if (rc != 0) return rc;
+    while (t->n < t->max && (nf = base_tsv_next(&cur, f, NFIELDS)) > 0) {
         if (nf < t->min || !f[0][0]) continue;
         for (int i = 0; i < NFIELDS; i++) snprintf(t->rows[t->n][i], sizeof t->rows[0][0], "%s", i < nf ? f[i] : "");
         t->n++;
     }
-    if (rc == 0 && t->error[0]) ui_notice_set(&notice, THEME_ERROR, "%s", t->error);
-    if (rc == 0) t->error[0] = '\0';
-    return rc;
+    if (t->error[0]) ui_notice_set(&notice, THEME_ERROR, "%s", t->error);
+    t->error[0] = '\0';
+    return 0;
 }
 
 static void load_mdevs(void)
@@ -247,6 +248,7 @@ static void load_mdevs(void)
         /* The variant chosen before, else the recommended one, else the first. */
         char copy[256], *toks[32];
         int n = split_trimmed(mdevs.rows[i][MDEV_VARS], ";", copy, sizeof copy, toks, 32);
+        mdev_has_choices[i] = n > 1;
         int prev = base_text_index(prev_pkg, sizeof prev_pkg[0], prev_n, mdevs.rows[i][MDEV_PKG]);
         int at = base_text_index(toks, 0, n, prev >= 0 ? prev_var[prev] : NULL);
         if (at < 0) at = base_text_index(toks, 0, n, mdevs.rows[i][MDEV_REC]);
@@ -288,8 +290,8 @@ static void load_all(void)
     }
     if (rc != 0 && err[0]) ui_notice_set(&notice, THEME_ERROR, "%s", err);
     if (custom.spec[0]) {
-        for (cur_prog = 0; cur_prog < nprogs && strcmp(progs[cur_prog].spec, custom.spec) != 0; cur_prog++) {}
-        if (cur_prog == nprogs) progs[nprogs++] = custom;
+        cur_prog = base_text_index(progs, sizeof *progs, nprogs, custom.spec);
+        if (cur_prog < 0) { cur_prog = nprogs; progs[nprogs++] = custom; }
     }
     if (nprogs == 0) { cur_prog = 0; ui_notice_set(&notice, THEME_ERROR, "%s", _(probe_failed)); }
     else if (rc == 0 && notice.role == THEME_ERROR && strcmp(notice.text, _(probe_failed)) == 0) notice.text[0] = '\0';
@@ -428,8 +430,7 @@ static void draw_header_cb(struct ui_rect area, void *arg)
                  devs.rows[rel_dev_idx][DEV_NAME], devs.rows[rel_dev_idx][DEV_VERSION]);
     else
         format_columns(line, sizeof line, t->columns, NULL, -1, NULL, NULL);
-    screen_fill(area.col, area.row, area.cols, 1, BAR_BG);
-    ui_put_fit(area.col + !t, area.row, line, area.cols - !t, 0, ACCENT_TEXT, BAR_BG);
+    ui_app_draw_header(area, &(struct ui_app_header_line){ line, ACCENT_TEXT, BAR_BG, !t, 0, 1 }, 1);
     struct ui_rect body = fw_app.layout.body;
     if (!t && flashrom_missing && body.rows > NSPI_ROWS)
         ui_put_fit(body.col + 2, body.row + NSPI_ROWS + (body.rows > NSPI_ROWS + 1),
@@ -447,8 +448,7 @@ static void draw_row_cb(int i, struct ui_rect area, int selected, int focused, v
         for (int j = 0; j < NFIELDS; j++) fields[j] = t->rows[i][j];
         int arrows = -1;
         if (t == &mdevs) {
-            char copy[256], *toks[2];
-            if (split_trimmed(fields[MDEV_VARS], ";", copy, sizeof copy, toks, 2) > 1) arrows = MDEV_VARS;
+            if (mdev_has_choices[i]) arrows = MDEV_VARS;
             if (!fields[MDEV_DESC][0]) fields[MDEV_DESC] = fields[MDEV_PKG];
             fields[MDEV_VARS] = mdev_var[i][0] ? mdev_var[i] : "-";
         }
@@ -498,9 +498,7 @@ static void sync_app(struct ui_app *app, void *arg)
     int missing = t == &devs && fwupd_missing;
     int n = t ? (missing ? 0 : t->n) : NSPI_ROWS;
     app->tab_sel = page == LIST_RELEASES ? PAGE_FWUPD : page;
-    app->list_count = n;
-    app->list_sel = sel[li] = base_clamp(sel[li], 0, n > 0 ? n - 1 : 0);
-    app->list_top = top_row[li];
+    sel[li] = ui_app_set_list(app, n, sel[li], top_row[li]);
     app->pane_visible = show_log;
     app->timeout_ms = job_tracker.watch.id > 0 ? 300 : -1;
     app->empty_msg = NULL;
@@ -564,8 +562,26 @@ static void start_spi_job(const char *label, const char *op, const char *arg, in
     start_job(label, op, args);
 }
 
-static int dispatch_key(struct ui_app *app, int key, int mods)
+static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
+                       const struct ui_pointer *ptr, void *arg)
 {
+    (void)arg;
+    sel[page] = app->list_sel;
+    switch (ev) {
+    case UI_APP_EV_SHOWN: load_all(); return UI_APP_REDRAW;
+    case UI_APP_EV_TAB: page = index; return UI_APP_REDRAW;
+    case UI_APP_EV_ACTIVATE: case UI_APP_EV_BUTTON:
+        key = ev == UI_APP_EV_ACTIVATE ? '\n' : index; mods = 0; break;
+    case UI_APP_EV_POINTER:
+        if (!ptr || !ptr->event || !ptr->event->pressed || ptr->event->button != BTN_LEFT ||
+            index < HIT_ARROW || index - HIT_ARROW >= 2 * app->list_count) return UI_APP_CONT;
+        index -= HIT_ARROW;
+        sel[page] = app->list_sel = index / 2;
+        key = index % 2 ? K_RIGHT : K_LEFT; mods = 0;
+        break;
+    case UI_APP_EV_CANCEL: case UI_APP_EV_KEY: break;
+    default: return UI_APP_CONT;
+    }
     int act = key_list_action(key, mods), li = page;
     if (act == ACT_NEXT_TAB || act == ACT_PREV_TAB) {
         int tab = page == LIST_RELEASES ? PAGE_FWUPD : page;
@@ -584,8 +600,7 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
         const struct fw_table *t = list_tables[li];
         if (li == PAGE_BIOS) load_table(&battrs, (char *const[]){ FW_HELPER, "bios-list", NULL }); else load_mdevs();
         if (t->error[0]) ui_notice_set(&notice, THEME_ERROR, _(t->err_fmt), t->error);
-        else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s",
-                           li == PAGE_BIOS ? _("BIOS settings reloaded.") : _("Machine firmware list reloaded."));
+        else ui_notice_set(&notice, THEME_ACCENT_TEXT, "%s", li == PAGE_BIOS ? _("BIOS settings reloaded.") : _("Machine firmware list reloaded."));
         return UI_APP_REDRAW;
     }
     int cur = sel[li], lr = key == K_LEFT || key == K_RIGHT;
@@ -692,7 +707,8 @@ static int dispatch_key(struct ui_app *app, int key, int mods)
                 split_trimmed(reg, "", copy, sizeof copy, &typed, 1);
                 base_copy_z(custom_region, sizeof custom_region, typed);
                 rebuild_region_opts(0);
-                for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, custom_region) == 0) cur_region_opt = i;
+                int at = base_text_index(region_opts, sizeof *region_opts, nregion_opts, custom_region);
+                if (at >= 0) cur_region_opt = at;
             }
         } else if (key == '\n' && cur == SPI_ROW_BACKUP_DIR) {
             if (pick_file(backup_dir, "inode/directory", _("Choose backup folder (o on folder):"), chosen, sizeof chosen))
@@ -781,24 +797,6 @@ static void fw_post_paint(struct ui_app *app, void *arg)
 {
     (void)arg;
     top_row[page] = app->list_top;
-}
-
-static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
-                       const struct ui_pointer *ptr, void *arg)
-{
-    (void)arg;
-    sel[page] = app->list_sel;
-    if (ev == UI_APP_EV_SHOWN) { load_all(); return UI_APP_REDRAW; }
-    if (ev == UI_APP_EV_TAB) { page = index; return UI_APP_REDRAW; }
-    if (ev == UI_APP_EV_ACTIVATE) return dispatch_key(app, '\n', 0);
-    if (ev == UI_APP_EV_BUTTON) return dispatch_key(app, index, 0);
-    if (ev == UI_APP_EV_CANCEL || ev == UI_APP_EV_KEY) return dispatch_key(app, key, mods);
-    if (ev == UI_APP_EV_POINTER && ptr && ptr->event && ptr->event->pressed && ptr->event->button == BTN_LEFT &&
-        index >= HIT_ARROW && index - HIT_ARROW < 2 * app->list_count) {
-        sel[page] = app->list_sel = (index - HIT_ARROW) / 2;
-        return dispatch_key(app, (index - HIT_ARROW) % 2 ? K_RIGHT : K_LEFT, 0);
-    }
-    return UI_APP_CONT;
 }
 
 int main(int argc, char **argv)

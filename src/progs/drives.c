@@ -139,8 +139,6 @@ static unsigned retry_pending;
 static char managed_uuids[MAX_MANAGED_UUIDS][68];
 static int nmanaged_uuids;
 static int volumes_bad;
-static int volumes_loaded;
-static struct stat volumes_generation;
 
 static int skip_disk(const char *name)
 {
@@ -507,7 +505,7 @@ static void consider(const struct base_mounts *mounts, const char *dev, const st
     static const char *const recovery[] = {
         "Recovery", "RECOVERY", "Lenovo_Recovery", "HP_RECOVERY", "Recovery_Partition", "DellUtility",
         "DellRestore", "IBM_SERVICE", "SERVICEV001", "SERVICEV002", "SYSTEM_RESERVED", "System_Reserved",
-        "WINRE_DRV", "DIAGS", "IntelRST", NULL,
+        "WINRE_DRV", "DIAGS", "IntelRST",
     };
     struct probe p;
     if (probe(d->dev, &p) != 0) { retry_pending |= RETRY_SCAN; return; }
@@ -517,7 +515,7 @@ static void consider(const struct base_mounts *mounts, const char *dev, const st
     if (!registered && !(strcmp(p.scheme, "dos") == 0 && (!strcmp(p.entry, "0x0") || !strcmp(p.entry, "0x17")) &&
         (!strcmp(p.number, "1") || !strcmp(p.number, "2")) && (!strcmp(p.type, "iso9660") || !strcmp(p.type, "udf")))) {
         if (!strcmp(p.type, "ntfs") || !strcmp(p.type, "vfat"))
-            for (int i = 0; !sys && recovery[i]; i++) sys = !strcmp(p.label, recovery[i]);
+            sys = base_text_index(recovery, 0, sizeof recovery / sizeof *recovery, p.label) >= 0;
         const char *const *types = !strcmp(p.scheme, "dos") ? dos : !strcmp(p.scheme, "gpt") ? gpt : NULL;
         for (; !sys && types && *types; types++) sys = !strcasecmp(p.entry, *types);
         if (!sys) sys = !strcmp(p.scheme, "mac") && !strcmp(p.entry, "Apple_Bootstrap");
@@ -603,6 +601,8 @@ static int reconcile_drives(struct disk *medium)
 
 static void scan(void)
 {
+    static int volumes_loaded;
+    static struct stat volumes_generation;
     struct base_mounts *mounts = base_mount_load(NULL);
     DIR *block = NULL;
     if (!mounts) goto no_mountinfo;
@@ -775,7 +775,8 @@ static unsigned eject_notice(const char *fmt, const char *name, const char *body
 static int eject_job(int c, const struct drive *d, const char *name)
 {
     struct disk *k = disk_named(d->disk);
-    char blocks[MAX_BLOCKS][32], owner[MAX_BLOCKS][32], why[512] = "", who[512] = "", path[PATH_MAX];
+    char blocks[MAX_BLOCKS][32], why[512] = "", who[512] = "", path[PATH_MAX];
+    const char *owner[MAX_BLOCKS];
     struct eject_mounts collected = { 0 };
     struct mount_of *mounts = collected.entries;
     int nblocks = 0, method, busy = 0;
@@ -791,14 +792,12 @@ static int eject_job(int c, const struct drive *d, const char *name)
         if (o != k && (method != EJECT_POWER_OFF ||
                        (k->usb_device[0] ? strcmp(o->usb_device, k->usb_device)
                                          : strcmp(o->usb_interface, k->usb_interface)))) continue;
-        int first = nblocks;
-        int added = disk_blocks(o->name, blocks + first, MAX_BLOCKS - first);
+        int added = disk_blocks(o->name, blocks + nblocks, MAX_BLOCKS - nblocks);
         if (added <= 0) {
             snprintf(why, sizeof why, "%s has more than %d partitions", o->name, MAX_BLOCKS);
             goto refused;
         }
-        nblocks += added;
-        for (int j = first; j < nblocks; j++) snprintf(owner[j], 32, "%.31s", o->name);
+        for (int j = 0; j < added; j++) owner[nblocks++] = o->name;
     }
     struct base_mounts *snapshot = base_mount_load(NULL);
     if (!snapshot) {
@@ -1149,9 +1148,9 @@ int main(int argc, char **argv)
     }
     close(sigfd);
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
-    if (lock_watch >= 0) close(lock_watch);
-    if (uevent >= 0) close(uevent);
-    if (control >= 0) close(control);
+    base_close(lock_watch);
+    base_close(uevent);
+    base_close(control);
     if (DRIVES_DISKS[0]) unlink(DRIVES_DISKS);
     for (int i = 0; i < ndrives; i++) drive_detach(&drives[i], NULL, 0);
     return 0;

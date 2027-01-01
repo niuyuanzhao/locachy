@@ -207,7 +207,7 @@ static void hist_update(struct bat_ctrl *c, const struct bat_ctrl_power *power, 
         if (first) return;
         power = &c->power;
     }
-    bool delaying = c->state == BAT_CTRL_STATE_ACTIVE && c->is_sustain_set &&
+    bool delaying = c->state == BAT_CTRL_STATE_ACTIVE && c->sustain_percent >= 0 &&
                     c->power.display_battery_pct >= c->cfg.hold_percent - c->cfg.hold_delta_percent - 1;
     h->initialized = true;
     if (power->ac_connected && power->battery_full && !h->intervals[HIST_FIELD_FULL].active) {
@@ -331,16 +331,15 @@ static bool ctrl_stop_adaptive(struct bat_ctrl *c)
 {
     if (c->state == BAT_CTRL_STATE_ACTIVE) c->state = BAT_CTRL_STATE_INACTIVE;
     c->recheck_alarm_at = c->charge_alarm_at = -1.0;
-    c->prediction_requested = false;
-    bool was_sustain = c->is_sustain_set;
-    c->is_sustain_set = false;
+    c->prediction_reason = 0;
+    bool was_sustain = c->sustain_percent >= 0;
     c->sustain_percent = -1;
     return was_sustain;
 }
 
 /* Matches AdaptiveChargingController::UpdateAdaptiveChargingState.
  * Evaluates support, user enable, learning heuristic, and 96%/FULL guard.
- * Sets prediction_requested = true when upstream would invoke
+ * Sets prediction_reason when upstream would invoke
  * UpdateAdaptiveCharging(reason, true). */
 static void ctrl_update_state(struct bat_ctrl *c, enum bat_ctrl_reason reason, double boot_sec)
 {
@@ -362,11 +361,11 @@ static void ctrl_update_state(struct bat_ctrl *c, enum bat_ctrl_reason reason, d
     /* 96% / FULL guard: downgrade ACTIVE to INACTIVE and skip prediction. */
     if (c->power.battery_full || c->power.display_battery_pct >= BAT_CTRL_MAX_START_PERCENT) {
         if (c->state == BAT_CTRL_STATE_ACTIVE) c->state = BAT_CTRL_STATE_INACTIVE;
-        c->started = c->prediction_requested = false;
+        c->started = false;
+        c->prediction_reason = 0;
         return;
     }
 
-    c->prediction_requested = true;
     c->prediction_reason = reason;
 }
 
@@ -387,12 +386,6 @@ void bat_ctrl_default_config(struct bat_ctrl_config *cfg)
         .min_full_on_ac_ratio = BAT_CTRL_DEFAULT_MIN_FULL_ON_AC_RATIO,
         .recheck_interval_sec = BAT_CTRL_DEFAULT_RECHECK_INTERVAL_SEC,
     };
-}
-
-void bat_ctrl_default_context(struct bat_ctrl_context *ctx)
-{
-    if (ctx) *ctx = (struct bat_ctrl_context){ .day_of_month = 1,
-        .mode = BAT_CTRL_MODE_LAPTOP, .reason = BAT_CTRL_REASON_PERIODIC_LOG };
 }
 
 int bat_ctrl_serialize_history(const struct bat_ctrl *c, int64_t *out, size_t max_elems)
@@ -519,10 +512,11 @@ enum bat_ctrl_action bat_ctrl_on_power(struct bat_ctrl *c, const struct bat_ctrl
         /* Full battery downgrades ACTIVE to INACTIVE and stops holding. */
         if (c->state == BAT_CTRL_STATE_ACTIVE && ctrl_stop_adaptive(c)) action = BAT_CTRL_ACTION_RESUME;
     } else if (power->display_battery_pct >= BAT_CTRL_MAX_START_PERCENT &&
-               c->state == BAT_CTRL_STATE_ACTIVE && !c->is_sustain_set) {
+               c->state == BAT_CTRL_STATE_ACTIVE && c->sustain_percent < 0) {
         /* 96% guard before sustain has engaged. */
         c->state = BAT_CTRL_STATE_INACTIVE;
-        c->started = c->prediction_requested = false;
+        c->started = false;
+        c->prediction_reason = 0;
         c->recheck_alarm_at = c->charge_alarm_at = -1.0;
     }
 
@@ -534,7 +528,7 @@ enum bat_ctrl_action bat_ctrl_on_power(struct bat_ctrl *c, const struct bat_ctrl
 enum bat_ctrl_action bat_ctrl_tick(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
     if (!c) return BAT_CTRL_ACTION_NONE;
-    bat_ctrl_on_resume(c, wall_sec, boot_sec);
+    (void)bat_ctrl_power_transition(c, BAT_LOW_POWER_RESUME, wall_sec, boot_sec);
 
     /* Charge alarm takes priority: stop holding and charge to full. */
     if (c->charge_alarm_at >= 0.0 && boot_sec >= c->charge_alarm_at) {
@@ -545,7 +539,6 @@ enum bat_ctrl_action bat_ctrl_tick(struct bat_ctrl *c, int64_t wall_sec, double 
     /* Recheck alarm fires: request a PERIODIC_LOG prediction. */
     if (c->recheck_alarm_at >= 0.0 && boot_sec >= c->recheck_alarm_at) {
         c->recheck_alarm_at = -1.0;
-        c->prediction_requested = true;
         c->prediction_reason = BAT_CTRL_REASON_PERIODIC_LOG;
     }
     return BAT_CTRL_ACTION_NONE;
@@ -556,7 +549,7 @@ enum bat_ctrl_action bat_ctrl_on_prediction(struct bat_ctrl *c, bool inference_d
                                             int64_t wall_sec, double boot_sec)
 {
     if (!c) return BAT_CTRL_ACTION_NONE;
-    c->prediction_requested = false;
+    c->prediction_reason = 0;
 
     bool probs_ok = inference_done && probs != NULL;
     for (int i = 0; probs_ok && i < BAT_ADAPTIVE_OUTPUTS; i++) probs_ok = isfinite(probs[i]);
@@ -609,9 +602,8 @@ enum bat_ctrl_action bat_ctrl_on_prediction(struct bat_ctrl *c, bool inference_d
 
     /* Only engage hardware sustain when ACTIVE (upstream lines 1263-1280). */
     if (c->state != BAT_CTRL_STATE_ACTIVE) return BAT_CTRL_ACTION_NONE;
-    if (!c->is_sustain_set) {
+    if (c->sustain_percent < 0) {
         int disp_int = (int)c->power.display_battery_pct;
-        c->is_sustain_set = true;
         c->sustain_percent = c->cfg.hold_percent > disp_int ? c->cfg.hold_percent : disp_int;
     }
     if (!was_holding && at_hold) c->hold_start_boot_sec = boot_sec;
@@ -629,15 +621,7 @@ enum bat_ctrl_action bat_ctrl_charge_now(struct bat_ctrl *c, int64_t wall_sec, d
     return released || c->state == BAT_CTRL_STATE_USER_CANCELED ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE;
 }
 
-void bat_ctrl_on_resume(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
-{
-    if (!c || !c->history.initialized) return;
-    hist_intervals_step(&c->history, HIST_ALL, HIST_CLOCK_STEP, wall_sec, boot_sec);
-    hist_fill_days(&c->history, wall_sec, false);
-    hist_prune_parts(&c->history, wall_sec, true, true);
-}
-
-enum bat_ctrl_action bat_ctrl_enter_low_power(struct bat_ctrl *c, enum bat_low_power event,
+enum bat_ctrl_action bat_ctrl_power_transition(struct bat_ctrl *c, enum bat_low_power event,
                                                int64_t wall_sec, double boot_sec)
 {
     if (!c) return BAT_CTRL_ACTION_NONE;
@@ -649,12 +633,13 @@ enum bat_ctrl_action bat_ctrl_enter_low_power(struct bat_ctrl *c, enum bat_low_p
     }
     if (c->history.initialized) {
         hist_intervals_step(&c->history, HIST_ALL, HIST_CLOCK_STEP, wall_sec, boot_sec);
-        hist_intervals_step(&c->history, HIST_FULL_OR_HOLD, HIST_FLUSH, wall_sec, boot_sec);
+        if (event == BAT_LOW_POWER_RESUME) {
+            hist_fill_days(&c->history, wall_sec, true);
+            hist_prune_parts(&c->history, wall_sec, true, false);
+        } else hist_intervals_step(&c->history, HIST_FULL_OR_HOLD, HIST_FLUSH, wall_sec, boot_sec);
     }
-    if (event == BAT_LOW_POWER_SUSPEND && c->recheck_alarm_at >= 0.0) {
-        c->prediction_requested = true;
+    if (event == BAT_LOW_POWER_SUSPEND && c->recheck_alarm_at >= 0.0)
         c->prediction_reason = BAT_CTRL_REASON_SUSPEND;
-    }
     return released ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE;
 }
 

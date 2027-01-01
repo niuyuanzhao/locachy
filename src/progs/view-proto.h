@@ -40,7 +40,8 @@ enum view_op {
                      * Comic book, DjVu, PostScript, DVI, Fax, Image, TIFF, OpenDocument text,
                      * CHM; camera RAW is an Image); a comic book's memfd: its pages' names
                      * (paths in it), in order, each ending in a NUL; mode: VIEW_SORT_*,
-                     * VIEW_GALLERY. Status EACCES and flags VIEW_NEEDS_PASSWORD when a
+                     * VIEW_GALLERY, or VIEW_HELD: the document open here already, with its
+                     * changes, is described again and nothing is read. Status EACCES and flags VIEW_NEEDS_PASSWORD when a
                      * password is asked for. */
     VIEW_AUTH,      /* text: the password. Reply as OPEN's; EACCES: wrong. */
     VIEW_PAGE,      /* page. Reply: pw, ph (its size in points), flags VIEW_HAS_TEXT if it has. */
@@ -167,7 +168,7 @@ enum view_sig_status { VIEW_SIG_UNAVAILABLE, VIEW_SIG_NOT_SIGNED, VIEW_SIG_UNKNO
 #define VIEW_RAW_EXTS "3fr arw crw cr2 cr3 dcr dng erf fff iiq k25 kdc mdc mef mos mrw nef nrw orf pef raf raw rwl rw2 " \
                       "sr2 srf srw sti x3f"
 /* The images MuPDF and the WebP, HEIF and JPEG XL decoders read by name; the
- * ones ImageMagick reads are view-image.c's magick_coder_name. */
+ * ones ImageMagick reads are view-image.c's magick_coder. */
 #define VIEW_CORE_IMAGE_EXTS "bmp gif jpg jpeg jpe jfif png tif tiff jp2 j2k jpx jxr wdp hdp " \
                              "pbm pgm ppm pnm pam psd webp avif heic heif jxl"
 /* Canonical MimeType= list for view.desktop, derived from the formats above
@@ -210,6 +211,7 @@ enum { VIEW_SELECT_CHARS, VIEW_SELECT_WORDS, VIEW_SELECT_LINES };
 #define VIEW_SORT_MASK     0xF
 #define VIEW_SORT_DESCENDING 0x10
 #define VIEW_GALLERY       0x20
+#define VIEW_HELD          0x40
 
 /* OPEN's and PAGE's flags */
 #define VIEW_REFLOWABLE      1u /* laid out to the screen: LAYOUT applies */

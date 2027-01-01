@@ -38,16 +38,6 @@ static int cc_read_volume(struct cc_state *cc)
     return 1;
 }
 
-static void cc_refresh_audio_extra(struct cc_state *cc)
-{
-    int n = cc->have_vol && base_audio_sinks ? base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX) : 0, def = 0;
-    cc->sink_count = base_clamp(n, 0, CC_AUDIO_MAX);
-    while (def < cc->sink_count && !cc->audio_sinks[def].is_default) def++;
-    if (def == cc->sink_count) def = 0; /* none is marked: the first */
-    base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->sink_count ? cc->audio_sinks[def].label : "");
-    if (cc->sink_count <= 1) cc->sink_open = 0;
-}
-
 static int cc_px(int logical, uint32_t s120)
 {
     int v = base_scale120(logical, s120 ? s120 : 120);
@@ -75,16 +65,11 @@ static void cc_rc_probe_read(struct cc_rc_probe *p)
     (void)rc_read_fields(fields, sizeof fields / sizeof *fields);
 }
 
-static int cc_auto_rotate(const char *mode, int tablet_on)
-{
-    return !strcmp(mode, "on") || (!strcmp(mode, "tablet") && tablet_on);
-}
-
 int cc_rotation(int tablet_on, int *on, int toggle)
 {
     struct cc_rc_probe p = {0};
     cc_rc_probe_read(&p);
-    *on = cc_auto_rotate(p.auto_rotate, tablet_on);
+    *on = !strcmp(p.auto_rotate, "on") || (!strcmp(p.auto_rotate, "tablet") && tablet_on);
     if (!base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw")) return 0;
     if (!toggle) return 1;
     /* Turned on in tablet mode, rotation follows tablet mode: a laptop held
@@ -114,7 +99,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
 
     base_tablet_state(TABLET_STATE, &cc->tablet_capable, &cc->tablet_on);
     cc->awake_on = access(KEEP_AWAKE_STATE, F_OK) == 0;
-    cc->rotate_on = cc_auto_rotate(p.auto_rotate, cc->tablet_on);
+    cc->rotate_on = !strcmp(p.auto_rotate, "on") || (!strcmp(p.auto_rotate, "tablet") && cc->tablet_on);
     cc->has_accel = base_dir_any_attr(CC_IIO_DIR, "in_accel_x_raw");
 
     cc->has_internal_input = p.internal_input[strspn(p.internal_input, " \t")] != '\0';
@@ -128,7 +113,14 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
 
     int bc = 0, bm = 0;
     cc->have_vol = cc_read_volume(cc);
-    cc_refresh_audio_extra(cc);
+    {
+        int n = cc->have_vol && base_audio_sinks ? base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX) : 0, def = 0;
+        cc->sink_count = base_clamp(n, 0, CC_AUDIO_MAX);
+        while (def < cc->sink_count && !cc->audio_sinks[def].is_default) def++;
+        if (def == cc->sink_count) def = 0;
+        base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->sink_count ? cc->audio_sinks[def].label : "");
+        if (cc->sink_count <= 1) cc->sink_open = 0;
+    }
     cc->have_bri = base_brightness_get(&bc, &bm) == 0 && bm > 0;
     if (cc->have_bri) cc->bri_pct = base_clamp((bc * 100 + bm / 2) / bm, 0, 100);
 
@@ -136,7 +128,7 @@ void cc_refresh(struct cc_state *cc, const struct cc_host *host)
     cc->bt_count = base_clamp(base_bt_paired(cc->bt_devs, CC_BT_MAX), 0, CC_BT_MAX);
 }
 
-int cc_slider_pct(int px, int x0, int x1)
+static int cc_slider_pct(int px, int x0, int x1)
 {
     if (x1 <= x0 || px <= x0) return 0;
     if (px >= x1) return 100;
@@ -442,11 +434,6 @@ int cc_toggle_control(struct cc_state *cc, enum cc_action act, int ctl_fd)
     return 1;
 }
 
-static void cc_emit(const struct cc_state *cc, enum cc_action act)
-{
-    if (cc && cc->host.on_action && act != CC_ACT_NONE) cc->host.on_action(act, cc->host.arg);
-}
-
 static int cc_apply_slider(struct cc_state *cc, enum cc_hit_kind kind, int px)
 {
     int volume = kind == CC_HIT_VOL_SLIDER;
@@ -458,7 +445,7 @@ static int cc_apply_slider(struct cc_state *cc, enum cc_hit_kind kind, int px)
     *level = pct;
     if (volume) { cc->vol_muted = 0; base_audio_set(pct, 1); }
     else base_brightness_set(pct, 100);
-    cc_emit(cc, CC_ACT_CHANGED);
+    if (cc->host.on_action) cc->host.on_action(CC_ACT_CHANGED, cc->host.arg);
     return 1;
 }
 
@@ -510,7 +497,7 @@ int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
         [CC_HIT_TOOL_SETTINGS] = CC_ACT_TOOL_SETTINGS,
     };
     if ((unsigned)h->kind < sizeof actions / sizeof *actions && actions[h->kind] != CC_ACT_NONE) {
-        cc_emit(cc, actions[h->kind]);
+        if (cc->host.on_action) cc->host.on_action(actions[h->kind], cc->host.arg);
         return 1;
     }
     switch (h->kind) {
@@ -534,7 +521,12 @@ int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
         base_copy_z(chosen, sizeof chosen, cc->audio_sinks[h->index].name);
         if (base_audio_set_default(chosen) != 0) return 0;
         cc_read_volume(cc);
-        cc_refresh_audio_extra(cc);
+        int n = cc->have_vol && base_audio_sinks ? base_audio_sinks(cc->audio_sinks, CC_AUDIO_MAX) : 0, def = 0;
+        cc->sink_count = base_clamp(n, 0, CC_AUDIO_MAX);
+        while (def < cc->sink_count && !cc->audio_sinks[def].is_default) def++;
+        if (def == cc->sink_count) def = 0;
+        base_copy_z(cc->vol_sink_label, sizeof cc->vol_sink_label, cc->sink_count ? cc->audio_sinks[def].label : "");
+        if (cc->sink_count <= 1) cc->sink_open = 0;
         /* PipeWire may name the new default a moment later: show the choice now. */
         for (int i = 0; i < cc->sink_count; i++) {
             cc->audio_sinks[i].is_default = !strcmp(cc->audio_sinks[i].name, chosen);
@@ -566,7 +558,7 @@ int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
         int next = !cc->input_enabled;
         if (rc_set("tablet_disable_input", next ? "off" : "on") != 0) return 0;
         cc->input_enabled = next;
-        cc_emit(cc, CC_ACT_RELOAD_INIT);
+        if (cc->host.on_action) cc->host.on_action(CC_ACT_RELOAD_INIT, cc->host.arg);
         break;
     }
     case CC_HIT_TOGGLE_BT: {
@@ -585,6 +577,6 @@ int cc_pointer(struct cc_state *cc, enum cc_pointer_ev ev, int px, int py)
     default:
         return 0;
     }
-    cc_emit(cc, CC_ACT_CHANGED);
+    if (cc->host.on_action) cc->host.on_action(CC_ACT_CHANGED, cc->host.arg);
     return 1;
 }

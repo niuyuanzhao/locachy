@@ -202,16 +202,6 @@ static int by_kind_name(const void *a, const void *b)
     return c ? c : strcmp(x->name, y->name);
 }
 
-static void add_rows(int parent)
-{
-    for (int c = nodes[parent].first; c >= 0; c = nodes[c].next) {
-        if (filter[0] && !nodes[c].match) continue;
-        if (!base_grow(&rows, &row_cap, (size_t)nrows + 1, sizeof *rows)) return;
-        rows[nrows++] = c;
-        if (nodes[c].type == 'd' && (nodes[c].open || filter[0])) add_rows(c);
-    }
-}
-
 /* The rows shown: open folders' entries; with a find text, what has it in
  * its name and the folders down to it (Ark's filter). keep: the node to
  * stay selected (-1: the one selected now). */
@@ -226,10 +216,22 @@ static void build_rows(int keep)
             if (nodes[i].match) nodes[nodes[i].parent].match = 1;
         }
     }
-    nrows = 0;
-    if (nnodes) add_rows(0);
-    main_app.list_sel = 0;
-    for (int i = 0; i < nrows; i++) if (rows[i] == was) main_app.list_sel = i;
+    nrows = main_app.list_sel = 0;
+    for (int c = nnodes ? nodes[0].first : -1; c > 0;) {
+        const struct node *node = &nodes[c];
+        if (!filter[0] || node->match) {
+            if (base_grow(&rows, &row_cap, (size_t)nrows + 1, sizeof *rows)) {
+                if (c == was) main_app.list_sel = nrows;
+                rows[nrows++] = c;
+                if (node->type == 'd' && (node->open || filter[0]) && node->first > 0) {
+                    c = node->first;
+                    continue;
+                }
+            } else c = node->parent; /* Stop this folder if its rows cannot grow. */
+        }
+        while (c > 0 && nodes[c].next < 0) c = nodes[c].parent;
+        c = c > 0 ? nodes[c].next : -1;
+    }
 }
 
 /* ---- The worker ---- */
@@ -247,8 +249,9 @@ struct job {
     int quiet;            /* nothing shown */
 };
 
-static int edit_text(const char *label, char *text, size_t size, int masked, struct ui_app *underlay);
-static void help_screen(void *arg);
+static const struct ui_prompt archive_prompt = {
+    .line_flags = UI_LINE_SLASH_WORD, .modal = { .parent = &main_app, .quit_flag = &quit },
+};
 
 struct worker_output { struct job *job; int to; };
 
@@ -332,7 +335,7 @@ static int take_message(const char *line, size_t len, void *arg)
                 char pw[sizeof arc.password] = "", label[NAME_MAX * 4 + 64];
                 snprintf(label, sizeof label, again ? _("Wrong password. Password for %s:") : _("Password for %s:"),
                          base_path_name(arc.path));
-                arc.have_password = edit_text(label, pw, sizeof pw, 1, NULL) && pw[0];
+                arc.have_password = ui_prompt_ask(&archive_prompt, label, pw, sizeof pw, UI_LINE_HIDDEN) == 1 && pw[0];
                 if (arc.have_password) base_copy_z(arc.password, sizeof arc.password, pw);
                 explicit_bzero(pw, sizeof pw);
             }
@@ -350,14 +353,14 @@ static int take_message(const char *line, size_t len, void *arg)
             for (;;) {
                 int r = ui_ask_buttons_run(&(struct ui_buttons){
                     .title = qline, .buttons = btns, .n = nb, .def = nb - 1, .cancel = nb - 1,
-                    .keys = keys, .on_help = help_screen,
+                    .keys = keys, .modal = { .parent = &main_app },
                 });
                 if (r == UI_FORM_QUIT) quit = 1;
                 if (r < 0 || r >= nb || keys[r] == 27) break;
                 char name[NAME_MAX + 1] = "";
                 if (keys[r] == 'r') {
                     base_copy_z(name, sizeof name, base_path_name(path));
-                    if (!edit_text(_("Another name:"), name, sizeof name, 0, NULL) || !name[0] || strchr(name, '/')) {
+                    if (ui_prompt_ask(&archive_prompt, _("Another name:"), name, sizeof name, 0) != 1 || !name[0] || strchr(name, '/')) {
                         if (quit) break;
                         continue;
                     }
@@ -495,8 +498,8 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
         if (act == ACT_CANCEL || act == ACT_QUIT) {
             if (key == K_CLOSE) key_close_kept();
             /* TRANSLATORS: the question when Esc (or Ctrl+Q) is pressed while the archive is worked on. */
-            if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = _("Cancel it?"), .on_help = help_screen,
-                                                     .quit_flag = &quit }) == 1) {
+            if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = _("Cancel it?"), .quit_flag = &quit, /* asked again after a quit: the work goes on */
+                                                     .modal = { .parent = &main_app } }) == 1) {
                 cancelled = 1;
                 shutdown(answer[0], SHUT_WR);
                 base_child_terminate(&child);
@@ -552,23 +555,6 @@ static const struct ui_help_line archive_keys[] = {
     { "Ctrl+W, Ctrl+U, Ctrl+K", N_("In a line you type: delete the word before the cursor, to the start, to the end") },
     { NULL, NULL },
 };
-
-/* F1 over the screen; Ctrl+Q or the window's close there quits. */
-static void help_screen(void *arg)
-{
-    (void)arg;
-    if (ui_help(_("Archive keys"), archive_keys) == ACT_QUIT) quit = 1;
-}
-
-/* A line typed at the bottom, after label; masked: shown as stars. 1 with
- * Enter, 0 with Esc (Ctrl+Q and the window's close too: quit). */
-static int edit_text(const char *label, char *text, size_t size, int masked, struct ui_app *underlay)
-{
-    return ui_prompt_ask(&(struct ui_prompt){
-        .line_flags = UI_LINE_SLASH_WORD, .on_help = help_screen, .quit_flag = &quit,
-        .arg = underlay, .modal = { .underlay = underlay ? ui_app_underlay : NULL },
-    }, label, text, size, masked ? UI_LINE_HIDDEN : 0) == 1;
-}
 
 /* The properties and worker diagnostics share the selectable detail screen. */
 static int show_details(const char *title, const struct ui_kv_row *kv, int n,
@@ -836,7 +822,6 @@ static void draw_row(int i, struct ui_rect area, int selected, int focused, void
 static int app_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                      const struct ui_pointer *ptr, void *arg);
 
-static char status_buf[PATH_MAX + 256];
 static void sync_app(struct ui_app *app, void *arg);
 
 static struct ui_app main_app = {
@@ -846,19 +831,19 @@ static struct ui_app main_app = {
     .wheel_moves_sel = 1,
     .focus = UI_FOCUS_LIST,
     .timeout_ms = -1,
-    .notice = status_buf, .notice_role = THEME_FG,
+    .notice_role = THEME_FG,
     .on_event = app_event,
     .on_sync = sync_app,
-    .help.lines = archive_keys,
+    .help = { N_("Archive keys"), archive_keys },
 };
 
 static void sync_app(struct ui_app *app, void *arg)
 {
     (void)arg;
+    static char status_buf[PATH_MAX + 256];
+    app->notice = status_buf;
     app->bar_title = _("archive");
-    app->help.title = _("Archive keys");
-    app->list_count = nrows;
-    if (app->list_sel >= nrows) app->list_sel = nrows ? nrows - 1 : 0;
+    ui_app_set_list(app, nrows, app->list_sel, app->list_top);
     app->notice_buf = msg[0] ? &notice : NULL;
     if (!app->notice_buf) {
         char a[32], b[32];
@@ -893,7 +878,7 @@ static void sync_app(struct ui_app *app, void *arg)
 
 /* ---- Preview and open ---- */
 
-/* The folder of this run's preview number seq: 0, or -1 when its path is too long. */
+/* The preview path is shared with cleanup. */
 static int preview_dir(char *out, size_t size, int seq)
 {
     return snprintf(out, size, "%s/%s/%d-%d", user_home, ARCHIVE_PREVIEW_DIR, (int)getpid(), seq) < (int)size ? 0 : -1;
@@ -1009,14 +994,14 @@ static int dialog_on_action(int id, int key, int mods, int dir, void *arg)
         size_t size = extract ? sizeof x->dest : sizeof c->folder;
         if (activate) pick_path(dest, NULL, 1, extract ? _("Extract to: o chooses the selected folder.") :
                                _("Create in: o chooses the selected folder."), dest, size);
-        else if (extract && key == K_F1 + 1) edit_text(_("Destination:"), dest, size, 0, NULL);
+        else if (extract && key == K_F1 + 1) ui_prompt_ask(&archive_prompt, _("Destination:"), dest, size, 0);
         else return extract;
         break;
     }
     case EX_SUB:
         if (key == ' ') { x->use_sub = !x->use_sub; return 1; }
         if (!activate) return 0;
-        if (edit_text(_("Subfolder:"), x->sub, sizeof x->sub, 0, NULL)) x->use_sub = 1;
+        if (ui_prompt_ask(&archive_prompt, _("Subfolder:"), x->sub, sizeof x->sub, 0) == 1) x->use_sub = 1;
         break;
     case EX_SCOPE: return !ctx->can_select && (key == ' ' || activate || dir);
     case CR_TYPE: {
@@ -1038,8 +1023,8 @@ static int dialog_on_action(int id, int key, int mods, int dir, void *arg)
     case CR_PASS: {
         if (!activate) return 0;
         char pw[sizeof c->password] = "", again[sizeof c->password] = "";
-        if (edit_text(_("Password:"), pw, sizeof pw, 1, NULL) &&
-            (!pw[0] || edit_text(_("Confirm password:"), again, sizeof again, 1, NULL))) {
+        if (ui_prompt_ask(&archive_prompt, _("Password:"), pw, sizeof pw, UI_LINE_HIDDEN) == 1 &&
+            (!pw[0] || ui_prompt_ask(&archive_prompt, _("Confirm password:"), again, sizeof again, UI_LINE_HIDDEN) == 1)) {
             if (!strcmp(pw, again) || !pw[0]) base_copy_z(c->password, sizeof c->password, pw);
             else ui_notice_set(&notice, THEME_ERROR, "%s", _("The passwords do not match."));
         }
@@ -1052,7 +1037,7 @@ static int dialog_on_action(int id, int key, int mods, int dir, void *arg)
         if (!activate) return 0;
         char text[32];
         snprintf(text, sizeof text, "%lld", c->volume_mb);
-        if (edit_text(_("Volume size (MB):"), text, sizeof text, 0, NULL)) {
+        if (ui_prompt_ask(&archive_prompt, _("Volume size (MB):"), text, sizeof text, 0) == 1) {
             long long mb;
             if (decimal(text, &mb) && mb > 0 && mb <= LLONG_MAX / 1000000) { c->volume_mb = mb; c->volumes = 1; }
             else ui_notice_set(&notice, THEME_ERROR, "%s", _("Invalid volume size."));
@@ -1099,7 +1084,7 @@ static int archive_dialog(struct dialog_ctx *ctx, const char *title)
 {
     struct ui_form form = {
         .bar_title = _("archive"), .info = { title }, .show_back = 1, .tab_nav = 1,
-        .notice = msg, .on_help = help_screen,
+        .notice = msg, .modal = { .parent = &main_app, .quit_flag = &quit },
         .on_action = dialog_on_action, .validate = dialog_validate, .arg = ctx,
     };
     const char *scopes[2] = { _("All files"), _("Selected files only") };
@@ -1131,7 +1116,6 @@ static int archive_dialog(struct dialog_ctx *ctx, const char *title)
     }
     msg[0] = '\0';
     int r = ui_form_run(&form);
-    quit |= r == UI_FORM_QUIT;
     if (ctx->c && r != 1) explicit_bzero(ctx->c->password, sizeof ctx->c->password);
     return r == 1;
 }
@@ -1270,22 +1254,14 @@ static int create_with(const struct creation *c, const char *dir, char **names, 
     return j.status;
 }
 
-/* What files_pick chose to add: a file or a folder (asked first). 1 with
- * its folder in dir and its name in name. */
-static void archive_folder(char *out, size_t size)
-{
-    if (arc.path[0]) archive_dir_of(arc.path, out, size);
-    else base_copy_z(out, size, user_home);
-}
-
-static int pick_to_add(char *dir, size_t dsize, char *name, size_t nsize)
+/* Choose a file or folder to add, returning its parent and name. */
+static int pick_to_add(const char *from, char *dir, size_t dsize, char *name, size_t nsize)
 {
     const char *items[] = { _("Add a file..."), _("Add a folder..."), NULL };
-    char out[PATH_MAX], from[PATH_MAX];
+    char out[PATH_MAX];
     int got = ui_menu(2, 2, items);
     if (got == UI_MENU_QUIT) { quit = 1; return 0; }
     if (got < 0) return 0;
-    archive_folder(from, sizeof from);
     if (!pick_path(from, NULL, got,
                    got ? _("Add: o chooses the selected folder.") : _("Add: Enter chooses the selected file."),
                    out, sizeof out)) return 0;
@@ -1313,11 +1289,15 @@ static int invoke_command(int id, void *arg)
         if (!arc.path[0]) { ui_notice_set(&notice, THEME_ERROR, "%s", _("No archive is open.")); return 1; }
         if (arc.readonly) { ui_notice_set(&notice, THEME_ERROR, "%s", _("The archive can only be read.")); return 1; }
     }
+    char folder[PATH_MAX] = "";
+    if (id == ARC_OPEN || id == ARC_NEW || id == ARC_ADD) {
+        if (arc.path[0]) archive_dir_of(arc.path, folder, sizeof folder);
+        else base_copy_z(folder, sizeof folder, user_home);
+    }
     switch (id) {
     case ARC_OPEN: {
-        char from[PATH_MAX], out[PATH_MAX];
-        archive_folder(from, sizeof from);
-        if (!pick_path(from, arc.path[0] ? base_path_name(arc.path) : NULL, 0,
+        char out[PATH_MAX];
+        if (!pick_path(folder, arc.path[0] ? base_path_name(arc.path) : NULL, 0,
                        _("Open an archive: Enter chooses it."), out, sizeof out)) break;
         filter[0] = '\0';
         load_archive(out);
@@ -1326,11 +1306,11 @@ static int invoke_command(int id, void *arg)
     case ARC_NEW: {
         struct creation c = { .level = archive_types[0].ldef, .volume_mb = 100 };
         char dir[PATH_MAX], name[NAME_MAX + 1], made[PATH_MAX];
-        archive_folder(c.folder, sizeof c.folder);
+        base_copy_z(c.folder, sizeof c.folder, folder);
         base_copy_z(c.name, sizeof c.name, _("Archive"));
         if (!archive_dialog(&(struct dialog_ctx){ .c = &c }, _("New archive"))) break;
         /* As Ark's: written when something is added to it. */
-        if (!pick_to_add(dir, sizeof dir, name, sizeof name)) {
+        if (!pick_to_add(folder, dir, sizeof dir, name, sizeof name)) {
             ui_notice_set(&notice, THEME_ERROR, "%s", _("Nothing added: no archive made."));
             explicit_bzero(c.password, sizeof c.password);
             break;
@@ -1356,41 +1336,41 @@ static int invoke_command(int id, void *arg)
             extract_with(&x, 0) == WORKER_DONE && x.close_after) quit = 1;
         break;
     }
-    case ARC_ADD: {
+    case ARC_ADD: case ARC_REMOVE: {
         struct job j = { 0 };
-        char dir[PATH_MAX], name[NAME_MAX + 1], inside[ARCHIVE_LINE], title[PATH_MAX + 32];
-        if (!pick_to_add(dir, sizeof dir, name, sizeof name)) break;
-        base_copy_z(inside, sizeof inside, !e ? "" : e->type == 'd' ? e->key : nodes[e->parent].key);
-        char *args[7] = { "add" };
-        int n = 1;
-        if (inside[0]) { args[n++] = "-i"; args[n++] = inside; }
-        args[n++] = arc.path;
-        args[n++] = dir;
-        args[n] = name;
-        snprintf(title, sizeof title, _("Adding %s..."), name);
-        run_worker(&j, title, args, NULL);
+        char *args[520], dir[PATH_MAX], name[NAME_MAX + 1], inside[ARCHIVE_LINE], title[PATH_MAX + 32];
+        const char *progress;
+        int add = id == ARC_ADD, n = 0;
+        if (add) {
+            if (!pick_to_add(folder, dir, sizeof dir, name, sizeof name)) break;
+            int k = 0;
+            args[k++] = "add";
+            base_copy_z(inside, sizeof inside, !e ? "" : e->type == 'd' ? e->key : nodes[e->parent].key);
+            if (inside[0]) { args[k++] = "-i"; args[k++] = inside; }
+            args[k++] = arc.path; args[k++] = dir; args[k++] = name; args[k] = NULL;
+            snprintf(title, sizeof title, _("Adding %s..."), name);
+            progress = title;
+        } else {
+            char question[256];
+            long long selected_bytes = 0;
+            args[0] = "delete"; args[1] = arc.path;
+            n = chosen_entries(args + 2, &selected_bytes);
+            if (n < 0) ui_notice_set(&notice, THEME_ERROR, "%s", _("Too many files were selected."));
+            if (n <= 0) break;
+            snprintf(question, sizeof question, P_("Remove %d entry from the archive?", "Remove %d entries from the archive?", n), n);
+            if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = question,
+                                                     .modal = { .parent = &main_app, .quit_flag = &quit } }) != 1) break;
+            j.total = arc.bytes > selected_bytes ? arc.bytes - selected_bytes : 0;
+            progress = _("Removing...");
+        }
+        run_worker(&j, progress, args, NULL);
         if (j.status == WORKER_DONE) load_archive(arc.path);
-        int nw = finish_job(&j, _("Added with warnings."), _("Nothing was added."));
-        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("%s added (%d warning).", "%s added (%d warnings).", nw), name, nw);
-        else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s added."), name);
-        break;
-    }
-    case ARC_REMOVE: {
-        struct job j = { 0 };
-        char *args[520], question[256];
-        long long selected_bytes = 0;
-        args[0] = "delete";
-        args[1] = arc.path;
-        int n = chosen_entries(args + 2, &selected_bytes);
-        if (n < 0) ui_notice_set(&notice, THEME_ERROR, "%s", _("Too many files were selected."));
-        if (n <= 0) break;
-        snprintf(question, sizeof question, P_("Remove %d entry from the archive?", "Remove %d entries from the archive?", n), n);
-        if (ui_ask_yes_run(&(struct ui_yes_spec){ .title = question, .on_help = help_screen, .quit_flag = &quit }) != 1) break;
-        j.total = arc.bytes > selected_bytes ? arc.bytes - selected_bytes : 0;
-        run_worker(&j, _("Removing..."), args, NULL);
-        if (j.status == WORKER_DONE) load_archive(arc.path);
-        int nw = finish_job(&j, _("Removed with warnings."), _("Nothing was removed."));
-        if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Removed with %d warning.", "Removed with %d warnings.", nw), nw);
+        int nw = finish_job(&j, add ? _("Added with warnings.") : _("Removed with warnings."),
+                            add ? _("Nothing was added.") : _("Nothing was removed."));
+        if (add) {
+            if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("%s added (%d warning).", "%s added (%d warnings).", nw), name, nw);
+            else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, _("%s added."), name);
+        } else if (nw > 0) ui_notice_set(&notice, THEME_ERROR, P_("Removed with %d warning.", "Removed with %d warnings.", nw), nw);
         else if (j.status == WORKER_DONE) ui_notice_set(&notice, THEME_ACCENT_TEXT, P_("%d entry removed.", "%d entries removed.", n), n);
         break;
     }
@@ -1444,7 +1424,13 @@ static int invoke_command(int id, void *arg)
         show_details(_("Properties"), kv, sizeof kv / sizeof *kv, NULL, NULL);
         break;
     }
-    case ARC_FIND: if (edit_text(_("Find:"), filter, sizeof filter, 0, &main_app)) build_rows(-1); break;
+    case ARC_FIND: {
+        struct ui_prompt find = archive_prompt;
+        find.modal.underlay = ui_app_underlay;
+        find.arg = &main_app;
+        if (ui_prompt_ask(&find, _("Find:"), filter, sizeof filter, 0) == 1) build_rows(-1);
+        break;
+    }
     case ARC_FIND_NEXT: case ARC_FIND_PREV: {
         int dir = id == ARC_FIND_NEXT ? 1 : -1;
         for (int i = main_app.list_sel + dir; filter[0] && i >= 0 && i < nrows; i += dir)

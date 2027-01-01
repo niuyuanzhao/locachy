@@ -386,7 +386,7 @@ int main(void)
      * when they are not there (fontconfig is not asked here: no font), and
      * removing the input method takes Pinyin with it. */
     const struct module *zh = module_find("ime-zh"), *ime = module_find("ime");
-    assert(zh && ime && module_requires(zh, "ime") && module_requires(zh, "cjk-fonts"));
+    assert(zh && ime && base_text_index(zh->requires, sizeof zh->requires[0], zh->nrequires, "ime") >= 0 && base_text_index(zh->requires, sizeof zh->requires[0], zh->nrequires, "cjk-fonts") >= 0);
     pkg_job = 0;
     assert(module_job(zh, 1, NULL, NULL) == 0 && !strncmp(jobs_double_last, "pkg-install ", 12) && job_has_module("ime-zh") &&
            job_has_module("ime") && job_has_module("cjk-fonts") && !strcmp(pkg_module, "ime-zh"));
@@ -407,7 +407,7 @@ int main(void)
     assert(faces && faces->npackages >= 2);
     fake_pkg("test-provider", 1, faces->packages[0]);
     for (int k = 1; k < faces->npackages; k++) fake_pkg(faces->packages[k], 1, NULL);
-    assert(!pkg_installed(faces->packages[0]) && pkg_satisfied(faces->packages[0]) && module_package_state(faces, 1));
+    assert(!pkg_has(faces->packages[0], 1) && pkg_has(faces->packages[0], 2) && module_package_state(faces, 1));
     fake_pkg("test-provider", 0, NULL);
     assert(!module_package_state(faces, 1) && module_package_state(faces, 0));
     puts("PASS a package something else provides counts, as pacman resolves it");

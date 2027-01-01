@@ -37,7 +37,7 @@ void apps_tick(void);
  * and config/runtime watches for process 1's poll() loop, and ms until the next
  * application deadline (-1: event-driven only). */
 #define APPS_POLL_MAX (48 + APPS_SESSION_POLL_MAX)
-int apps_poll_fds(struct pollfd *p, int max);
+int apps_poll_prepare(struct pollfd *p, int max, int *wait_ms);
 int apps_wait_ms(void);
 /* The shared display has said display-ready: programs start on it from now
  * on, and on a later session's display once that one says it too. */

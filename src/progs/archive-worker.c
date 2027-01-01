@@ -547,6 +547,7 @@ static void scan(struct scan *s, int show, const char *verb)
 {
     struct archive_entry *e;
     int r;
+    find_volumes();
     memset(s, 0, sizeof *s);
     struct archive *a = open_reader();
     while ((r = next_entry(a, &e)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
@@ -815,7 +816,6 @@ static void op_extract(int argc, char **argv)
     x.nentries = argc - optind - 2;
     for (int i = 0; i < x.nentries; i++) archive_decode(x.entries[i], x.entries[i], strlen(x.entries[i]) + 1, 0);
     if (x.base) archive_decode(x.base, (char *)x.base, strlen(x.base) + 1, 0);
-    find_volumes();
     scan(&s, 0, "extracts");
     /* Where the files go: dest; with name, its subfolder name; with auto_sub,
      * as Ark's "Extract here" does: one folder in the archive comes out as it
@@ -976,17 +976,12 @@ static void op_extract(int argc, char **argv)
 
 /* ---- Writing ---- */
 
-static struct stat target_version;
-static int target_existed;
-
-/* Writers in one folder serialize on a flock of the folder itself: no lock
- * file is left beside the archives. Held until the worker ends. The source
- * version is checked again at publication, for writers outside this protocol. */
-static void check_target(void)
+/* Check the saved target against writers outside the folder lock protocol. */
+static void check_target(const struct stat *version)
 {
     struct stat st;
     int exists = lstat(archive_path, &st) == 0;
-    if (target_existed ? !exists || !base_stat_matches(&st, &target_version, BASE_STAT_CONTENT) : exists || errno != ENOENT)
+    if (version ? !exists || !base_stat_matches(&st, version, BASE_STAT_CONTENT) : exists || errno != ENOENT)
         fail("%s: archive changed while the operation was in progress", archive_path);
 }
 
@@ -1049,9 +1044,11 @@ static int by_name(const void *a, const void *b) { return strcmp(a, b); }
 
 /* ---- Creating, adding, removing ---- */
 
-static void op_write(int argc, char **argv)
+enum worker_op { OP_LIST, OP_TEST, OP_HASH, OP_REMOVE, OP_EXTRACT, OP_CREATE, OP_ADD, OP_DELETE };
+
+static void op_write(enum worker_op op, int argc, char **argv)
 {
-    int create = strcmp(argv[0], "create") == 0, add = strcmp(argv[0], "add") == 0;
+    int create = op == OP_CREATE, add = op == OP_ADD;
     int skip = create || add ? 2 : 1, level = -1, encrypt = 0, headers = 0, c;
     char clean[PATH_MAX];
     const char *inside = NULL;
@@ -1083,10 +1080,12 @@ static void op_write(int argc, char **argv)
     const char *prefix = !strcmp(folder, "/") ? "" : folder;
     path_fmt(path, sizeof path, "%s/%s", prefix, base_path_name(archive_path));
     base_copy_z(archive_path, sizeof archive_path, path);
+    /* Serialize writers until the worker exits, without a separate lock file. */
     int folder_lock = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (folder_lock < 0 || flock(folder_lock, LOCK_EX) != 0) fail("%s: cannot lock its folder", folder);
-    target_existed = lstat(archive_path, &target_version) == 0;
-    if (target_existed ? create || !S_ISREG(target_version.st_mode) : !create || errno != ENOENT)
+    struct stat version;
+    const struct stat *target = lstat(archive_path, &version) == 0 ? &version : NULL;
+    if (target ? create || !S_ISREG(target->st_mode) : !create || errno != ENOENT)
         fail("%s: archive is missing, not regular, or already exists", archive_path);
     const char *dir = skip == 2 ? argv[optind + 1] : NULL;
     char **list = argv + optind + skip;
@@ -1110,7 +1109,6 @@ static void op_write(int argc, char **argv)
     } else {
         struct scan s;
         for (int i = 0; !add && i < n; i++) archive_decode(list[i], list[i], strlen(list[i]) + 1, 0);
-        find_volumes();
         scan(&s, 0, NULL);
         if (s.refused) fail("%d archive entries could not be read; the original archive is unchanged", s.refused);
         if (s.readonly) fail("The archive can only be read");
@@ -1129,7 +1127,7 @@ static void op_write(int argc, char **argv)
         path_fmt(scratch[0], sizeof scratch[0], "%s/.archive-XXXXXX", prefix);
         if (!mkdtemp(scratch[0])) { scratch[0][0] = '\0'; fail("%s/.archive-XXXXXX: %s", folder, strerror(errno)); }
         path_fmt(temp_path, sizeof temp_path, "%s/%s", scratch[0], base_path_name(archive_path));
-        if (target_existed) {
+        if (target) {
             int in = open(archive_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
             if (in < 0 || fd < 0) fail("cannot stage archive: %s", strerror(errno));
@@ -1138,7 +1136,7 @@ static void op_write(int argc, char **argv)
                 if (stop) finish(WORKER_CANCELLED);
             }
             if (close(in) != 0 || close(fd) != 0) fail("cannot close archive: %s", strerror(errno));
-            check_target();
+            check_target(target);
         }
         const char *fixed[12] = { create || add ? "a" : "d" };
         int k = 1;
@@ -1305,7 +1303,7 @@ static void op_write(int argc, char **argv)
         if (archive_write_close(w) != ARCHIVE_OK) fail("%s", archive_error_string(w));
         archive_write_free(w);
     }
-    check_target();
+    check_target(target);
     if (staged_volumes) {
         for (int i = 1; i <= MAX_VOLUMES; i++) {
             char from[PATH_MAX], to[PATH_MAX];
@@ -1322,10 +1320,10 @@ static void op_write(int argc, char **argv)
     } else if (!out.vol_size) {
         mode_t mask = umask(0);
         umask(mask);
-        if (chmod(temp_path, target_existed ? target_version.st_mode & 07777 : 0666 & ~mask) != 0)
+        if (chmod(temp_path, target ? target->st_mode & 07777 : 0666 & ~mask) != 0)
             fail("%s: %s", temp_path, strerror(errno));
         if (sync_path(temp_path, 0, &st) < 0) fail("%s: %s", temp_path, strerror(ENOENT));
-        int r = target_existed ? rename(temp_path, archive_path) :
+        int r = target ? rename(temp_path, archive_path) :
                       renameat2(AT_FDCWD, temp_path, AT_FDCWD, archive_path, RENAME_NOREPLACE);
         if (r != 0) fail("%s: %s", archive_path, strerror(errno));
         temp_path[0] = '\0';
@@ -1359,12 +1357,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: archive-worker list|extract|test|create|add|delete|hash|remove ...\n");
         return WORKER_FAILED;
     }
-    const char *op = argv[1];
-    if (strcmp(op, "extract") == 0) {
-        op_extract(argc - 1, argv + 1);
-    } else if (!strcmp(op, "create") || !strcmp(op, "add") || !strcmp(op, "delete")) {
-        op_write(argc - 1, argv + 1);
-    } else if (!strcmp(op, "remove")) {
+    static const char ops[][8] = {
+        [OP_LIST] = "list", [OP_TEST] = "test", [OP_HASH] = "hash", [OP_REMOVE] = "remove",
+        [OP_EXTRACT] = "extract", [OP_CREATE] = "create", [OP_ADD] = "add", [OP_DELETE] = "delete",
+    };
+    int op = base_text_index(ops, sizeof *ops, sizeof ops / sizeof *ops, argv[1]);
+    if (op == OP_EXTRACT) op_extract(argc - 1, argv + 1);
+    else if (op == OP_CREATE || op == OP_ADD || op == OP_DELETE) op_write((enum worker_op)op, argc - 1, argv + 1);
+    else if (op == OP_REMOVE) {
         /* A preview's folder, and only that: in ARCHIVE_PREVIEW_DIR of the home. */
         char base[PATH_MAX], real[PATH_MAX], real_base[PATH_MAX];
         struct base_user u;
@@ -1377,10 +1377,9 @@ int main(int argc, char **argv)
         if (!realpath(argv[2], real) || !realpath(base, real_base) || !base_path_has_prefix(real, real_base) || !strcmp(real, real_base))
             fail("%s: not a preview's folder", argv[2]);
         base_remove_tree(real);
-    } else if (!strcmp(op, "list") || !strcmp(op, "test") || !strcmp(op, "hash")) {
+    } else if (op >= 0) {
         absolute(argv[2]);
-        find_volumes();
-        if (op[0] == 'l') {
+        if (op == OP_LIST) {
             struct scan s;
             struct stat st;
             char vols_n[16], packed[32], name[NAME_MAX + 1];
@@ -1397,7 +1396,7 @@ int main(int argc, char **argv)
             stem(archive_path, name, sizeof name);
             emit("F", s.format_name, s.filters, s.sevenzip ? "7-Zip" : "libarchive", s.headers ? "1" : "0",
                  s.readonly ? "1" : "0", vols_n, packed, name, NULL);
-        } else if (op[0] == 't') {
+        } else if (op == OP_TEST) {
             struct scan s;
             struct archive_entry *e;
             int r, bad = 0, n = 0;
@@ -1454,6 +1453,6 @@ int main(int argc, char **argv)
             }
             emit("H", text[0], text[1], text[2], NULL);
         }
-    } else fail("%s: no such operation", op);
+    } else fail("%s: no such operation", argv[1]);
     finish(WORKER_DONE);
 }

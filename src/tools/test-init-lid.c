@@ -368,8 +368,8 @@ static void reset_case(void)
     nplaces = 0;
     focus_place = 0;
     lock_due = 0;
-    pending_sleep = SLEEP_NONE;
-    pending_lock_deadline = handoff_deadline = -1;
+    sleep_wait = (struct sleep_wait){0};
+    handoff_deadline = -1;
     arrange_pending = HANDOFF_NONE;
     open_on_sleep = 1;
     boot_s = 1000;
@@ -508,7 +508,7 @@ int main(int argc, char **argv)
 
     /* Under PID 1's main loop, queuing sleep never blocks on locker.ctl:
      * late "locked" triggers pending_sleep_step immediately; a hung locker
-     * proceeds at pending_lock_deadline with zero blocking poll() calls. */
+     * proceeds at sleep_wait.lock_by with zero blocking poll() calls. */
     {
         int pair[2];
         assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
@@ -518,12 +518,12 @@ int main(int argc, char **argv)
         locker.ctl = pair[0];
         polls = 0;
         lid_changed(1);
-        assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID && pending_lock_deadline > fixture_monotonic_ms());
+        assert(polls == 0 && sleeps == 0 && sleep_wait.kind == SLEEP_LID && sleep_wait.lock_by > fixture_monotonic_ms());
         assert(pending_sleep_step(fixture_monotonic_ms() + 100.0, SLEEP_NONE) == 0 && sleeps == 0);
         assert(send(pair[1], "locked", 6, 0) == 6);
         message(&locker);
         assert(locked == LOCK_RENDERED && pending_sleep_step(fixture_monotonic_ms() + 100.0, SLEEP_NONE) == 1);
-        assert(sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
+        assert(sleeps == 1 && sleep_wait.kind == SLEEP_NONE && polls == 0);
 
         reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 1;
         locked = LOCK_STARTING;
@@ -531,10 +531,10 @@ int main(int argc, char **argv)
         locker.ctl = pair[0];
         polls = 0;
         lid_changed(1);
-        assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID);
-        double dl = pending_lock_deadline;
+        assert(polls == 0 && sleeps == 0 && sleep_wait.kind == SLEEP_LID);
+        double dl = sleep_wait.lock_by;
         assert(pending_sleep_step(dl - 1.0, SLEEP_NONE) == 0 && sleeps == 0);
-        assert(pending_sleep_step(dl + 1.0, SLEEP_NONE) == 1 && sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
+        assert(pending_sleep_step(dl + 1.0, SLEEP_NONE) == 1 && sleeps == 1 && sleep_wait.kind == SLEEP_NONE && polls == 0);
         assert(logged("not on the screen after 5.0 s"));
 
         /* A requested sleep (home, power button, login1) waiting for the lock
@@ -543,10 +543,10 @@ int main(int argc, char **argv)
         locked = LOCK_STARTING;
         locker.pid = 4245;
         locker.ctl = pair[0];
-        assert(pending_sleep_step(fixture_monotonic_ms(), SLEEP_REQUEST) == 0 && pending_sleep == SLEEP_REQUEST);
+        assert(pending_sleep_step(fixture_monotonic_ms(), SLEEP_REQUEST) == 0 && sleep_wait.kind == SLEEP_REQUEST);
         lid_shut = 1;
         lid_changed(1);
-        assert(pending_sleep == SLEEP_LID && sleeps == 0);
+        assert(sleep_wait.kind == SLEEP_LID && sleeps == 0);
         locker.pid = 0;
         locker.ctl = -1;
         close(pair[0]);

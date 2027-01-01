@@ -86,7 +86,7 @@ state() {
 
 status() {
     local pid comm last front_label
-    locachy_read_rc_state
+    locachy_read_network_rc || true
     if [ "$rc_tor_on" != 1 ]; then
         echo "off: the network goes direct"
         return
@@ -143,13 +143,13 @@ on_exit() {
     layer_stop_child "$route_mon_pid"
     exec 7<&-
     if [ "$restarting" = 1 ]; then
-        locachy_read_rc_state
+        locachy_read_network_rc || true
         if [ "$rc_tor_on" = 1 ]; then state 'tor-client ended'; else state off; fi
     fi
     layer_exit '' "${release[@]}"
 }
 layer_claim tor on_exit || exit 1
-locachy_read_rc_state
+locachy_read_network_rc || true
 front=$rc_tor_front
 
 # What it waits for, saying so (RUN/state): tor, its front, locachy-net.
@@ -172,7 +172,7 @@ layer_watch_file "$STATE/bridges" "$POLICY_STATE/tor-bridges.$$.stamp"
 while why=$(ready) && [ -n "$why" ]; do
     state "$why"
     idle_wait 2
-    locachy_read_rc_state
+    locachy_read_network_rc || true
     if [ "$rc_tor_on" != 1 ] || [ "$rc_tor_front" != "$front" ] || layer_file_changed; then
         exit 0
     fi
@@ -188,8 +188,8 @@ make_torrc "$front" >"$RUN/torrc.new"
 chown "root:$USER_" "$RUN/torrc.new"
 chmod 0640 "$RUN/torrc.new"
 mv "$RUN/torrc.new" "$RUN/torrc"
-if ! ip netns exec "$NS" timeout 60 setpriv --reuid="$USER_" --regid="$USER_" --init-groups --no-new-privs \
-    --inh-caps=-all --bounding-set=-all "$TOR" --verify-config -f "$RUN/torrc" >"$RUN/verify.log" 2>&1; then
+tor_priv=(--reuid="$USER_" --regid="$USER_" --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all)
+if ! ip netns exec "$NS" timeout 60 setpriv "${tor_priv[@]}" "$TOR" --verify-config -f "$RUN/torrc" >"$RUN/verify.log" 2>&1; then
     state "tor refuses its configuration (see $RUN/verify.log)"
     idle_wait 30 # not every 5 s
     exit 1
@@ -198,8 +198,7 @@ state "starting tor"
 # Not through a function: $! must be tor (ip netns exec and setpriv become it).
 # --pdeathsig: tor dies with this shell, even when it is SIGKILLed. It inherits
 # the lifecycle lock (fd 9), so no next generation starts while it lives.
-ip netns exec "$NS" setpriv --reuid="$USER_" --regid="$USER_" --init-groups --no-new-privs --inh-caps=-all \
-    --bounding-set=-all --pdeathsig KILL "$TOR" -f "$RUN/torrc" 8<&- >/dev/null 2>&1 &
+ip netns exec "$NS" setpriv "${tor_priv[@]}" --pdeathsig KILL "$TOR" -f "$RUN/torrc" 8<&- >/dev/null 2>&1 &
 pid=$!
 locachy_kmsg --stderr tor-client 6 "tor running in $NS through $front (pid $pid)"
 
@@ -232,7 +231,7 @@ while kill -0 "$pid" 2>/dev/null; do
         route_event=1
     fi
     changed=
-    locachy_read_rc_state
+    locachy_read_network_rc || true
     [ "$rc_tor_on" = 1 ] || changed="Tor (off)"
     [ "$rc_tor_front" = "$front" ] || changed="its front"
     layer_file_changed && changed="the bridges"

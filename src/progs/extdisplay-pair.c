@@ -1,6 +1,4 @@
 /* extdisplay-pair.c: pairing by an 8-digit code (extdisplay-pair.h). */
-#include <arpa/inet.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,27 +185,10 @@ void extdisplay_pair_end(struct extdisplay_pair_session *s)
     OPENSSL_cleanse(s, sizeof *s);
 }
 
-/* ChaCha20-Poly1305 (RFC 8439) with an all-zero nonce: each key seals exactly
- * one message. Sealing appends the tag; opening takes it from the end. */
-static int aead(int seal, const unsigned char key[EXTDISPLAY_PAIR_KEY_BYTES], const char *aad,
-                const unsigned char *in, size_t text, unsigned char *out)
-{
-    static const unsigned char nonce[12];
-    int n = 0, last = 0;
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
-    int ok = c && EVP_CipherInit_ex2(c, EVP_chacha20_poly1305(), key, nonce, seal, NULL) == 1 &&
-             EVP_CipherUpdate(c, NULL, &n, (const unsigned char *)aad, (int)strlen(aad)) == 1 &&
-             EVP_CipherUpdate(c, out, &n, in, (int)text) == 1 &&
-             (seal || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, EXTDISPLAY_PAIR_TAG_BYTES, (void *)(in + text)) == 1) &&
-             EVP_CipherFinal_ex(c, out + n, &last) == 1 &&
-             (!seal || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, EXTDISPLAY_PAIR_TAG_BYTES, out + text) == 1);
-    EVP_CIPHER_CTX_free(c);
-    return ok ? 0 : -1;
-}
-
 int extdisplay_pair_box(const struct extdisplay_pair_session *s, int seal, const char *type,
                         const char *in, char *out, size_t size)
 {
+    static const unsigned char nonce[12];
     unsigned char box[EXTDISPLAY_PAIR_BOX_MAX + EXTDISPLAY_PAIR_TAG_BYTES];
     if (!s->confirmed || !in) return -1;
     size_t len = strlen(in), total = seal ? len + EXTDISPLAY_PAIR_TAG_BYTES : len / 2;
@@ -218,9 +199,20 @@ int extdisplay_pair_box(const struct extdisplay_pair_session *s, int seal, const
             total - EXTDISPLAY_PAIR_TAG_BYTES >= size || base_hex_decode_lower(in, box, total) < 0) return -1;
         len = total - EXTDISPLAY_PAIR_TAG_BYTES;
     }
-    /* The sender seals c2s, the receiver s2c. */
-    if (aead(!!seal, s->keys[!!seal != !!s->prover], type, seal ? (const unsigned char *)in : box,
-             len, seal ? box : (unsigned char *)out) < 0) return -1;
+    /* ChaCha20-Poly1305 (RFC 8439) with an all-zero nonce: each key seals once.
+     * The sender seals c2s, the receiver s2c. */
+    const unsigned char *src = seal ? (const unsigned char *)in : box;
+    unsigned char *dst = seal ? box : (unsigned char *)out;
+    int n = 0, last = 0, enc = !!seal;
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    int ok = c && EVP_CipherInit_ex2(c, EVP_chacha20_poly1305(), s->keys[enc != !!s->prover], nonce, enc, NULL) == 1 &&
+             EVP_CipherUpdate(c, NULL, &n, (const unsigned char *)type, (int)strlen(type)) == 1 &&
+             EVP_CipherUpdate(c, dst, &n, src, (int)len) == 1 &&
+             (enc || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, EXTDISPLAY_PAIR_TAG_BYTES, (void *)(src + len)) == 1) &&
+             EVP_CipherFinal_ex(c, dst + n, &last) == 1 &&
+             (!enc || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, EXTDISPLAY_PAIR_TAG_BYTES, dst + len) == 1);
+    EVP_CIPHER_CTX_free(c);
+    if (!ok) return -1;
     if (seal) {
         base_hex_encode(box, total, out);
         return (int)(2 * total);
@@ -266,20 +258,6 @@ int extdisplay_pair_name_valid(const char *name, size_t min)
     for (size_t i = 0; i < n; i++)
         if (name[i] < 0x20 || name[i] > 0x7e) return 0;
     return 1;
-}
-
-ssize_t extdisplay_pair_frame(void *out, size_t size, const char *format, ...)
-{
-    unsigned char *frame = out;
-    va_list ap;
-    if (size <= sizeof(uint32_t)) return -1;
-    va_start(ap, format);
-    int n = vsnprintf((char *)frame + sizeof(uint32_t), size - sizeof(uint32_t), format, ap);
-    va_end(ap);
-    if (n <= 0 || (size_t)n >= size - sizeof(uint32_t)) return -1;
-    const uint32_t length = htonl((uint32_t)n);
-    memcpy(frame, &length, sizeof length);
-    return (ssize_t)(sizeof length + (size_t)n);
 }
 
 static int credential_valid(const struct extdisplay_pair_credential *c)

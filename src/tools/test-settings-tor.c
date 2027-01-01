@@ -311,7 +311,7 @@ static void add_bridge(const char *typed)
     static char keys[1200];
     snprintf(keys, sizeof keys, "%s\n", typed);
     keys_in = keys;
-    tor_add_bridge();
+    tor_bridge_action(0, '\n');
     assert(*keys_in == '\0');
 }
 
@@ -441,7 +441,7 @@ int main(void)
     selected = SR_CL_MODE;
     fixture_commit(+1); /* its port only to off */
     assert(!clash_on && net_calls == 1 && !strcmp(net_last, "tor=- clash=off") && strstr(notice, "through Tor alone"));
-    tor_remove_bridges();
+    tor_bridge_action(0, K_DEL);
     assert(tor_nbridges == 1 && strstr(notice, "Tor goes out through these bridges"));
     /* Clash off: through Clash is passed over too. */
     reset();
@@ -467,9 +467,9 @@ int main(void)
 
     /* Off, the bridge lines go (Delete twice); a bad line is refused. */
     reset();
-    tor_remove_bridges();
+    tor_bridge_action(0, K_DEL);
     assert(tor_nbridges == 1 && strstr(notice, "Delete again"));
-    tor_remove_bridges();
+    tor_bridge_action(0, K_DEL);
     assert(tor_nbridges == 0 && access(TOR_STATE "/bridges", F_OK) != 0);
     add_bridge("bridge 192.0.2.10:443");
     assert(tor_nbridges == 0 && strstr(notice, "Not an obfs4 or WebTunnel bridge line"));

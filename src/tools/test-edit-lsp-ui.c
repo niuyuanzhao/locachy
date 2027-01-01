@@ -321,6 +321,7 @@ static void lsp_ui_settings(struct doc *d)
     g_object_unref(p);
     JsonNode *memory = ed_lsp_json_member(ed_lsp_json_member(language_settings, "options"), "diagnostics");
     CHECK(memory && !json_node_get_boolean(memory));
+    CHECK(json_node_get_int(ed_lsp_json_member(language_settings, "extra")) == 1);
     struct stat st; CHECK(stat(lock, &st) == 0 && S_ISREG(st.st_mode)); /* the shared transaction's lock */
     /* Not JSON: byte for byte as it was, the value in use unchanged, the reason shown. */
     static const char broken[] = "{ \"options\": not json\n";

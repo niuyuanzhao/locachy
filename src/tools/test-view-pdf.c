@@ -2,7 +2,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "../progs/view-pdf.h"
+#include "../progs/view-pdf.c"
 #include "save.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -185,6 +185,9 @@ static void forms_test(const char *dir)
 {
     fz_document *doc = open_pdf(dir, "forms.pdf", NULL); view_pdf *p = view_pdf_attach(ctx, doc);
     CHECK(p && !view_pdf_get_status(p).dirty && view_pdf_get_status(p).javascript);
+    REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}));
+    REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_REDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}));
+    CHECK(view_pdf_get_status(p).revision == 0);
     pdf_page *page = first_page(doc);
     int count = 0;
     for (pdf_annot *a = pdf_first_widget(ctx, page); a; a = pdf_next_widget(ctx, a)) count++;
@@ -200,8 +203,8 @@ static void forms_test(const char *dir)
     view_pdf_id multi = widget_id(page, "list"), validated = widget_id(page, "validated-list");
     fz_drop_page(ctx, (fz_page *)page);
     const char *value[] = {"after"}; view_pdf_edit(p, VIEW_PDF_EDIT_FORM, txt, (union view_pdf_edit_args){ .count = 1, .values = value }); check_value(doc, "text", "after");
-    CHECK(view_pdf_get_status(p).dirty); view_pdf_journal_step(p, 0); check_value(doc, "text", "before");
-    CHECK(!view_pdf_get_status(p).dirty); view_pdf_journal_step(p, 1); check_value(doc, "text", "after");
+    CHECK(view_pdf_get_status(p).dirty); view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); check_value(doc, "text", "before");
+    CHECK(!view_pdf_get_status(p).dirty); view_pdf_edit(p, VIEW_PDF_EDIT_REDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); check_value(doc, "text", "after");
     value[0] = "bad"; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_FORM, txt, (union view_pdf_edit_args){ .count = 1, .values = value })); check_value(doc, "text", "after");
     value[0] = "keybad"; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_FORM, txt, (union view_pdf_edit_args){ .count = 1, .values = value })); check_value(doc, "text", "after");
     value[0] = "much-longer-than-sixteen"; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_FORM, txt, (union view_pdf_edit_args){ .count = 1, .values = value }));
@@ -219,7 +222,7 @@ static void forms_test(const char *dir)
     REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_FORM, validated, (union view_pdf_edit_args){ .count = 2, .values = many }));
     check_choices(doc, "c");
     save_pdf(p, path(dir, "forms-saved.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
-    view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty); view_pdf_journal_step(p, 1); CHECK(!view_pdf_get_status(p).dirty);
+    view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); CHECK(view_pdf_get_status(p).dirty); view_pdf_edit(p, VIEW_PDF_EDIT_REDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_signatures sigs = view_pdf_list_signatures(p); CHECK(sigs.count == 1 && !sigs.items[0].signed_value);
     CHECK(sigs.items[0].digest_status == PDF_SIGNATURE_ERROR_NOT_SIGNED); view_pdf_drop_signatures(ctx, &sigs);
     view_pdf_drop(p); fz_drop_document(ctx, doc);
@@ -279,7 +282,7 @@ static void annotations_test(const char *dir)
     fz_point ink_before = pdf_annot_ink_list_stroke_vertex(ctx, ink, 0, 0);
     fz_drop_page(ctx, (fz_page *)pg);
     view_pdf_annotation_spec update = view_pdf_default_annotation(PDF_ANNOT_TEXT, r); update.contents = "Updated note";
-    view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[0], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_CONTENTS });
+    view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[0], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_SET_CONTENTS });
     pg = first_page(doc);
     CHECK(!strcmp(pdf_annot_contents(ctx, annotation(pg, ids[0])), "Updated note"));
     fz_drop_page(ctx, (fz_page *)pg);
@@ -289,17 +292,17 @@ static void annotations_test(const char *dir)
     CHECK(pdf_annot_ink_list_stroke_vertex(ctx, annotation(pg, ids[5]), 0, 0).x > ink_before.x + 100);
     fz_drop_page(ctx, (fz_page *)pg);
     view_pdf_edit(p, VIEW_PDF_EDIT_DELETE, ids[0], (union view_pdf_edit_args){0}); check_annot_count(doc, 12);
-    view_pdf_journal_step(p, 0); check_annot_count(doc, 13);
-    view_pdf_journal_step(p, 1); REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_DELETE, ids[0], (union view_pdf_edit_args){0}));
+    view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); check_annot_count(doc, 13);
+    view_pdf_edit(p, VIEW_PDF_EDIT_REDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_DELETE, ids[0], (union view_pdf_edit_args){0}));
     update.type = PDF_ANNOT_MOVIE; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_CREATE, (view_pdf_id){ .page = 0 }, (union view_pdf_edit_args){ .spec = &update }));
     int pos = view_pdf_get_status(p).position;
-    update.opacity = NAN; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_OPACITY }));
-    REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_ICON }));
+    update.opacity = NAN; REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_SET_OPACITY }));
+    REJECT(view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[1], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_SET_ICON }));
     CHECK(view_pdf_get_status(p).position == pos);
     save_pdf(p, path(dir, "annotations.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
-    view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty);
-    update.contents = "Branch edit"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[0], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_PDF_CONTENTS }); CHECK(!view_pdf_get_status(p).can_redo);
-    view_pdf_journal_step(p, 0); CHECK(view_pdf_get_status(p).dirty);
+    view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); CHECK(view_pdf_get_status(p).dirty);
+    update.contents = "Branch edit"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, ids[0], (union view_pdf_edit_args){ .spec = &update, .mask = VIEW_SET_CONTENTS }); CHECK(!view_pdf_get_status(p).can_redo);
+    view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); CHECK(view_pdf_get_status(p).dirty);
     view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = open_pdf(dir, "annotations.pdf", NULL); p = view_pdf_attach(ctx, doc);
     check_annot_count(doc, 12);
@@ -372,10 +375,10 @@ static void new_document_test(const char *dir)
     view_pdf_id id = view_pdf_edit(p, VIEW_PDF_EDIT_CREATE, (view_pdf_id){ .page = 0 }, (union view_pdf_edit_args){ .spec = &s });
     save_pdf(p, path(dir, "new-document.pdf"), 0);
     CHECK(!view_pdf_get_status(p).dirty && view_pdf_get_status(p).can_undo);
-    view_pdf_journal_step(p, 0);
+    view_pdf_edit(p, VIEW_PDF_EDIT_UNDO, (view_pdf_id){0}, (union view_pdf_edit_args){0});
     check_annot_count((fz_document *)pdf, 0);
-    view_pdf_journal_step(p, 1); CHECK(!view_pdf_get_status(p).dirty);
-    s.contents = "After initial save"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, id, (union view_pdf_edit_args){ .spec = &s, .mask = VIEW_PDF_CONTENTS });
+    view_pdf_edit(p, VIEW_PDF_EDIT_REDO, (view_pdf_id){0}, (union view_pdf_edit_args){0}); CHECK(!view_pdf_get_status(p).dirty);
+    s.contents = "After initial save"; view_pdf_edit(p, VIEW_PDF_EDIT_UPDATE, id, (union view_pdf_edit_args){ .spec = &s, .mask = VIEW_SET_CONTENTS });
     save_pdf(p, path(dir, "new-document.pdf"), 0);
     view_pdf_drop(p); pdf_drop_document(ctx, pdf);
     fz_document *doc = open_pdf(dir, "new-document.pdf", NULL); p = view_pdf_attach(ctx, doc);

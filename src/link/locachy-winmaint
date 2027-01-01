@@ -182,22 +182,16 @@ def winiso_path(kind):
 # Mutations share a lock; an attached VM also blocks boot and reclaim.
 
 @contextlib.contextmanager
-def winmaint_lock(path=None, *, nonblocking=True):
-    """Hold the mutation lock without misreporting errors in the mutation as contention."""
+def winmaint_lock(path=None, *, nonblocking=True, root_denial=None, detached=None):
+    """Check privileges, hold the mutation lock, then optionally require a detached disk."""
+    if root_denial is not None and not is_root():
+        raise WinMaintError(root_denial)
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(locachy_config.file_lock(
                 os.path.abspath(path if path is not None else LOCK_PATH), nonblocking=nonblocking))
         except BlockingIOError:
             raise RuntimeError("Maintenance Windows lock is busy (VM or disk operation active)") from None
-        yield
-
-
-@contextlib.contextmanager
-def _with_root_lock(denial, *, nonblocking=True, detached=None):
-    if denial is not None and not is_root():
-        raise WinMaintError(denial)
-    with winmaint_lock(nonblocking=nonblocking):
         if detached is not None:
             refuse_while_attached(detached)
         yield
@@ -285,7 +279,7 @@ def _finalize_triplet(disk, gpt, triplet, root, *, root_arg, state_path, check_e
                 _zero_msr(msr_fd, triplet["msr"]["sectors"])
             else:
                 format_winmaint_esp_and_msr(disk, triplet)
-        _esp_boot_files(esp_target, offset_bytes=esp_off, strip_fallback=True)
+        esp_boot_files(esp_target, offset_bytes=esp_off, strip_fallback=True, _claimed=True)
     on_root = root is not None and os.path.realpath(disk) == os.path.realpath(root["disk"])
     save_state(state_from_gpt(gpt, disk, on_root_disk=on_root,
                               root_part_uuid=root["part_uuid"] if on_root else ""), state_path)
@@ -381,38 +375,6 @@ def parse_gpt_disk(path, *, stream=None):
 LSBLK_GPT_COLUMNS = "PATH,TYPE,PKNAME,MODEL,SERIAL,SIZE,PTTYPE,PTUUID,START,PARTN,PARTUUID,PARTLABEL,PARTTYPE"
 
 
-def _gpt_from_lsblk_node(dev):
-    """Build a parse_gpt_disk()-shaped dict from a single lsblk disk node and its partition nodes."""
-    path = str(dev.get("path") or "")
-    ptuuid = str(dev.get("ptuuid") or "").strip()
-    if str(dev.get("pttype") or "").lower() != "gpt" or not ptuuid:
-        raise RuntimeError(f"{path}: not a GPT disk in lsblk metadata")
-    size_bytes = int(dev.get("size") or 0)
-    if size_bytes < 68 * SECTOR_SIZE:
-        raise RuntimeError(f"{path}: disk too small for GPT ({size_bytes} bytes)")
-    parts = []
-    for child in dev.get("children") or []:
-        if child.get("type") != "part":
-            continue
-        partn, start, psize = child.get("partn"), child.get("start"), child.get("size")
-        if None in (partn, start, psize):
-            raise RuntimeError(f"{path}: incomplete lsblk partition geometry")
-        sectors = int(psize) // SECTOR_SIZE
-        if sectors <= 0:
-            continue
-        start_lba = int(start)
-        parttype, partuuid = str(child.get("parttype") or "").strip(), str(child.get("partuuid") or "").strip()
-        parts.append({
-            "partn": int(partn), "start_lba": start_lba, "end_lba": start_lba + sectors - 1,
-            "sectors": sectors, "attributes": 0, "name": str(child.get("partlabel") or ""),
-            "type_guid": str(uuid.UUID(parttype)).lower() if parttype else "",
-            "part_guid": str(uuid.UUID(partuuid)).lower() if partuuid else "",
-        })
-    parts.sort(key=lambda p: p["partn"])
-    return {"disk_guid": str(uuid.UUID(ptuuid)).lower(), "first_lba": 34, "last_lba": size_bytes // SECTOR_SIZE - 34,
-            "partitions": parts, "source": "lsblk"}
-
-
 def _parse_gpt_readonly(path):
     """Read GPT directly; fall back to lsblk metadata ONLY when raw open fails with PermissionError."""
     try:
@@ -420,12 +382,35 @@ def _parse_gpt_readonly(path):
     except OSError as e:
         if e.errno not in (errno.EACCES, errno.EPERM):
             raise
-    with contextlib.suppress(RuntimeError, ValueError, TypeError):  # any unusable answer: unavailable
-        for dev in locachy_sys.lsblk_devices(LSBLK_GPT_COLUMNS, path, options=("--tree", "--bytes", "--paths"),
-                                             output=lambda cmd: run_cmd(cmd).stdout):
-            if dev.get("type") == "disk" and os.path.realpath(dev.get("path")) == os.path.realpath(path):
-                return _gpt_from_lsblk_node(dev)
-    raise RuntimeError(f"{path}: GPT metadata unavailable via lsblk")
+    try:
+        devices = locachy_sys.lsblk_devices(LSBLK_GPT_COLUMNS, path, options=("--tree", "--bytes", "--paths"),
+                                           output=lambda cmd: run_cmd(cmd).stdout)
+        real = os.path.realpath(path)
+        dev = next(d for d in devices if d.get("type") == "disk" and os.path.realpath(d.get("path")) == real)
+        ptuuid = str(dev.get("ptuuid") or "").strip()
+        size_bytes = int(dev.get("size") or 0)
+        if str(dev.get("pttype") or "").lower() != "gpt" or not ptuuid or size_bytes < 68 * SECTOR_SIZE:
+            raise ValueError("unusable disk geometry")
+        parts = []
+        for child in dev.get("children") or []:
+            if child.get("type") != "part":
+                continue
+            partn, start, size = (child.get(field) for field in ("partn", "start", "size"))
+            if None in (partn, start, size):
+                raise ValueError("incomplete partition geometry")
+            sectors = int(size) // SECTOR_SIZE
+            if sectors <= 0:
+                continue
+            start_lba = int(start)
+            parttype, partuuid = (str(child.get(field) or "").strip() for field in ("parttype", "partuuid"))
+            parts.append(dict(partn=int(partn), start_lba=start_lba, end_lba=start_lba + sectors - 1,
+                              sectors=sectors, attributes=0, name=str(child.get("partlabel") or ""),
+                              type_guid=str(uuid.UUID(parttype)) if parttype else "",
+                              part_guid=str(uuid.UUID(partuuid)) if partuuid else ""))
+        return {"disk_guid": str(uuid.UUID(ptuuid)), "first_lba": 34, "last_lba": size_bytes // SECTOR_SIZE - 34,
+                "partitions": sorted(parts, key=lambda p: p["partn"]), "source": "lsblk"}
+    except (RuntimeError, ValueError, TypeError, StopIteration):
+        raise RuntimeError(f"{path}: GPT metadata unavailable via lsblk") from None
 
 
 def find_winmaint_triplet(gpt):
@@ -610,20 +595,15 @@ def write_container_conf(root):
     path = Path(os.path.abspath(root)) / CONTAINER_CONF_REL
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        locachy_config.compare_exchange(str(path), None, CONTAINER_CONF_TEXT.encode("utf-8"))
-        return True
-    except locachy_config.ConflictError:
-        pass  # an entry is there
-    data = path.read_bytes()
-    values = locachy_config.read_rc(str(path))
-    missing = {k: v for k, v in CONTAINER_HOOKS.items() if k not in values}
-    if values.get("vm_kind") != "winmaint" or not missing:
-        return False  # someone else's entry, or ours already complete
-    try:
-        locachy_config.update(str(path), missing, expected=data)
+        return locachy_config.transaction(path, lambda original: (
+            CONTAINER_CONF_TEXT.encode("utf-8") if original is None else (
+                locachy_config.edit_conf_bytes(original, missing)
+                if (values := locachy_config.parse_conf_text(original.decode("utf-8", errors="replace"))).get("vm_kind") == "winmaint"
+                and (missing := {k: v for k, v in CONTAINER_HOOKS.items() if k not in values})
+                else locachy_config.UNCHANGED
+            )))
     except locachy_config.ConflictError:
         raise WinMaintError(f"{path} changed while vm_attach/vm_detach were being added; run it again") from None
-    return True
 
 
 def remove_container_conf(root):
@@ -677,26 +657,8 @@ def _whole_disks():
             if dev.get("type") == "disk" and (path := dev.get("path")) and not os.path.basename(path).startswith(locachy_storage.SKIP_BLOCK_PREFIXES)]
 
 
-def _resolved_state(state, *, allow_lsblk=False):
-    disk, gpt, triplet = resolve_state_disk(state, allow_lsblk_fallback=allow_lsblk)
-    return disk, gpt, triplet, triplet_devices(disk, triplet)
-
-
-def resolve_state_disk(state, *, disk_candidates=None, allow_lsblk_fallback=False):
-    disk, gpt = _find_recorded_disk(state, disk_candidates, allow_lsblk_fallback)
-    return disk, gpt, verify_state_against_gpt(state, gpt)
-
-
-def _find_recorded_disk(state, disk_candidates=None, allow_lsblk_fallback=False):
-    """Resolve and verify the disk, GPT and partition triplet recorded in state.
-
-    A regular file image (--image, tests) is read as its own GPT, never scanned.
-    For a block device (or when disk_candidates is given) every whole disk is
-    read and the one carrying state['disk_guid'] is returned, so a swap of
-    nvme0n1 and nvme1n1 across boots resolves. Two disks carrying the GUID (a
-    raw clone attached at the same time) are refused, even when the recorded
-    path is one of them: the GUID alone cannot say which is the real disk.
-    """
+def resolve_state_disk(state, *, disk_candidates=None, allow_lsblk_fallback=False, with_devices=False, verify=True):
+    """Resolve the disk recorded in state (and by default verify its GPT triplet)."""
     recorded, expected = str(state["disk"]), str(state["disk_guid"]).lower()
     read_gpt = _parse_gpt_readonly if allow_lsblk_fallback else parse_gpt_disk
     if disk_candidates is None:
@@ -704,61 +666,33 @@ def _find_recorded_disk(state, disk_candidates=None, allow_lsblk_fallback=False)
             gpt = read_gpt(recorded)
             if gpt["disk_guid"].lower() != expected:
                 raise RuntimeError(f"Disk GUID mismatch: GPT has {gpt['disk_guid']}, state expects {state['disk_guid']}")
-            return recorded, gpt
-        disk_candidates = [d["path"] for d in _whole_disks()]
-    matches, unique = [], {}
-    for cand in (recorded, *map(str, disk_candidates)):
-        unique.setdefault(os.path.realpath(cand), cand)
-    for cand in unique.values():
-        try:
-            gpt = read_gpt(cand)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if gpt["disk_guid"].lower() == expected:
-            matches.append((cand, gpt))
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        paths = ", ".join(p for p, _ in matches)
-        raise RuntimeError(f"Ambiguous disk GUID {state['disk_guid']}: {len(matches)} disks carry it ({paths}); refusing to operate")
-    raise RuntimeError(f"Disk GUID mismatch: no disk carries GUID {state['disk_guid']} (recorded as {recorded})")
+            disk = recorded
+        else:
+            disk_candidates = [d["path"] for d in _whole_disks()]
+    if disk_candidates is not None:
+        matches, unique = [], {}
+        for cand in (recorded, *map(str, disk_candidates)):
+            unique.setdefault(os.path.realpath(cand), cand)
+        for cand in unique.values():
+            try:
+                gpt = read_gpt(cand)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if gpt["disk_guid"].lower() == expected:
+                matches.append((cand, gpt))
+        if len(matches) != 1:
+            if matches:
+                paths = ", ".join(p for p, _ in matches)
+                raise RuntimeError(f"Ambiguous disk GUID {state['disk_guid']}: {len(matches)} disks carry it ({paths}); refusing to operate")
+            raise RuntimeError(f"Disk GUID mismatch: no disk carries GUID {state['disk_guid']} (recorded as {recorded})")
+        disk, gpt = matches[0]
+    if not verify:
+        return disk, gpt
+    triplet = verify_state_against_gpt(state, gpt)
+    return (disk, gpt, triplet, triplet_devices(disk, triplet)) if with_devices else (disk, gpt, triplet)
 
 
 # System inspection helpers
-
-def query_luks_payload_offset_sectors(phys_part):
-    """Query exact LUKS data offset in 512-byte sectors. Uses LUKS2 JSON metadata first,
-    falling back to text parsing only for LUKS1; fails closed if offset cannot be determined."""
-    absent = object()
-    try:
-        meta = locachy_sys.luks_dump_json(phys_part, run=run_cmd, default=absent)
-    except ValueError as e:
-        raise WinMaintError(f"Invalid LUKS2 JSON metadata on {phys_part}: {e}") from None
-    if meta is not absent:
-        segments = meta.get("segments") if isinstance(meta, dict) else None
-        if not isinstance(segments, dict) or not segments:
-            raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} has no segments")
-        offsets = [int(raw) for seg in segments.values() if isinstance(seg, dict) and seg.get("type") in (None, "crypt")
-                   and (raw := str(seg.get("offset"))).isdecimal()]
-        off_bytes = min(filter(None, offsets), default=None)
-        if off_bytes is None:
-            raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} missing crypt data segment offset")
-        if off_bytes % SECTOR_SIZE != 0:
-            raise WinMaintError(f"LUKS2 data offset {off_bytes} on {phys_part} is not {SECTOR_SIZE}-byte aligned")
-        return off_bytes // SECTOR_SIZE
-    r_dump = run_cmd(["cryptsetup", "luksDump", phys_part], check=False)
-    if r_dump.returncode != 0:
-        err = locachy_sys.command_detail(r_dump)
-        raise WinMaintError(f"Cannot read LUKS header on {phys_part}: {err or 'cryptsetup luksDump failed'}")
-    version, offset = (int(m[1]) if (m := re.search(rf"{field}:\s*(\d+)", r_dump.stdout)) else 0
-                       for field in ("Version", "Payload offset"))
-    if version == 1:
-        if offset:
-            return offset
-        raise WinMaintError(f"LUKS1 header on {phys_part} missing Payload offset")
-    if version == 2:
-        raise WinMaintError(f"LUKS2 JSON metadata unavailable on {phys_part}; refusing to guess payload offset")
-    raise WinMaintError(f"Unable to determine LUKS payload offset on {phys_part}")
 
 
 def detect_root_layout(*, allow_lsblk_fallback=False, mountpoint="/"):
@@ -778,7 +712,35 @@ def detect_root_layout(*, allow_lsblk_fallback=False, mountpoint="/"):
             raise WinMaintError(f"Cannot resolve underlying partition for LUKS device {root_fs_dev}")
         phys_part = children[0]["path"]
         try:
-            luks_payload_offset = query_luks_payload_offset_sectors(phys_part)
+            if (meta := locachy_sys.luks_dump_json(phys_part, run=run_cmd, default=None)) is not None:
+                segments = meta.get("segments") if isinstance(meta, dict) else None
+                if not isinstance(segments, dict) or not segments:
+                    raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} has no segments")
+                offsets = [int(raw) for seg in segments.values() if isinstance(seg, dict) and seg.get("type") in (None, "crypt")
+                           and (raw := str(seg.get("offset"))).isdecimal()]
+                if (off_bytes := min(filter(None, offsets), default=None)) is None:
+                    raise WinMaintError(f"LUKS2 JSON metadata on {phys_part} missing crypt data segment offset")
+                if off_bytes % SECTOR_SIZE != 0:
+                    raise WinMaintError(f"LUKS2 data offset {off_bytes} on {phys_part} is not {SECTOR_SIZE}-byte aligned")
+                luks_payload_offset = off_bytes // SECTOR_SIZE
+            else:
+                r_dump = run_cmd(["cryptsetup", "luksDump", phys_part], check=False)
+                if r_dump.returncode != 0:
+                    err = locachy_sys.command_detail(r_dump)
+                    raise WinMaintError(f"Cannot read LUKS header on {phys_part}: {err or 'cryptsetup luksDump failed'}")
+                version, offset = (int(m[1]) if (m := re.search(rf"{field}:\s*(\d+)", r_dump.stdout)) else 0
+                                   for field in ("Version", "Payload offset"))
+                if version == 1:
+                    if not offset:
+                        raise WinMaintError(f"LUKS1 header on {phys_part} missing Payload offset")
+                    luks_payload_offset = offset
+                elif version == 2:
+                    raise WinMaintError(f"LUKS2 JSON metadata unavailable on {phys_part}; refusing to guess payload offset")
+                else:
+                    raise WinMaintError(f"Unable to determine LUKS payload offset on {phys_part}")
+        except ValueError as e:
+            if not allow_lsblk_fallback:
+                raise WinMaintError(f"Invalid LUKS2 JSON metadata on {phys_part}: {e}") from None
         except WinMaintError:
             if not allow_lsblk_fallback:
                 raise
@@ -821,6 +783,11 @@ def measure_ext4_usage(dev):
 live_medium_disks = locachy_storage.live_medium_disks
 
 
+def _free_tail_sectors(gpt):
+    return locachy_storage.partition_tail(gpt["first_lba"], gpt["last_lba"],
+                                          (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)[0]
+
+
 def candidate_disks(root_disk=None):
     """Whole GPT disks that may host Maintenance Windows: not the live medium, readable GPT only."""
     live = {os.path.realpath(d) for d in live_medium_disks()}
@@ -835,8 +802,7 @@ def candidate_disks(root_disk=None):
             has_triplet = find_winmaint_triplet(gpt) is not None
         except (OSError, RuntimeError, ValueError, struct.error):
             continue
-        avail, _ = locachy_storage.partition_tail(
-            gpt["first_lba"], gpt["last_lba"], (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)
+        avail = _free_tail_sectors(gpt)
         out.append(dict(dev, serial=dev.get("serial", ""), is_root=os.path.realpath(path) == root_real,
                         free_tail_gib=round(avail * SECTOR_SIZE / (1024 ** 3), 2),
                         disk_guid=gpt["disk_guid"], has_maintenance_windows=has_triplet))
@@ -852,8 +818,7 @@ def append_tail_triplet_sfdisk(disk_path, win_c_gib, is_image=False):
         raise RuntimeError(f"{disk_path}: Maintenance Windows partitions already exist")
     sizes = {"esp": WIN_ESP_MIB, "msr": WIN_MSR_MIB, "c": int(win_c_gib) * 1024}
     need_sectors = sum(sizes.values()) * 2048
-    avail, _ = locachy_storage.partition_tail(
-        gpt["first_lba"], gpt["last_lba"], (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)
+    avail = _free_tail_sectors(gpt)
     if avail < need_sectors:
         raise RuntimeError(
             f"{disk_path}: need {need_sectors // 2048} MiB free tail space, only {avail // 2048} MiB available"
@@ -895,16 +860,12 @@ def format_winmaint_esp_and_msr(disk_path, triplet):
 _mtools_run = partial(run_cmd, env={"MTOOLSRC": "/dev/null"})
 
 
-def esp_boot_files(device, *, offset_bytes=0, strip_fallback=False) -> dict[str, bool | list[str] | None]:
+def esp_boot_files(device, *, offset_bytes=0, strip_fallback=False, _claimed=False) -> dict[str, bool | list[str] | None]:
     """Probe FAT directly; claim block devices across any mtools write."""
-    if strip_fallback and (num := _block_number(os.stat(device))) is not None:
+    if not _claimed and strip_fallback and (num := _block_number(os.stat(device))) is not None:
         _require_idle_partitions({num: device})
         with _exclusive_partition(device, num) as fd:
-            return _esp_boot_files(f"/proc/{os.getpid()}/fd/{fd}", offset_bytes=offset_bytes, strip_fallback=True)
-    return _esp_boot_files(device, offset_bytes=offset_bytes, strip_fallback=strip_fallback)
-
-
-def _esp_boot_files(device, *, offset_bytes, strip_fallback):
+            return esp_boot_files(f"/proc/{os.getpid()}/fd/{fd}", offset_bytes=offset_bytes, strip_fallback=True, _claimed=True)
     dev_str = str(device)
     if not dev_str or dev_str.startswith("-") or "@@" in dev_str:
         raise WinMaintError(f"refusing unsafe ESP device path: {dev_str!r}")
@@ -936,27 +897,6 @@ def _esp_boot_files(device, *, offset_bytes, strip_fallback):
     return {"removed": removed, "bootmgfw_present": installed}
 
 
-def _reclaimed_layout(disk, state, gpt):
-    """Recover only an entirely deleted triplet with no replacement in its slots or tail."""
-    parts = state["partitions"]
-    triplet = {key: dict(parts[key], **{field: int(parts[key][field]) for field in ("partn", "start_lba", "sectors")})
-               for key, _ in WINMAINT_PARTITIONS.values()}
-    numbers = {p["partn"] for p in triplet.values()}
-    guids = {uuid.UUID(p["part_guid"]) for p in triplet.values()}
-    ranges = sorted((p["start_lba"], p["start_lba"] + p["sectors"]) for p in triplet.values())
-    if (len(numbers) != len(triplet) or len(guids) != len(triplet) or uuid.UUID(int=0) in guids
-            or not all(1 <= n <= 4096 for n in numbers)
-            or not all(gpt["first_lba"] <= a < b <= gpt["last_lba"] + 1 for a, b in ranges)
-            or any(a[1] > b[0] for a, b in zip(ranges, ranges[1:]))
-            or any(triplet[key]["name"] != label or triplet[key]["type_guid"].lower() != guid
-                   for label, (key, guid) in WINMAINT_PARTITIONS.items())):
-        raise WinMaintError(_("Cannot resume reclaim on {disk}: invalid recorded partition geometry").format(disk=disk))
-    if any(p["partn"] in numbers or uuid.UUID(p["part_guid"]) in guids or p["name"] in WINMAINT_PARTITIONS
-           for p in gpt["partitions"]):
-        raise WinMaintError(_("Cannot resume reclaim on {disk}: a recorded partition slot, GUID or label is still in use").format(disk=disk))
-    return triplet
-
-
 def _reclaim_kernel_nodes(disk):
     # /dev filenames can outlive the kernel partition until udev sees the event.
     nodes = {}
@@ -969,33 +909,27 @@ def _reclaim_kernel_nodes(disk):
     return nodes
 
 
-def _matched_reclaim_size(node, part):
-    if node is not None and int((node / "start").read_text()) == part["start_lba"]:
-        return int((node / "size").read_text())
-    return -1
-
-
 def _sync_reclaimed_partitions(disk, triplet, grown_root):
     try:
         nodes = _reclaim_kernel_nodes(disk)
-        for part in triplet.values():
-            n = part["partn"]
-            if (node := nodes.get(n)) is None:
-                continue
-            if _matched_reclaim_size(node, part) != part["sectors"]:
-                raise WinMaintError(_("Kernel partition {number} no longer matches the recorded geometry").format(number=n))
-            run_cmd(["partx", "--delete", "--nr", str(n), disk])
-            if node.exists():
-                raise WinMaintError(_("Kernel partition {number} was not removed").format(number=n))
+        work = [("--delete", part) for part in triplet.values()]
         if grown_root:
-            n = grown_root["partn"]
+            work.append(("--update", grown_root))
+        for op, part in work:
+            n, wanted = part["partn"], part["sectors"]
             node = nodes.get(n)
-            size = _matched_reclaim_size(node, grown_root)
-            if not 0 < size <= grown_root["sectors"]:
+            deleting = op == "--delete"
+            if deleting and node is None:
+                continue
+            size = int((node / "size").read_text()) if node is not None and int((node / "start").read_text()) == part["start_lba"] else -1
+            matches = size == wanted if deleting else 0 < size <= wanted
+            if not matches:
                 raise WinMaintError(_("Kernel partition {number} no longer matches the recorded geometry").format(number=n))
-            if size < grown_root["sectors"]:
-                run_cmd(["partx", "--update", "--nr", str(n), disk])
-                if _matched_reclaim_size(node, grown_root) != grown_root["sectors"]:
+            if deleting or size < wanted:
+                run_cmd(["partx", op, "--nr", str(n), disk])
+                if deleting and node.exists():
+                    raise WinMaintError(_("Kernel partition {number} was not removed").format(number=n))
+                if not deleting and (int((node / "start").read_text()) != part["start_lba"] or int((node / "size").read_text()) != wanted):
                     raise WinMaintError(_("Kernel partition {number} did not reach the new size").format(number=n))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise WinMaintError(_("Cannot update the kernel partitions on {disk}: {reason}. Release any users of the old partitions or reboot, then run sudo locachy-winmaint reclaim again.")
@@ -1010,7 +944,22 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
     if deleting or gpt["disk_guid"].lower() != state["disk_guid"].lower():
         triplet = verify_state_against_gpt(state, gpt)
     else:
-        triplet = _reclaimed_layout(disk, state, gpt)
+        parts = state["partitions"]
+        triplet = {key: dict(parts[key], **{field: int(parts[key][field]) for field in ("partn", "start_lba", "sectors")})
+                   for key, _guid in WINMAINT_PARTITIONS.values()}
+        numbers = {p["partn"] for p in triplet.values()}
+        guids = {uuid.UUID(p["part_guid"]) for p in triplet.values()}
+        ranges = sorted((p["start_lba"], p["start_lba"] + p["sectors"]) for p in triplet.values())
+        if (len(numbers) != len(triplet) or len(guids) != len(triplet) or uuid.UUID(int=0) in guids
+                or not all(1 <= n <= 4096 for n in numbers)
+                or not all(gpt["first_lba"] <= a < b <= gpt["last_lba"] + 1 for a, b in ranges)
+                or any(a[1] > b[0] for a, b in zip(ranges, ranges[1:]))
+                or any(triplet[key]["name"] != label or triplet[key]["type_guid"].lower() != guid
+                       for label, (key, guid) in WINMAINT_PARTITIONS.items())):
+            raise WinMaintError(_("Cannot resume reclaim on {disk}: invalid recorded partition geometry").format(disk=disk))
+        if any(p["partn"] in numbers or uuid.UUID(p["part_guid"]) in guids or p["name"] in WINMAINT_PARTITIONS
+               for p in gpt["partitions"]):
+            raise WinMaintError(_("Cannot resume reclaim on {disk}: a recorded partition slot, GUID or label is still in use").format(disk=disk))
     managed = [part["partn"] for part in triplet.values()]
     first = min(part["start_lba"] for part in triplet.values())
     last = max(part["start_lba"] + part["sectors"] - 1 for part in triplet.values())
@@ -1042,7 +991,7 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
                 for part in triplet.values():
                     node = stale.get(part["partn"])
                     if node is not None:
-                        if _matched_reclaim_size(node, part) != part["sectors"]:
+                        if int((node / "start").read_text()) != part["start_lba"] or int((node / "size").read_text()) != part["sectors"]:
                             raise WinMaintError(_("Kernel partition {number} no longer matches the recorded geometry")
                                                 .format(number=part["partn"]))
                         nodes[(node / "dev").read_text().strip()] = str(Path("/dev") / node.name)
@@ -1585,96 +1534,77 @@ def build_ntfs_security_descriptor(*, is_dir=False):
     return struct.pack("<BBHIIII", 1, 0, 0x9004, off_owner, off_group, 0, off_dacl) + dacl + sid_admins + sid_system
 
 
-def _resolve_ci_dir(base, parts, *, create=False, dir_sd=None, apply_security=None):
-    """Resolve parts case-insensitively under base, refusing symlinks/reparse points."""
-    cur = Path(base)
-    for part in parts:
-        match = None
-        with os.scandir(cur) as it:
-            for entry in it:
-                if entry.name.casefold() == part.casefold():
-                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                        raise WinMaintError(f"Refusing non-directory or symlink on Windows volume: {entry.path}")
-                    match = Path(entry.path)
-                    break
+def _ntfs_path(base, parts, *, dir_sd=None, file=None, apply_security=None):
+    """Case-match directories and optionally publish a final file (data, ACL).
+
+    Without dir_sd, a missing directory is not created. Reject symlink matches.
+    """
+    parent = Path(base)
+    for index, name in enumerate(parts, 1):
+        leaf = file is not None and index == len(parts)
+        target = parent / name
+        with os.scandir(parent) as entries:
+            match = next((entry for entry in entries if entry.name.casefold() == name.casefold()), None)
         if match is not None:
-            cur = match
-            continue
-        if not create:
+            check_type = match.is_file if leaf else match.is_dir
+            if match.is_symlink() or not check_type(follow_symlinks=False):
+                kind = "file" if leaf else "directory"
+                raise WinMaintError(f"Refusing non-{kind} or symlink on Windows volume: {match.path}")
+            target = Path(match.path)
+            if not leaf:
+                parent = target
+                continue
+        elif not leaf and dir_sd is None:
             return None
-        target = cur / part
-        os.mkdir(target, 0o755)
+        staged = None
         try:
-            if apply_security is None:
-                os.setxattr(target, NTFS_SECURITY_XATTR, dir_sd)
+            if leaf:
+                data, descriptor = file
+                fd, tmp = tempfile.mkstemp(prefix=".locachy-", suffix=".tmp", dir=str(parent))
+                staged = Path(tmp)
+                with locachy_sys.owned_fd(fd):
+                    locachy_sys.write_all(fd, data)
+                    os.fsync(fd)
             else:
-                apply_security(target, dir_sd)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.rmdir(target)
+                descriptor = dir_sd
+                target.mkdir(mode=0o755)
+                staged = target
+            if apply_security is None:
+                os.setxattr(staged, NTFS_SECURITY_XATTR, descriptor)
+            else:
+                apply_security(staged, descriptor)
+            if leaf:
+                os.replace(staged, target)
+        except BaseException:
+            if staged is not None:
+                with contextlib.suppress(OSError):
+                    if leaf:
+                        staged.unlink()
+                    else:
+                        staged.rmdir()
             raise
-        with locachy_sys.owned_fd(os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as dfd:
-            os.fsync(dfd)
-        cur = target
-    return cur
-
-
-def _write_ntfs_file(directory, name, data, file_sd, apply_security=None):
-    """Atomically write data to directory/name (case-matched), applying NTFS ACL before publish."""
-    dest = Path(directory) / name
-    with os.scandir(directory) as it:
-        for entry in it:
-            if entry.name.casefold() == name.casefold():
-                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                    raise WinMaintError(f"Refusing non-file or symlink on Windows volume: {entry.path}")
-                dest = Path(entry.path)
-                break
-    fd, tmp_name = tempfile.mkstemp(prefix=".locachy-", suffix=".tmp", dir=str(directory))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if apply_security is None:
-            os.setxattr(tmp_path, NTFS_SECURITY_XATTR, file_sd)
-        else:
-            apply_security(tmp_path, file_sd)
-        os.replace(tmp_path, dest)
-        with locachy_sys.owned_fd(os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as dfd:
-            os.fsync(dfd)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
-    return dest
+        locachy_sys.sync_directory(parent, nofollow=True)
+        parent = target
+    return parent
 
 
 def inject_windows_return_tree(root, *, apply_security=None):
     """Write Maintenance Windows scripts and Return to LOCachy.lnk into a mounted C: tree."""
     root_path = Path(root)
-    sys32 = _resolve_ci_dir(root_path, ("Windows", "System32"), create=False, apply_security=apply_security)
+    sys32 = _ntfs_path(root_path, ("Windows", "System32"))
     if sys32 is None:
         raise WinMaintError("Windows\\System32 not found on LOCACHY_WIN_C; install Windows first")
     dir_sd = build_ntfs_security_descriptor(is_dir=True)
-    file_sd = build_ntfs_security_descriptor(is_dir=False)
-    locachy_dir = _resolve_ci_dir(sys32, ("LOCachy",), create=True, dir_sd=dir_sd, apply_security=apply_security)
+    file_sd = build_ntfs_security_descriptor()
+    publish = partial(_ntfs_path, dir_sd=dir_sd, apply_security=apply_security)
+    locachy_dir = publish(sys32, ("LOCachy",))
     scripts = []
     for name, text in WINDOWS_SCRIPTS.items():
-        dest = _write_ntfs_file(locachy_dir, name, text.replace("\n", "\r\n").encode("ascii"), file_sd, apply_security)
-        scripts.append(str(dest.relative_to(root_path)))
-    lnk_bytes = build_windows_return_lnk()
-    shortcuts = []
-    for existing_prefix, create_suffix in WINDOWS_SHORTCUT_TARGETS:
-        base_dir = _resolve_ci_dir(root_path, existing_prefix, create=False, apply_security=apply_security)
-        if base_dir is None:
-            continue
-        target_dir = _resolve_ci_dir(base_dir, create_suffix, create=True, dir_sd=dir_sd, apply_security=apply_security)
-        dest = _write_ntfs_file(target_dir, WINDOWS_SHORTCUT_NAME, lnk_bytes, file_sd, apply_security)
-        shortcuts.append(str(dest.relative_to(root_path)))
+        data = text.replace("\n", "\r\n").encode("ascii")
+        scripts.append(str(publish(locachy_dir, (name,), file=(data, file_sd)).relative_to(root_path)))
+    link = (build_windows_return_lnk(), file_sd)
+    shortcuts = [str(publish(base, (*suffix, WINDOWS_SHORTCUT_NAME), file=link).relative_to(root_path))
+                 for prefix, suffix in WINDOWS_SHORTCUT_TARGETS if (base := _ntfs_path(root_path, prefix)) is not None]
     if not shortcuts:
         raise WinMaintError("Neither Users\\Public nor ProgramData was found on LOCACHY_WIN_C")
     return {"scripts": scripts, "shortcuts": shortcuts}
@@ -1686,8 +1616,7 @@ def inject_windows_return(disk, triplet, devs, *, apply_security=None):
     if not _is_block_device_path(disk):
         raise WinMaintError(f"{c_dev} is not a kernel block device; cannot mount LOCACHY_WIN_C")
     nodes = _verify_kernel_partitions_for_attach(disk, triplet, devs)
-    c_nodes = {num: dev for num, dev in nodes.items() if dev == c_dev}
-    if not c_nodes:
+    if not (c_nodes := {num: dev for num, dev in nodes.items() if dev == c_dev}):
         raise WinMaintError(f"Could not verify kernel partition identity for {c_dev}")
     _require_idle_partitions(c_nodes)
     mount_base = RUN_DIR.parent if RUN_DIR.parent.is_dir() else Path(tempfile.gettempdir())
@@ -1725,25 +1654,19 @@ def inject_windows_return(disk, triplet, devs, *, apply_security=None):
                     with contextlib.suppress(Exception):
                         locachy_storage._syscall_umount2(mnt, locachy_storage.UMOUNT_NOFOLLOW)
                 payload = {"ok": False, "error": str(exc)}
-            raw = json.dumps(payload).encode("utf-8")
             with contextlib.suppress(OSError):
-                view = memoryview(raw)
-                while view:
-                    view = view[os.write(w_fd, view):]
-                os.close(w_fd)
+                locachy_sys.write_all(w_fd, json.dumps(payload).encode("utf-8"))
             os._exit(0 if payload["ok"] else 1)
         os.close(w_fd)
         w_fd = -1
-        chunks = []
-        while chunk := os.read(r_fd, 4096):
-            chunks.append(chunk)
-        os.close(r_fd)
-        r_fd = -1
+        with os.fdopen(r_fd, "rb") as stream:
+            r_fd = -1
+            raw = stream.read()
         _, status = os.waitpid(pid, 0)
         pid = -1
-        if not chunks:
+        if not raw:
             raise WinMaintError(f"NTFS mount helper exited unexpectedly (wait status {status})")
-        payload = json.loads(b"".join(chunks).decode("utf-8"))
+        payload = json.loads(raw)
         if not payload.get("ok"):
             raise WinMaintError(payload.get("error") or f"NTFS injection failed on {c_dev}")
         return payload["result"]
@@ -1888,17 +1811,15 @@ def build_seed_image(output_path, virtio_iso=None, virtio_os="w11", *, drivers_o
 
 # QEMU / KVM in-OS runner (NVMe over dm-linear + private OVMF + swtpm)
 
-def parse_share_dir(raw, index):
-    """PATH[:TAG] for --share-dir: an absolute existing directory and the tag the guest mounts."""
-    host, sep, tag = raw.rpartition(":")
-    if not sep:
-        host, tag = raw, ""
-    if not os.path.isabs(host) or not os.path.isdir(host):
-        raise RuntimeError(f"--share-dir needs an absolute existing directory: {host!r}")
-    tag = tag or f"share{index}"
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,31}", tag):
-        raise RuntimeError(f"invalid --share-dir tag {tag!r}: 1 to 31 of A-Z a-z 0-9 _ . -")
-    return {"host": host, "tag": tag}
+def parse_share_dirs(specs):
+    """Translate PATH[:TAG] into the common virtiofs share records."""
+    shares = []
+    for index, raw in enumerate(specs):
+        host, sep, tag = raw.rpartition(":")
+        if not sep:
+            host, tag = raw, ""
+        shares.append({"host": host, "tag": tag or f"share{index}", "mode": "rw"})
+    return locachy_vm.resolve_virtiofs_shares(shares, tag_pattern=r"[A-Za-z0-9_.-]{1,31}", label="--share-dir")
 
 
 def build_qemu_argv(dm_dev, ovmf_code, ovmf_vars, *, display=None, vnc=None, disk_bus="nvme", nic="e1000e",
@@ -2007,18 +1928,6 @@ def _exclusive_partition(path, num):
         yield fd
 
 
-def _chown_tree_nofollow(root_dir, uid, gid):
-    """Recursively chown root_dir and its contents without following symlinks."""
-    root_fd = locachy_sys.open_dir_nofollow(root_dir, err_cls=WinMaintError, search_ancestors=True)
-    try:
-        os.fchown(root_fd, uid, gid)
-    finally:
-        os.close(root_fd)
-    for _dirpath, dirnames, filenames, dirfd in os.fwalk(root_dir, follow_symlinks=False):
-        for name in dirnames + filenames:
-            os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
-
-
 def own_dm_node(uid, gid):
     """The mapped disk's node (DM_DEV's /dev/dm-N) read-write for the VM's uid alone. After
     udev settles, so its rules do not set the permissions back."""
@@ -2034,21 +1943,22 @@ def detach_vm_disk():
     """Unmap DM_DEV and free the loop devices of the virtual GPT (winmaint_lock held). The loops
     are found from their backing files, so a disk a killed VM left behind is freed as well."""
     errors = []
-
-    def attempt(*cmd):
-        res = run_cmd([*cmd], check=False)
-        if res.returncode != 0:
-            errors.append(f"{' '.join(cmd)}: {locachy_sys.command_detail(res)}")
-        return res.stdout if res.returncode == 0 else ""
-
     if vm_attached():
-        attempt("dmsetup", "remove", DM_NAME)
+        res = run_cmd(["dmsetup", "remove", DM_NAME], check=False)
+        if res.returncode != 0:
+            errors.append(f"dmsetup remove {DM_NAME}: {locachy_sys.command_detail(res)}")
     for img in (HEAD_IMG, TAIL_IMG) if not errors else ():
         if img.exists():
-            for line in attempt("losetup", "--associated", str(img)).splitlines():
+            res = run_cmd(["losetup", "--associated", str(img)], check=False)
+            if res.returncode != 0:
+                errors.append(f"losetup --associated {img}: {locachy_sys.command_detail(res)}")
+                continue
+            for line in res.stdout.splitlines():
                 dev = line.split(":", 1)[0].strip()
                 if re.fullmatch(r"/dev/loop[0-9]+", dev):
-                    attempt("losetup", "--detach", dev)
+                    det = run_cmd(["losetup", "--detach", dev], check=False)
+                    if det.returncode != 0:
+                        errors.append(f"losetup --detach {dev}: {locachy_sys.command_detail(det)}")
             if not errors:
                 img.unlink(missing_ok=True)
     if errors:
@@ -2061,7 +1971,7 @@ def cmd_vm(args):
     if args.cmd in ("vm-attach", "vm-detach"):
         attach = args.cmd == "vm-attach"
         denial = f"{args.cmd} must run as root" + (": it maps the Windows partitions" if attach else "")
-        with _with_root_lock(denial, nonblocking=attach):
+        with winmaint_lock(root_denial=denial, nonblocking=attach):
             if attach:
                 if not (m := re.fullmatch(r"([0-9]{1,10}):([0-9]{1,10})", args.owner or "")):
                     raise WinMaintError(f"--owner must be UID:GID, not {args.owner!r}")
@@ -2077,15 +1987,15 @@ def cmd_vm(args):
                 holders = opened if opened is not None else "unknown"
                 raise WinMaintError(f"{DM_DEV} is attached and open ({holders} holders): the Maintenance Windows VM is running" if attach
                                     else f"{DM_DEV} is open ({holders} holders): the VM still runs; stop it first")
+            if attach and attached:
+                print(f"locachy-winmaint: {DM_DEV} was left attached by a stopped VM; detaching it first", file=sys.stderr)
             if not attach:
                 attached = attached or any(path.exists() for path in (HEAD_IMG, TAIL_IMG, ATTACH_RECORD))
+            if not attach or attached:
                 detach_vm_disk()
-                if not attached or not state:
-                    return 0
-            elif attached:
-                print(f"locachy-winmaint: {DM_DEV} was left attached by a stopped VM; detaching it first", file=sys.stderr)
-                detach_vm_disk()
-            disk, _gpt, triplet, devs = _resolved_state(state)
+            if not attach and (not attached or not state):
+                return 0
+            disk, _gpt, triplet, devs = resolve_state_disk(state, with_devices=True)
             if not attach:
                 if removed := esp_boot_files(devs[0], strip_fallback=True)["removed"]:
                     print(f"locachy-winmaint: stripped fallback from {devs[0]}: {', '.join(removed)}")
@@ -2138,7 +2048,12 @@ def cmd_vm(args):
                     if not stat.S_ISDIR(st.st_mode):
                         raise WinMaintError(f"{VM_DIR} is not a directory")
                     if made or (st.st_uid, st.st_gid) != (uid, gid):
-                        _chown_tree_nofollow(vm_dir, uid, gid)
+                        with locachy_sys.owned_fd(locachy_sys.open_dir_nofollow(
+                                vm_dir, err_cls=WinMaintError, search_ancestors=True)) as fd:
+                            os.fchown(fd, uid, gid)
+                        for _dir, dirs, files, fd in os.fwalk(vm_dir, follow_symlinks=False):
+                            for name in dirs + files:
+                                os.chown(name, uid, gid, dir_fd=fd, follow_symlinks=False)
                     if made:
                         os.rename(vm_dir, VM_DIR)
                     locachy_sys.remove_path(RUN_DIR)
@@ -2173,7 +2088,7 @@ def cmd_vm(args):
         if dry_run:
             if not (state := load_state()):
                 raise RuntimeError("Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
-            triplet, devs = _resolved_state(state)[2:]
+            triplet, devs = resolve_state_disk(state, with_devices=True)[2:]
             esp_dev, esp_off = devs[0], 0
         else:
             if is_root():
@@ -2213,9 +2128,7 @@ def cmd_vm(args):
         if installed is not True:
             iso, virtio_arg = iso or winiso_path("windows"), virtio_arg or winiso_path("virtio-win")
         iso, virtio_iso = (regular_file(iso, "ISO") if iso else None), (regular_file(virtio_arg, "virtio-win ISO") if virtio_arg else None)
-        shares = [parse_share_dir(raw, idx) for idx, raw in enumerate(args.share_dir or [])]
-        if len({s["tag"] for s in shares}) != len(shares):
-            raise RuntimeError("duplicate --share-dir tag")
+        shares = parse_share_dirs(args.share_dir or [])
         gpu = args.gpu or "std"
         if gpu == "virtio-vga" and "virtio-vga" not in locachy_vm.qemu_device_names():
             raise RuntimeError("--gpu virtio-vga needs virtio-vga in this QEMU (qemu-hw-display-virtio-vga)")
@@ -2245,7 +2158,7 @@ def cmd_vm(args):
         if dry_run:
             _head, _tail, layout = build_virtual_gpt_blobs(state["disk_guid"], triplet)
             vfs_argv = [locachy_vm.virtiofsd_argv(s["host"], sock, binary=vfs_bin, sandbox="namespace")
-                        for s, (_, sock) in zip(shares, endpoints)]
+                        for s, (_tag, sock) in zip(shares, endpoints)]
             locachy_sys.print_json({"dm_table": dm_linear_table("/dev/loopX", *devs, "/dev/loopY", layout).splitlines(),
                                     "qemu_argv": argv, "virtiofsd": vfs_argv,
                                     "swtpm": locachy_vm.swtpm_argv(SWTPM_STATE_DIR, tpm, binary="swtpm") if tpm else None,
@@ -2256,7 +2169,7 @@ def cmd_vm(args):
         if seed:
             build_seed_image(seed, virtio_iso=virtio_iso, virtio_os=args.virtio_os)
         return locachy_vm.run_vm_session(
-            argv, shares=shares, share_sockets=[sock for _, sock in endpoints], run_fd=rfd,
+            argv, shares=shares, share_sockets=[sock for _tag, sock in endpoints], run_fd=rfd,
             virtiofs_binary=vfs_bin, sandbox="namespace", tpm=(SWTPM_STATE_DIR, tpm) if tpm else None,
             tpm_binary="swtpm", tpm_require_socket_mode=False, passt=passt,
             signals=(signal.SIGTERM,), abort_on_signal=True, cleanup_paths=(qmp_sock, RUN_DIR / "seed.img", RUN_DIR / "passt.sock"),
@@ -2301,7 +2214,7 @@ def cmd_status(args):
             (c["path"] for c in info["candidate_disks"] if c.get("has_maintenance_windows")), None)
     else:
         try:
-            disk, gpt, triplet, devs = _resolved_state(state, allow_lsblk=True)
+            disk, gpt, triplet, devs = resolve_state_disk(state, allow_lsblk_fallback=True, with_devices=True)
             # gpt_verified: on-disk GPT header and entry CRCs checked by parse_gpt_disk().
             info.update(gpt_verified=gpt.get("source") == "raw_gpt", lsblk_matched=gpt.get("source") == "lsblk",
                         resolved_disk=disk, win_c_gib=round((triplet["c"]["sectors"] * SECTOR_SIZE) / (1024 ** 3), 2))
@@ -2348,7 +2261,7 @@ def cmd_disk_lifecycle(args):
             raise RuntimeError(f"--size-gib must be between {MIN_WIN_C_GIB} and {MAX_WIN_C_GIB}")
     is_image = create and bool(args.image)
     denial = f"locachy-winmaint {args.cmd} must run as root"
-    with (contextlib.nullcontext() if is_image else _with_root_lock(denial, nonblocking=not finalize)):
+    with (contextlib.nullcontext() if is_image else winmaint_lock(root_denial=denial, nonblocking=not finalize)):
         if create:
             root_arg = Path(args.root or "/")
             live, state_path = os.path.realpath(root_arg) == "/", state_path_for_root(root_arg)
@@ -2362,13 +2275,13 @@ def cmd_disk_lifecycle(args):
                 run_cmd(["resize2fs", root["root_fs_dev"]])
                 GROW_PENDING_FILE.unlink(missing_ok=True)
                 print(f"locachy-winmaint: expanded root filesystem on {root['root_fs_dev']} after reclaim")
-            has_shrink_work = SHRINK_STATUS_RUN.is_file() or FINALIZE_PENDING_FILE.is_file()
-            status_file = SHRINK_STATUS_RUN if SHRINK_STATUS_RUN.is_file() else SHRINK_STATUS_VAR
-            if not has_shrink_work and (grew or not status_file.is_file()):
+            reported = SHRINK_STATUS_RUN.is_file()
+            pending = FINALIZE_PENDING_FILE.is_file()
+            if not (reported or pending) and (grew or not SHRINK_STATUS_VAR.is_file()):
                 return 0
-            kv = locachy_config.read_kv_file(status_file)
+            kv = locachy_config.read_kv_file(SHRINK_STATUS_RUN if reported else SHRINK_STATUS_VAR)
             has_triplet = (kv.get("status") in ("ok", "partx_pending") or kv.get("triplet_created") == "1"
-                           or (FINALIZE_PENDING_FILE.is_file() and not kv))
+                           or (pending and not kv))
             ok = clear_pending = False
             try:
                 if has_triplet:
@@ -2384,7 +2297,7 @@ def cmd_disk_lifecycle(args):
                     ok = clear_pending = True
                 else:
                     clear_pending = True
-                    if FINALIZE_PENDING_FILE.is_file():
+                    if pending:
                         with contextlib.suppress(OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
                             disk = kv.get("disk") or detect_root_layout()["disk"]
                             clear_pending = not find_winmaint_triplet(parse_gpt_disk(disk))
@@ -2407,7 +2320,7 @@ def cmd_disk_lifecycle(args):
             if not (state := load_state()):
                 raise RuntimeError("Maintenance Windows is not configured")
             refuse_while_attached("reclaim")
-            disk = _find_recorded_disk(state)[0]
+            disk = resolve_state_disk(state, verify=False)[0]
             res = reclaim_tail_triplet(disk, state, root_info=detect_root_layout())
             if pending := res["grow_pending"]:
                 locachy_config.write_dropin(GROW_PENDING_FILE, "pending\n", mode=0o600)
@@ -2463,8 +2376,7 @@ def cmd_disk_lifecycle(args):
         if existing and not live:
             raise RuntimeError(f"{target_disk}: Maintenance Windows partitions already exist")
         need_sectors = (WIN_ESP_MIB + WIN_MSR_MIB + size_gib * 1024) * 2048
-        avail_sectors = locachy_storage.partition_tail(
-            gpt["first_lba"], gpt["last_lba"], (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)[0]
+        avail_sectors = _free_tail_sectors(gpt)
         if existing or avail_sectors >= need_sectors:
             markers = (SHRINK_PLAN_FILE, SHRINK_STATUS_RUN, FINALIZE_PENDING_FILE)
             had_shrink = existing and any(path.is_file() for path in markers)
@@ -2513,7 +2425,8 @@ def _clear_windows_first(state, state_file=None, *, explicit=False):
 def cmd_boot_guard(args):
     """Sanitize the ESP, maintain BootOrder, inject Windows return shortcut, or transition boot."""
     cmd = args.cmd
-    sanitize, inject, transition = cmd == "sanitize-esp", cmd == "inject-return", cmd in ("boot-once", "boot-default")
+    action = args.mode if cmd == "boot-default" else {"boot-once": "once", "inject-return": "inject"}.get(cmd)
+    sanitize, guard, inject = cmd == "sanitize-esp", cmd == "boot-guard", action == "inject"
     if sanitize and args.image:
         image = Path(regular_file(args.image, "--image")).resolve()
         with winmaint_lock(image.with_name(image.name + ".winmaint.lock")), image.open("r+b") as disk:
@@ -2528,46 +2441,36 @@ def cmd_boot_guard(args):
                                   offset_bytes=triplet["esp"]["start_lba"] * SECTOR_SIZE, strip_fallback=True)
         locachy_sys.print_json(info)
         return 0
-    denial = None if transition and args.allow_unprivileged_test else (
-        f"locachy-winmaint {cmd} must run as root" + (" on block devices" if sanitize else ""))
-    guard, errors = cmd == "boot-guard", []
-    with _with_root_lock(denial, nonblocking=cmd != "heal-boot",
-                         detached=cmd if sanitize or inject or transition else None):
+    denial = f"locachy-winmaint {cmd} must run as root" + (" on block devices" if sanitize else "")
+    if action in ("once", *BOOT_DEFAULTS) and args.allow_unprivileged_test:
+        denial = None
+    errors = []
+    with winmaint_lock(root_denial=denial, nonblocking=cmd != "heal-boot", detached=cmd if sanitize or action else None):
         if sanitize:
             if args.part and (args.part.startswith("-") or "@@" in args.part):
                 raise WinMaintError(f"refusing unsafe --part path: {args.part!r}")
             if not (part := args.part):
                 if not (state := load_state()):
                     return 0
-                part = _resolved_state(state)[-1][0]
+                part = resolve_state_disk(state, with_devices=True)[-1][0]
             if removed := esp_boot_files(part, strip_fallback=True)["removed"]:
                 print(f"locachy-winmaint: removed {', '.join(removed)} from {part}")
             return 0
-        if inject:
-            if not (state := load_state(args.state_file)):
-                raise RuntimeError("Maintenance Windows is not configured")
-            disk, _gpt, triplet, devs = _resolved_state(state)
-            written = inject_windows_return(disk, triplet, devs)
-            print("locachy-winmaint: wrote Windows return scripts and shortcuts onto LOCACHY_WIN_C ("
-                  + ", ".join(written["shortcuts"]) + ")")
-            return 0
-        if transition:
-            action = "once" if cmd == "boot-once" else args.mode
+        if action:
             if not (state := load_state(args.state_file)):
                 raise RuntimeError("Maintenance Windows is not configured")
             if action == "once" and state.get("boot_default") == "windows":
                 print("locachy-winmaint: Windows already starts first (boot-default windows); nothing to arm")
             else:
-                disk, _gpt, triplet, devs = _resolved_state(state)
-                esp_dev = devs[0]
-                esp, efi = triplet["esp"], str(efi_helper_path())
+                disk, _gpt, triplet, devs = resolve_state_disk(state, with_devices=True)
+                esp_dev, esp = devs[0], triplet["esp"]
                 if action == "locachy":
-                    run_cmd([efi, "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp["part_guid"]])
+                    run_cmd([str(efi_helper_path()), "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp["part_guid"]])
                     _clear_windows_first(state, args.state_file, explicit=True)
-                else:
-                    if not args.skip_esp_check:
-                        if not esp_boot_files(esp_dev, strip_fallback=True)["bootmgfw_present"]:
-                            raise RuntimeError(f"{esp_dev}: {WIN_EFI_LOADER} not found; install Windows in VM first")
+                elif not inject:
+                    efi = str(efi_helper_path())
+                    if not args.skip_esp_check and not esp_boot_files(esp_dev, strip_fallback=True)["bootmgfw_present"]:
+                        raise RuntimeError(f"{esp_dev}: {WIN_EFI_LOADER} not found; install Windows in VM first")
                     once = action == "once"
                     run_cmd([efi, "--bootnext-entry" if once else "--windows-first", "--disk", disk, "--part", str(esp["partn"]),
                              "--partuuid", esp["part_guid"], *(["--label", WIN_EFI_LABEL] if once else []),
@@ -2579,17 +2482,20 @@ def cmd_boot_guard(args):
                         save_state(state, args.state_file)
                         print("locachy-winmaint: Windows starts first until switched back (boot-default locachy here, "
                               "or Return to LOCachy on the Windows desktop); LOCachy stays second in BootOrder")
-                    if not args.skip_esp_check:
-                        try:
-                            written = inject_windows_return(disk, triplet, devs)
-                            print("locachy-winmaint: updated Windows return scripts and shortcuts on LOCACHY_WIN_C ("
-                                  + ", ".join(written["shortcuts"]) + ")")
-                        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                            print("locachy-winmaint: warning: could not write Return to LOCachy shortcut onto "
-                                  f"LOCACHY_WIN_C ({exc}); shut Windows down cleanly and run "
-                                  "sudo locachy-winmaint inject-return, or pick LOCachy in the firmware boot menu",
-                                  file=sys.stderr)
-            if args.reboot:
+                if inject or (action != "locachy" and not args.skip_esp_check):
+                    try:
+                        written = inject_windows_return(disk, triplet, devs)
+                        verb, where = ("wrote", "onto") if inject else ("updated", "on")
+                        print(f"locachy-winmaint: {verb} Windows return scripts and shortcuts {where} LOCACHY_WIN_C ("
+                              + ", ".join(written["shortcuts"]) + ")")
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                        if inject:
+                            raise
+                        print("locachy-winmaint: warning: could not write Return to LOCachy shortcut onto "
+                              f"LOCACHY_WIN_C ({exc}); shut Windows down cleanly and run "
+                              "sudo locachy-winmaint inject-return, or pick LOCachy in the firmware boot menu",
+                              file=sys.stderr)
+            if not inject and args.reboot:
                 # Process 1 holds the reboot until the active system job finishes.
                 reboot = Path("/usr/local/bin/reboot")
                 if reboot.is_file():
@@ -2601,7 +2507,7 @@ def cmd_boot_guard(args):
         if guard:
             if not state:
                 return 0
-            triplet, (esp_dev, *_devs) = _resolved_state(state)[2:]
+            triplet, (esp_dev, *_devs) = resolve_state_disk(state, with_devices=True)[2:]
             guid = triplet["esp"]["part_guid"]
             try:
                 refuse_while_attached("boot-guard sanitize")

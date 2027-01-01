@@ -78,10 +78,17 @@ def recipe_dependencies(path):
     return names
 
 
-def module_definitions(source, arch=None):
-    """modules.json's modules that arch (this machine's by default) has: all but those whose "arch" leaves it out."""
+def module_definitions(source, arch=None, *, missing_ok=False):
+    """Read modules.json for arch (this machine by default); only an absent file may be optional."""
     arch = arch or os.uname().machine
-    modules = locachy_config.read_json(Path(source, "link/modules.json"), locachy_config.RAISE_IF_MISSING)
+    path = Path(source, "link/modules.json")
+    try:
+        modules = locachy_config.read_json(path, {} if missing_ok else locachy_config.RAISE_IF_MISSING)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+    if not isinstance(modules, dict) or any(not isinstance(entry, dict) or (
+            "arch" in entry and not isinstance(entry["arch"], list)) for entry in modules.values()):
+        raise ValueError(f"{path}: invalid module definitions or architecture list")
     return {name: entry for name, entry in modules.items() if arch in entry.get("arch", (arch,))}
 
 
@@ -110,14 +117,8 @@ def module_selection(modules, roots, ime) -> tuple[list[str], dict[str, str]]:
 def machine_module_packages(modules, leaves, rc):
     """Per-module hardware driver packages from a machine profile (or rc.conf):
     module_packages_<module>="PKG..." for every declared module in leaves."""
-    found = []
-    for name, entry in modules.items():
-        if (entry.get("packages") or [None])[0] not in leaves:
-            continue
-        for pkg in str(rc.get(f"module_packages_{name}", "") or "").split():
-            if NAME_RE.fullmatch(pkg) and pkg not in found:
-                found.append(pkg)
-    return found
+    return list(dict.fromkeys(pkg for name, entry in modules.items() if (entry.get("packages") or [None])[0] in leaves
+                              for pkg in str(rc.get(f"module_packages_{name}", "") or "").split() if NAME_RE.fullmatch(pkg)))
 
 
 def build_fingerprint(path, local_names=(), db_path="/var/lib/pacman/local"):
@@ -641,11 +642,8 @@ def _intact_candidate(path):
     """Return lock dict when candidate record, identity, and protected trees are intact."""
     policy = locachy_config.RecordPolicy(MAX_FILE_BYTES, frozenset({os.geteuid()}), 0o022)
     try:
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
+        with lsys.owned_fd(os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)) as fd:
             lock = locachy_config.read_json_record(path.name, dir_fd=fd, policy=policy)
-        finally:
-            os.close(fd)
     except (OSError, ValueError) as e:
         raise UpstreamError(_("candidate lock is unreadable: {error}").format(error=e)) from e
     if not isinstance(lock, dict) or lock.get("schema") != SCHEMA:

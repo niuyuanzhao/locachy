@@ -449,21 +449,20 @@ static void begin_exit(void)
 static void help_cb(void *arg)
 {
     (void)arg;
-    if (ui_help(rescue_app.help.title, rescue_app.help.lines) == ACT_QUIT) begin_exit();
+    if (ui_app_help(&rescue_app) == ACT_QUIT) begin_exit();
 }
+static int rescue_on_tick(struct ui_app *app, void *arg);
+
 static int modal_wait_cb(void *arg)
 {
     (void)arg;
-    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
-    pump_child();
-    if (done || exiting) return K_CLOSE;
-    int timeout = 500;
-    size_t nf = child.pid ? base_child_pollfds(&helper, child_fds, &timeout) : 0;
-    if (child.pid && helper.phase == BC_DONE) timeout = 20;
-    int key = nf ? key_poll_many(child_fds, nf, timeout) : key_poll_timeout(-1, timeout);
-    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
-    pump_child();
-    return key;
+    int signalled = interrupted != 0;
+    rescue_on_tick(&rescue_app, NULL);
+    if (done || exiting || signalled) return K_CLOSE;
+    int key = key_poll_many(child_fds, rescue_app.nextra_fds, rescue_app.timeout_ms);
+    signalled = interrupted != 0;
+    rescue_on_tick(&rescue_app, NULL);
+    return done || exiting || signalled ? K_CLOSE : key;
 }
 static int secret_validate(const char *buf, void *arg)
 {
@@ -618,15 +617,6 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
     }
 }
 
-static void closed_header(struct ui_rect area, void *arg)
-{
-    (void)arg;
-    ui_put_fit(area.col + 2, area.row, _("Rescue session closed"), area.cols - 2, 0, ACCENT_TEXT, BG);
-    if (area.rows > 2)
-        ui_put_fit(area.col + 2, area.row + 2, _("The debug link is stopped and target filesystems are unmounted."),
-                   area.cols - 2, 0, FG, BG);
-}
-
 static void closed_row(int i, struct ui_rect area, int selected, int focused, void *arg)
 {
     (void)focused; (void)arg;
@@ -634,19 +624,24 @@ static void closed_row(int i, struct ui_rect area, int selected, int focused, vo
     ui_put_fit(area.col + 2, area.row, _(items[i]), area.cols - 2, 1, selected ? ACCENT_TEXT : FG, selected ? BAR : BG);
 }
 
-static void sync_app(struct ui_app *app, void *arg)
+static int rescue_on_tick(struct ui_app *app, void *arg)
 {
     (void)arg;
+    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); }
+    pump_child();
     app->timeout_ms = 500;
-    app->extra_fds = child_fds;
     app->nextra_fds = child.pid ? base_child_pollfds(&helper, child_fds, &app->timeout_ms) : 0;
     if (child.pid && helper.phase == BC_DONE) app->timeout_ms = 20;
+    if (done) return UI_APP_EXIT;
     app->pane_visible = !session_closed && !handed_screen;
     app->pane_textsel = app->pane_visible && !exiting;
     app->draw_body = session_closed ? NULL : draw_body_cb;
+    static struct ui_app_header_line closed_hdr[3];
+    closed_hdr[0] = (struct ui_app_header_line){ .text = _("Rescue session closed"), .fg = ACCENT_TEXT, .bg = BG, .left = 2 };
+    closed_hdr[2] = (struct ui_app_header_line){ .text = _("The debug link is stopped and target filesystems are unmounted."), .fg = FG, .bg = BG, .left = 2 };
+    app->header_lines = session_closed ? closed_hdr : NULL;
     app->header_rows = session_closed ? 3 : 0;
-    app->list_count = session_closed ? 3 : NACTIONS;
-    if (session_closed && child.pid) app->list_sel = closed_selected;
+    ui_app_set_list(app, session_closed ? 3 : NACTIONS, session_closed && child.pid ? closed_selected : app->list_sel, app->list_top);
     output_pane.nlines = (int)(output_log.count + !!output_log.used);
     output_pane.bg = PANE; output_pane.fg = FG;
     snprintf(output_hdr, sizeof output_hdr, _("Output (%d lines)%s"), output_pane.nlines, child.pid ? _(" (running)") : "");
@@ -658,13 +653,6 @@ static void sync_app(struct ui_app *app, void *arg)
     app->nbuttons = sizeof closed / sizeof *closed;
     app->footer = session_closed ? _("Up/Down: choose   Enter: open") :
                   _("Tab: pane  PgUp/PgDn: output  Ctrl+C: copy  Ctrl+Q: exit");
-}
-static int rescue_on_tick(struct ui_app *app, void *arg)
-{
-    (void)arg;
-    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); }
-    pump_child();
-    if (done) return UI_APP_EXIT;
     if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
     return UI_APP_REDRAW;
 }
@@ -730,21 +718,19 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
                     }
                 }
                 int current = base_text_index(keymap_names, sizeof *keymap_names, nkeymap_names, keyboard);
-                const char *items[KEYMAPS_MAX];
-                for (int i = 0; i < nkeymap_names; i++) items[i] = keymap_names[i];
                 struct keymap_pick_ctx ctx = { 0 };
                 struct ui_edit query;
                 ui_edit_init(&query, NULL, ctx.typed, sizeof ctx.typed, NULL);
                 int chosen = ui_pick_strings(&(struct ui_pick){
-                    .bar_title = _("Rescue"),
+                    .bar_title = _("Rescue"), .string_stride = sizeof *keymap_names,
                     .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
                     .query = &query, .filterable = 1, .show_back = 1, .current = &current,
                     .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
-                }, _("Keyboard layout"), items, nkeymap_names, current < 0 ? 0 : current);
+                }, _("Keyboard layout"), (const char *const *)keymap_names, nkeymap_names, current < 0 ? 0 : current);
                 if (chosen == UI_FORM_QUIT) begin_exit();
                 else {
-                    int exact = chosen >= 0 ? base_text_index(items, 0, nkeymap_names, ctx.typed) : -1;
-                    const char *pick = ctx.quick ? ctx.quick : exact >= 0 ? items[exact] : chosen >= 0 ? items[chosen] : NULL;
+                    int exact = chosen >= 0 ? base_text_index(keymap_names, sizeof *keymap_names, nkeymap_names, ctx.typed) : -1;
+                    const char *pick = ctx.quick ? ctx.quick : exact >= 0 ? keymap_names[exact] : chosen >= 0 ? keymap_names[chosen] : NULL;
                     if (!pick) tell(0, "%s", _("Cancelled; nothing was requested."));
                     else if (!pick[0] || strspn(pick, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(pick))
                         tell(1, "%s", _("Enter a standard console or XKB layout name."));
@@ -819,7 +805,10 @@ static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, 
         return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
     int act = key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META | KEYS_CTRL));
-    if (ev == UI_APP_EV_BUTTON && key == RESCUE_BTN_HELP) { help_cb(NULL); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
+    if (ev == UI_APP_EV_BUTTON && key == RESCUE_BTN_HELP) {
+        if (ui_app_help(&rescue_app) == ACT_QUIT) begin_exit();
+        return done ? UI_APP_EXIT : UI_APP_REDRAW;
+    }
     if (act == ACT_COPY || (plain && (key == 'a' || key == 'f'))) {
         if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0])
             textsel_copy_to_notice(0, ssh, &rescue_notice);
@@ -859,11 +848,11 @@ int main(void)
     output_pane.line = ui_app_log_pane_line; output_pane.arg = &output_log;
     rescue_app = (struct ui_app){
         .bar_title = _("Rescue"), .single_click_activate = 1, .translate_buttons = 1,
-        .draw_body = draw_body_cb, .draw_row = closed_row, .draw_header = closed_header, .wheel_moves_sel = 1,
-        .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
+        .draw_body = draw_body_cb, .draw_row = closed_row, .wheel_moves_sel = 1,
+        .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38, .extra_fds = child_fds,
         .focus = UI_FOCUS_LIST, .notice_buf = &rescue_notice, .help = { _("Rescue keys"), rescue_keys },
         .on_tick = rescue_on_tick, .on_event = rescue_on_event, .on_quit = rescue_on_quit,
-        .on_sync = sync_app, .pane_select_hit = HIT_STATUS,
+        .pane_select_hit = HIT_STATUS,
         .pane_no_selection = N_("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."),
     };
     ui_app_run(&rescue_app);

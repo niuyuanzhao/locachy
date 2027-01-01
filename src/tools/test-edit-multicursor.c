@@ -96,6 +96,10 @@ static void mc_edit_test(void)
         .text = paste_data, .len = file_normalize_lf(paste_data, strlen(paste_data), 1, NULL) });
     CHECK(text_is(d, "aPc\naQc\n"));
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
+    mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = 0, .text = "P\n", .len = 2 });
+    CHECK(text_is(d, "aPc\nac\n")); /* trailing empty row still replaces its selection */
+    mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
+    mc_check_caret(t, 2, 1); mc_check_caret(t, 6, 5);
     mc_key('x', KEYS_CTRL); CHECK(text_is(d, "ac\nac\n"));
     CHECK(strcmp(clip[0], "b\nb") == 0);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abc\nabc\n"));
@@ -172,7 +176,7 @@ static void mc_block_test(void)
     keys("Q"); CHECK(text_is(d, "aQd\nAQD\nxQ\n"));
     CHECK(d->done == 1);
     mc_key('z', KEYS_CTRL); CHECK(text_is(d, "abcd\nABCD\nx\n"));
-    CHECK(mc_block(t) && mc_count(t) == 3 && t->mc->rectangle);
+    CHECK(mc_block(t) && mc_count(t) == 3 && t->mc->selection == MC_RECTANGLE);
     char paste_rows[] = "11\n22\n33";
     mc_apply(t, &(struct mc_request){ .operation = MC_PASTE, .s = 0,
         .text = paste_rows, .len = file_normalize_lf(paste_rows, strlen(paste_rows), 1, NULL) });

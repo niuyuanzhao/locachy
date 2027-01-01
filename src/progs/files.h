@@ -3,17 +3,9 @@
 #ifndef LOCACHY_FILES_H
 #define LOCACHY_FILES_H
 
-/* Show the file manager until the user leaves it. */
-void files_view(void);
-
-/* files is a program of its own (files-main), not home's file manager:
- * Esc at the top does nothing, the home key is process 1's, and only Ctrl+Q
- * (or the window's close) leaves. Before files_view or files_view_at. */
-void files_standalone(void);
-
-/* The same at folder (or at a file, selected in its folder): only inside
- * the user's home, a folder's newest file selected. */
-void files_view_at(const char *folder);
+/* Show the browser at target (inside the user's home), or the current folder
+ * when NULL. Standalone sessions leave only on Quit, not Esc or Home. */
+void files_view(const char *target, int standalone);
 
 /* Has a program asked home to open a file (OPEN_REQUEST)? Not for one of
  * home's programs to run. */

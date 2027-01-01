@@ -207,13 +207,16 @@ assert st0["installed"] is False and st0["configured_targets"] == "off"
 assert len(st0["nvidia_gpus"]) == 1 and st0["nvidia_gpus"][0]["device"] == "0x2460"
 run_unlock("set", "all", expect_ok=False)  # not installed yet
 
-# Install, with the candidate step doubled in-process (prepare_recipe: no network).
+# Install, with the upstream candidate synchronization doubled (no network).
 with mock.patch.dict(os.environ, uenv, clear=False), \
-     mock.patch.object(unlock, "prepare_recipe", lambda repo, branch: {
+     mock.patch.object(unlock.locachy_upstream, "sync_git_candidate", return_value=(None, None, {
          "pinned_ref": "", "source_authority": "https://github.com/Zagitta/gpu-unlock.git",
-         "branch": "main", "packaging_commit": COMMIT}), \
+         "branch": "main", "packaging_commit": COMMIT})) as sync, \
      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
     assert unlock.main(["install", "--target", "all"]) == 0
+    sync.assert_called_once_with("gpu-unlock", root / "usr/local/src/locachy/pkgbuilds/gpu-unlock",
+                                 root / "var/lib/locachy/local-packages", net=lsys.in_net,
+                                 activate=True, repo_url="", branch="")
 assert "pins no commit or tag" in err.getvalue()
 calls = call_log.read_text()
 assert "locachy-pkg kernel headers on" in calls

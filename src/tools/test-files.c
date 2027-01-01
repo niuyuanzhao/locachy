@@ -440,9 +440,9 @@ int key_get(void) { return key_poll_timeout(-1, -1); }
 
 /* While a copy runs: how often it looked at the keys, whether its hidden
  * temporary was there, and whether anything was ever under watch_final. */
-static int copy_polls, saw_temp, saw_final, kept_closes;
+static int copy_polls, saw_temp, saw_final, kept_closes, close_unanswered;
 static char watch_final[PATH_MAX];
-void key_close_kept(void) { kept_closes++; }
+void key_close_kept(void) { kept_closes += close_unanswered; close_unanswered = 0; } /* as the window's: only a close that was read */
 
 int key_poll_timeout(int fd, int timeout)
 {
@@ -450,6 +450,7 @@ int key_poll_timeout(int fd, int timeout)
     (void)timeout;
     mods = 0;
     int key = script[step];
+    if (key == K_CLOSE) close_unanswered = 1;
     if (key == END) {
         assert(++extra < 50); /* Ctrl+Q does not get out: stuck */
         mods = KEYS_CTRL;
@@ -1004,24 +1005,17 @@ static void put(const char *rel, time_t mtime)
 }
 
 /* files_view with these keys; all of them must be used. */
-static void run(const char *what, const int *keys)
+static void run_mode(const char *what, const char *target, int own_window, const int *keys)
 {
     printf("== %s\n", what);
     script = keys;
     step = extra = 0;
-    files_view();
+    files_view(target, own_window);
     assert(script[step] == END);
 }
 
-/* As run, at folder (files_view_at, files-main's argument). */
-static void run_at(const char *what, const char *folder, const int *keys)
-{
-    printf("== %s\n", what);
-    script = keys;
-    step = extra = 0;
-    files_view_at(folder);
-    assert(script[step] == END);
-}
+static void run(const char *what, const int *keys) { run_mode(what, NULL, 0, keys); }
+static void run_at(const char *what, const char *target, const int *keys) { run_mode(what, target, 1, keys); }
 
 /* files_pick of a file of type from dir, keep selected, with these keys. */
 static int pick(const char *what, const char *type, const char *dir, const char *keep, const int *keys,
@@ -1209,12 +1203,11 @@ int main(int argc, char **argv)
     assert(extra == 0 && files_close_asked() && marked(P) == 1);
     for (int i = 0; i < P->nlist; i++) P->list[i].marked = 0;
     mark_touch(P, 0);
-    standalone = 1;
-    run("files on its own: Esc and q at the top and the home key change nothing; Ctrl+Q leaves",
-        (const int[]){ 27, 'q', K_ACT_HOME, KEY('q' & 0x1F, KEYS_CTRL), END });
+    run_mode("files on its own: Esc and q at the top and the home key change nothing; Ctrl+Q leaves",
+             NULL, 1, (const int[]){ 27, 'q', K_ACT_HOME, KEY('q' & 0x1F, KEYS_CTRL), END });
     assert(extra == 0 && files_close_asked() && here("Downloads"));
     assert(strstr(drawn_row(29, 0), "[Ctrl+Q: quit]"));
-    standalone = 0;
+    assert(!standalone);
 
     /* Choosing (settings' wallpaper): only a file of the type; nothing changes. */
     char chosen[PATH_MAX] = "";

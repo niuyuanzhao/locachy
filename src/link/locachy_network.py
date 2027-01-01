@@ -59,10 +59,9 @@ import locachy_config  # noqa: E402 (after the bytecode switch: nothing cached i
 import locachy_sys  # noqa: E402 (netns_argv: the one way into a network namespace)
 
 HERE = Path(__file__).resolve().parent
-LIB_DIR = Path("/usr/local/lib/locachy")
 RC = Path(os.environ.get("LOCACHY_NETWORK_RC", locachy_config.RC_CONF))
 STATE = Path(os.environ.get("LOCACHY_NETWORK_STATE", "/var/lib/locachy/network"))
-NS = os.environ.get("LOCACHY_NETWORK_NETNS", "locachy-net")
+NS = os.environ.get("LOCACHY_NETWORK_NETNS", locachy_sys.DEFAULT_NETNS)
 TOR_ENFORCE = os.environ.get("LOCACHY_TOR_ENFORCE", str(HERE / "tor-enforce"))
 CLASH_CLIENT = os.environ.get("LOCACHY_CLASH_CLIENT", str(HERE / "clash-client"))
 TOR_RUN = Path(os.environ.get("LOCACHY_TOR_RUN", "/run/locachy/tor"))
@@ -77,12 +76,10 @@ _ = gettext.gettext
 
 
 def shared(name):
-    """A network-layer number of locachy_rc.sh (LOCACHY_*), the one place the
-    shell scripts and this helper take them from: mihomo's table, rules and
-    interface, Tor's ports."""
+    """A network constant from locachy_rc.sh, shared by shell and Python."""
     global _SHARED
     if _SHARED is None:
-        src = next((d / "locachy_rc.sh" for d in (HERE, LIB_DIR) if (d / "locachy_rc.sh").is_file()), None)
+        src = next((d / "locachy_rc.sh" for d in (HERE, locachy_sys.LIB_DIR) if (d / "locachy_rc.sh").is_file()), None)
         if src is None:
             raise RuntimeError("locachy_rc.sh is not installed")
         _SHARED = locachy_config.read_rc(src)
@@ -302,6 +299,9 @@ def is_lan_interface(entry: InterfaceAddress) -> bool:
             and not entry.master and bool(entry.driver) and entry.driver != "thunderbolt-net")
 
 
+IFNAME_RE = re.compile(r"[A-Za-z0-9._:+-]{1,15}")
+
+
 def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
                         sys_net=None) -> tuple[InterfaceAddress, ...]:
     """Discover addresses without policy filtering or wildcard fallback.
@@ -322,7 +322,7 @@ def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
         if not isinstance(link, dict):
             raise ValueError(_("invalid ip link record"))
         name = link.get("ifname", "")
-        if not re.fullmatch(r"[A-Za-z0-9._:+-]{1,15}", name) or name in (".", ".."):
+        if not IFNAME_RE.fullmatch(name) or name in (".", ".."):
             continue
         if prefix and not name.startswith(prefix):
             continue
@@ -586,17 +586,15 @@ def transition(target, commit, *, state, save):
             state.update(applied=None, applied_boot="", phase="queued")
         save()
         return state
-    except Failed as error:
-        state.update(phase="failed", error=str(error))
+    except (Failed, OSError, ValueError, subprocess.SubprocessError) as error:
+        refused = isinstance(error, Failed)
+        detail = str(error) if refused else (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
+        state.update(phase="failed", error=detail if refused else f"{step}: {detail}")
         save()
-        raise
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        err = (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
-        state.update(phase="failed", error=f"{step}: {err}")
-        save()
-        if not state["guard"] and Path("/run/netns", NS).exists():
-            raise Unprotected(state["error"]) from error
-        raise Failed(state["error"]) from error
+        if refused:
+            raise
+        failure = Unprotected if not state["guard"] and Path("/run/netns", NS).exists() else Failed
+        raise failure(state["error"]) from error
 
 
 def daemon(args, state, save):

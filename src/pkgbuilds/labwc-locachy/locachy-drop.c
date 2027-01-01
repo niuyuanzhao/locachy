@@ -39,13 +39,17 @@
 
 enum client_kind { KIND_UNKNOWN, KIND_HOST, KIND_CONTAINER, KIND_XWAYLAND };
 
-static struct {
-    bool active, touch;
+struct drop_input {
     struct wlr_seat *seat;
+    uint32_t time_msec;
+    enum { DROP_PRESS, DROP_RELEASE, DROP_TOUCH_UP } kind;
+    union { uint32_t button; int32_t touch_id; };
+};
+
+static struct drop_wait {
+    struct drop_input input; /* input.seat is set only while a release is held */
     struct wlr_drag *drag;
     struct wl_client *target;
-    uint32_t time_msec, button;
-    int32_t touch_id;
     int fd;
     struct wl_event_source *answer, *timer;
     struct wl_listener drag_destroy, target_destroy;
@@ -64,44 +68,21 @@ static enum client_kind client_kind(struct wl_client *client, char name[64])
         ? KIND_UNKNOWN : KIND_HOST;
 }
 
-static bool offers_portal_files(struct wlr_data_source *source)
-{
-    char **type;
-    wl_array_for_each(type, &source->mime_types) {
-        if (strcmp(*type, PORTAL_FILES) == 0) return true;
-    }
-    return false;
-}
-
-static void forward(void)
-{
-    if (held.touch) {
-        wlr_seat_touch_notify_up(held.seat, held.time_msec, held.touch_id);
-    } else {
-        wlr_seat_pointer_notify_button(held.seat, held.time_msec, held.button,
-            WL_POINTER_BUTTON_STATE_RELEASED);
-        wlr_seat_pointer_notify_frame(held.seat);
-    }
-}
-
 static void release_wait(void)
 {
     if (held.answer) wl_event_source_remove(held.answer);
     if (held.timer) wl_event_source_remove(held.timer);
-    held.answer = held.timer = NULL;
     if (held.fd >= 0) close(held.fd);
-    held.fd = -1;
     if (held.target) wl_list_remove(&held.target_destroy.link);
     if (held.drag) wl_list_remove(&held.drag_destroy.link);
-    held.target = NULL;
-    held.drag = NULL;
+    held = (struct drop_wait){ .fd = -1 };
 }
 
 /* The drop goes ahead only if granted and still aimed at the granted client. */
 static void settle(bool granted)
 {
-    if (!held.active) return;
-    held.active = false;
+    struct drop_input input = held.input;
+    if (!input.seat) return;
     struct wlr_drag *drag = held.drag;
     bool same = drag && held.target && drag->focus_client && drag->focus_client->client == held.target;
     release_wait();
@@ -109,7 +90,13 @@ static void settle(bool granted)
         if (granted) wlr_log(WLR_INFO, "LOCachy drop gate: the drop target changed; drag cancelled");
         wlr_data_source_destroy(drag->source);
     }
-    forward();
+    if (input.kind == DROP_TOUCH_UP) {
+        wlr_seat_touch_notify_up(input.seat, input.time_msec, input.touch_id);
+    } else {
+        wlr_seat_pointer_notify_button(input.seat, input.time_msec, input.button,
+            WL_POINTER_BUTTON_STATE_RELEASED);
+        wlr_seat_pointer_notify_frame(input.seat);
+    }
 }
 
 static int handle_answer(int fd, uint32_t mask, void *data)
@@ -146,52 +133,60 @@ static int handle_timeout(void *data)
 }
 
 /* Nothing is left to deliver: forward the release on the next dispatch. */
-static void handle_drag_destroy(struct wl_listener *listener, void *data)
+static void handle_destroy(struct wl_listener *listener, void *data)
 {
-    (void)listener; (void)data;
-    wl_list_remove(&held.drag_destroy.link);
-    held.drag = NULL;
-    wl_event_source_timer_update(held.timer, 1);
-}
-
-static void handle_target_destroy(struct wl_listener *listener, void *data)
-{
-    (void)listener; (void)data;
-    wl_list_remove(&held.target_destroy.link);
-    held.target = NULL;
+    (void)data;
+    wl_list_remove(&listener->link);
+    if (listener == &held.drag_destroy) held.drag = NULL;
+    else held.target = NULL;
     wl_event_source_timer_update(held.timer, 1);
 }
 
 /* Ask about the drop this release would deliver; true while it is held. */
-static bool hold(struct wlr_seat *seat)
+static bool hold(struct drop_input input)
 {
-    struct wlr_drag *drag = seat->drag;
+    struct wlr_drag *drag = input.seat->drag;
+    if (!drag || input.kind == DROP_PRESS) return false;
+    if (input.kind == DROP_TOUCH_UP) {
+        if (drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_TOUCH || drag->grab_touch_id != input.touch_id) {
+            return false;
+        }
+    } else {
+        /* Only the release ending the drag button's last press reaches the drag grab. */
+        struct wlr_seat_pointer_state *state = &input.seat->pointer_state;
+        if (drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER || state->grab_button != input.button) {
+            return false;
+        }
+        size_t i = 0;
+        while (i < state->button_count && state->buttons[i].button != input.button) i++;
+        if (i == state->button_count || state->buttons[i].n_pressed != 1) return false;
+    }
     struct wlr_data_source *source = drag->source;
     /* wlroots cancels a drop that no client accepted by itself. */
-    if (!source || !drag->focus_client || !source->accepted || !source->current_dnd_action ||
-            !drag->seat_client || !offers_portal_files(source)) {
-        return false;
+    bool portal = false;
+    if (source && drag->focus_client && source->accepted && source->current_dnd_action && drag->seat_client) {
+        char **type;
+        wl_array_for_each(type, &source->mime_types) {
+            if (!strcmp(*type, PORTAL_FILES)) { portal = true; break; }
+        }
     }
+    if (!portal) return false;
     char name[64], request[128];
     if (client_kind(drag->seat_client->client, name) != KIND_HOST) return false;
     pid_t pid = 0;
     wl_client_get_credentials(drag->seat_client->client, &pid, NULL, NULL);
     struct wl_client *target = drag->focus_client->client;
-    switch (client_kind(target, name)) {
-    case KIND_CONTAINER:
-        snprintf(request, sizeof request, "drop %ld container %s", (long)pid, name);
-        break;
-    case KIND_HOST:
-        snprintf(request, sizeof request, "drop %ld host", (long)pid);
-        break;
-    case KIND_XWAYLAND:
-        snprintf(request, sizeof request, "drop %ld xwayland", (long)pid);
-        break;
-    default:
+    enum client_kind kind = client_kind(target, name);
+    static const char *const destinations[] = {
+        [KIND_CONTAINER] = "container", [KIND_HOST] = "host", [KIND_XWAYLAND] = "xwayland",
+    };
+    if (kind == KIND_UNKNOWN) {
         wlr_log(WLR_ERROR, "LOCachy drop gate: the drop target cannot be attributed; drag cancelled");
         wlr_data_source_destroy(source);
         return false;
     }
+    snprintf(request, sizeof request, "drop %ld %s%s%s", (long)pid, destinations[kind],
+        kind == KIND_CONTAINER ? " " : "", kind == KIND_CONTAINER ? name : "");
     size_t length = strlen(request);
     struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = DOCS_CONTROL };
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -211,64 +206,43 @@ static bool hold(struct wlr_seat *seat)
         return false;
     }
     wl_event_source_timer_update(held.timer, DROP_TIMEOUT_MS);
-    held.seat = seat;
+    held.input = input;
     held.drag = drag;
-    held.drag_destroy.notify = handle_drag_destroy;
+    held.drag_destroy.notify = handle_destroy;
     wl_signal_add(&drag->events.destroy, &held.drag_destroy);
     held.target = target;
-    held.target_destroy.notify = handle_target_destroy;
+    held.target_destroy.notify = handle_destroy;
     wl_client_add_destroy_listener(target, &held.target_destroy);
-    held.active = true;
     return true;
 }
 
-/* Whether this release ends the drag button's last press: only that one
- * reaches the drag's grab, as wlroots counts presses. */
-static bool ends_drag_press(struct wlr_seat *seat, uint32_t button)
+static void dispatch_input(struct drop_input input)
 {
-    struct wlr_seat_pointer_state *state = &seat->pointer_state;
-    if (!seat->drag || seat->drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER ||
-            state->grab_button != button) {
-        return false;
+    /* An event after a held release must not overtake it. */
+    if (held.input.seat) {
+        wlr_log(WLR_INFO, "LOCachy drop gate: input during the wait; drag cancelled");
+        settle(false);
     }
-    for (size_t i = 0; i < state->button_count; i++) {
-        if (state->buttons[i].button == button) return state->buttons[i].n_pressed == 1;
+    if (hold(input)) return;
+    if (input.kind == DROP_TOUCH_UP) {
+        wlr_seat_touch_notify_up(input.seat, input.time_msec, input.touch_id);
+    } else {
+        wlr_seat_pointer_notify_button(input.seat, input.time_msec, input.button,
+            input.kind == DROP_PRESS ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
     }
-    return false;
-}
-
-/* An event after a held release must not overtake it: that one is cancelled. */
-static void settle_before_next(void)
-{
-    if (!held.active) return;
-    wlr_log(WLR_INFO, "LOCachy drop gate: input during the wait; drag cancelled");
-    settle(false);
 }
 
 void locachy_drop_pointer_button(struct wlr_seat *seat, uint32_t time_msec,
     uint32_t button, enum wl_pointer_button_state state)
 {
-    settle_before_next();
-    if (state == WL_POINTER_BUTTON_STATE_RELEASED && ends_drag_press(seat, button) && hold(seat)) {
-        held.touch = false;
-        held.time_msec = time_msec;
-        held.button = button;
-        return;
-    }
-    wlr_seat_pointer_notify_button(seat, time_msec, button, state);
+    dispatch_input((struct drop_input){ .seat = seat, .time_msec = time_msec, .button = button,
+        .kind = state == WL_POINTER_BUTTON_STATE_RELEASED ? DROP_RELEASE : DROP_PRESS });
 }
 
 void locachy_drop_touch_up(struct wlr_seat *seat, uint32_t time_msec, int32_t touch_id)
 {
-    settle_before_next();
-    if (seat->drag && seat->drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH &&
-            seat->drag->grab_touch_id == touch_id && hold(seat)) {
-        held.touch = true;
-        held.time_msec = time_msec;
-        held.touch_id = touch_id;
-        return;
-    }
-    wlr_seat_touch_notify_up(seat, time_msec, touch_id);
+    dispatch_input((struct drop_input){ .seat = seat, .time_msec = time_msec,
+        .kind = DROP_TOUCH_UP, .touch_id = touch_id });
 }
 
 /* Escape cancels an active drag, as mutter and kwin do; the drag's own
@@ -298,6 +272,5 @@ bool locachy_drop_escape(struct wlr_seat *seat, const xkb_keysym_t *syms, int co
 
 void locachy_drop_finish(void)
 {
-    held.active = false;
     release_wait();
 }

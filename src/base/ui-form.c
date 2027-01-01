@@ -60,11 +60,9 @@ static int modal_help(const struct ui_modal *m, void (*help)(void *), void *arg)
 {
     if (help) { help(arg); return MODAL_AGAIN; }
     struct ui_app *parent = m->parent;
-    if (!parent || (!parent->on_help && !parent->help.lines)) return 0;
-    if (parent->on_help) parent->on_help(parent->arg);
-    else if (ui_help(_(parent->help.title), parent->help.lines) == ACT_QUIT &&
-             (!parent->on_quit || parent->on_quit(parent->arg))) return UI_FORM_QUIT;
-    return MODAL_AGAIN;
+    int action = ui_app_help(parent);
+    if (action == ACT_QUIT && (!parent->on_quit || parent->on_quit(parent->arg))) return UI_FORM_QUIT;
+    return action == ACT_NONE ? 0 : MODAL_AGAIN;
 }
 
 /* Nested widgets restore the caller's text input mode on return. */
@@ -75,13 +73,14 @@ static int modal_run(const struct modal_ops *ops, void *st)
     int mode = ops->text_mode, previous = wl_backend_text_input_mode ? wl_backend_text_input_mode() : 0;
     if (mode >= 0 && wl_backend_text_input) wl_backend_text_input(mode != 0, mode == 2);
     int result = ops->cancel;
+    key_close_kept(); /* a question is an answer to the window's close: another close is for the question */
     screen_cursor(ops->cursor);
-    for (;;) {
-        if (m->quit_flag && *m->quit_flag) { result = UI_FORM_QUIT; break; }
+    while (!(m->quit_flag && *m->quit_flag)) {
+        if (m->underlay) m->underlay(ops->arg);
         if (ops->frame(st, NULL) != MODAL_AGAIN) break;
         screen_flush();
         int key = m->wait ? m->wait(ops->arg) : key_get();
-        if (m->quit_flag && *m->quit_flag) { result = UI_FORM_QUIT; break; }
+        if (m->quit_flag && *m->quit_flag) break;
         struct ui_input in = ui_input_decode(key, keys_modifiers(), ops->list);
         if (in.action == ACT_QUIT) {
             int (*quit)(void *) = ops->quit ? ops->quit : parent ? parent->on_quit : NULL;
@@ -92,18 +91,17 @@ static int modal_run(const struct modal_ops *ops, void *st)
         if (!ops->see_idle && (!key || key == K_REPAINT || key == K_SHOWN)) continue;
         int r = in.action == ACT_HELP && !ops->see_idle ? modal_help(m, ops->help, ops->arg) : 0;
         if (!r) r = ops->frame(st, &in);
-        if (m->quit_flag && *m->quit_flag) { result = UI_FORM_QUIT; break; }
         if (r != MODAL_AGAIN) { result = r; break; }
     }
+    if (m->quit_flag && *m->quit_flag) result = UI_FORM_QUIT;
     if (mode >= 0 && wl_backend_text_input) wl_backend_text_input(previous != 0, previous == 2);
     if (ops->cursor != CURSOR_ARROW) screen_cursor(CURSOR_ARROW);
     if (result == UI_FORM_QUIT && m->quit_flag) *m->quit_flag = 1;
     return result;
 }
 
-static struct ui_rect modal_canvas(const struct ui_modal *m, void *arg, const char *bar, uint32_t bg, int clear)
+static struct ui_rect modal_canvas(const char *bar, uint32_t bg, int clear)
 {
-    if (m && m->underlay) m->underlay(arg);
     struct ui_rect area = { 0, 0, screen_cols(), screen_rows() };
     if (clear) {
         screen_fill(0, 0, area.cols, area.rows, bg);
@@ -124,7 +122,7 @@ static int prompt_frame(void *st, const struct ui_input *input)
     struct ui_edit *edit = s->edit;
     if (!input) {
         uint32_t bg = p->bar_title ? ui_c(THEME_BG) : ui_c(THEME_PANEL), dim = ui_c(THEME_DIM), at = ui_c(THEME_ACCENT_TEXT);
-        struct ui_rect canvas = modal_canvas(&p->modal, p->arg, p->bar_title, bg, p->bar_title != NULL);
+        struct ui_rect canvas = modal_canvas(p->bar_title, bg, p->bar_title != NULL);
         int cols = canvas.cols, rows = canvas.rows, top = 3, box_h = rows, edit_rows = 1;
         int subtitles = !!p->subtitle + !!p->hint;
         if (edit->spec->flags & UI_EDIT_SHIFT_ENTER)
@@ -236,7 +234,7 @@ static int buttons_frame(void *st, const struct ui_input *input)
         const char *bar_title = d->bar_title, *title = d->title, *text = d->text;
         int center = d->flags & UI_ASK_CENTER, legacy = d->flags == 0 && !d->width, top = 2;
         uint32_t bg = bar_title && !center ? ui_c(THEME_BG) : ui_c(THEME_PANEL), fg = ui_c(THEME_FG);
-        struct ui_rect box = modal_canvas(&d->modal, d->arg, bar_title, bg, bar_title && !center);
+        struct ui_rect box = modal_canvas(bar_title, bg, bar_title && !center);
         int cols = box.cols, rows = box.rows;
         if (!(bar_title && !center)) {
             if (center) {
@@ -368,7 +366,8 @@ struct ui_pick_state {
 static const char *pick_label(const struct ui_pick_state *s, int i, char *buf, size_t size)
 {
     const struct ui_pick *p = s->pick;
-    return s->pick->strings ? s->pick->strings[i] : p->label(i, buf, size, p->arg);
+    if (!p->strings) return p->label(i, buf, size, p->arg);
+    return p->string_stride ? (const char *)p->strings + (size_t)i * p->string_stride : p->strings[i];
 }
 
 static int pick_heading(int i, void *arg) { return ((struct ui_pick_state *)arg)->items[i].item < 0; }
@@ -406,7 +405,6 @@ static int pick_frame(void *state, const struct ui_input *in)
     struct ui_pick_state *s = state;
     const struct ui_pick *p = s->pick;
     if (!in) {
-        modal_canvas(&p->modal, p->arg, NULL, 0, 0);
         int total = p->count_fn ? p->count_fn(p->arg) : p->count;
         if (total < 0) total = 0;
         if ((total > 0 && !p->label && !s->pick->strings) ||
@@ -448,12 +446,6 @@ static int pick_frame(void *state, const struct ui_input *in)
         int height = foot > list_y ? foot - list_y : !overlay;
         s->list.area = (struct ui_rect){ box.col, list_y, box.cols, height };
         s->list.count = n;
-        s->list.heading_of = pick_heading;
-        s->list.id = p->id ? pick_id : NULL;
-        s->list.flags = UI_LIST_KEEP_HEADING | (p->wrap ? UI_LIST_WRAP : 0);
-        s->list.wheel_rows = p->wheel_rows;
-        s->list.arg = s;
-        s->list.draw = pick_draw_row;
         uint32_t bg = ui_c(THEME_BG), fg = ui_c(THEME_FG), dim = ui_c(THEME_DIM);
         screen_fill(box.col, box.row, box.cols, box.rows, bg);
         if (!overlay && p->bar_title) screen_bar(p->bar_title, NULL);
@@ -547,7 +539,11 @@ static int pick_frame(void *state, const struct ui_input *in)
 int ui_pick_run(const struct ui_pick *p, int *chosen)
 {
     if (!p || (!p->count_fn && p->count < 0)) return 0;
-    struct ui_pick_state s = { .pick = p, .chosen = chosen };
+    struct ui_pick_state s = { .pick = p, .chosen = chosen, .list = {
+        .flags = UI_LIST_KEEP_HEADING | (p->wrap ? UI_LIST_WRAP : 0),
+        .heading_of = pick_heading, .id = p->id ? pick_id : NULL, .wheel_rows = p->wheel_rows,
+        .draw = pick_draw_row, .arg = &s,
+    } };
     int result = modal_run(&(struct modal_ops){ .frame = pick_frame,
         .modal = p->modal, .arg = p->arg, .list = !p->filterable && !p->query, .see_idle = 1,
         .text_mode = p->query || p->filterable ? 1 + !!(p->query && p->query->spec &&
@@ -715,7 +711,7 @@ static int form_frame(void *st, const struct ui_input *input)
     if (!input) {
         uint32_t bg = ui_c(THEME_BG), fg = ui_c(THEME_FG), dim = ui_c(THEME_DIM);
         uint32_t at = ui_c(THEME_ACCENT_TEXT), sb = ui_c(THEME_SELECTION);
-        struct ui_rect canvas = modal_canvas(&f->modal, f->arg, f->bar_title, bg, 1);
+        struct ui_rect canvas = modal_canvas(f->bar_title, bg, 1);
         struct ui_field *fields = f->fields;
         int n = f->nfields, ninfo = 0;
         if (f->rebuild) {
@@ -831,7 +827,7 @@ static int text_view_frame(void *st, const struct ui_input *input)
         const char *title = s->title;
         pane->bg = ui_c(THEME_BG);
         pane->fg = ui_c(THEME_FG);
-        struct ui_rect canvas = modal_canvas(NULL, NULL, s->bar_title, pane->bg, 1);
+        struct ui_rect canvas = modal_canvas(s->bar_title, pane->bg, 1);
         int rows = canvas.rows, body = title ? 3 : 2, top = pane->top;
         pane->area = (struct ui_rect){ 0, body, canvas.cols, rows > body + 3 ? rows - body - 3 : 1 };
         if (title) screen_text(2, 2, title,
@@ -1043,36 +1039,6 @@ static int aur_prov_pick_one(const struct ui_aur_prov_pick *spec, int idx, struc
     return 1;
 }
 
-static int pick_aur_providers(const struct ui_aur_prov_pick *spec, struct ui_notice *notice)
-{
-    if (!spec || !spec->list || spec->list->count <= 0 || !spec->save) return 0;
-    if (spec->focus_idx >= 0 && spec->focus_idx < spec->list->count)
-        return aur_prov_pick_one(spec, spec->focus_idx, notice);
-    if (spec->list->count == 1) return aur_prov_pick_one(spec, 0, notice);
-    for (;;) {
-        int unresolved = aur_prov_unresolved(spec->list);
-        int count = spec->list->count + (unresolved == 0 ? 1 : 0);
-        int cur = 0; /* the first open choice, else [ Continue ] */
-        while (cur < spec->list->count && spec->list->items[cur].chosen[0]) cur++;
-        struct ui_pick pk = {
-            .bar_title = spec->bar_title,
-            .title = _("Choose AUR dependency providers"),
-            .subtitle = unresolved
-                ? _("Choose a dependency below to pick its AUR package; Esc returns to the output.")
-                : _("All providers chosen. Select [ Continue ] or press Esc to review."),
-            .count = count, .initial = cur, .filterable = 0, .show_back = 1, .single_click = 1,
-            .label = aur_prov_need_label, .on_help = spec->on_help, .arg = spec->list, .modal = spec->modal,
-        };
-        int chosen = -1;
-        int r = ui_pick_run(&pk, &chosen);
-        if (r == UI_FORM_QUIT) return UI_FORM_QUIT;
-        if (r != 1 || chosen < 0) return 0;
-        if (chosen == spec->list->count) return 1;
-        int pr = aur_prov_pick_one(spec, chosen, notice);
-        if (pr == UI_FORM_QUIT || pr < 0) return pr;
-    }
-}
-
 void ui_aur_pause_reset(struct ui_aur_pause_state *s)
 {
     free(s->keys);
@@ -1119,7 +1085,32 @@ int ui_aur_pause_scan_file(struct ui_aur_pause_state *s, const char *path, const
 int ui_aur_pause_pick_providers_notice(const struct ui_aur_prov_pick *spec, struct ui_notice *notice, const char *saved)
 {
     if (!spec) return 0;
-    int r = pick_aur_providers(spec, notice);
+    int r = 0;
+    if (spec->list && spec->list->count > 0 && spec->save) {
+        if (spec->focus_idx >= 0 && spec->focus_idx < spec->list->count)
+            r = aur_prov_pick_one(spec, spec->focus_idx, notice);
+        else if (spec->list->count == 1)
+            r = aur_prov_pick_one(spec, 0, notice);
+        else for (;;) {
+            int unresolved = aur_prov_unresolved(spec->list);
+            int count = spec->list->count + (unresolved == 0 ? 1 : 0), cur = 0, chosen = -1;
+            while (cur < spec->list->count && spec->list->items[cur].chosen[0]) cur++;
+            r = ui_pick_run(&(struct ui_pick){
+                .bar_title = spec->bar_title,
+                .title = _("Choose AUR dependency providers"),
+                .subtitle = unresolved
+                    ? _("Choose a dependency below to pick its AUR package; Esc returns to the output.")
+                    : _("All providers chosen. Select [ Continue ] or press Esc to review."),
+                .count = count, .initial = cur, .filterable = 0, .show_back = 1, .single_click = 1,
+                .label = aur_prov_need_label, .on_help = spec->on_help, .arg = spec->list, .modal = spec->modal,
+            }, &chosen);
+            if (r == UI_FORM_QUIT) break;
+            if (r != 1 || chosen < 0) { r = 0; break; }
+            if (chosen == spec->list->count) { r = 1; break; }
+            int pr = aur_prov_pick_one(spec, chosen, notice);
+            if (pr == UI_FORM_QUIT || pr < 0) { r = pr; break; }
+        }
+    }
     if (r == UI_FORM_QUIT) return r;
     if (spec->refresh) spec->refresh(spec->arg);
     if (notice) {

@@ -43,6 +43,7 @@ double uptime(void);
 /* Format system status (Wi-Fi, Battery/AC, optional IME mode tag, and clock). */
 void base_status(const char *ime_tag, char *out, size_t size);
 
+
 /* The status as short texts for a bar with two rows (locachy-bar), with also
  * the microphone, memory and CPU; "" for what is not there. What changes by
  * events (NetworkManager, BlueZ, power supply uevents, delivered through GLib's
@@ -798,7 +799,6 @@ void keys_leds(int on);
  * devices: vendor:product:name (decimal; the name's spaces as _); 0, or -1
  * when fd is not an input device. */
 #define KEYS_ID_SIZE 300
-int keys_device_id(int fd, char *out, size_t size);
 /* Layout fields and printable evdev characters for the keyboard fd
  * (one of keys_fds; another: the system's layout). */
 const char *keys_device_layout(int fd, const char *field);

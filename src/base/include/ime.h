@@ -41,7 +41,6 @@ int ime_cycle_mode(void);
 void ime_set_mode(int mode);
 int ime_mode(void);
 const char *ime_mode_label(void);
-const char *ime_mode_desc(void);
 
 /* Chinese mode's punctuation, full width each time the mode starts: full
  * (the punctuation of Rime's table in default.custom.yaml only; other keys

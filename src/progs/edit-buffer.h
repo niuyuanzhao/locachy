@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Zero-initialize before use. A zeroed buffer is empty and has no index yet;
+ * the first set or splice installs one (even for empty text). */
 struct buffer {
     char *data;            /* [0, gap) and [gap_end, size): the text */
     size_t gap, gap_end, size;
@@ -23,7 +25,6 @@ struct replacement {
     size_t new_len;
 };
 
-int buffer_init(struct buffer *b);
 void buffer_free(struct buffer *b);
 size_t buffer_length(const struct buffer *b);
 /* Replace all text: 0, or -1 (no memory, buffer unchanged). With take set,
@@ -39,22 +40,21 @@ void buffer_copy(const struct buffer *b, size_t at, size_t len, char *out);
 char *buffer_dup(const struct buffer *b, size_t at, size_t len);
 /* The bytes from at up to the gap or the end, *len of them, without copying. */
 const char *buffer_chunk(const struct buffer *b, size_t at, size_t *len);
-/* All of the text in one piece (the gap moved after it). */
+/* All text (the gap moved after it), followed by a NUL. Embedded NULs are data. */
 const char *buffer_text(struct buffer *b);
 
 size_t buffer_line_start(const struct buffer *b, size_t line);
 size_t buffer_line_end(const struct buffer *b, size_t line);
 size_t buffer_line_length(const struct buffer *b, size_t line); /* without its "\n" */
 size_t buffer_line_of(const struct buffer *b, size_t at);
+/* Line and the byte in it of a position. */
+void buffer_line_col(const struct buffer *b, size_t at, size_t *line, size_t *col);
 
 /* Characters as screen_text reads them: a complete UTF-8 sequence, else one
  * byte (drawn as "?"). Gives the code point and its byte count; at the end,
  * both are zero. */
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes);
-size_t buffer_next_char(const struct buffer *b, size_t at);
-size_t buffer_prev_char(const struct buffer *b, size_t at);
-/* The same, over a character and the combining marks after it. */
-size_t buffer_next_cluster(const struct buffer *b, size_t at);
-size_t buffer_prev_cluster(const struct buffer *b, size_t at);
+/* Step one code point or combining/ZWJ cluster forward (dir > 0) or back. */
+size_t buffer_step(const struct buffer *b, size_t at, int dir, int cluster);
 
 #endif
