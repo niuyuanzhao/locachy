@@ -5008,6 +5008,10 @@ msgid "Updates available"
 msgstr "有可用更新"
 
 #: progs/extdisplay-update.c
+msgid "Programs to build again"
+msgstr "有程序需要重新构建"
+
+#: progs/extdisplay-update.c
 msgid "Up to date"
 msgstr "已是最新"
 
@@ -5083,8 +5087,8 @@ msgid "Connect a paired computer by Thunderbolt/USB4 or network cable."
 msgstr "用雷电／USB4 线或网线接上已配对的电脑。"
 
 #: progs/extdisplay.c
-msgid "This screen goes to a paired computer as soon as one is there."
-msgstr "有已配对的电脑出现，就把这个屏幕发送过去。"
+msgid "A paired computer shows this screen once it is opened there."
+msgstr "在已配对的电脑上打开后，这个屏幕才会显示在那边。"
 
 #: progs/extdisplay.c
 msgid "Choose a computer to show this screen on."
@@ -5575,6 +5579,16 @@ msgstr "键盘和鼠标现在用于那边显示的内容。"
 #, c-format
 msgid "Waiting for %s or a new host to connect automatically..."
 msgstr "正在等待 %s 或新的主机自动连接……"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Open this screen on %s."
+msgstr "请在 %s 上打开这个屏幕。"
+
+#: progs/extdisplay.c
+#, c-format
+msgid "Open this screen on one of %s."
+msgstr "请在其中一台电脑上打开这个屏幕：%s。"
 
 #: progs/extdisplay.c
 #, c-format

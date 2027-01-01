@@ -30,6 +30,10 @@
 #define UPDATE_BUILD "sudo /usr/local/bin/locachy-build"
 #define WATCH_MASK (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR)
 #define LOG_MS 500 /* Coalesce output bursts, not job state changes. */
+#define OUT_MS 100 /* The same, while a person follows the output. */
+#define OUT_PIECE 4096 /* Raw bytes per log frame (worst JSON expansion is 6x, under 32 KiB). */
+#define OUT_AHEAD 4    /* Keep queue room for state, pong and reload frames. */
+#define OUT_TAIL (256 * 1024) /* Initial tail of an existing log when following starts. */
 
 enum intent { OBSERVE, AUTO_APPLY, AUTO_RELOAD, RELOADING };
 struct update_session {
@@ -41,12 +45,14 @@ struct update_session {
     struct aur_prov_list choices;
     struct base_tx_queue tx;
     enum intent intent;
-    int notify, watch, jobs_wd, jobs_ok, locked, pending, checked, plan_loaded;
+    int notify, watch, jobs_wd, jobs_ok, locked, checked, plan_loaded;
+    int pending, updates; /* rows of work in the plan; of them, new versions */
     int pause_id, pause_bad, nkeys, key_cap;
     enum { APPLY_IDLE, APPLY_SCANNING, APPLY_DONE } apply;
     unsigned changes;
-    const char *progress;
-    char error[512], detail[512], log[512];
+    int follow, out, out_id, out_start, out_due; /* the jobs' output, for who follows it: the log read, and its job */
+    off_t out_at;
+    char error[512], detail[512], names[512]; /* names: the new versions */
     char *published;
 };
 
@@ -108,15 +114,22 @@ static int pause_refresh(struct update_session *s, unsigned flags)
     return n;
 }
 
-static int plan_count(char *out, int required)
+/* The plan's rows of work. Updates are what packages calls so: new versions
+ * from the repositories and the AUR, not what is built again after them. */
+static int plan_count(struct update_session *s, char *out, int required)
 {
     int checked = 0, count = 0;
+    s->updates = 0;
+    s->names[0] = '\0';
     for (char *cur = out; cur && *cur; ) {
         char *f[6];
         int n = base_tsv_next(&cur, f, 6);
         if (n == 2 && !strcmp(f[0], "checked")) { checked = !!f[1][0]; continue; }
         if (n != 5 || !*f[0] || !*f[1]) return -1;
         count += strcmp(f[1], "state") && strcmp(f[1], "note");
+        if (strcmp(f[1], "repo") && strcmp(f[1], "aur")) continue;
+        s->updates++;
+        base_append(s->names, sizeof s->names, "\n", "%s %s -> %s", f[2], f[3], f[4]);
     }
     return required && !checked ? -1 : count;
 }
@@ -133,7 +146,7 @@ static void load_plan(struct update_session *s, int required)
         .out = { .buf = out, .cap = cap }, .err = { .buf = why, .cap = sizeof why, .keep = BASE_RUN_TAIL },
     };
     int rc = out ? base_child_run(&child) : -1;
-    int n = rc == 0 && strlen(out) < cap - 1 ? plan_count(out, required) : -1;
+    int n = rc == 0 && strlen(out) < cap - 1 ? plan_count(s, out, required) : -1;
     if (n < 0) snprintf(s->error, sizeof s->error, "%s: %s", _("Cannot read the cached update plan"),
                         rc < 0 ? strerror(errno) : *why ? why : _("Missing, incomplete or invalid plan; check again."));
     else s->pending = n;
@@ -153,11 +166,10 @@ static void submit(struct update_session *s, const char *kind)
     int id, position;
     if (!strcmp(kind, "pkg-apply")) snapshot_host(s);
     if (jobs_submit(kind, NULL, &id, &position, s->error, sizeof s->error) < 0) { s->intent = OBSERVE; return; }
-    s->error[0] = s->log[0] = '\0';
+    s->error[0] = '\0';
     s->active = (struct jobs_row){ .id = id, .position = position };
     base_copy_z(s->active.kind, sizeof s->active.kind, kind);
     base_copy_z(s->active.state, sizeof s->active.state, position ? "queued" : "running");
-    s->progress = NULL;
     s->apply = APPLY_IDLE;
 }
 
@@ -205,18 +217,14 @@ static void jobs_read(struct update_session *s)
             if (r->id == watched) tracked = *r;
         } else if (!active.id || (active.id != watched && (r->id == watched || r->position < active.position))) active = *r;
     }
-    if (active.id != watched) {
-        s->progress = NULL;
-        s->log[0] = '\0';
-        if (!strcmp(active.kind, "pkg-apply")) snapshot_host(s);
-    }
+    if (active.id != watched && !strcmp(active.kind, "pkg-apply")) snapshot_host(s);
     s->active = active;
     if (tracked.id && !active.id) last = tracked;
     unsigned flags = jobs_state_flags(last.state);
     if (last.id && last.id != s->last.id && (flags & JOBS_STATE_DONE)) {
         if (!strcmp(last.kind, "pkg-plan")) load_plan(s, 1);
         else if (!strcmp(last.kind, "pkg-apply")) {
-            s->pending = 0;
+            s->pending = s->updates = 0;
             s->plan_loaded = 1;
             s->apply = last.id == watched ? APPLY_SCANNING : APPLY_DONE;
         }
@@ -245,8 +253,8 @@ static struct json_object *state_json(struct update_session *s)
     if (s->active.id) {
         if (active & JOBS_STATE_QUEUED) { phase = "queued"; summary = _("Update job queued"); }
         else if (!strcmp(s->active.kind, "pkg-plan")) { phase = "checking"; summary = _("Checking for updates"); }
-        else { phase = s->progress ? s->progress : "applying"; summary = _("Running the update"); }
-        detail = *s->log ? s->log : s->active.last;
+        else { phase = "applying"; summary = _("Running the update"); }
+        detail = s->active.last;
     } else if (paused) {
         phase = ended & JOBS_STATE_KEYS ? "trust_needed" : "choices_needed";
         summary = ended & JOBS_STATE_KEYS ? _("Source signing keys need a local decision") : _("Dependency providers need a local choice");
@@ -260,7 +268,10 @@ static struct json_object *state_json(struct update_session *s)
         phase = "restart_needed"; summary = _("Restart required");
     } else if (s->apply == APPLY_DONE || s->host.step == UPDATE_SERVICES || s->host.step == UPDATE_WAITING_INIT) {
         phase = "applied_live"; summary = _("Updates applied");
-    } else if (s->pending) summary = _("Updates available");
+    } else if (s->pending) {
+        summary = s->updates ? _("Updates available") : _("Programs to build again");
+        detail = s->names;
+    }
     else if (s->checked) summary = _("Up to date");
     if (*s->error) { phase = "failed"; summary = _("Update request failed"); detail = s->error; }
     if (*s->detail) detail = s->detail;
@@ -304,9 +315,10 @@ static struct json_object *state_json(struct update_session *s)
     free(command);
     json_object_object_add(state, "trustKeys", keys);
     json_object_object_add(state, "choices", choices);
-    json_object_object_add(state, "pendingCount", json_object_new_int(s->pending));
+    json_object_object_add(state, "pendingCount", json_object_new_int(s->updates));
     json_object_object_add(state, "locked", json_object_new_boolean(s->locked));
     json_object_object_add(state, "canReload", json_object_new_boolean(s->jobs_ok && !s->active.id));
+    json_object_object_add(state, "canLog", json_object_new_boolean(1));
     json_object_object_add(state, "canCancel", json_object_new_boolean(s->jobs_ok && (active & (JOBS_STATE_RUNNING | JOBS_STATE_QUEUED))));
     return state;
 fail:
@@ -333,10 +345,65 @@ static int push_state(struct update_session *s, int force)
     return rc;
 }
 
-enum command { STATUS, CHECK, UPDATE, CANCEL, RELOAD, PING };
+/* The log of job id, from its start; the first one followed only from a whole
+ * line in its last OUT_TAIL bytes. A queued job has none yet. */
+static void out_open(struct update_session *s, int id)
+{
+    char path[sizeof JOBS_DIR + 32], piece[OUT_PIECE];
+    struct stat st;
+    base_close(s->out);
+    jobs_log_path(id, path, sizeof path);
+    s->out = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    s->out_id = id;
+    s->out_at = 0;
+    if (!s->out_start || s->out < 0 || fstat(s->out, &st) < 0 || st.st_size <= OUT_TAIL) return;
+    s->out_at = st.st_size - OUT_TAIL;
+    ssize_t n = pread(s->out, piece, sizeof piece, s->out_at);
+    const char *line = n > 0 ? memchr(piece, '\n', (size_t)n) : NULL;
+    if (line) s->out_at += line + 1 - piece;
+}
+
+/* What the jobs print, as they print it: each log to its end, then the next
+ * job's. out_due stays set while there is more than the queue takes now. */
+static int out_push(struct update_session *s)
+{
+    while (s->follow && s->out_due && s->tx.count < OUT_AHEAD && s->intent != RELOADING) {
+        const int id = s->active.id ? s->active.id : s->last.id;
+        unsigned char raw[OUT_PIECE];
+        char text[3 * OUT_PIECE]; /* a byte that is no UTF-8 is sent as U+FFFD */
+        if (id && s->out < 0) out_open(s, id);
+        ssize_t n = s->out >= 0 ? pread(s->out, raw, sizeof raw, s->out_at) : 0;
+        const unsigned char *p = raw, *end = raw + (n > 0 ? n : 0);
+        size_t used = 0;
+        while (p < end) {
+            if (*p >= 0xC2 && *p <= 0xF4 && end - p < (*p >= 0xF0 ? 4 : *p >= 0xE0 ? 3 : 2)) break; /* its rest comes later */
+            uint32_t c = base_utf8_next(&p, end, BASE_UTF8_STRICT);
+            if (c) used += (size_t)base_utf8_encode(c, text + used);
+        }
+        s->out_at += p - raw;
+        if (!used && !s->out_start) {
+            if (s->out < 0 || s->out_id == id) s->out_due = 0;
+            else out_open(s, id);
+            continue;
+        }
+        struct json_object *o = json_object_new_object();
+        if (!o) return -1;
+        json_object_object_add(o, "type", json_object_new_string("log"));
+        json_object_object_add(o, "job", json_object_new_int(s->out_id));
+        json_object_object_add(o, "start", json_object_new_boolean(s->out_start));
+        json_object_object_add(o, "text", json_object_new_string_len(text, (int)used));
+        int rc = tx_frame(s, json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE), 0);
+        json_object_put(o);
+        if (rc < 0) return -1;
+        s->out_start = 0;
+    }
+    return 0;
+}
+
+enum command { STATUS, CHECK, UPDATE, CANCEL, RELOAD, PING, LOG };
 static int command(struct update_session *s, const char *text, size_t len)
 {
-    static const char *const verbs[] = { "status", "check", "update", "cancel", "reload", "ping" };
+    static const char *const verbs[] = { "status", "check", "update", "cancel", "reload", "ping", "log" };
     struct json_object *obj = jobj_parse_strict(text, len, 6, 1);
     int cmd = base_text_index(verbs, 0, sizeof verbs / sizeof *verbs, jobj_str_strict(obj, "type"));
     if (cmd < 0) { json_object_put(obj); return -1; }
@@ -349,6 +416,16 @@ static int command(struct update_session *s, const char *text, size_t len)
         }
         json_object_put(obj);
         return tx_frame(s, pong, 0);
+    }
+    if (cmd == LOG) {
+        struct json_object *follow = jobj_get(obj, "follow");
+        int ok = json_object_is_type(follow, json_type_boolean);
+        base_close(s->out);
+        s->out = -1;
+        s->out_id = 0;
+        s->follow = s->out_start = s->out_due = ok && json_object_get_boolean(follow);
+        json_object_put(obj);
+        return ok ? 0 : -1;
     }
     json_object_put(obj);
     if (s->intent == RELOADING) return 0;
@@ -379,7 +456,7 @@ static int command(struct update_session *s, const char *text, size_t len)
         if (s->jobs_ok && !s->active.id) return reload_request(s);
         base_copy_z(s->detail, sizeof s->detail, _("Extended Display cannot reload while an update job is running."));
         break;
-    case STATUS: case PING: break;
+    case STATUS: case PING: case LOG: break;
     }
     return push_state(s, 1);
 }
@@ -415,7 +492,7 @@ static int update_loop(int stream, int notify)
     struct update_session *s = calloc(1, sizeof *s);
     if (!s) return 1;
     s->notify = notify;
-    s->watch = -1;
+    s->watch = s->out = -1;
     struct base_tls_io io = { .fd = stream };
     struct base_be_framer frame = {0};
     unsigned char in[sizeof(uint32_t) + EXTDISPLAY_CONTROL_MAX];
@@ -427,6 +504,7 @@ static int update_loop(int stream, int notify)
     if (result) (void)base_tx_drain(&s->tx, &io, NULL, NULL);
     int dirty = 0;
     while (!result) {
+        if (out_push(s) < 0) break;
         enum { STREAM, NOTIFY, WATCH };
         struct pollfd p[] = {
             [STREAM] = { stream, base_tls_io_poll(&io, s->intent != RELOADING && s->tx.count < 8, !!s->tx.head, NULL), 0 },
@@ -448,29 +526,14 @@ static int update_loop(int stream, int notify)
                 (void)base_tx_drain(&s->tx, &io, NULL, NULL);
                 break;
             }
-            if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS)) jobs_read(s);
+            if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS)) { jobs_read(s); s->out_due = 1; }
             if (s->changes & (UPD_WATCH_LOST | UPD_WATCH_JOBS | UPD_WATCH_HOST)) { host_read(s); dirty = 1; }
-            if ((s->changes & UPD_WATCH_LOG) && !log_due) log_due = last_log + LOG_MS;
+            if ((s->changes & UPD_WATCH_LOG) && !log_due) log_due = last_log + (s->follow ? OUT_MS : LOG_MS);
         }
         int64_t now = base_monotonic_ms();
         if (log_due && now >= log_due) {
-            if (s->active.id) {
-                char log[JOBS_LOG_TAIL];
-                if (jobs_log(s->active.id, log, sizeof log) < 0) base_copy_z(s->log, sizeof s->log, log);
-                else {
-                    const char *last = NULL;
-                    for (char *line = log, *next; *line; line = next + 1) {
-                        next = strchr(line, '\n');
-                        if (next) *next = '\0';
-                        if (strcasestr(line, "downloading") || strcasestr(line, "retrieving packages")) s->progress = "downloading";
-                        else if (strcasestr(line, "building") || strstr(line, "==> Starting build()")) s->progress = "building";
-                        else if (strcasestr(line, "installing") || strcasestr(line, "upgrading")) s->progress = "applying";
-                        if (*line) last = line;
-                        if (!next) break;
-                    }
-                    if (last) base_copy_z(s->log, sizeof s->log, last);
-                }
-            }
+            jobs_read(s); /* the running job's last line */
+            s->out_due = 1;
             last_log = now;
             log_due = 0;
             dirty = 1;
@@ -494,6 +557,7 @@ static int update_loop(int stream, int notify)
             }
         }
     }
+    base_close(s->out);
     base_close(s->watch);
     free(s->keys);
     free(s->owners);

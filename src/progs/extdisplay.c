@@ -102,9 +102,9 @@ static int hit_item_count, hit_item_is_iface;
 
 /* The two ways of use (tools/EXTDISPLAY.md), and all they differ in. In the first
  * the host that is chosen shows its picture on this screen. In the second (sends)
- * it shows this computer's: the offer says that it wants to be shown now, also on
- * wired networks without extdisplay_lan; only a paired host can be chosen; and it
- * goes on while another program has the screens. */
+ * it shows this computer's, once its person asks there: the offer says that there
+ * is nothing else, also on wired networks without extdisplay_lan; only a paired
+ * host can be chosen; and it goes on while another program has the screens. */
 static const struct way {
     const char *option, *title, *keys_title;
     struct ui_help_line keys[3]; /* before setup_keys */
@@ -127,7 +127,7 @@ static const struct way {
                 { "Enter", N_("While it is shown there: the keyboard and mouse go to what is shown") },
                 { "Super+Esc", N_("There: home, and from home back to this panel; here: home, and the sending goes on") } },
       .intro = { N_("Connect a paired computer by Thunderbolt/USB4 or network cable."),
-                 N_("This screen goes to a paired computer as soon as one is there.") },
+                 N_("A paired computer shows this screen once it is opened there.") },
       .choose = N_("Choose a computer to show this screen on."),
       .nobody = N_("No computer is paired yet.  P: pair one by code"),
       .lan_waiting = N_("No wired network yet. For Wi-Fi, see Settings, Input & Output.") },
@@ -1460,7 +1460,9 @@ static void setup_draw(double now)
             for (int i = 0; i < setup.host_count && i < NAMED; i++)
                 base_append(names, sizeof names, ", ", "%s", setup.hosts[i]);
             if (setup.host_count > NAMED) base_append(names, sizeof names, ", ", "...");
-            snprintf(text, sizeof text, setup.host_code && !way->sends ? _("Waiting for %s or a new host to connect automatically...") :
+            snprintf(text, sizeof text, way->sends ? setup.host_count == 1 ? _("Open this screen on %s.") :
+                     _("Open this screen on one of %s.") :
+                     setup.host_code ? _("Waiting for %s or a new host to connect automatically...") :
                      setup.host_count == 1 ? _("Waiting for %s to connect automatically...") :
                      _("Waiting for one of %s to connect automatically..."), names);
         } else snprintf(text, sizeof text, "%s", _(way->nobody));

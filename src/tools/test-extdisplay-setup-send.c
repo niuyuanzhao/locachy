@@ -400,8 +400,8 @@ static void panel(void)
     setup.lobby = LOBBY_CLOSED;
     CHECK(broker_says(sv[1], "host peer Office") == 0 && broker_says(sv[1], "host peer Old") == 0 &&
           broker_says(sv[1], "lan listening eth0") == BROKER_REDRAW);
-    CHECK(drawn("This screen goes to a paired computer as soon as one is there.") &&
-          also("Waiting for one of Office, Old to connect automatically..."));
+    CHECK(drawn("A paired computer shows this screen once it is opened there.") &&
+          also("Open this screen on one of Office, Old."));
 
     /* The one that comes is chosen, and its view begins: nothing is known of it yet. */
     CHECK(broker_says(sv[1], "candidate 1 lan " HOST_A " Office") == BROKER_REDRAW &&
@@ -502,7 +502,7 @@ static void panel(void)
     CHECK(broker_says(sv[1], "viewer-ended 2 peer-closed") == BROKER_REDRAW);
     CHECK(quit_action(ACT_NONE, 0, 1) == ACT_QUIT && !quit_viewer);
     CHECK(drawn("Disconnected: The other computer closed the window or disconnected.") && setup.lobby == LOBBY_WAITING &&
-          also("Waiting for one of Office, Old to connect automatically...") && held == BASE_HOLD_BACKGROUND);
+          also("Open this screen on one of Office, Old.") && held == BASE_HOLD_BACKGROUND);
     close(other);
     CHECK(left(&sending.views, 0));
 

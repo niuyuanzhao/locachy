@@ -99,7 +99,7 @@ static inline int lobby_id(const char *text, const char **arg)
  * wired, then wireless. */
 #define EXTDISPLAY_DISCOVERY_WIRELESS "w=1"
 /* What the receiver does, in TXT o: display (d), send its screen (s), update (u).
- * Absent: display only. n: it wants to be shown now. */
+ * Absent: display only. n: Send screen, its screen is all it offers. */
 #define EXTDISPLAY_DISCOVERY_DOES_BOTH "ds"
 #define EXTDISPLAY_DISCOVERY_DOES_NOW "sn"
 #define EXTDISPLAY_DISCOVERY_DOES "dsnu"
