@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="locachy_window_owner_v1">
-  <interface name="locachy_window_owner_v1" version="1">
-    <description summary="managed app identity of a foreign toplevel">
+  <interface name="locachy_window_owner_v1" version="2">
+    <description summary="host-only foreign toplevel ownership and placement">
       A LOCachy host-only companion to zwlr_foreign_toplevel_management_v1.
       Bind before the foreign toplevel manager. Ownership is immutable for the
       lifetime of a handle; app_id and title remain presentation metadata.
@@ -14,5 +14,14 @@
       <arg name="handle" type="object" summary="zwlr_foreign_toplevel_handle_v1"/>
       <arg name="name" type="string" summary="managed cgroup name without app_"/>
     </event>
+    <request name="move_to_output" since="2">
+      <description summary="move a foreign toplevel to another output">
+        Move a window on behalf of the host, keeping its state. A closed
+        window or unavailable output is ignored. Output changes are reported
+        by the ordinary foreign toplevel events.
+      </description>
+      <arg name="handle_id" type="uint" summary="object ID of the requesting client's zwlr_foreign_toplevel_handle_v1"/>
+      <arg name="output" type="object" interface="wl_output" summary="destination output"/>
+    </request>
   </interface>
 </protocol>

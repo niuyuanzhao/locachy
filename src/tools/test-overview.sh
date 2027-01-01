@@ -1,6 +1,6 @@
 #!/bin/bash
-# test-overview.sh: locachy-overview (and locachy-bar's top left corner) on a
-# headless labwc with two screens (1 and 1.5), as root on a built system. A
+# test-overview.sh [OUT]: locachy-overview (and locachy-bar's top left corner) on
+# a headless labwc-locachy (LOCACHY_TEST_LABWC) with two screens (1 and 1.5), as root. A
 # virtual keyboard and pointer, no uinput and an empty /dev/input: it can run
 # while the shared display is in use. Private mount and PID namespaces, as
 # test-bar.sh; the candidate overview is put over /usr/local/bin's (an overlay)
@@ -16,10 +16,10 @@
 #      click, a click on the close button (red under the pointer): asked to
 #      close
 #   7. a minimized window: listed, and brought back
-#   8. the top left corner (the bar's): a 40 ms push nothing, 150 ms the
-#      overview, which the rest of that push does not close; pushed again, it
+#   8. the top left corner (the bar's): a push of 40 or 150 ms nothing, 330 ms
+#      the overview, which the rest of that push does not close; pushed again, it
 #      closes, and the rest of that push does not show it again; one long
-#      push (400 ms): shown once
+#      push (700 ms): shown once
 #   9. a window that changes (foot, printing the time): its picture in the
 #      overview changes too
 #  10. touch (from standard input: built with OVERVIEW_TEST, as wlroots has
@@ -28,11 +28,14 @@
 #      the overview stays, dragged a little or cancelled it comes back; a tap on nothing
 #      ends it
 #  11. --show and --hide (the gestures'): only show, only close
+#  12. rotated output: upright overview and capture
+#  13. cross-output drop, unchanged click, same-screen and Escape cancellation
+#  14. what a drop keeps: maximized, tiled; a window too large is made to fit
 # OVERVIEW_RENDERER=gles2 runs labwc on the GPU (a render node) instead of
 # pixman: its captures come in XBGR8888 only, as on the X230's screen.
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
-out=/var/tmp/locachy-overview-test
+out=${1:-/var/tmp/locachy-overview-test}
 rm -rf "$out"
 mkdir -p "$out"
 cd "$out"
@@ -48,8 +51,11 @@ ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
 # make.sh builds them.
 $cc -o labwc-control "$src/progs/labwc-control.c" $BASE_TEST_LINK || exit 1
 $cc -DOVERVIEW_TEST -o locachy-overview "$src/progs/overview.c" $HOOK_THEME_WATCH $HOOK_BASE $BASE_TEST_LINK || exit 1
+./locachy-overview --test-drop || { printf "%s\n" "FAIL logical output hit testing and cancellation"; exit 1; }
+printf "%s\n" "PASS logical output hit testing and cancellation"
 $cc $IME_CFLAGS -o locachy-bar "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link || exit 1
 $cc -o test-window "$src/tools/test-window.c" $BASE_TEST_LINK || exit 1
+$cc -U_GNU_SOURCE -o test-snap-window "$src/tools/test-snap-window.c" $BASE_TEST_LINK || exit 1
 $cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
 $cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
 $cc -o test-keys "$src/tools/test-keys.c" $BASE_TEST_LINK || exit 1
@@ -129,9 +135,8 @@ if ok:
     ok = cx[0] < cx[1] and cx[2] < cx[3] and cy[0] < cy[2] and cy[1] < cy[3]
 print("%dx%d %s %s" % (w, h, "ok" if ok else "bad", ",".join(map(str, cnt))))
 EOF
-mkdir -p etc
-cp -a /etc/locachy/. etc/
-rm -rf etc/containers && mkdir etc/containers
+mkdir -p etc/labwc etc/containers
+cp "$src/rc.conf" etc/rc.conf
 # First: one is foot's (a host program, its container's name foot).
 printf 'host="1"\npackage="foot"\ndesktop="foot.desktop"\n' >etc/containers/foot.conf
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1.5\n" >etc/monitors.conf
@@ -148,27 +153,31 @@ rules = """<windowRules>
 open(sys.argv[2], "w").write(s.replace("</openbox_config>", rules + "</openbox_config>"))
 EOF
 
-export out src OVERVIEW_RENDERER="${OVERVIEW_RENDERER:-pixman}"
-exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -c '
+export out src OVERVIEW_RENDERER="${OVERVIEW_RENDERER:-pixman}" LOCACHY_TEST_LABWC="${LOCACHY_TEST_LABWC:-labwc}"
+cat >inner.sh <<'INNER'
 set -u
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+mkdir -p /run/user /run/locachy /dev/input /etc/locachy
 mount -t tmpfs -o mode=0755 tmpfs /run/user
 mkdir -m 0700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0
 mount -t tmpfs -o mode=0755 tmpfs /run/locachy
 mount -t tmpfs -o mode=0755 tmpfs /dev/input
 mount --bind $out/etc /etc/locachy
-mkdir -p $out/rime-upper $out/rime-work $out/bin-upper $out/bin-work
-mount -t overlay overlay -o lowerdir=/var/lib/locachy/rime,upperdir=$out/rime-upper,workdir=$out/rime-work \
-    /var/lib/locachy/rime
+mkdir -p $out/bin-upper $out/bin-work
+if [ -d /var/lib/locachy/rime ]; then # the installed system's input method data stays as it is
+    mkdir -p $out/rime-upper $out/rime-work
+    mount -t overlay overlay -o lowerdir=/var/lib/locachy/rime,upperdir=$out/rime-upper,workdir=$out/rime-work \
+        /var/lib/locachy/rime
+fi
 mount -t overlay overlay -o lowerdir=/usr/local/bin,upperdir=$out/bin-upper,workdir=$out/bin-work /usr/local/bin
 cp $out/locachy-overview /usr/local/bin/locachy-overview
 
 # As locachy-seat once left it to labwc and its clients: their descriptor 3
 # is not process 1 (the click on a container window wrote there).
 LOCACHY_CONTROL=3 WLR_BACKENDS=headless WLR_RENDERER=$OVERVIEW_RENDERER WLR_HEADLESS_OUTPUTS=2 \
-    labwc -C /etc/locachy/labwc -c /etc/locachy/labwc/rc.xml >$out/labwc.log 2>&1 &
+    "$LOCACHY_TEST_LABWC" -C /etc/locachy/labwc -c /etc/locachy/labwc/rc.xml >$out/labwc.log 2>&1 &
 for i in $(seq 50); do [ -S /run/user/0/wayland-0 ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0
 $out/labwc-control >$out/control.log 2>&1 & # the screens of monitors.conf
@@ -190,11 +199,14 @@ activations() { grep -c activated $out/win-$1; }
 framed() { local b=$(box $1 $2) x y w h; IFS="x+" read -r w h x y <<<"$b"; [ "$(at $1 $((x - 3)) $((y + h / 2)))" = 3daee9 ]; }
 centre() { local b=$(box 1 $1) x y w h; IFS="x+" read -r w h x y <<<"$b"; echo "$((x + w / 2)) $((y + h / 2))"; }
 
+windows=()
 for t in one two three; do
     $out/test-window --title "First: $t" $([ $t = one ] && echo foot) >$out/win-$t &
+    windows+=("$!")
     sleep 0.3
 done
 $out/test-window --title "Second: four" >$out/win-four &
+windows+=("$!")
 sleep 1
 
 echo "== 1. Super+W"
@@ -301,6 +313,7 @@ sleep 0.5
 
 echo "== 7. minimized"
 $out/test-window --minimize >$out/win-mini &
+mini=$!
 sleep 1
 keys Super+w
 sleep 1.2
@@ -312,7 +325,7 @@ keys Return
 sleep 0.8
 check "Enter on the only one found: brought back, activated ($before then $(activations mini))" \
     "[ \$(activations mini) -gt $before ] && ! up"
-pkill -f "test-window --minimize" # the first screen as it was: three windows
+kill "$mini" # the first screen as it was: three windows
 
 echo "== 8. the top left corner"
 click 0 0 $L push 40
@@ -321,19 +334,23 @@ check "pushed for 40 ms: nothing" "! up"
 sleep 0.5
 click 0 0 $L push 150
 sleep 1
-check "pushed for 150 ms: the overview, still up after the push" "up"
-click 0 0 $L push 150
+check "pushed for 150 ms: nothing yet" "! up"
+click 0 0 $L push 330
+sleep 1
+check "pushed for 330 ms: the overview, still up after the push" "up"
+click 0 0 $L push 330
 sleep 1
 check "pushed again: it ends, and stays closed" "! up"
-click 0 0 $L push 400
+click 0 0 $L push 700
 sleep 1
-check "one push of 400 ms: shown once, still up" "up"
+check "one push of 700 ms: shown once, still up" "up"
 keys Escape
 sleep 0.5
 grep "corner" $out/bar.log | tail -2
 
 echo "== 9. live"
 foot --title "Live: clock" sh -c "while :; do date +%s.%N; sleep 0.2; done" >/dev/null 2>&1 &
+clock=$!
 sleep 1.5
 keys Super+w
 shot 1.5
@@ -343,13 +360,17 @@ check "the picture of the window that changes changes too" "! cmp -s $out/live-1
 keys Escape
 sleep 0.5
 check "Esc: it ends" "! up"
-pkill -x foot
+kill "$clock"
 
 echo "== 10. touch"
 mkfifo $out/touch
 touch_on() { /usr/local/bin/locachy-overview <$out/touch >>$out/overview.log 2>&1 & exec 7>$out/touch; sleep 1.2; }
 touch_off() { exec 7>&-; sleep 0.3; }
 grey() { local x y w h; IFS="x+" read -r w h x y <<<"$(box 1 $1)"; [ "$(at 1 $((x + w - 16)) $((y + 16 - 9)))" = 202326 ]; }
+keys Super+w # First: one is active then, so that a tap on another activates that
+shot 1.2
+click $(centre 1) $L
+sleep 0.8
 touch_on
 read -r cx cy <<<"$(centre 2)"
 echo "down 1280x720 $cx $cy" >&7
@@ -380,7 +401,7 @@ shot 0.5
 check "dragged a little: not closed, back in its place ($(blobs 1))" \
     "[ \"\$(count 1)\" = 3 ] && [ \$(grep -c close $out/win-three) = $closes ]"
 read -r cx cy <<<"$(centre 3)"
-printf 'down 1280x720 %s %s\nmotion %s 710\ncancel\nup\n' "$cx" "$cy" "$cx" >&7
+printf "down 1280x720 %s %s\nmotion %s 710\ncancel\nup\n" "$cx" "$cy" "$cx" >&7
 shot 0.5
 check "cancelling a drag past the close threshold restores the window; the later up does nothing" \
     "up && [ \"\$(count 1)\" = 3 ] && [ \$(grep -c close $out/win-three) = $closes ]"
@@ -401,21 +422,111 @@ check "--show again: still up (not closed)" "up"
 check "--hide: it ends" "! up"
 
 echo "== 12. turned output (transform 90): overview thumbnail and background are upright"
-pkill -f "$out/test-window" 2>/dev/null || true
+kill "${windows[@]}"
 printf "HEADLESS-1=origin,1280x720,1,transform=90\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf.tmp
 mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf # labwc-control applies it by itself
 sleep 1
 $out/test-window --striped --title "First: turned" >$out/win-turned &
+turned=$!
 sleep 0.8
 /usr/local/bin/locachy-overview --show </dev/null >>$out/overview.log 2>&1 &
 shot 1.2
 q=$(python3 -I $out/quadrants.py $out/shot-HEADLESS-1.ppm 2>/dev/null || echo "none bad 0")
 check "turned HEADLESS-1 overview shows upright 720x1280 surface and upright thumbnail ($q)" \
-    "up && [ \"${q%% *}\" = 720x1280 ] && [ \"$(echo \"$q\" | cut -d\" \" -f2)\" = ok ]"
+    "up && [[ \"$q\" == \"720x1280 ok \"* ]]"
 /usr/local/bin/locachy-overview --hide; sleep 0.5
+kill "$turned"
 
-pkill -f "$out/test-window"
-pkill -x foot
+echo "== 13. move across screens"
+printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf.tmp
+mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
+sleep 1
+$out/test-window --title "First: movable" >$out/win-movable &
+movable=$!
+sleep 0.5
+$out/test-window --title "First: other" >$out/win-other & # active, the second window of the first screen
+other=$!
+sleep 0.8
+keys Super+w
+shot 1.2
+check "both windows are on the first screen" "up && [ \"\$(count 1)\" = 2 ] && [ \"\$(count 2)\" = 0 ]"
+read -r cx cy <<<"$(centre 1)"
+click $cx $cy $L drag $((cx + 40)) $cy
+shot 0.5
+check "a pointer drag within the first screen returns to its slot" "up && [ \"\$(count 1)\" = 2 ] && [ \"\$(count 2)\" = 0 ]"
+click $cx $cy $L drag 1700 130
+shot 0.8
+check "a pointer drop on the second screen moves the window there and keeps Overview open" \
+    "up && [ \"\$(count 1)\" = 1 ] && [ \"\$(count 2)\" = 1 ] && [ \"\$(box 2 1 | cut -dx -f1)\" = 240 ]"
+IFS="x+" read -r w h x y <<<"$(box 2 1)"
+before=$(activations movable)
+click $((1280 + (2*x + w)/3)) $(((2*y + h)/3)) $L
+sleep 0.8
+check "a click on the moved window still activates it and exits" \
+    "[ \$(activations movable) -gt $before ] && ! up"
+
+touch_on
+shot 0.5
+IFS="x+" read -r w h x y <<<"$(box 2 1)"
+cx=$(((2*x + w)/3)); cy=$(((2*y + h)/3))
+# Touch motion remains local to the surface that received down, so x is negative
+# after crossing from the second output (left edge 1280) to the first.
+echo "down 853x480 $cx $cy" >&7
+echo "motion -600 130" >&7
+shot 0.5
+check "crossing with touch outlines the drop screen and leaves the original slot empty" \
+    "up && [ \"\$(at 1 2 200)\" = 3daee9 ] && [ \"\$(count 2)\" = 0 ]"
+keys Escape
+sleep 0.3
+echo up >&7
+shot 0.5
+check "Escape cancels the touch drag and the later release does not move the window" \
+    "up && [ \"\$(count 1)\" = 1 ] && [ \"\$(count 2)\" = 1 ]"
+printf "down 853x480 %s %s\nmotion -600 130\nup\n" "$cx" "$cy" >&7
+shot 0.8
+check "a touch drop moves the same window back to the first screen" \
+    "up && [ \"\$(count 1)\" = 2 ] && [ \"\$(count 2)\" = 0 ]"
+/usr/local/bin/locachy-overview --hide
+touch_off
+
+kill "$movable" "$other"
+
+echo "== 14. the state of a window that is moved"
+# drop SIZE KEYS: a window of SIZE, with KEYS pressed, from the first screen to
+# the second (853x480, a bar of two rows); then its size and states there.
+drop() {
+    $out/test-snap-window $1 >$out/win-state &
+    local win=$!
+    sleep 0.8
+    [ -z "$2" ] || keys "$2"
+    sleep 0.3
+    keys Super+w
+    shot 1.2
+    read -r cx cy <<<"$(centre 1)"
+    click $cx $cy $L drag 1700 130
+    sleep 0.5
+    keys Escape
+    shot 0.8
+    where="$(count 1) $(count 2)"
+    size=$(grep ^size $out/win-state | tail -1); states=$(grep ^states $out/win-state | tail -1)
+    kill "$win"
+    sleep 0.3
+}
+drop "320 200" ""
+check "a floating window keeps its size ($size; on each screen: $where)" "[ \"$size\" = \"size 320 200\" ] && [ \"$where\" = \"0 1\" ]"
+drop "320 200" Super+a
+read -r _ w h <<<"$size"
+check "a maximized one is maximized there ($size, $states; $where)" \
+    "[ $w -ge 851 ] && [ $w -le 854 ] && [ $h -gt 380 ] && [ $h -lt 480 ] && [[ \" $states \" == *\" 1 \"* ]] && [ \"$where\" = \"0 1\" ]"
+drop "320 200" Super+Left
+read -r _ w h <<<"$size"
+check "a tiled one is tiled there ($size, $states; $where)" \
+    "[ $w -ge 420 ] && [ $w -le 427 ] && [ $h -gt 380 ] && [ $h -lt 480 ] && [[ \" $states \" == *\" 5 \"* ]] && [ \"$where\" = \"0 1\" ]"
+drop "1100 600" ""
+read -r _ w h <<<"$size"
+check "one larger than the screen is made to fit ($size; $where)" \
+    "[ $w -le 853 ] && [ $w -ge 840 ] && [ $h -gt 380 ] && [ $h -lt 480 ] && [ \"$where\" = \"0 1\" ]"
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; tail -5 $out/labwc.log; }
 exit $fail
-'
+INNER
+exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash inner.sh

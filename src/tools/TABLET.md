@@ -230,10 +230,14 @@ and no physical keyboard:
   **Home** returns immediately to Home; tapping **Close** closes the focused
   Wayland window or sends the standard quit action (`Ctrl+Q`, prompting first
   if work would be lost) to the active direct program.
-- **Touchscreen gestures (`lisgd`):** three-finger swipe up opens window
-  **Overview** (where every window shows a touch close button and supports
-  drag-down-to-close), three-finger swipe down closes Overview, and four-finger
-  swipe up jumps directly to **Home**.
+- **Window Overview:** drag a window's picture with the pointer or a finger
+  onto another screen. The destination is outlined; release to move the window
+  and keep Overview open. Press `Esc` to cancel the drag. A click or tap still
+  opens the window, and on a touchscreen you can still drag down on the same
+  screen to close it.
+- **Touchscreen gestures (`lisgd`):** three-finger swipe up opens **Overview**,
+  where every window shows a touch close button. Three-finger swipe down
+  closes Overview; four-finger swipe up jumps directly to **Home**.
 
 ## Shared Control Center (`control_center_items`)
 

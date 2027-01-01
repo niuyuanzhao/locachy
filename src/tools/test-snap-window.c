@@ -1,5 +1,6 @@
 /* A resizable xdg-shell client for test-snapping.sh. Default: standard
- * server-side decorations. --client-decorated requests a move itself from
+ * server-side decorations, 320x200. WIDTH HEIGHT: another size at first.
+ * --client-decorated requests a move itself from
  * its top strip, as a client-decorated application does. Geometry, tiled
  * states and committed sizes are logged; the blue client area is measured
  * independently from compositor screenshots. */
@@ -156,6 +157,8 @@ static void removed(void *data, struct wl_registry *registry, uint32_t name)
 int main(int argc, char **argv)
 {
     client_decorated = argc == 2 && strcmp(argv[1], "--client-decorated") == 0;
+    if (argc == 3) { width = atoi(argv[1]); height = atoi(argv[2]); }
+    if (width <= 0 || height <= 0) return 2;
     struct wl_display *display = wl_display_connect(NULL);
     if (!display) return 1;
     const struct wl_registry_listener registry_listener = { global, removed };

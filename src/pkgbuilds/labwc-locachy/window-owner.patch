@@ -45,7 +45,67 @@
  	}
 
 +	locachy_view_app(view, wlr_toplevel->app);
-+	wlr_toplevel->handle->data = wlr_toplevel->app;
++	wlr_toplevel->handle->data = wlr_toplevel;
  	/* These states may be set before the initial map */
  	handle_new_app_id(&wlr_toplevel->on_view.new_app_id, NULL);
  	handle_new_title(&wlr_toplevel->on_view.new_title, NULL);
+--- a/include/view.h
++++ b/include/view.h
+@@ -590,2 +590,4 @@
+ void view_move_to_output(struct view *view, struct output *output);
++/* Send an existing window to an output without applying new placement policy. */
++void view_send_to_output(struct view *view, struct output *output);
+
+--- a/src/view.c
++++ b/src/view.c
+@@ -2151,4 +2151,50 @@
+ }
+
++/* Map the window centre between usable areas (as KWin's moveToArea does).
++ * Keep the content size unless the target cannot fit the decorated view. */
++static struct wlr_box
++send_geometry(struct wlr_box geo, struct wlr_box from, struct wlr_box to)
++{
++	struct wlr_box center = {
++		.x = to.x + (int)(to.width * MAX(0.0, MIN(1.0,
++			((double)geo.x - from.x + geo.width / 2.0) / from.width))),
++		.y = to.y + (int)(to.height * MAX(0.0, MIN(1.0,
++			((double)geo.y - from.y + geo.height / 2.0) / from.height))),
++	};
++	geo.width = MIN(geo.width, to.width);
++	geo.height = MIN(geo.height, to.height);
++	box_center(geo.width, geo.height, &center, &to, &geo.x, &geo.y);
++	return geo;
++}
++
++void
++view_send_to_output(struct view *view, struct output *output)
++{
++	struct wlr_box from = output_usable_area_in_layout_coords(view->output);
++	struct wlr_box to = output_usable_area_in_layout_coords(output);
++	struct border margin = ssd_get_margin(view->ssd);
++	to.x += margin.left;
++	to.y += margin.top;
++	to.width -= margin.left + margin.right;
++	to.height -= margin.top + margin.bottom;
++	if (wlr_box_empty(&from) || wlr_box_empty(&to)) {
++		return;
++	}
++	if (view->tiled_region) {
++		struct region *region = regions_from_name(view->tiled_region->name, output);
++		if (!region) {
++			return;
++		}
++		view->tiled_region = region;
++	}
++	view_set_output(view, output);
++	if (view_is_floating(view)) {
++		view_move_resize(view, send_geometry(view->pending, from, to));
++	} else {
++		view->natural_geometry = send_geometry(view->natural_geometry, from, to);
++		view_apply_special_geometry(view);
++	}
++}
++
+ static void
+ for_each_subview(struct view *view, void (*action)(struct view *))

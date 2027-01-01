@@ -132,7 +132,7 @@ static const struct locachy_window_owner_v1_listener owner_listener = { .owner =
 int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uint32_t name, const char *iface,
                           uint32_t version)
 {
-    if (l->ops->resolve_owner && wl_bind_once(r, name, iface, version, &locachy_window_owner_v1_interface, 1,
+    if (l->ops->resolve_owner && wl_bind_once(r, name, iface, version, &locachy_window_owner_v1_interface, 2,
                                               &l->ownership, &owner_listener, l)) return 1;
     return wl_bind_once(r, name, iface, version, &zwlr_foreign_toplevel_manager_v1_interface, 3,
                         &l->mgr, &manager_listener, l);

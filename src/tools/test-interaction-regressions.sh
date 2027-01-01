@@ -680,6 +680,15 @@ else
 fi
 # The compositor's pictures as the overlays and the sender take them: from memory and from the GPU (labwc, headless).
 check wl-capture bash "$src/tools/test-wl-capture.sh" "$out/wl-capture"
+# The overview and the edges and corners where screens meet, in labwc-locachy: real windows, pointer and bar
+# (test-snapping.sh without an option, a quarter of an hour of window tiles, is run by hand).
+if [[ "$(id -u)" = 0 ]] && grep -qs locachy_window_owner_v1 "$(command -v "${LOCACHY_TEST_LABWC:-labwc}")"; then
+    check overview bash "$src/tools/test-overview.sh" "$out/overview"
+    check corner-edge bash "$src/tools/test-snapping.sh" "$out/corner-edge" --corner
+    check inner-edge bash "$src/tools/test-snapping.sh" "$out/inner-edge" --inner-edge
+else
+    for test in overview corner-edge inner-edge; do skip "$test" 'needs root and labwc-locachy (LOCACHY_TEST_LABWC)'; done
+fi
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; compute uses it too)' \
     check peers bash "$src/tools/test-peers.sh" "$out/peers"
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; peers uses it too)' \

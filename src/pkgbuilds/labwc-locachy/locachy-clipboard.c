@@ -10,8 +10,10 @@
  */
 #define _GNU_SOURCE
 #include "locachy-clipboard.h"
+#include "foreign-toplevel/wlr-foreign.h"
 #include "labwc.h"
 #include "locachy-window-owner-v1-protocol.h"
+#include "output.h"
 #include "view.h"
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
@@ -165,7 +167,8 @@ static void protocol_message(void *data, enum wl_protocol_logger_type direction,
         if (wl_list_empty(&owner_resources) || strcmp(message->message->name, "done") ||
                 strcmp(wl_resource_get_class(handle), "zwlr_foreign_toplevel_handle_v1")) return;
         struct wlr_foreign_toplevel_handle_v1 *t = wl_resource_get_user_data(handle);
-        const char *name = t ? t->data : NULL;
+        const struct wlr_foreign_toplevel *view = t ? t->data : NULL;
+        const char *name = view ? view->app : NULL;
         if (!name || !name[0]) return;
         struct wl_resource *owner;
         wl_resource_for_each(owner, &owner_resources) {
@@ -422,12 +425,28 @@ static void owner_destroy(struct wl_resource *resource)
     wl_list_remove(wl_resource_get_link(resource));
 }
 
+static void owner_move_to_output(struct wl_client *client, struct wl_resource *resource,
+    uint32_t handle_id, struct wl_resource *output_resource)
+{
+    if (!locachy_owner_visible(client, wl_resource_get_class(resource))) return;
+    struct wl_resource *handle = wl_client_get_object(client, handle_id);
+    if (!handle || strcmp(wl_resource_get_class(handle), "zwlr_foreign_toplevel_handle_v1")) return;
+    struct wlr_foreign_toplevel_handle_v1 *t = wl_resource_get_user_data(handle);
+    struct wlr_foreign_toplevel *wlr_view = t ? t->data : NULL;
+    if (!wlr_view || wlr_view->handle != t || !wlr_view->view->mapped) return;
+    struct wlr_output *wlr_output = wlr_output_from_resource(output_resource);
+    struct output *output = wlr_output ? output_from_wlr_output(wlr_output) : NULL;
+    if (output_is_usable(output) && output != wlr_view->view->output)
+        view_send_to_output(wlr_view->view, output);
+}
+
 static void owner_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 {
     (void)data;
+    static const struct locachy_window_owner_v1_interface impl = { .move_to_output = owner_move_to_output };
     struct wl_resource *resource = wl_resource_create(client, &locachy_window_owner_v1_interface, version, id);
     if (!resource) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(resource, NULL, NULL, owner_destroy);
+    wl_resource_set_implementation(resource, &impl, NULL, owner_destroy);
     wl_list_insert(&owner_resources, wl_resource_get_link(resource));
 }
 
@@ -459,7 +478,7 @@ void locachy_clipboard_init(void)
     wl_display_add_client_created_listener(server.wl_display, &created);
     logger = wl_display_add_protocol_logger(server.wl_display, protocol_message, NULL);
     /* Register before the foreign manager so hosts can bind in wire order. */
-    if (logger && !wl_global_create(server.wl_display, &locachy_window_owner_v1_interface, 1, NULL, owner_bind)) {
+    if (logger && !wl_global_create(server.wl_display, &locachy_window_owner_v1_interface, 2, NULL, owner_bind)) {
         wlr_log(WLR_ERROR, "LOCachy window ownership interface unavailable");
     }
     watches = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);

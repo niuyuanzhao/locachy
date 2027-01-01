@@ -1,9 +1,8 @@
 /*
- * test-click X Y WIDTH HEIGHT [left|middle|move|push MS]: a click at (X, Y) of
- * the screens' layout, WIDTH x HEIGHT, from a virtual pointer
- * (wlr-virtual-pointer): for the tests to click on what the host clients draw
- * on a headless labwc. move: the pointer only goes there; push: then it is
- * moved up and left, every 10 ms for MS ms (into a corner it stays in).
+ * test-click X Y WIDTH HEIGHT [left|middle|move|push MS|drag TO_X TO_Y]:
+ * input from a virtual pointer on a headless labwc layout. move only goes
+ * there; push moves up and left every 10 ms; drag holds the left button while
+ * moving to the destination.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +48,7 @@ static uint32_t now_ms(void)
 int main(int argc, char **argv)
 {
     if (argc < 5) {
-        fprintf(stderr, "usage: test-click X Y WIDTH HEIGHT [left|middle|move|push MS]\n");
+        fprintf(stderr, "usage: test-click X Y WIDTH HEIGHT [left|middle|move|push MS|drag TO_X TO_Y]\n");
         return 2;
     }
     uint32_t x = (uint32_t)atoi(argv[1]), y = (uint32_t)atoi(argv[2]);
@@ -83,6 +82,10 @@ int main(int argc, char **argv)
     }
     zwlr_virtual_pointer_v1_button(p, now_ms(), button, WL_POINTER_BUTTON_STATE_PRESSED);
     zwlr_virtual_pointer_v1_frame(p);
+    if (argc == 8 && strcmp(argv[5], "drag") == 0) {
+        zwlr_virtual_pointer_v1_motion_absolute(p, now_ms(), (uint32_t)atoi(argv[6]), (uint32_t)atoi(argv[7]), w, h);
+        zwlr_virtual_pointer_v1_frame(p);
+    }
     zwlr_virtual_pointer_v1_button(p, now_ms(), button, WL_POINTER_BUTTON_STATE_RELEASED);
     zwlr_virtual_pointer_v1_frame(p);
     wl_display_roundtrip(display);
