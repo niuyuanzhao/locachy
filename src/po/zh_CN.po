@@ -1412,7 +1412,7 @@ msgstr "输入法：英文补全（librime、words）"
 #. TRANSLATORS: link/modules.json, module ime-zh
 #: po/modules.json.c
 msgid "Chinese Pinyin input (rime-frost), with CJK fonts"
-msgstr "中文拼音输入（雾凇拼音 rime-frost），附带中日韩字体"
+msgstr "中文拼音输入（白霜词库 rime-frost），附带中日韩字体"
 
 #. TRANSLATORS: link/modules.json, module winmaint
 #: po/modules.json.c
@@ -15767,7 +15767,7 @@ msgstr "输入法引擎（Rime 英文补全）"
 
 #: progs/settings.c
 msgid "Chinese Pinyin (rime-frost)"
-msgstr "中文拼音（雾凇拼音）"
+msgstr "中文拼音（白霜词库）"
 
 #: progs/settings.c
 msgid "Maintenance Windows packages"

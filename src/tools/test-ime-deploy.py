@@ -220,5 +220,38 @@ class ImeDeployTests(unittest.TestCase):
         self.assertNotIn("missing input schema", res.stderr)
 
 
+
+class FrostRecipeTests(unittest.TestCase):
+    """aur-patches/rime-frost-git.sed: short replies the dictionary lacks."""
+
+    RECIPE = ('_pkgbase=rime-frost\nbuild() {\n  cd "${_pkgbase}" || return\n\n  :\n}\n'
+              'package() {\n  cd "${_pkgbase}" || return\n}\n')
+
+    def test_words_without_a_weight_are_added(self):
+        patched = subprocess.run(["sed", "-f", SOURCE / "aur-patches/rime-frost-git.sed"], input=self.RECIPE,
+                                 check=True, capture_output=True, text=True).stdout
+        self.assertEqual(patched.partition("package() {")[2], self.RECIPE.partition("package() {")[2])
+        with tempfile.TemporaryDirectory() as root:
+            tree = Path(root, "rime-frost")
+            (tree / "cn_dicts").mkdir(parents=True)
+            (tree / "rime_frost.dict.yaml").write_text(
+                "---\nname: rime_frost\nimport_tables:\n  - cn_dicts/base  # words\n  # - cn_dicts/large\n...\n", encoding="utf-8")
+            table = "---\nname: {}\n...\n{}"
+            (tree / "cn_dicts/base.dict.yaml").write_text(
+                table.format("base", "会的\thui de\t12\n是的\tshi de\t0\n可以\tke yi\t9\n"), encoding="utf-8")
+            (tree / "cn_dicts/large.dict.yaml").write_text(table.format("large", "要的\tyao de\t7\n"), encoding="utf-8")
+            subprocess.run(["bash", "-euc", patched + "build"], cwd=root, check=True)
+            header, _, rows = (tree / "cn_dicts/replies.dict.yaml").read_text(encoding="utf-8").partition("\n...\n")
+            self.assertIn("name: replies", header)
+            rows = [row.split("\t") for row in rows.splitlines()]
+            words = {row[0] for row in rows}
+            self.assertTrue(all(len(row) == 3 and int(row[2]) > 0 for row in rows))
+            self.assertEqual(len(words), len(rows))
+            # Missing, of no weight, and in a table that is not used; not one that has a weight.
+            self.assertLessEqual({"可以的", "是的", "要的"}, words)
+            self.assertNotIn("会的", words)
+            self.assertEqual((tree / "rime_frost.dict.yaml").read_text(encoding="utf-8").count("\n  - cn_dicts/replies\n"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
